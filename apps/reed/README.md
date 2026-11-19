@@ -1,6 +1,8 @@
-# reed 管理与调度服务
+# reed 管理与调度服务（实验/暂缓）
 
-reed 提供 Business Harness 管理入口；专业检查与架构渲染调用独立 swe。目标和任务的权威来源仍是 GitHub Project 与 Issue，本地只保存调度与恢复记录。
+> **状态说明**：`apps/reed/` 为早期管理与调度控制面实验源码，当前已暂缓迭代并移出 ReedHarness 首版主线与发布范围，仅保留源码目录供参考。首版主线 SWE Business Harness（`swe` CLI、六个独立 `swe-*` Skill 与交互架构图）不依赖本服务，使用请见 [项目首页](../../README.md) 与 [swe 应用说明](../swe/README.md)。
+
+reed 提供早期探索的 Business Harness 管理入口；专业检查与架构渲染调用独立 swe。目标和任务的权威来源为 GitHub Project 与 Issue，本地只保存调度与恢复记录。
 
 ## 启动
 

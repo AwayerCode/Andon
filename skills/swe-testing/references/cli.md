@@ -14,7 +14,7 @@ Skill 可从独立的 `<skill-name>.tar.gz` 文本包解压到临时目录，核
 | --- | --- | --- |
 | 业务模型 | `documents --kind business-model` | 格式与本地链接，抽象与规则仍由领域判断 |
 | YAML 层／模块设计 | `system-design validate`，局部层设计加 `--profile layers` | Schema、引用、路径冲突与声明依赖，不要求代码已存在 |
-| YAML 设计视图 | `system-design serve` / `render` | serve 提供固定地址实时服务，DSH 使用架构页签；render 仅用于离线导出，旧版 preview 保留兼容，均不代表实现验收 |
+| YAML 设计视图 | `system-design preview` / `serve` / `render` | preview 提供单项目实时交互视图（默认打开浏览器）；serve 提供固定地址多项目实时服务，供浏览器与 DSH 架构页签接入；render 仅用于离线导出；均不代表实现验收 |
 | YAML 下的生产代码或测试 | `system-design check` | 当前 YAML 作用域的目录与文件归属、必要文件始终检查；源码依赖按匹配到的语言适配器检查，当前内置 Go、TypeScript 和 C++ |
 | Markdown 系统设计及协议 | `documents`、`design` | 约定格式与显式关系，不等同 YAML 检查 |
 | Markdown 代码映射 | `structure` | 显式位置与入口，不解析源码依赖 |
@@ -47,7 +47,7 @@ YAML 文件统一命名 `system-design.yaml`，每份只负责所在目录；`li
 <CLI> artifacts --root <项目根目录> --kind test --file <测试设计路径>
 ```
 
-CLI 中已有交互文档检查能力保留兼容。渲染写入项目文件是架构领域的明确写入动作，须纳入范围，使用临时输出成功后替换，避免错误诊断覆盖原图；用户请求查看时的目标选择、项目外缓存、多图汇总与宿主打开统一遵循[查看与展示流程](system-design/guide.md#查看与展示流程)；CLI 不负责启动浏览器。
+CLI 中已有交互文档检查能力保留兼容。渲染写入项目文件是架构领域的明确写入动作，须纳入范围，使用临时输出成功后替换，避免错误诊断覆盖原图；用户请求查看时的目标选择、项目外缓存、多图汇总与宿主打开统一遵循[查看与展示流程](system-design/guide.md#查看与展示流程)；`render` 与 `serve` 不负责启动浏览器，`preview` 默认打开系统浏览器（可用 `--no-open` 禁用）。
 
 ## 范围与结果
 

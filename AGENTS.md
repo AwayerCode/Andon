@@ -1,6 +1,6 @@
 # ReedHarness 协作约定
 
-本仓是 ReedHarness 的完整源码位置。ReedHarness 实现 Harness 的 Business 层：Loop 推进目标，Task 明确每次工作，Skill 提供完成能力，设计以 [系统设计](docs/system-design.md) 为权威依据。`docs/` 保存设计与参考，根目录 `README.md` 保存项目介绍与快速开始，`CONTRIBUTING.md` 保存 Skill 维护与构建发布规则，`skills/` 保存领域 Skill，`apps/` 保存 Go 程序。`apps/reed/` 保存管理调度服务，`apps/swe/` 保存独立专业 CLI；Skill 按来源加载，不编入程序。旧安装器已删除。测试与构建在本地执行，二进制手动发布到 GitHub Releases。
+本仓是 ReedHarness 的完整源码位置。ReedHarness 首版主线定位为面向软件工程的 **SWE Business Harness**，核心交付物为独立 `swe` CLI（确定性校验与交互架构视图）与六个独立 `swe-*` Skill，面向 Codex、Claude Code 等任意通用 Agent，设计以 [系统设计](docs/system-design.md) 为权威依据。`docs/` 保存设计与参考，根目录 `README.md` 保存项目介绍与快速开始，`CONTRIBUTING.md` 保存 Skill 维护与构建发布规则，`skills/` 保存六个独立 SWE Skill，`apps/swe/` 保存主线 `swe` CLI 与架构图服务，`plugins/` 保存宿主插件打包脚本；Skill 按来源加载，不编入程序。`apps/reed/` 为早期管理调度控制面实验/暂缓模块，源码目录保留但不纳入首版主线迭代与发布（如需物理删除须另行授权）。旧安装器已删除。测试与构建在本地执行，首版二进制与 Skill 包手动发布到 GitHub Releases。
 
 ## Skill 入口
 
@@ -15,7 +15,7 @@
 
 ## 协作约定
 
-先明确任务范围、权威依据和可写目录，只修改当前任务涉及的内容。设计或修改 Skill 时保留有效方法、职责边界和检查要求，各 Skill 自带必要专业资源，不引用其他 Skill，不复制整套宿主行为规范。
+先明确任务范围、权威依据和可写目录，只修改当前任务涉及的内容。任务记录统一对齐轻量 GitHub Issue，不要求配置 `reed` 控制面、GitHub Project 或嵌入式 JSON 契约。设计或修改 Skill 时保留有效方法、职责边界和检查要求，各 Skill 自带必要专业资源，不引用其他 Skill，不复制整套宿主行为规范。
 
 按改动类型执行下列验证，检查受影响的链接、JSON、YAML 与脚本语法和工作区差异。
 
@@ -25,22 +25,18 @@
 
 ## 本地验证
 
-分别运行 `apps/reed/scripts/verify.sh` 和 `apps/swe/scripts/verify.sh`，覆盖各自 Go 检查、脚本语法和六平台构建；SWE 验证另含架构图交互测试、插件打包与 DSH 集成测试；任一步失败立即退出。构建、打包和插件使用同一个版本值。开发验证需要 Node.js 18+，发布二进制不依赖 Node.js。
+首版主线统一运行 `apps/swe/scripts/verify.sh`，覆盖 `apps/swe` 的 Go 格式、竞态测试与 vet、架构图交互测试、脚本语法、六平台构建、插件打包与 DSH 集成测试；任一步失败立即退出。构建、打包和插件使用同一个版本值。开发验证需要 Node.js 18+，发布二进制不依赖 Node.js。
 
-命令从仓库根目录执行。修改 Go 代码后检查格式、运行测试与竞态检测、执行 vet，并构建六平台产物：
+命令从仓库根目录执行。修改 `apps/swe/` 下 Go 代码后检查格式、运行测试与竞态检测、执行 vet，并构建六平台产物：
 
 ```bash
-find apps/reed -name '*.go' -type f -print0 | xargs -0 gofmt -l
-(cd apps/reed && go test -race ./...)
-(cd apps/reed && go vet ./...)
-apps/reed/scripts/build-release.sh
 find apps/swe -name '*.go' -type f -print0 | xargs -0 gofmt -l
 (cd apps/swe && go test -race ./...)
 (cd apps/swe && go vet ./...)
 apps/swe/scripts/build-release.sh
 ```
 
-`gofmt -l` 应无输出。构建产物位于 `apps/reed/dist/` 和 `apps/swe/dist/`，不提交。发行目录含六平台独立 `reed_<os>_<arch>.tar.gz`、`swe_<os>_<arch>.tar.gz`、独立纯文本 `<skill-name>.tar.gz` 和摘要；Skill 不带二进制。交叉编译不代替 Windows 实际运行验证；在 Windows 上分别进入 `apps/reed` 和 `apps/swe` 执行 `go test -race ./...` 和 `go vet ./...`。
+`gofmt -l` 应无输出。构建产物位于 `apps/swe/dist/`，不提交。`apps/swe/scripts/build-release.sh` 产出六平台独立 `swe_<os>_<arch>.tar.gz`、六个纯文本 `<skill-name>.tar.gz` 和 `SHA256SUMS`（Skill 不带二进制）；宿主插件包另由 `bash plugins/build.sh <版本>` 或 `apps/swe/scripts/verify.sh` 生成。交叉编译不代替 Windows 实际运行验证；在 Windows 上进入 `apps/swe` 执行 `go test -race ./...` 和 `go vet ./...`。
 
 修改 Skill 后按涉及范围运行：
 
@@ -48,10 +44,10 @@ apps/swe/scripts/build-release.sh
 (cd apps/swe && go test ./internal/checks ./internal/app ./internal/workspace)
 ```
 
-修改安装或构建脚本时运行：
+修改主线脚本时运行：
 
 ```bash
-bash -n apps/reed/scripts/*.sh apps/swe/scripts/*.sh plugins/build.sh
+bash -n apps/swe/scripts/*.sh plugins/build.sh
 ```
 
 修改文档后运行：
@@ -59,5 +55,7 @@ bash -n apps/reed/scripts/*.sh apps/swe/scripts/*.sh plugins/build.sh
 ```bash
 git diff --check
 ```
+
+仅当任务明确涉及实验/暂缓模块 `apps/reed/` 时，才额外运行 `apps/reed/scripts/verify.sh` 或其对应的 Go 检查与构建（产物位于 `apps/reed/dist/`，不提交、不纳入首版发布）。
 
 `skills/` 下的六个目录就是唯一事实来源，没有登记表：构建、插件打包和安装都直接读取目录与 `SKILL.md`，版本由发行标签或 commit 标识。修改内容时同步该 Skill 的 `SKILL.md` 简介，规则见 [贡献指南的 Skill 维护](CONTRIBUTING.md#skill-维护)。

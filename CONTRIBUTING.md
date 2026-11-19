@@ -16,9 +16,9 @@ Skill 的版本由发行标签或 commit 标识，不单独维护语义版本号
 
 `apps/swe/scripts/build-release.sh <版本>` 构建六平台独立 `swe_<os>_<arch>.tar.gz`，内含 `swe/bin/` 与版本摘要清单；同时为 `skills/` 下每个 Skill 生成独立的 `<skill-name>.tar.gz` 文本包，归档保存 `skills/<skill-name>/`。Skill 包只接受 UTF-8 文本：含 NUL 或其他二进制内容的文件使构建失败，归档统一以 `0644` 保存。Skill 包不带二进制或运行时绑定清单，与操作系统无关。CLI 使用独立 PATH，不依赖 Skill 安装路径。
 
-同次发行的二进制、Skill 包、插件使用同一版本。`apps/reed/scripts/build-release.sh <版本>` 单独构建管理服务；服务按配置读取 Skill 来源。构建不修改 Skill 源码，未上传的产物不能声称远端可安装。
+同次发行的 `swe` 二进制、六个纯文本 Skill 包与宿主插件使用同一版本。构建不修改 Skill 源码，未上传的产物不能声称远端可安装。实验/暂缓模块 `apps/reed/` 的独立构建脚本 `apps/reed/scripts/build-release.sh <版本>` 仅在其目录内维护，不纳入首版发布清单。
 
-跨平台构建不替代实机验收。完整开发验证见[本地验证](AGENTS.md#本地验证)，应用说明见 [reed 服务](apps/reed/README.md)和 [swe CLI](apps/swe/README.md)。
+跨平台构建不替代实机验收。完整开发验证见[本地验证](AGENTS.md#本地验证)，主线应用说明见 [swe CLI](apps/swe/README.md)，实验/暂缓模块说明见 [reed 服务（实验/暂缓）](apps/reed/README.md)。
 
 ## 方法与规则维护
 
