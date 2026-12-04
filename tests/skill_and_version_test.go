@@ -1,0 +1,415 @@
+package tests
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/AwayerCode/ReedHarness/internal/shared"
+	"github.com/AwayerCode/ReedHarness/internal/skill"
+)
+
+func TestBuildInfo_DefaultsAndOverrides(t *testing.T) {
+	origV, origC, origD := shared.Version, shared.Commit, shared.Date
+	t.Cleanup(func() {
+		shared.Version, shared.Commit, shared.Date = origV, origC, origD
+	})
+
+	shared.Version, shared.Commit, shared.Date = "dev", "none", "unknown"
+	info := shared.BuildInfo()
+	if info.Version != "dev" || info.Commit != "none" || info.Date != "unknown" {
+		t.Fatalf("unexpected default BuildInfo: %+v", info)
+	}
+	if info.GoVersion == "" || info.OS != runtime.GOOS || info.Arch != runtime.GOARCH {
+		t.Fatalf("unexpected runtime fields in BuildInfo: %+v", info)
+	}
+	if !strings.Contains(info.String(), "reed dev") || !strings.Contains(info.String(), "commit: none") || !strings.Contains(info.String(), "date: unknown") {
+		t.Fatalf("unexpected String() output: %q", info.String())
+	}
+
+	// Empty injected values fall back to safe defaults
+	shared.Version, shared.Commit, shared.Date = "   ", "", " "
+	fallback := shared.BuildInfo()
+	if fallback.Version != "dev" || fallback.Commit != "none" || fallback.Date != "unknown" {
+		t.Fatalf("expected fallback defaults for empty values, got: %+v", fallback)
+	}
+
+	// Custom injected values
+	shared.Version = "v0.4.0"
+	shared.Commit = "deadbeef"
+	shared.Date = "2026-05-01T00:00:00Z"
+	custom := shared.BuildInfo()
+	if custom.Version != "v0.4.0" || custom.Commit != "deadbeef" || custom.Date != "2026-05-01T00:00:00Z" {
+		t.Fatalf("unexpected custom BuildInfo: %+v", custom)
+	}
+	if !strings.Contains(custom.String(), "reed v0.4.0") || !strings.Contains(custom.String(), "deadbeef") || !strings.Contains(custom.String(), "2026-05-01T00:00:00Z") {
+		t.Fatalf("unexpected custom String() output: %q", custom.String())
+	}
+}
+
+func TestCLI_VersionLdflagsAndNonGitGuide(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	binDir := t.TempDir()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+	}
+
+	// 1. Default build (no ldflags) -> defaults to dev/none/unknown
+	defaultBin := filepath.Join(binDir, "reed-default"+ext)
+	buildCmd := exec.Command("go", "build", "-o", defaultBin, "./cmd/reed")
+	buildCmd.Dir = repoRoot
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build default failed: %v\n%s", err, out)
+	}
+
+	textOut, err := exec.Command(defaultBin, "version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("reed version failed: %v\n%s", err, textOut)
+	}
+	if !strings.Contains(string(textOut), "reed dev") || !strings.Contains(string(textOut), "commit: none") || !strings.Contains(string(textOut), "date: unknown") {
+		t.Fatalf("unexpected default version output: %q", string(textOut))
+	}
+
+	jsonOut, err := exec.Command(defaultBin, "version", "--json").CombinedOutput()
+	if err != nil {
+		t.Fatalf("reed version --json failed: %v\n%s", err, jsonOut)
+	}
+	var defInfo shared.VersionInfo
+	if err := json.Unmarshal(jsonOut, &defInfo); err != nil {
+		t.Fatalf("failed decoding default version JSON: %v\nraw=%s", err, jsonOut)
+	}
+	if defInfo.Version != "dev" || defInfo.Commit != "none" || defInfo.Date != "unknown" {
+		t.Fatalf("unexpected default JSON version info: %+v", defInfo)
+	}
+
+	// 2. Build with -ldflags injection
+	injectedBin := filepath.Join(binDir, "reed-injected"+ext)
+	pkg := "github.com/AwayerCode/ReedHarness/internal/shared"
+	ldflags := "-X " + pkg + ".Version=v1.2.3 -X " + pkg + ".Commit=abc1234 -X " + pkg + ".Date=2026-06-07T08:09:10Z"
+	injBuild := exec.Command("go", "build", "-ldflags", ldflags, "-o", injectedBin, "./cmd/reed")
+	injBuild.Dir = repoRoot
+	if out, err := injBuild.CombinedOutput(); err != nil {
+		t.Fatalf("go build with ldflags failed: %v\n%s", err, out)
+	}
+
+	injText, err := exec.Command(injectedBin, "version").CombinedOutput()
+	if err != nil {
+		t.Fatalf("injected reed version failed: %v\n%s", err, injText)
+	}
+	if !strings.Contains(string(injText), "reed v1.2.3") || !strings.Contains(string(injText), "abc1234") || !strings.Contains(string(injText), "2026-06-07T08:09:10Z") {
+		t.Fatalf("unexpected injected version text: %q", string(injText))
+	}
+
+	injJSON, err := exec.Command(injectedBin, "version", "--json").CombinedOutput()
+	if err != nil {
+		t.Fatalf("injected reed version --json failed: %v\n%s", err, injJSON)
+	}
+	var injInfo shared.VersionInfo
+	if err := json.Unmarshal(injJSON, &injInfo); err != nil {
+		t.Fatalf("failed decoding injected version JSON: %v\nraw=%s", err, injJSON)
+	}
+	if injInfo.Version != "v1.2.3" || injInfo.Commit != "abc1234" || injInfo.Date != "2026-06-07T08:09:10Z" {
+		t.Fatalf("unexpected injected JSON version info: %+v", injInfo)
+	}
+
+	// 3. Running `reed guide manage` outside a git repo with empty HOME falls back to embedded SkillsFS
+	nonGitDir := t.TempDir()
+	guideCmd := exec.Command(defaultBin, "guide", "manage")
+	guideCmd.Dir = nonGitDir
+	guideCmd.Env = append(os.Environ(), "HOME=", "USERPROFILE=", "REED_SKILL_DIR=")
+	guideOut, err := guideCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("reed guide manage outside git repo failed: %v\n%s", err, guideOut)
+	}
+	embeddedManage, err := shared.ReadEmbeddedRoleSkill("manage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(guideOut)) != strings.TrimSpace(string(embeddedManage)) {
+		t.Fatalf("reed guide manage outside git repo did not match embedded skill")
+	}
+
+	// 4. Running `reed skill install` outside a git repo fails cleanly
+	installOutside := exec.Command(defaultBin, "skill", "install")
+	installOutside.Dir = nonGitDir
+	if out, err := installOutside.CombinedOutput(); err == nil {
+		t.Fatalf("expected reed skill install outside git repo to fail, got output: %s", out)
+	}
+}
+
+func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
+	// 1. Fresh install with sibling unrelated skill preserved
+	repo := t.TempDir()
+	siblingPath := filepath.Join(repo, ".agents", "skills", "custom-helper", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(siblingPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(siblingPath, []byte("CUSTOM_SIBLING"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run on fresh repo previews 5 created items without creating reed-* dirs
+	dryRes, err := skill.Install(repo, false, true)
+	if err != nil {
+		t.Fatalf("dry-run install failed: %v", err)
+	}
+	if !dryRes.DryRun || len(dryRes.Items) != 5 {
+		t.Fatalf("unexpected dry-run result: %+v", dryRes)
+	}
+	for _, item := range dryRes.Items {
+		if item.Status != skill.StatusCreated {
+			t.Fatalf("expected StatusCreated in dry-run, got %+v", item)
+		}
+		if _, err := os.Stat(item.Path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("dry-run must not write %s", item.Path)
+		}
+	}
+
+	// Real install creates all 5 reed-* skills matching embedded SkillsFS
+	res, err := skill.Install(repo, false, false)
+	if err != nil {
+		t.Fatalf("install failed: %v", err)
+	}
+	if len(res.Items) != 5 {
+		t.Fatalf("expected 5 items, got %d", len(res.Items))
+	}
+	for i, role := range shared.ManagedSkillRoles {
+		if res.Items[i].Status != skill.StatusCreated {
+			t.Fatalf("expected StatusCreated for %s, got %s", role, res.Items[i].Status)
+		}
+		gotBytes, err := os.ReadFile(res.Items[i].Path)
+		if err != nil {
+			t.Fatalf("failed reading installed skill %s: %v", role, err)
+		}
+		wantBytes, err := shared.ReadEmbeddedRoleSkill(role)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(gotBytes, wantBytes) {
+			t.Fatalf("installed skill %s does not match embedded bytes", role)
+		}
+	}
+
+	// 2. Idempotent second run skips all 5 as unchanged
+	res2, err := skill.Install(repo, false, false)
+	if err != nil {
+		t.Fatalf("idempotent reinstall failed: %v", err)
+	}
+	for _, item := range res2.Items {
+		if item.Status != skill.StatusUnchanged {
+			t.Fatalf("expected StatusUnchanged on second install, got %+v", item)
+		}
+	}
+
+	// 3. CRLF equivalence (simulating Windows git core.autocrlf=true) does NOT trigger conflict
+	designPath := filepath.Join(repo, ".agents", "skills", "reed-design", "SKILL.md")
+	embeddedDesign, err := shared.ReadEmbeddedRoleSkill("design")
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlfDesign := bytes.ReplaceAll(shared.NormalizeLF(embeddedDesign), []byte("\n"), []byte("\r\n"))
+	if err := os.WriteFile(designPath, crlfDesign, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resCRLF, err := skill.Install(repo, false, false)
+	if err != nil {
+		t.Fatalf("CRLF-normalized file must not trigger conflict, got error: %v", err)
+	}
+	for _, item := range resCRLF.Items {
+		if item.Status != skill.StatusUnchanged {
+			t.Fatalf("expected StatusUnchanged for CRLF-equivalent files, got %+v", item)
+		}
+	}
+	// Verify file was not needlessly rewritten when skipped
+	afterCRLF, err := os.ReadFile(designPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterCRLF, crlfDesign) {
+		t.Fatal("unchanged CRLF-equivalent file should not be rewritten")
+	}
+
+	// 4. Manual modification without --force rejects overwrite AND leaves zero partial writes on fresh repo
+	partialRepo := t.TempDir()
+	modifiedReviewPath := filepath.Join(partialRepo, ".agents", "skills", "reed-review", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(modifiedReviewPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(modifiedReviewPath, []byte("USER_CUSTOM_REVIEW"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run reports conflict without writing anything
+	conflictDry, err := skill.Install(partialRepo, false, true)
+	if err != nil {
+		t.Fatalf("dry-run with conflict should return preview without error, got: %v", err)
+	}
+	if len(conflictDry.Conflicts) != 1 || conflictDry.Conflicts[0] != modifiedReviewPath {
+		t.Fatalf("expected conflict on %s in dry-run, got: %+v", modifiedReviewPath, conflictDry.Conflicts)
+	}
+
+	// Non-dry-run fails with --force hint and writes ZERO of the other 4 skills
+	_, err = skill.Install(partialRepo, false, false)
+	if err == nil {
+		t.Fatal("expected conflict error when target skill was manually modified without --force")
+	}
+	if !strings.Contains(err.Error(), "--force") || !strings.Contains(err.Error(), "reed-review") {
+		t.Fatalf("expected error to mention --force and reed-review, got: %v", err)
+	}
+	for _, role := range []string{"manage", "design", "implement", "ci"} {
+		p := filepath.Join(partialRepo, ".agents", "skills", "reed-"+role, "SKILL.md")
+		if _, statErr := os.Stat(p); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("install conflict must not write partial files; found %s", p)
+		}
+	}
+	stillCustom, err := os.ReadFile(modifiedReviewPath)
+	if err != nil || string(stillCustom) != "USER_CUSTOM_REVIEW" {
+		t.Fatalf("modified file must remain untouched on conflict, got %q err=%v", string(stillCustom), err)
+	}
+
+	// 5. --force overwrites modified file and creates remaining skills
+	forceRes, err := skill.Install(partialRepo, true, false)
+	if err != nil {
+		t.Fatalf("install --force failed: %v", err)
+	}
+	for _, item := range forceRes.Items {
+		if item.Name == "reed-review" {
+			if item.Status != skill.StatusUpdated {
+				t.Fatalf("expected StatusUpdated for reed-review with --force, got %s", item.Status)
+			}
+		} else if item.Status != skill.StatusCreated {
+			t.Fatalf("expected StatusCreated for %s with --force, got %s", item.Name, item.Status)
+		}
+	}
+	overwritten, err := os.ReadFile(modifiedReviewPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	embeddedReview, err := shared.ReadEmbeddedRoleSkill("review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(overwritten, embeddedReview) {
+		t.Fatal("reed-review/SKILL.md was not overwritten with embedded content on --force")
+	}
+
+	// Verify sibling unrelated skill in original repo is untouched
+	siblingAfter, err := os.ReadFile(siblingPath)
+	if err != nil || string(siblingAfter) != "CUSTOM_SIBLING" {
+		t.Fatalf("sibling unrelated skill was altered: got %q err=%v", string(siblingAfter), err)
+	}
+}
+
+func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
+	repo := t.TempDir()
+
+	// Install all 5 managed skills
+	if _, err := skill.Install(repo, false, false); err != nil {
+		t.Fatalf("setup install failed: %v", err)
+	}
+
+	// Create unrelated sibling skills, including another directory prefixed with "reed-"
+	skillsDir := filepath.Join(repo, ".agents", "skills")
+	siblingA := filepath.Join(skillsDir, "my-custom-skill", "SKILL.md")
+	siblingB := filepath.Join(skillsDir, "reed-custom", "SKILL.md")
+	for _, p := range []string{siblingA, siblingB} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("KEEP_ME"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Mock git rev-parse --show-toplevel so we can test the cobra command tree directly
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		if name == "git" && len(args) >= 2 && args[0] == "rev-parse" && args[1] == "--show-toplevel" {
+			return repo, "", nil
+		}
+		return "", "", errors.New("unexpected command: " + name)
+	})
+	defer restore()
+
+	// 1. CLI `reed skill uninstall --dry-run` outputs JSON and deletes nothing
+	var dryOut bytes.Buffer
+	cmdDry := skill.NewCommand()
+	cmdDry.SetOut(&dryOut)
+	cmdDry.SetArgs([]string{"uninstall", "--dry-run"})
+	if err := cmdDry.Execute(); err != nil {
+		t.Fatalf("reed skill uninstall --dry-run failed: %v", err)
+	}
+	var dryUninstall skill.UninstallResult
+	if err := json.Unmarshal(dryOut.Bytes(), &dryUninstall); err != nil {
+		t.Fatalf("failed decoding uninstall --dry-run JSON: %v\nraw=%s", err, dryOut.String())
+	}
+	if !dryUninstall.DryRun || len(dryUninstall.Items) != 5 {
+		t.Fatalf("unexpected uninstall --dry-run result: %+v", dryUninstall)
+	}
+	for _, item := range dryUninstall.Items {
+		if item.Status != skill.StatusRemoved {
+			t.Fatalf("expected StatusRemoved in dry-run, got %+v", item)
+		}
+		if _, err := os.Stat(item.Path); err != nil {
+			t.Fatalf("uninstall --dry-run must not delete %s: %v", item.Path, err)
+		}
+	}
+
+	// 2. CLI `reed skill uninstall` removes ONLY the 5 whitelisted reed-* directories
+	var realOut bytes.Buffer
+	cmdUninstall := skill.NewCommand()
+	cmdUninstall.SetOut(&realOut)
+	cmdUninstall.SetArgs([]string{"uninstall"})
+	if err := cmdUninstall.Execute(); err != nil {
+		t.Fatalf("reed skill uninstall failed: %v", err)
+	}
+	for _, role := range shared.ManagedSkillRoles {
+		dir := filepath.Join(skillsDir, "reed-"+role)
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected %s to be removed, got err=%v", dir, err)
+		}
+	}
+	for _, keep := range []string{siblingA, siblingB} {
+		data, err := os.ReadFile(keep)
+		if err != nil || string(data) != "KEEP_ME" {
+			t.Fatalf("unrelated sibling skill %s must be preserved, got %q err=%v", keep, string(data), err)
+		}
+	}
+
+	// 3. Re-running uninstall is idempotent (all StatusAbsent)
+	resAbsent, err := skill.Uninstall(repo, false)
+	if err != nil {
+		t.Fatalf("idempotent uninstall failed: %v", err)
+	}
+	for _, item := range resAbsent.Items {
+		if item.Status != skill.StatusAbsent {
+			t.Fatalf("expected StatusAbsent after uninstall, got %+v", item)
+		}
+	}
+
+	// 4. CLI `reed skill install --dry-run` outputs valid JSON
+	var installDryOut bytes.Buffer
+	cmdInstallDry := skill.NewCommand()
+	cmdInstallDry.SetOut(&installDryOut)
+	cmdInstallDry.SetArgs([]string{"install", "--dry-run"})
+	if err := cmdInstallDry.Execute(); err != nil {
+		t.Fatalf("reed skill install --dry-run failed: %v", err)
+	}
+	var dryInstall skill.InstallResult
+	if err := json.Unmarshal(installDryOut.Bytes(), &dryInstall); err != nil {
+		t.Fatalf("failed decoding install --dry-run JSON: %v\nraw=%s", err, installDryOut.String())
+	}
+	if !dryInstall.DryRun || len(dryInstall.Items) != 5 {
+		t.Fatalf("unexpected install --dry-run JSON: %+v", dryInstall)
+	}
+}

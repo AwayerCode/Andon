@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,6 +13,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	reedharness "github.com/AwayerCode/ReedHarness"
 	"github.com/AwayerCode/ReedHarness/internal/shared"
 )
 
@@ -146,6 +148,19 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 	}
 
 	t.Setenv("HOME", fakeHome)
+	t.Setenv("USERPROFILE", fakeHome)
+
+	embeddedImplementRaw, err := shared.ReadEmbeddedRoleSkill("implement")
+	if err != nil {
+		t.Fatalf("failed reading embedded implement skill: %v", err)
+	}
+	embeddedImplement := strings.TrimSpace(string(embeddedImplementRaw))
+
+	embeddedReviewRaw, err := shared.ReadEmbeddedRoleSkill("review")
+	if err != nil {
+		t.Fatalf("failed reading embedded review skill: %v", err)
+	}
+	embeddedReview := strings.TrimSpace(string(embeddedReviewRaw))
 
 	// 1. REED_SKILL_DIR takes strict priority when set (<REED_SKILL_DIR>/reed-<role>/SKILL.md)
 	t.Setenv("REED_SKILL_DIR", fakeEnvDir)
@@ -153,28 +168,40 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 	if err != nil || got != "ENV_IMPLEMENT_SKILL" {
 		t.Fatalf("expected REED_SKILL_DIR skill, got %q err=%v", got, err)
 	}
-	// Missing reed-<role> under REED_SKILL_DIR must fail strictly without falling back to legacy path or project/global
+	// Missing reed-<role> under REED_SKILL_DIR must fail strictly without falling back to legacy path, project, or embedded
 	if _, err := shared.ReadRoleSkill(fakeRepo, "review"); err == nil {
 		t.Fatal("expected strict error when REED_SKILL_DIR is set and reed-review/SKILL.md is missing")
 	}
 
-	// 2. Unset REED_SKILL_DIR -> project skill overrides global skill
+	// 2. Unset REED_SKILL_DIR -> project skill takes priority over embedded skill (and ignores global ~/.agents/skills)
 	t.Setenv("REED_SKILL_DIR", "")
 	got, err = shared.ReadRoleSkill(fakeRepo, "implement")
 	if err != nil || got != "PROJECT_IMPLEMENT_SKILL" {
 		t.Fatalf("expected project skill, got %q err=%v", got, err)
 	}
 
-	// 3. Project skill NotExist -> falls back to global skill
+	// 3. Project skill NotExist -> falls back to embedded SkillsFS and MUST NOT read global ~/.agents/skills/
 	got, err = shared.ReadRoleSkill(fakeRepo, "review")
-	if err != nil || got != "GLOBAL_REVIEW_SKILL" {
-		t.Fatalf("expected global fallback when project skill missing, got %q err=%v", got, err)
+	if err != nil {
+		t.Fatalf("expected embedded fallback when project skill missing, got err=%v", err)
+	}
+	if got == "GLOBAL_REVIEW_SKILL" {
+		t.Fatal("ReadRoleSkill must NOT read global ~/.agents/skills/")
+	}
+	if got != embeddedReview {
+		t.Fatalf("expected embedded review skill, got %q", got)
 	}
 
-	// 4. Empty repoRoot (outside git repo) -> falls back to global skill
+	// 4. Empty repoRoot (outside git repo) -> falls back to embedded SkillsFS and MUST NOT read global ~/.agents/skills/
 	got, err = shared.ReadRoleSkill("", "implement")
-	if err != nil || got != "GLOBAL_IMPLEMENT_SKILL" {
-		t.Fatalf("expected global fallback when repoRoot is empty, got %q err=%v", got, err)
+	if err != nil {
+		t.Fatalf("expected embedded fallback when repoRoot is empty, got err=%v", err)
+	}
+	if got == "GLOBAL_IMPLEMENT_SKILL" {
+		t.Fatal("ReadRoleSkill must NOT read global ~/.agents/skills/ when repoRoot is empty")
+	}
+	if got != embeddedImplement {
+		t.Fatalf("expected embedded implement skill, got %q", got)
 	}
 
 	// 5. Non-NotExist error on project skill (e.g. SKILL.md is a directory) must NOT fall back silently
@@ -192,7 +219,7 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 	}
 
 	// 7. Shipped repository skills/ contains exactly the 5 reed-* directories,
-	//    each readable via REED_SKILL_DIR with frontmatter name matching directory name
+	//    each matching embedded SkillsFS and readable via REED_SKILL_DIR with frontmatter name matching directory name
 	realRepoRoot, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +243,19 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 	}
 
 	t.Setenv("REED_SKILL_DIR", skillsRoot)
-	for _, role := range []string{"design", "implement", "ci", "review", "manage"} {
+	for _, role := range shared.ManagedSkillRoles {
+		diskRaw, err := os.ReadFile(filepath.Join(skillsRoot, "reed-"+role, "SKILL.md"))
+		if err != nil {
+			t.Fatalf("failed reading disk skill %s: %v", role, err)
+		}
+		embeddedRaw, err := shared.ReadEmbeddedRoleSkill(role)
+		if err != nil {
+			t.Fatalf("failed reading embedded skill %s: %v", role, err)
+		}
+		if !bytes.Equal(shared.NormalizeLF(diskRaw), shared.NormalizeLF(embeddedRaw)) {
+			t.Fatalf("embedded skill %s diverges from repository skills/reed-%s/SKILL.md", role, role)
+		}
+
 		text, err := shared.ReadRoleSkill(realRepoRoot, role)
 		if err != nil || len(text) < 50 {
 			t.Fatalf("expected skill for %s, got err=%v len=%d", role, err, len(text))
@@ -242,6 +281,21 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 		}
 		if strings.TrimSpace(fm.Description) == "" {
 			t.Fatalf("skill %s frontmatter description must be non-empty", role)
+		}
+	}
+
+	// 8. Embedded ExamplesFS contains reed.yaml and hooks.json matching repository examples/
+	for _, name := range []string{"reed.yaml", "hooks.json"} {
+		diskRaw, err := os.ReadFile(filepath.Join(realRepoRoot, "examples", name))
+		if err != nil {
+			t.Fatalf("failed reading disk examples/%s: %v", name, err)
+		}
+		embeddedRaw, err := reedharness.ExamplesFS.ReadFile("examples/" + name)
+		if err != nil {
+			t.Fatalf("failed reading embedded examples/%s: %v", name, err)
+		}
+		if !bytes.Equal(shared.NormalizeLF(diskRaw), shared.NormalizeLF(embeddedRaw)) {
+			t.Fatalf("embedded examples/%s diverges from disk", name)
 		}
 	}
 }
