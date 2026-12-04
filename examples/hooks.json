@@ -1,12 +1,12 @@
 {
-  "reed-workflow-gate": {
+  "andon-workflow-gate": {
     "PreToolUse": [
       {
         "matcher": "run_command|edit_file|write_file",
         "hooks": [
           {
             "type": "command",
-            "command": "reed hook pre-tool-use",
+            "command": "andon hook pre-tool-use",
             "timeout": 10
           }
         ]

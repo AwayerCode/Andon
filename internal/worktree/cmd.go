@@ -13,7 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/ReedHarness/internal/shared"
+	"github.com/AwayerCode/Andon/internal/shared"
 )
 
 func NewCommand() *cobra.Command {
@@ -105,7 +105,7 @@ func newSetupCmd() *cobra.Command {
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:   "setup",
-		Short: "在子 worktree 中按 reed.yaml.worktree.cloneDirs 并行执行原子 CoW 克隆（主仓幂等跳过）",
+		Short: "在子 worktree 中按 andon.yaml.worktree.cloneDirs 并行执行原子 CoW 克隆（主仓幂等跳过）",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := shared.LoadConfig()
@@ -116,7 +116,7 @@ func newSetupCmd() *cobra.Command {
 			ctx := cmd.Context()
 			porcelain, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "worktree", "list", "--porcelain")
 			if err != nil {
-				return fmt.Errorf("[reed-worktree] %w", err)
+				return fmt.Errorf("[andon-worktree] %w", err)
 			}
 
 			mainRoot := canonicalPath(ParseMainWorktreeRoot(porcelain))
@@ -179,7 +179,7 @@ func newSetupCmd() *cobra.Command {
 				src := filepath.Join(mainRoot, relOS)
 				dst := filepath.Join(repoRoot, relOS)
 				dstParent := filepath.Dir(dst)
-				tmp := filepath.Join(dstParent, fmt.Sprintf(".%s.reed-tmp.%d.%s", filepath.Base(dst), os.Getpid(), randomHex(6)))
+				tmp := filepath.Join(dstParent, fmt.Sprintf(".%s.andon-tmp.%d.%s", filepath.Base(dst), os.Getpid(), randomHex(6)))
 
 				_ = os.RemoveAll(tmp)
 				cpArgs, err := CowCloneArgs(runtime.GOOS, src, tmp)
@@ -208,7 +208,7 @@ func newSetupCmd() *cobra.Command {
 
 			for _, r := range results {
 				if r.warning != "" {
-					fmt.Fprintf(os.Stderr, "[reed-worktree][warn] %s\n", r.warning)
+					fmt.Fprintf(os.Stderr, "[andon-worktree][warn] %s\n", r.warning)
 				}
 			}
 			return nil

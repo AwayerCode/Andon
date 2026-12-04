@@ -9,10 +9,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	reedharness "github.com/AwayerCode/ReedHarness"
+	andon "github.com/AwayerCode/Andon"
 )
 
-// ManagedSkillRoles defines the exact whitelist of 5 reed-* phase skill roles.
+// ManagedSkillRoles defines the exact whitelist of 5 andon-* phase skill roles.
 var ManagedSkillRoles = []string{"manage", "design", "implement", "ci", "review"}
 
 // ResolveBodyFilePath resolves a --body-file path relative to cwd first, then repoRoot.
@@ -51,8 +51,8 @@ func ReadEmbeddedRoleSkill(role string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	embedPath := path.Join("skills", "reed-"+normalized, "SKILL.md")
-	raw, err := reedharness.SkillsFS.ReadFile(embedPath)
+	embedPath := path.Join("skills", "andon-"+normalized, "SKILL.md")
+	raw, err := andon.SkillsFS.ReadFile(embedPath)
 	if err != nil {
 		return nil, fmt.Errorf("无法读取内嵌阶段 Skill %s: %w", embedPath, err)
 	}
@@ -60,21 +60,21 @@ func ReadEmbeddedRoleSkill(role string) ([]byte, error) {
 }
 
 // ReadRoleSkill reads a phase skill markdown file with 3-level priority:
-// 1. REED_SKILL_DIR env var: <REED_SKILL_DIR>/reed-<role>/SKILL.md (strict, no fallback when set)
-// 2. Project-level <repoRoot>/.agents/skills/reed-<role>/SKILL.md (falls back only on os.ErrNotExist)
-// 3. Embedded binary SkillsFS fallback: skills/reed-<role>/SKILL.md
+// 1. ANDON_SKILL_DIR env var: <ANDON_SKILL_DIR>/andon-<role>/SKILL.md (strict, no fallback when set)
+// 2. Project-level <repoRoot>/.agents/skills/andon-<role>/SKILL.md (falls back only on os.ErrNotExist)
+// 3. Embedded binary SkillsFS fallback: skills/andon-<role>/SKILL.md
 func ReadRoleSkill(repoRoot, role string) (string, error) {
 	normalized, err := NormalizeSkillRole(role)
 	if err != nil {
 		return "", err
 	}
-	skillDirName := "reed-" + normalized
+	skillDirName := "andon-" + normalized
 
-	if envDir := strings.TrimSpace(os.Getenv("REED_SKILL_DIR")); envDir != "" {
+	if envDir := strings.TrimSpace(os.Getenv("ANDON_SKILL_DIR")); envDir != "" {
 		skillPath := filepath.Join(envDir, skillDirName, "SKILL.md")
 		raw, err := os.ReadFile(skillPath)
 		if err != nil {
-			return "", fmt.Errorf("无法读取阶段 Skill %s (REED_SKILL_DIR): %w", skillPath, err)
+			return "", fmt.Errorf("无法读取阶段 Skill %s (ANDON_SKILL_DIR): %w", skillPath, err)
 		}
 		return strings.TrimSpace(string(raw)), nil
 	}

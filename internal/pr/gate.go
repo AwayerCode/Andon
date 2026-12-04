@@ -243,7 +243,7 @@ func EvaluateReviewApproval(headRefOID, reviewDecision string, reviews, comments
 	}
 	timeline := BuildReviewTimeline(reviews, comments)
 	if len(timeline) == 0 {
-		return false, "未找到独立验收的结构化 APPROVE 结论（请先执行 reed task review 生成审查任务包，并通过 gh pr review 发表评审）"
+		return false, "未找到独立验收的结构化 APPROVE 结论（请先执行 andon task review 生成审查任务包，并通过 gh pr review 发表评审）"
 	}
 	latest := timeline[len(timeline)-1]
 	if latest.Verdict != "APPROVE" {

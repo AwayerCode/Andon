@@ -1,10 +1,10 @@
-package reedharness
+package andon
 
 import "embed"
 
-// SkillsFS embeds the 5 top-level reed-* phase skill files.
+// SkillsFS embeds the 5 top-level andon-* phase skill files.
 //
-//go:embed skills/reed-*/SKILL.md
+//go:embed skills/andon-*/SKILL.md
 var SkillsFS embed.FS
 
 // ExamplesFS embeds target-project onboarding templates under examples/.

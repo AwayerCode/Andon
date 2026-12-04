@@ -1,6 +1,6 @@
 ---
-name: reed-implement
-description: 软件工程开发阶段通用流程：在独立隔离工作区中严格按 Issue YAML 契约与 scope 精准落地代码、基础单测与回归测试，遇设计冲突立即熔断上报，提交带极简 YAML 契约的 PR。
+name: andon-implement
+description: AI-Native 工程 Pipeline 开发阶段通用流程：在独立隔离工作区中严格按 Issue YAML 契约与 scope 精准落地代码、基础单测与回归测试，遇设计冲突立即安东停线熔断上报，提交带极简 YAML 契约的 PR。
 ---
 
 # 任务开发（Implement）
@@ -12,8 +12,8 @@ description: 软件工程开发阶段通用流程：在独立隔离工作区中�
 2. **严守边界**：只修改 `scope` 覆盖的文件/目录；不在 `non_goals` 内自作主张扩展改动。
 3. **实证优先**：遇到第三方库、框架或 OS 行为不确定的地方，直接查依赖源码或本地运行验证，不凭经验假设。
 
-## 2. 前提冲突熔断
-发现以下任意情况时，**立即停止编码并向协调者/设计负责人上报**，等待 Issue 正文更新后再继续：
+## 2. 前提冲突停线熔断
+发现以下任意情况时，**立即停线并向协调者/设计负责人上报**，等待 Issue 正文更新后再继续：
 - 现有代码或底层平台行为与 Issue 设计前提冲突；
 - 必须修改 `scope` 之外的文件才能完成任务；
 - 任何简化做法会导致 Issue 的 `invariants` 倒退。
@@ -22,7 +22,7 @@ description: 软件工程开发阶段通用流程：在独立隔离工作区中�
 
 ## 3. 测试与提交 PR
 1. 补齐基础单测与关键对抗测试，运行受影响模块的类型检查、单测与构建（参照模块 `package.json` 或 CI 配置），全部通过后再提交。涉及跨模块状态/生命周期联动或外部 SDK URL/协议拼装时，至少补 1 条走真实运行时或真实 SDK 口径的回归测试（覆盖特殊字符/竞态边界），禁止仅靠绕过主链路的 stub 通过。
-2. 通过 `reed pr create --title <title> --body-file <path>` 向目标分支提交 PR，顶部必须包含极简 `yaml` 块（必填字段以项目根目录 `reed.yaml` 的 `pr.contract` 为唯一数据源）：
+2. 通过 `andon pr create --title <title> --body-file <path>` 向目标分支提交 PR，顶部必须包含极简 `yaml` 块（必填字段以项目根目录 `andon.yaml` 的 `pr.contract` 为唯一数据源）：
 
 ```yaml
 issue: "#123"

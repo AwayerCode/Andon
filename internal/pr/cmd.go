@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/ReedHarness/internal/issue"
-	"github.com/AwayerCode/ReedHarness/internal/shared"
+	"github.com/AwayerCode/Andon/internal/issue"
+	"github.com/AwayerCode/Andon/internal/shared"
 )
 
 var remoteRefNotExistRe = regexp.MustCompile(`(?i)remote ref does not exist`)
@@ -56,10 +56,10 @@ func newCreateCmd() *cobra.Command {
 			}
 			title = strings.TrimSpace(title)
 			if title == "" {
-				return fmt.Errorf("[reed-pr] 参数 --title 不能为空")
+				return fmt.Errorf("[andon-pr] 参数 --title 不能为空")
 			}
 			if strings.TrimSpace(bodyFile) == "" {
-				return fmt.Errorf("[reed-pr] 缺少参数 --body-file <path>")
+				return fmt.Errorf("[andon-pr] 缺少参数 --body-file <path>")
 			}
 			base = strings.TrimSpace(base)
 			if base == "" {
@@ -69,7 +69,7 @@ func newCreateCmd() *cobra.Command {
 			bodyPath := shared.ResolveBodyFilePath(cfg.RepoRoot, bodyFile)
 			bodyBytes, err := os.ReadFile(bodyPath)
 			if err != nil {
-				return fmt.Errorf("[reed-pr] 找不到 --body-file 指定的文件: %s", bodyPath)
+				return fmt.Errorf("[andon-pr] 找不到 --body-file 指定的文件: %s", bodyPath)
 			}
 
 			normalizedLabels := shared.SplitLabels(labels)
@@ -78,11 +78,11 @@ func newCreateCmd() *cobra.Command {
 			if !exempt {
 				fields, err := shared.ValidateYAMLContract(string(bodyBytes), cfg.PR.RequiredKeys, "PR")
 				if err != nil {
-					return fmt.Errorf("[reed-pr] %w", err)
+					return fmt.Errorf("[andon-pr] %w", err)
 				}
 				num, ok := shared.ExtractLinkedIssueNumber(fields)
 				if !ok {
-					return fmt.Errorf("[reed-pr] PR 顶部 YAML 的 issue 字段必须是合法 Issue 编号（如 \"#123\"），收到: %v", fields["issue"])
+					return fmt.Errorf("[andon-pr] PR 顶部 YAML 的 issue 字段必须是合法 Issue 编号（如 \"#123\"），收到: %v", fields["issue"])
 				}
 				linkedIssue = num
 			}
@@ -111,7 +111,7 @@ func newCreateCmd() *cobra.Command {
 			// 在调用方当前工作目录（例如开发子 worktree）执行 gh pr create，确保基于当前分支提交 PR
 			out, _, err := shared.RunCommand(cmd.Context(), cwd, "gh", prArgs...)
 			if err != nil {
-				return fmt.Errorf("[reed-pr] %w", err)
+				return fmt.Errorf("[andon-pr] %w", err)
 			}
 			fmt.Println(out)
 			return nil
@@ -119,7 +119,7 @@ func newCreateCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVarP(&title, "title", "t", "", "PR 标题")
 	cmd.Flags().StringVarP(&bodyFile, "body-file", "F", "", "PR 正文文件路径")
-	cmd.Flags().StringVarP(&base, "base", "B", "", "目标分支（默认取 reed.yaml.pr.targetBranch）")
+	cmd.Flags().StringVarP(&base, "base", "B", "", "目标分支（默认取 andon.yaml.pr.targetBranch）")
 	cmd.Flags().StringArrayVarP(&labels, "label", "l", nil, "PR 标签")
 	cmd.Flags().BoolVarP(&draft, "draft", "d", false, "以 Draft 模式创建 PR")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "仅预览将执行的命令")
@@ -142,11 +142,11 @@ func newCloseCmd() *cobra.Command {
 			}
 			issueNum, err := shared.ParsePositiveInt(args[0], "issue#")
 			if err != nil {
-				return fmt.Errorf("[reed-pr] %w", err)
+				return fmt.Errorf("[andon-pr] %w", err)
 			}
 			prNum, err := shared.ParsePositiveInt(args[1], "pr#")
 			if err != nil {
-				return fmt.Errorf("[reed-pr] %w", err)
+				return fmt.Errorf("[andon-pr] %w", err)
 			}
 
 			type issueInfo struct {
@@ -204,44 +204,44 @@ func newCloseCmd() *cobra.Command {
 			fetchWg.Wait()
 
 			if issErr != nil {
-				return fmt.Errorf("[reed-pr] %w", issErr)
+				return fmt.Errorf("[andon-pr] %w", issErr)
 			}
 			if prErr != nil {
-				return fmt.Errorf("[reed-pr] %w", prErr)
+				return fmt.Errorf("[andon-pr] %w", prErr)
 			}
 			issueExempt := cfg.IsIssueExempt(extractLabelNames(issInfo.Labels))
 			syncBoard := hasBoard && !issueExempt
 			if syncBoard && metaErr != nil {
-				return fmt.Errorf("[reed-pr] %w", metaErr)
+				return fmt.Errorf("[andon-pr] %w", metaErr)
 			}
 
 			if prData.BaseRefName != cfg.PR.TargetBranch {
-				return fmt.Errorf("[reed-pr] PR #%d 目标分支为 %q，不是配置分支 %q", prData.Number, prData.BaseRefName, cfg.PR.TargetBranch)
+				return fmt.Errorf("[andon-pr] PR #%d 目标分支为 %q，不是配置分支 %q", prData.Number, prData.BaseRefName, cfg.PR.TargetBranch)
 			}
 			if prData.IsDraft {
-				return fmt.Errorf("[reed-pr] PR #%d 仍处于 Draft 状态，禁止合并收口", prData.Number)
+				return fmt.Errorf("[andon-pr] PR #%d 仍处于 Draft 状态，禁止合并收口", prData.Number)
 			}
 			if prData.State != "OPEN" && prData.State != "MERGED" {
-				return fmt.Errorf("[reed-pr] PR #%d 状态为 %q，无法收口", prData.Number, prData.State)
+				return fmt.Errorf("[andon-pr] PR #%d 状态为 %q，无法收口", prData.Number, prData.State)
 			}
 
 			fields, err := shared.ValidateYAMLContract(prData.Body, cfg.PR.RequiredKeys, "PR")
 			if err != nil {
-				return fmt.Errorf("[reed-pr] %w", err)
+				return fmt.Errorf("[andon-pr] %w", err)
 			}
 			linked, ok := shared.ExtractLinkedIssueNumber(fields)
 			if !ok || linked != issInfo.Number {
-				return fmt.Errorf("[reed-pr] PR #%d 顶部 YAML 的 issue 字段 (%v) 与参数 Issue #%d 不一致", prData.Number, fields["issue"], issInfo.Number)
+				return fmt.Errorf("[andon-pr] PR #%d 顶部 YAML 的 issue 字段 (%v) 与参数 Issue #%d 不一致", prData.Number, fields["issue"], issInfo.Number)
 			}
 
 			if prData.State == "OPEN" && !force {
 				approved, reason := EvaluateReviewApproval(prData.HeadRefOID, prData.ReviewDecision, prData.Reviews, prData.Comments)
 				if !approved {
-					return fmt.Errorf("[reed-pr] PR #%d 验收门禁未通过: %s", prData.Number, reason)
+					return fmt.Errorf("[andon-pr] PR #%d 验收门禁未通过: %s", prData.Number, reason)
 				}
 				ci := EvaluateCIChecks(prData.StatusCheckRollup)
 				if !ci.OK {
-					return fmt.Errorf("[reed-pr] PR #%d CI 门禁未通过: %s", prData.Number, ci.Reason)
+					return fmt.Errorf("[andon-pr] PR #%d CI 门禁未通过: %s", prData.Number, ci.Reason)
 				}
 			}
 
@@ -252,7 +252,7 @@ func newCloseCmd() *cobra.Command {
 				var ok bool
 				doneOptionID, ok = meta.StatusOptions[doneName]
 				if !ok {
-					return fmt.Errorf("[reed-pr] Project #%d 缺少 %q 状态选项", cfg.Board.ProjectNumber, doneName)
+					return fmt.Errorf("[andon-pr] Project #%d 缺少 %q 状态选项", cfg.Board.ProjectNumber, doneName)
 				}
 			}
 
@@ -292,7 +292,7 @@ func newCloseCmd() *cobra.Command {
 			// 1. 合并 PR（不带 --delete-branch，避免 worktree 占用导致非零退出）
 			if prData.State == "OPEN" {
 				if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "gh", "pr", "merge", strconv.Itoa(prData.Number), "--squash"); err != nil {
-					return fmt.Errorf("[reed-pr] %w", err)
+					return fmt.Errorf("[andon-pr] %w", err)
 				}
 			}
 
@@ -329,10 +329,10 @@ func newCloseCmd() *cobra.Command {
 			postWg.Wait()
 
 			if closeErr != nil {
-				return fmt.Errorf("[reed-pr] %w", closeErr)
+				return fmt.Errorf("[andon-pr] %w", closeErr)
 			}
 			if boardErr != nil {
-				return fmt.Errorf("[reed-pr] %w", boardErr)
+				return fmt.Errorf("[andon-pr] %w", boardErr)
 			}
 
 			var warnings []string
@@ -351,24 +351,24 @@ func newCloseCmd() *cobra.Command {
 
 			if !hasBoard {
 				if issueExempt {
-					fmt.Printf("[reed-pr] 收口完成: PR #%d -> %s, 豁免 Issue #%d 已关闭（未配置看板，已跳过同步）。\n",
+					fmt.Printf("[andon-pr] 收口完成: PR #%d -> %s, 豁免 Issue #%d 已关闭（未配置看板，已跳过同步）。\n",
 						prData.Number, cfg.PR.TargetBranch, issInfo.Number)
 				} else {
-					fmt.Printf("[reed-pr] 收口完成: PR #%d -> %s, Issue #%d 已关闭（未配置看板，已跳过同步）。\n",
+					fmt.Printf("[andon-pr] 收口完成: PR #%d -> %s, Issue #%d 已关闭（未配置看板，已跳过同步）。\n",
 						prData.Number, cfg.PR.TargetBranch, issInfo.Number)
 				}
 			} else if issueExempt {
-				fmt.Printf("[reed-pr] 收口完成: PR #%d -> %s, 豁免 Issue #%d 已关闭（不纳入 Project #%d）。\n",
+				fmt.Printf("[andon-pr] 收口完成: PR #%d -> %s, 豁免 Issue #%d 已关闭（不纳入 Project #%d）。\n",
 					prData.Number, cfg.PR.TargetBranch, issInfo.Number, cfg.Board.ProjectNumber)
 			} else {
-				fmt.Printf("[reed-pr] 收口完成: PR #%d -> %s, Issue #%d 已关闭并置 Project #%d 为 %s。\n",
+				fmt.Printf("[andon-pr] 收口完成: PR #%d -> %s, Issue #%d 已关闭并置 Project #%d 为 %s。\n",
 					prData.Number, cfg.PR.TargetBranch, issInfo.Number, cfg.Board.ProjectNumber, doneName)
 			}
 			if removedLocal {
-				fmt.Printf("[reed-pr] 已清理本地分支: %s\n", prData.HeadRefName)
+				fmt.Printf("[andon-pr] 已清理本地分支: %s\n", prData.HeadRefName)
 			}
 			for _, w := range warnings {
-				fmt.Fprintf(os.Stderr, "[reed-pr][warn] %s\n", w)
+				fmt.Fprintf(os.Stderr, "[andon-pr][warn] %s\n", w)
 			}
 			return nil
 		},
@@ -390,7 +390,7 @@ func newMergeCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if useMerge && useSquash {
-				return fmt.Errorf("[reed-pr] --merge 与 --squash 不能同时指定")
+				return fmt.Errorf("[andon-pr] --merge 与 --squash 不能同时指定")
 			}
 			cfg, err := shared.LoadConfig()
 			if err != nil {
@@ -398,7 +398,7 @@ func newMergeCmd() *cobra.Command {
 			}
 			prNum, err := shared.ParsePositiveInt(args[0], "pr#")
 			if err != nil {
-				return fmt.Errorf("[reed-pr] %w", err)
+				return fmt.Errorf("[andon-pr] %w", err)
 			}
 
 			type prInfo struct {
@@ -415,26 +415,26 @@ func newMergeCmd() *cobra.Command {
 			prData, err := shared.RunJSON[prInfo](ctx, cfg.RepoRoot, "gh",
 				"pr", "view", strconv.Itoa(prNum), "--json", "number,body,state,isDraft,isCrossRepository,baseRefName,headRefName,labels")
 			if err != nil {
-				return fmt.Errorf("[reed-pr] %w", err)
+				return fmt.Errorf("[andon-pr] %w", err)
 			}
 			if prData.IsDraft {
-				return fmt.Errorf("[reed-pr] PR #%d 处于 Draft 状态，禁止合并", prData.Number)
+				return fmt.Errorf("[andon-pr] PR #%d 处于 Draft 状态，禁止合并", prData.Number)
 			}
 			if prData.State != "OPEN" {
-				return fmt.Errorf("[reed-pr] PR #%d 状态为 %q，无需合并", prData.Number, prData.State)
+				return fmt.Errorf("[andon-pr] PR #%d 状态为 %q，无需合并", prData.Number, prData.State)
 			}
 
 			// 封堵后门 1：若 PR 关联了 Issue，禁止走 merge 绕过 close 门禁
 			if fields, err := shared.ValidateYAMLContract(prData.Body, []string{"issue"}, "PR"); err == nil {
 				if linked, ok := shared.ExtractLinkedIssueNumber(fields); ok {
-					return fmt.Errorf("[reed-pr] PR #%d 关联了 Issue #%d，禁止通过 merge 绕过验收与关单门禁；请使用 reed pr close %d %d",
+					return fmt.Errorf("[andon-pr] PR #%d 关联了 Issue #%d，禁止通过 merge 绕过验收与关单门禁；请使用 andon pr close %d %d",
 						prData.Number, linked, linked, prData.Number)
 				}
 			}
 
 			// 封堵后门 2：指向开发目标分支（如 dev）且未带豁免标签的 PR，一律禁止绕过 close 门禁
 			if !cfg.IsPRExempt(extractLabelNames(prData.Labels), prData.BaseRefName) {
-				return fmt.Errorf("[reed-pr] PR #%d 指向受控分支 %q 且未带豁免标签（%s），禁止通过 merge 绕过验收与契约门禁；任务 PR 请使用 reed pr close <issue#> %d",
+				return fmt.Errorf("[andon-pr] PR #%d 指向受控分支 %q 且未带豁免标签（%s），禁止通过 merge 绕过验收与契约门禁；任务 PR 请使用 andon pr close <issue#> %d",
 					prData.Number, prData.BaseRefName, strings.Join(cfg.PR.ExemptLabels, ", "), prData.Number)
 			}
 
@@ -461,7 +461,7 @@ func newMergeCmd() *cobra.Command {
 			}
 
 			if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "gh", mergeArgs...); err != nil {
-				return fmt.Errorf("[reed-pr] %w", err)
+				return fmt.Errorf("[andon-pr] %w", err)
 			}
 			var warnings []string
 			if canDeleteHeadBranch {
@@ -474,9 +474,9 @@ func newMergeCmd() *cobra.Command {
 					}
 				}
 			}
-			fmt.Printf("[reed-pr] 已完成非任务 PR #%d 合并 (%s -> %s)\n", prData.Number, prData.HeadRefName, prData.BaseRefName)
+			fmt.Printf("[andon-pr] 已完成非任务 PR #%d 合并 (%s -> %s)\n", prData.Number, prData.HeadRefName, prData.BaseRefName)
 			for _, w := range warnings {
-				fmt.Fprintf(os.Stderr, "[reed-pr][warn] %s\n", w)
+				fmt.Fprintf(os.Stderr, "[andon-pr][warn] %s\n", w)
 			}
 			return nil
 		},

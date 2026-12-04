@@ -2,7 +2,7 @@
 
 BINDIR ?= $(HOME)/.local/bin
 DISTDIR ?= dist
-PKG_SHARED := github.com/AwayerCode/ReedHarness/internal/shared
+PKG_SHARED := github.com/AwayerCode/Andon/internal/shared
 VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -10,10 +10,10 @@ LDFLAGS := -s -w -X $(PKG_SHARED).Version=$(VERSION) -X $(PKG_SHARED).Commit=$(C
 
 install:
 	mkdir -p "$(BINDIR)"
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o "$(BINDIR)/reed" ./cmd/reed
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o "$(BINDIR)/andon" ./cmd/andon
 
 uninstall:
-	rm -f "$(BINDIR)/reed"
+	rm -f "$(BINDIR)/andon"
 
 build: install
 
@@ -31,22 +31,22 @@ dist:
 		mkdir -p "$$stage"; \
 		cp README.md LICENSE "$$stage/"; \
 		if [ "$$os" = "windows" ]; then \
-			echo "Building reed_$(VERSION)_$${os}_$${arch}.zip..."; \
-			CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/reed.exe" ./cmd/reed; \
-			(cd "$$stage" && zip -q "$$dist_abs/reed_$(VERSION)_$${os}_$${arch}.zip" reed.exe README.md LICENSE); \
+			echo "Building andon_$(VERSION)_$${os}_$${arch}.zip..."; \
+			CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/andon.exe" ./cmd/andon; \
+			(cd "$$stage" && zip -q "$$dist_abs/andon_$(VERSION)_$${os}_$${arch}.zip" andon.exe README.md LICENSE); \
 		else \
-			echo "Building reed_$(VERSION)_$${os}_$${arch}.tar.gz..."; \
-			CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/reed" ./cmd/reed; \
-			chmod 0755 "$$stage/reed"; \
-			tar -C "$$stage" -czf "$$dist_abs/reed_$(VERSION)_$${os}_$${arch}.tar.gz" reed README.md LICENSE; \
+			echo "Building andon_$(VERSION)_$${os}_$${arch}.tar.gz..."; \
+			CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/andon" ./cmd/andon; \
+			chmod 0755 "$$stage/andon"; \
+			tar -C "$$stage" -czf "$$dist_abs/andon_$(VERSION)_$${os}_$${arch}.tar.gz" andon README.md LICENSE; \
 		fi; \
 	done; \
 	( \
 		cd "$$dist_abs"; \
 		if command -v sha256sum >/dev/null 2>&1; then \
-			LC_ALL=C sha256sum reed_*.tar.gz reed_*.zip > SHA256SUMS; \
+			LC_ALL=C sha256sum andon_*.tar.gz andon_*.zip > SHA256SUMS; \
 		else \
-			LC_ALL=C shasum -a 256 reed_*.tar.gz reed_*.zip > SHA256SUMS; \
+			LC_ALL=C shasum -a 256 andon_*.tar.gz andon_*.zip > SHA256SUMS; \
 		fi; \
 	); \
 	echo "Generated release artifacts in $(DISTDIR)/:"; \

@@ -1,7 +1,7 @@
-# Reed 工程治理统一配置示例（放到目标项目根目录并命名为 reed.yaml）
+# Andon（安东）工程 Pipeline 统一配置示例（放到目标项目根目录并命名为 andon.yaml）
 
-# 可选：声明目标项目要求的最低 reed CLI 版本（SemVer 2.0.0，如 "0.4.0" 或 "v0.4.0"）；dev 本地构建不阻断
-# minVersion: "0.4.0"
+# 可选：声明目标项目要求的最低 andon CLI 版本（SemVer 2.0.0，如 "0.5.0" 或 "v0.5.0"）；dev 本地构建不阻断
+# minVersion: "0.5.0"
 
 # 可选：GitHub Project 看板同步配置；不使用看板时可整块省略或置为 board: {}
 # 若配置任意子字段（半配置），以下全部字段均会严格校验为必填

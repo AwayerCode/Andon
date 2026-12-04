@@ -12,11 +12,11 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/AwayerCode/ReedHarness/internal/issue"
-	"github.com/AwayerCode/ReedHarness/internal/pr"
-	"github.com/AwayerCode/ReedHarness/internal/shared"
-	"github.com/AwayerCode/ReedHarness/internal/task"
-	"github.com/AwayerCode/ReedHarness/internal/worktree"
+	"github.com/AwayerCode/Andon/internal/issue"
+	"github.com/AwayerCode/Andon/internal/pr"
+	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/internal/task"
+	"github.com/AwayerCode/Andon/internal/worktree"
 )
 
 func setupTestRepo(t *testing.T) (string, *shared.Config) {
@@ -53,12 +53,12 @@ worktree:
     - missing_pkg/node_modules
     - existing_pkg/node_modules
 `
-	cfgPath := filepath.Join(repoRoot, "reed.yaml")
+	cfgPath := filepath.Join(repoRoot, "andon.yaml")
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, role := range []string{"design", "implement", "ci", "review", "manage"} {
-		roleDir := filepath.Join(repoRoot, ".agents", "skills", "reed-"+role)
+		roleDir := filepath.Join(repoRoot, ".agents", "skills", "andon-"+role)
 		if err := os.MkdirAll(roleDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -179,7 +179,7 @@ func TestIssueCreate_BoardSyncFailureReportsCreatedURL(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected board sync failure error")
 	}
-	if !strings.Contains(err.Error(), "https://github.com/TestOwner/Repo/issues/321") || !strings.Contains(err.Error(), "reed issue status 321 todo") {
+	if !strings.Contains(err.Error(), "https://github.com/TestOwner/Repo/issues/321") || !strings.Contains(err.Error(), "andon issue status 321 todo") {
 		t.Fatalf("error should include created URL and recovery command, got: %v", err)
 	}
 }
@@ -276,13 +276,13 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	if !strings.HasPrefix(stdout, "# Task: Implement Issue #55\n") {
 		t.Fatalf("stdout must start cleanly with task header, got: %q", stdout)
 	}
-	if strings.Contains(stdout, "[reed-issue]") || strings.Contains(stdout, "[reed-task]") {
+	if strings.Contains(stdout, "[andon-issue]") || strings.Contains(stdout, "[andon-task]") {
 		t.Fatalf("stdout must not contain log lines, got: %q", stdout)
 	}
-	if !strings.Contains(stdout, "reed worktree setup") || !strings.Contains(stdout, "# Role implement") {
+	if !strings.Contains(stdout, "andon worktree setup") || !strings.Contains(stdout, "# Role implement") {
 		t.Fatalf("stdout missing worktree setup hint or implement skill: %q", stdout)
 	}
-	if !strings.Contains(stderr, "[reed-issue] Issue #55 已同步") {
+	if !strings.Contains(stderr, "[andon-issue] Issue #55 已同步") {
 		t.Fatalf("expected board sync log on stderr, got: %q", stderr)
 	}
 
@@ -398,7 +398,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("board sync failure should degrade gracefully, got: %v", err)
 	}
-	if !strings.HasPrefix(stdout, "# Task: Implement Issue #55\n") || !strings.Contains(stderr, "[reed-task][warn]") {
+	if !strings.HasPrefix(stdout, "# Task: Implement Issue #55\n") || !strings.Contains(stderr, "[andon-task][warn]") {
 		t.Fatalf("expected clean stdout and warning on stderr, stdout=%q stderr=%q", stdout, stderr)
 	}
 }
@@ -605,7 +605,7 @@ worktree:
     - existing_pkg/node_modules
 `
 	for _, root := range []string{realMain, subWT} {
-		if err := os.WriteFile(filepath.Join(root, "reed.yaml"), []byte(cfgYAML), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(root, "andon.yaml"), []byte(cfgYAML), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -712,7 +712,7 @@ worktree:
 	if err != nil {
 		t.Fatalf("worktree setup failure should warn and succeed, got: %v", err)
 	}
-	if !strings.Contains(stderr, "[reed-worktree][warn]") {
+	if !strings.Contains(stderr, "[andon-worktree][warn]") {
 		t.Fatalf("expected warning on stderr when CoW fails, got: %q", stderr)
 	}
 	entries, err := os.ReadDir(filepath.Join(subWT, "backend"))
@@ -758,7 +758,7 @@ worktree:
 		if err != nil {
 			t.Fatalf("worktree setup on windows should warn and succeed, got: %v", err)
 		}
-		if !strings.Contains(stderr, "[reed-worktree][warn]") {
+		if !strings.Contains(stderr, "[andon-worktree][warn]") {
 			t.Fatalf("expected warning on stderr on windows when CoW is unsupported, got: %q", stderr)
 		}
 		if _, err := os.Lstat(filepath.Join(subWT, "backend", "node_modules")); !errors.Is(err, os.ErrNotExist) {

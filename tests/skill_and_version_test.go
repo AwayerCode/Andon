@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/ReedHarness/internal/shared"
-	"github.com/AwayerCode/ReedHarness/internal/skill"
+	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/internal/skill"
 )
 
 func TestBuildInfo_DefaultsAndOverrides(t *testing.T) {
@@ -30,7 +30,7 @@ func TestBuildInfo_DefaultsAndOverrides(t *testing.T) {
 	if info.GoVersion == "" || info.OS != runtime.GOOS || info.Arch != runtime.GOARCH {
 		t.Fatalf("unexpected runtime fields in BuildInfo: %+v", info)
 	}
-	if !strings.Contains(info.String(), "reed dev") || !strings.Contains(info.String(), "commit: none") || !strings.Contains(info.String(), "date: unknown") {
+	if !strings.Contains(info.String(), "andon dev") || !strings.Contains(info.String(), "commit: none") || !strings.Contains(info.String(), "date: unknown") {
 		t.Fatalf("unexpected String() output: %q", info.String())
 	}
 
@@ -49,7 +49,7 @@ func TestBuildInfo_DefaultsAndOverrides(t *testing.T) {
 	if custom.Version != "v0.4.0" || custom.Commit != "deadbeef" || custom.Date != "2026-05-01T00:00:00Z" {
 		t.Fatalf("unexpected custom BuildInfo: %+v", custom)
 	}
-	if !strings.Contains(custom.String(), "reed v0.4.0") || !strings.Contains(custom.String(), "deadbeef") || !strings.Contains(custom.String(), "2026-05-01T00:00:00Z") {
+	if !strings.Contains(custom.String(), "andon v0.4.0") || !strings.Contains(custom.String(), "deadbeef") || !strings.Contains(custom.String(), "2026-05-01T00:00:00Z") {
 		t.Fatalf("unexpected custom String() output: %q", custom.String())
 	}
 }
@@ -66,8 +66,8 @@ func TestCLI_VersionLdflagsAndNonGitGuide(t *testing.T) {
 	}
 
 	// 1. Default build (no ldflags) -> defaults to dev/none/unknown
-	defaultBin := filepath.Join(binDir, "reed-default"+ext)
-	buildCmd := exec.Command("go", "build", "-o", defaultBin, "./cmd/reed")
+	defaultBin := filepath.Join(binDir, "andon-default"+ext)
+	buildCmd := exec.Command("go", "build", "-o", defaultBin, "./cmd/andon")
 	buildCmd.Dir = repoRoot
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build default failed: %v\n%s", err, out)
@@ -75,15 +75,15 @@ func TestCLI_VersionLdflagsAndNonGitGuide(t *testing.T) {
 
 	textOut, err := exec.Command(defaultBin, "version").CombinedOutput()
 	if err != nil {
-		t.Fatalf("reed version failed: %v\n%s", err, textOut)
+		t.Fatalf("andon version failed: %v\n%s", err, textOut)
 	}
-	if !strings.Contains(string(textOut), "reed dev") || !strings.Contains(string(textOut), "commit: none") || !strings.Contains(string(textOut), "date: unknown") {
+	if !strings.Contains(string(textOut), "andon dev") || !strings.Contains(string(textOut), "commit: none") || !strings.Contains(string(textOut), "date: unknown") {
 		t.Fatalf("unexpected default version output: %q", string(textOut))
 	}
 
 	jsonOut, err := exec.Command(defaultBin, "version", "--json").CombinedOutput()
 	if err != nil {
-		t.Fatalf("reed version --json failed: %v\n%s", err, jsonOut)
+		t.Fatalf("andon version --json failed: %v\n%s", err, jsonOut)
 	}
 	var defInfo shared.VersionInfo
 	if err := json.Unmarshal(jsonOut, &defInfo); err != nil {
@@ -94,10 +94,10 @@ func TestCLI_VersionLdflagsAndNonGitGuide(t *testing.T) {
 	}
 
 	// 2. Build with -ldflags injection
-	injectedBin := filepath.Join(binDir, "reed-injected"+ext)
-	pkg := "github.com/AwayerCode/ReedHarness/internal/shared"
+	injectedBin := filepath.Join(binDir, "andon-injected"+ext)
+	pkg := "github.com/AwayerCode/Andon/internal/shared"
 	ldflags := "-X " + pkg + ".Version=v1.2.3 -X " + pkg + ".Commit=abc1234 -X " + pkg + ".Date=2026-06-07T08:09:10Z"
-	injBuild := exec.Command("go", "build", "-ldflags", ldflags, "-o", injectedBin, "./cmd/reed")
+	injBuild := exec.Command("go", "build", "-ldflags", ldflags, "-o", injectedBin, "./cmd/andon")
 	injBuild.Dir = repoRoot
 	if out, err := injBuild.CombinedOutput(); err != nil {
 		t.Fatalf("go build with ldflags failed: %v\n%s", err, out)
@@ -105,15 +105,15 @@ func TestCLI_VersionLdflagsAndNonGitGuide(t *testing.T) {
 
 	injText, err := exec.Command(injectedBin, "version").CombinedOutput()
 	if err != nil {
-		t.Fatalf("injected reed version failed: %v\n%s", err, injText)
+		t.Fatalf("injected andon version failed: %v\n%s", err, injText)
 	}
-	if !strings.Contains(string(injText), "reed v1.2.3") || !strings.Contains(string(injText), "abc1234") || !strings.Contains(string(injText), "2026-06-07T08:09:10Z") {
+	if !strings.Contains(string(injText), "andon v1.2.3") || !strings.Contains(string(injText), "abc1234") || !strings.Contains(string(injText), "2026-06-07T08:09:10Z") {
 		t.Fatalf("unexpected injected version text: %q", string(injText))
 	}
 
 	injJSON, err := exec.Command(injectedBin, "version", "--json").CombinedOutput()
 	if err != nil {
-		t.Fatalf("injected reed version --json failed: %v\n%s", err, injJSON)
+		t.Fatalf("injected andon version --json failed: %v\n%s", err, injJSON)
 	}
 	var injInfo shared.VersionInfo
 	if err := json.Unmarshal(injJSON, &injInfo); err != nil {
@@ -123,28 +123,28 @@ func TestCLI_VersionLdflagsAndNonGitGuide(t *testing.T) {
 		t.Fatalf("unexpected injected JSON version info: %+v", injInfo)
 	}
 
-	// 3. Running `reed guide manage` outside a git repo with empty HOME falls back to embedded SkillsFS
+	// 3. Running `andon guide manage` outside a git repo with empty HOME falls back to embedded SkillsFS
 	nonGitDir := t.TempDir()
 	guideCmd := exec.Command(defaultBin, "guide", "manage")
 	guideCmd.Dir = nonGitDir
-	guideCmd.Env = append(os.Environ(), "HOME=", "USERPROFILE=", "REED_SKILL_DIR=")
+	guideCmd.Env = append(os.Environ(), "HOME=", "USERPROFILE=", "ANDON_SKILL_DIR=")
 	guideOut, err := guideCmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("reed guide manage outside git repo failed: %v\n%s", err, guideOut)
+		t.Fatalf("andon guide manage outside git repo failed: %v\n%s", err, guideOut)
 	}
 	embeddedManage, err := shared.ReadEmbeddedRoleSkill("manage")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if strings.TrimSpace(string(guideOut)) != strings.TrimSpace(string(embeddedManage)) {
-		t.Fatalf("reed guide manage outside git repo did not match embedded skill")
+		t.Fatalf("andon guide manage outside git repo did not match embedded skill")
 	}
 
-	// 4. Running `reed skill install` outside a git repo fails cleanly
+	// 4. Running `andon skill install` outside a git repo fails cleanly
 	installOutside := exec.Command(defaultBin, "skill", "install")
 	installOutside.Dir = nonGitDir
 	if out, err := installOutside.CombinedOutput(); err == nil {
-		t.Fatalf("expected reed skill install outside git repo to fail, got output: %s", out)
+		t.Fatalf("expected andon skill install outside git repo to fail, got output: %s", out)
 	}
 }
 
@@ -159,7 +159,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Dry-run on fresh repo previews 5 created items without creating reed-* dirs
+	// Dry-run on fresh repo previews 5 created items without creating andon-* dirs
 	dryRes, err := skill.Install(repo, false, true)
 	if err != nil {
 		t.Fatalf("dry-run install failed: %v", err)
@@ -176,7 +176,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 		}
 	}
 
-	// Real install creates all 5 reed-* skills matching embedded SkillsFS
+	// Real install creates all 5 andon-* skills matching embedded SkillsFS
 	res, err := skill.Install(repo, false, false)
 	if err != nil {
 		t.Fatalf("install failed: %v", err)
@@ -213,7 +213,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 	}
 
 	// 3. CRLF equivalence (simulating Windows git core.autocrlf=true) does NOT trigger conflict
-	designPath := filepath.Join(repo, ".agents", "skills", "reed-design", "SKILL.md")
+	designPath := filepath.Join(repo, ".agents", "skills", "andon-design", "SKILL.md")
 	embeddedDesign, err := shared.ReadEmbeddedRoleSkill("design")
 	if err != nil {
 		t.Fatal(err)
@@ -242,7 +242,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 
 	// 4. Manual modification without --force rejects overwrite AND leaves zero partial writes on fresh repo
 	partialRepo := t.TempDir()
-	modifiedReviewPath := filepath.Join(partialRepo, ".agents", "skills", "reed-review", "SKILL.md")
+	modifiedReviewPath := filepath.Join(partialRepo, ".agents", "skills", "andon-review", "SKILL.md")
 	if err := os.MkdirAll(filepath.Dir(modifiedReviewPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -264,11 +264,11 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected conflict error when target skill was manually modified without --force")
 	}
-	if !strings.Contains(err.Error(), "--force") || !strings.Contains(err.Error(), "reed-review") {
-		t.Fatalf("expected error to mention --force and reed-review, got: %v", err)
+	if !strings.Contains(err.Error(), "--force") || !strings.Contains(err.Error(), "andon-review") {
+		t.Fatalf("expected error to mention --force and andon-review, got: %v", err)
 	}
 	for _, role := range []string{"manage", "design", "implement", "ci"} {
-		p := filepath.Join(partialRepo, ".agents", "skills", "reed-"+role, "SKILL.md")
+		p := filepath.Join(partialRepo, ".agents", "skills", "andon-"+role, "SKILL.md")
 		if _, statErr := os.Stat(p); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("install conflict must not write partial files; found %s", p)
 		}
@@ -284,9 +284,9 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 		t.Fatalf("install --force failed: %v", err)
 	}
 	for _, item := range forceRes.Items {
-		if item.Name == "reed-review" {
+		if item.Name == "andon-review" {
 			if item.Status != skill.StatusUpdated {
-				t.Fatalf("expected StatusUpdated for reed-review with --force, got %s", item.Status)
+				t.Fatalf("expected StatusUpdated for andon-review with --force, got %s", item.Status)
 			}
 		} else if item.Status != skill.StatusCreated {
 			t.Fatalf("expected StatusCreated for %s with --force, got %s", item.Name, item.Status)
@@ -301,7 +301,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(overwritten, embeddedReview) {
-		t.Fatal("reed-review/SKILL.md was not overwritten with embedded content on --force")
+		t.Fatal("andon-review/SKILL.md was not overwritten with embedded content on --force")
 	}
 
 	// Verify sibling unrelated skill in original repo is untouched
@@ -319,10 +319,10 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 		t.Fatalf("setup install failed: %v", err)
 	}
 
-	// Create unrelated sibling skills, including another directory prefixed with "reed-"
+	// Create unrelated sibling skills, including another directory prefixed with "andon-"
 	skillsDir := filepath.Join(repo, ".agents", "skills")
 	siblingA := filepath.Join(skillsDir, "my-custom-skill", "SKILL.md")
-	siblingB := filepath.Join(skillsDir, "reed-custom", "SKILL.md")
+	siblingB := filepath.Join(skillsDir, "andon-custom", "SKILL.md")
 	for _, p := range []string{siblingA, siblingB} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
@@ -341,13 +341,13 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 	})
 	defer restore()
 
-	// 1. CLI `reed skill uninstall --dry-run` outputs JSON and deletes nothing
+	// 1. CLI `andon skill uninstall --dry-run` outputs JSON and deletes nothing
 	var dryOut bytes.Buffer
 	cmdDry := skill.NewCommand()
 	cmdDry.SetOut(&dryOut)
 	cmdDry.SetArgs([]string{"uninstall", "--dry-run"})
 	if err := cmdDry.Execute(); err != nil {
-		t.Fatalf("reed skill uninstall --dry-run failed: %v", err)
+		t.Fatalf("andon skill uninstall --dry-run failed: %v", err)
 	}
 	var dryUninstall skill.UninstallResult
 	if err := json.Unmarshal(dryOut.Bytes(), &dryUninstall); err != nil {
@@ -365,16 +365,16 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 		}
 	}
 
-	// 2. CLI `reed skill uninstall` removes ONLY the 5 whitelisted reed-* directories
+	// 2. CLI `andon skill uninstall` removes ONLY the 5 whitelisted andon-* directories
 	var realOut bytes.Buffer
 	cmdUninstall := skill.NewCommand()
 	cmdUninstall.SetOut(&realOut)
 	cmdUninstall.SetArgs([]string{"uninstall"})
 	if err := cmdUninstall.Execute(); err != nil {
-		t.Fatalf("reed skill uninstall failed: %v", err)
+		t.Fatalf("andon skill uninstall failed: %v", err)
 	}
 	for _, role := range shared.ManagedSkillRoles {
-		dir := filepath.Join(skillsDir, "reed-"+role)
+		dir := filepath.Join(skillsDir, "andon-"+role)
 		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s to be removed, got err=%v", dir, err)
 		}
@@ -397,13 +397,13 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 		}
 	}
 
-	// 4. CLI `reed skill install --dry-run` outputs valid JSON
+	// 4. CLI `andon skill install --dry-run` outputs valid JSON
 	var installDryOut bytes.Buffer
 	cmdInstallDry := skill.NewCommand()
 	cmdInstallDry.SetOut(&installDryOut)
 	cmdInstallDry.SetArgs([]string{"install", "--dry-run"})
 	if err := cmdInstallDry.Execute(); err != nil {
-		t.Fatalf("reed skill install --dry-run failed: %v", err)
+		t.Fatalf("andon skill install --dry-run failed: %v", err)
 	}
 	var dryInstall skill.InstallResult
 	if err := json.Unmarshal(installDryOut.Bytes(), &dryInstall); err != nil {

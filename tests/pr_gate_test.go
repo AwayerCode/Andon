@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/ReedHarness/internal/pr"
+	"github.com/AwayerCode/Andon/internal/pr"
 )
 
 func TestExtractStructuredVerdict(t *testing.T) {

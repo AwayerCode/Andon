@@ -13,13 +13,13 @@ import (
 	"strconv"
 	"strings"
 
-	reedharness "github.com/AwayerCode/ReedHarness"
-	"github.com/AwayerCode/ReedHarness/internal/shared"
-	"github.com/AwayerCode/ReedHarness/internal/skill"
+	andon "github.com/AwayerCode/Andon"
+	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/internal/skill"
 )
 
 const (
-	hooksGateKey        = "reed-workflow-gate"
+	hooksGateKey        = "andon-workflow-gate"
 	defaultTargetBranch = "main"
 	defaultBoardOwner   = "your-org-or-user"
 )
@@ -36,7 +36,7 @@ const (
 	StatusConflict  ActionStatus = "conflict"
 )
 
-// Options configures a `reed init` run.
+// Options configures an `andon init` run.
 type Options struct {
 	RepoRoot     string
 	TargetBranch string
@@ -46,7 +46,7 @@ type Options struct {
 	DryRun       bool
 }
 
-// FileAction describes a planned or executed file operation for reed.yaml or .agents/hooks.json.
+// FileAction describes a planned or executed file operation for andon.yaml or .agents/hooks.json.
 type FileAction struct {
 	Name   string       `json:"name"`
 	Path   string       `json:"path"`
@@ -54,7 +54,7 @@ type FileAction struct {
 	Detail string       `json:"detail,omitempty"`
 }
 
-// Result summarizes a `reed init` run or `--dry-run` plan.
+// Result summarizes an `andon init` run or `--dry-run` plan.
 type Result struct {
 	DryRun       bool                 `json:"dryRun"`
 	Force        bool                 `json:"force"`
@@ -82,7 +82,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		var err error
 		repoRoot, err = shared.RepoRoot()
 		if err != nil {
-			return nil, fmt.Errorf("reed init 必须在 Git 仓库内执行: %w", err)
+			return nil, fmt.Errorf("andon init 必须在 Git 仓库内执行: %w", err)
 		}
 	}
 	repoRoot = filepath.Clean(repoRoot)
@@ -103,8 +103,8 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		BoardOwner:   boardOwner,
 	}
 
-	// 1. Plan reed.yaml
-	configPath := filepath.Join(repoRoot, "reed.yaml")
+	// 1. Plan andon.yaml
+	configPath := filepath.Join(repoRoot, "andon.yaml")
 	configContent := RenderConfigYAML(targetBranch, opts.WithBoard, boardOwner)
 	configAction, err := planConfigFile(configPath, opts.Force)
 	if err != nil {
@@ -211,7 +211,7 @@ func planConfigFile(configPath string, force bool) (FileAction, error) {
 	switch {
 	case errors.Is(err, os.ErrNotExist):
 		return FileAction{
-			Name:   "reed.yaml",
+			Name:   "andon.yaml",
 			Path:   configPath,
 			Status: StatusCreated,
 		}, nil
@@ -221,23 +221,23 @@ func planConfigFile(configPath string, force bool) (FileAction, error) {
 		return FileAction{}, fmt.Errorf("目标路径 %s 是目录而非文件", configPath)
 	case force:
 		return FileAction{
-			Name:   "reed.yaml",
+			Name:   "andon.yaml",
 			Path:   configPath,
 			Status: StatusUpdated,
-			Detail: "强制覆盖已有 reed.yaml",
+			Detail: "强制覆盖已有 andon.yaml",
 		}, nil
 	default:
 		return FileAction{
-			Name:   "reed.yaml",
+			Name:   "andon.yaml",
 			Path:   configPath,
 			Status: StatusSkipped,
-			Detail: "已存在 reed.yaml，保留原配置（如需覆盖请传入 --force）",
+			Detail: "已存在 andon.yaml，保留原配置（如需覆盖请传入 --force）",
 		}, nil
 	}
 }
 
 func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, error) {
-	templateBytes, err := reedharness.ExamplesFS.ReadFile("examples/hooks.json")
+	templateBytes, err := andon.ExamplesFS.ReadFile("examples/hooks.json")
 	if err != nil {
 		return FileAction{}, nil, false, fmt.Errorf("无法读取内嵌模板 examples/hooks.json: %w", err)
 	}
@@ -368,7 +368,7 @@ func marshalPrettyJSON(v any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-// RenderConfigYAML renders a minimal valid reed.yaml that passes shared.LoadConfigFromFile.
+// RenderConfigYAML renders a minimal valid andon.yaml that passes shared.LoadConfigFromFile.
 func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) string {
 	branch := strings.TrimSpace(targetBranch)
 	if branch == "" {
@@ -380,9 +380,9 @@ func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) st
 	}
 
 	var b strings.Builder
-	b.WriteString("# Reed 工程治理配置文件（由 reed init 生成）\n\n")
-	b.WriteString("# 可选：声明目标项目要求的最低 reed CLI 版本（SemVer 2.0.0，dev 本地构建不阻断）\n")
-	b.WriteString("# minVersion: \"0.4.0\"\n\n")
+	b.WriteString("# Andon 工程 Pipeline 配置文件（由 andon init 生成）\n\n")
+	b.WriteString("# 可选：声明目标项目要求的最低 andon CLI 版本（SemVer 2.0.0，dev 本地构建不阻断）\n")
+	b.WriteString("# minVersion: \"0.5.0\"\n\n")
 
 	if withBoard {
 		b.WriteString("# GitHub Project 看板同步配置（请按实际项目调整 projectNumber / statusField / statuses）\n")
@@ -430,7 +430,7 @@ func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) st
 	b.WriteString("    evidence:\n")
 	b.WriteString("      - \"执行的检查/测试命令与真实结果\"\n\n")
 
-	b.WriteString("# 可选：供 reed worktree setup 并行 CoW 克隆的相对依赖目录\n")
+	b.WriteString("# 可选：供 andon worktree setup 并行 CoW 克隆的相对依赖目录\n")
 	b.WriteString("# worktree:\n")
 	b.WriteString("#   cloneDirs:\n")
 	b.WriteString("#     - node_modules\n")

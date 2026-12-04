@@ -1,11 +1,11 @@
 ---
-name: reed-ci
-description: CI 自动质检阶段规范：负责第一道机械质检流水线（.github/workflows/ci.yml 及离线校验/回归门禁）的设计、增删改、红灯排查，以及将第二道 Review 或线上教训沉淀为确定性自动检查。
+name: andon-ci
+description: AI-Native 工程 Pipeline CI 自动质检阶段规范：负责第一道机械质检流水线（.github/workflows/ci.yml 及离线校验/回归门禁）的设计、增删改、红灯排查，以及将第二道 Review 或线上教训沉淀为确定性自动检查。
 ---
 
 # CI 机械质检（CI）
 
-CI 是代码合入前的**第一道自动质检防线**（云端干净环境机械验证），与第二道人工/独立对抗审查（`review`）分工协作。日常 PR 的 CI 执行由 GitHub Actions 自动触发、`reed pr close` 自动卡门禁；本规范仅在**设计/修改 CI、排查红灯、或把新教训沉淀进 CI** 时按需加载。
+CI 是代码合入前的**第一道自动质检防线**（云端干净环境机械验证），与第二道人工/独立对抗审查（`review`）分工协作。日常 PR 的 CI 执行由 GitHub Actions 自动触发、`andon pr close` 自动卡门禁；本规范仅在**设计/修改 CI、排查红灯、或把新教训沉淀进 CI** 时按需加载。
 
 ## 1. 触发与省额度原则
 1. **避免重复跑**：CI 仅由 `pull_request`（及手动 `workflow_dispatch` 兜底）触发，不在合并后的 `push` 上重复跑完全相同的检查；同一分支/PR 开启 `cancel-in-progress: true`。

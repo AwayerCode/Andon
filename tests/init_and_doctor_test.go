@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/ReedHarness/internal/doctor"
-	"github.com/AwayerCode/ReedHarness/internal/initcmd"
-	"github.com/AwayerCode/ReedHarness/internal/shared"
-	"github.com/AwayerCode/ReedHarness/internal/skill"
+	"github.com/AwayerCode/Andon/internal/doctor"
+	"github.com/AwayerCode/Andon/internal/initcmd"
+	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/internal/skill"
 )
 
 func mockGitAndGH(t *testing.T, repoRoot, originHead, currentBranch, repoOwner string) func() {
@@ -55,7 +55,7 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	restore := mockGitAndGH(t, repo, "refs/remotes/origin/develop", "feat/x", "")
 	defer restore()
 
-	// 1. Default `reed init`
+	// 1. Default `andon init`
 	res, err := initcmd.Run(context.Background(), initcmd.Options{})
 	if err != nil {
 		t.Fatalf("initcmd.Run failed: %v", err)
@@ -78,20 +78,20 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 		}
 	}
 
-	// Generated reed.yaml MUST pass strict shared.LoadConfigFromFile with HasBoard()==false
-	cfgPath := filepath.Join(repo, "reed.yaml")
+	// Generated andon.yaml MUST pass strict shared.LoadConfigFromFile with HasBoard()==false
+	cfgPath := filepath.Join(repo, "andon.yaml")
 	cfg, err := shared.LoadConfigFromFile(repo, cfgPath)
 	if err != nil {
-		t.Fatalf("generated reed.yaml failed LoadConfigFromFile: %v", err)
+		t.Fatalf("generated andon.yaml failed LoadConfigFromFile: %v", err)
 	}
 	if cfg.HasBoard() {
-		t.Fatal("default generated reed.yaml must have HasBoard() == false")
+		t.Fatal("default generated andon.yaml must have HasBoard() == false")
 	}
 	if cfg.PR.TargetBranch != "develop" {
 		t.Fatalf("expected parsed pr.targetBranch=develop, got %q", cfg.PR.TargetBranch)
 	}
 
-	// Generated .agents/hooks.json must be valid JSON containing reed-workflow-gate
+	// Generated .agents/hooks.json must be valid JSON containing andon-workflow-gate
 	hooksPath := filepath.Join(repo, ".agents", "hooks.json")
 	hooksRaw, err := os.ReadFile(hooksPath)
 	if err != nil {
@@ -101,16 +101,16 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	if err := json.Unmarshal(hooksRaw, &hooksMap); err != nil {
 		t.Fatalf("generated hooks.json is not valid JSON: %v", err)
 	}
-	if _, ok := hooksMap["reed-workflow-gate"]; !ok {
-		t.Fatalf("generated hooks.json missing reed-workflow-gate: %s", string(hooksRaw))
+	if _, ok := hooksMap["andon-workflow-gate"]; !ok {
+		t.Fatalf("generated hooks.json missing andon-workflow-gate: %s", string(hooksRaw))
 	}
 
 	// Must NEVER write to global ~/.agents/skills/
 	if _, err := os.Stat(filepath.Join(fakeHome, ".agents")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("reed init must never touch global ~/.agents, got err=%v", err)
+		t.Fatalf("andon init must never touch global ~/.agents, got err=%v", err)
 	}
 
-	// 2. Idempotent second run preserves existing reed.yaml (skipped), hooks (unchanged), skills (unchanged)
+	// 2. Idempotent second run preserves existing andon.yaml (skipped), hooks (unchanged), skills (unchanged)
 	customYAML := string(mustReadFile(t, cfgPath)) + "\n# user comment\n"
 	if err := os.WriteFile(cfgPath, []byte(customYAML), 0o644); err != nil {
 		t.Fatal(err)
@@ -120,10 +120,10 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 		t.Fatalf("second initcmd.Run failed: %v", err)
 	}
 	if res2.Config.Status != initcmd.StatusSkipped {
-		t.Fatalf("expected existing reed.yaml to be skipped, got %+v", res2.Config)
+		t.Fatalf("expected existing andon.yaml to be skipped, got %+v", res2.Config)
 	}
 	if string(mustReadFile(t, cfgPath)) != customYAML {
-		t.Fatal("existing reed.yaml must not be overwritten without --force")
+		t.Fatal("existing andon.yaml must not be overwritten without --force")
 	}
 	if res2.Hooks.Status != initcmd.StatusUnchanged {
 		t.Fatalf("expected identical hooks.json to be unchanged, got %+v", res2.Hooks)
@@ -134,7 +134,7 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 		}
 	}
 
-	// 3. --force overwrites existing reed.yaml
+	// 3. --force overwrites existing andon.yaml
 	resForce, err := initcmd.Run(context.Background(), initcmd.Options{
 		TargetBranch: "release/v2",
 		Force:        true,
@@ -143,11 +143,11 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 		t.Fatalf("initcmd.Run --force failed: %v", err)
 	}
 	if resForce.Config.Status != initcmd.StatusUpdated {
-		t.Fatalf("expected reed.yaml StatusUpdated on --force, got %+v", resForce.Config)
+		t.Fatalf("expected andon.yaml StatusUpdated on --force, got %+v", resForce.Config)
 	}
 	cfgAfter, err := shared.LoadConfigFromFile(repo, cfgPath)
 	if err != nil {
-		t.Fatalf("overwritten reed.yaml failed LoadConfigFromFile: %v", err)
+		t.Fatalf("overwritten andon.yaml failed LoadConfigFromFile: %v", err)
 	}
 	if cfgAfter.PR.TargetBranch != "release/v2" {
 		t.Fatalf("expected pr.targetBranch=release/v2, got %q", cfgAfter.PR.TargetBranch)
@@ -176,9 +176,9 @@ func TestInit_BranchFallbackWithBoardAndNoSkills(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repo1, ".agents", "skills")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("--no-skills must not create .agents/skills, got err=%v", err)
 	}
-	cfg1, err := shared.LoadConfigFromFile(repo1, filepath.Join(repo1, "reed.yaml"))
+	cfg1, err := shared.LoadConfigFromFile(repo1, filepath.Join(repo1, "andon.yaml"))
 	if err != nil {
-		t.Fatalf("--with-board reed.yaml failed LoadConfigFromFile: %v", err)
+		t.Fatalf("--with-board andon.yaml failed LoadConfigFromFile: %v", err)
 	}
 	if !cfg1.HasBoard() || cfg1.Board.Owner != "AcmeOrg" || cfg1.Board.ProjectNumber != 1 {
 		t.Fatalf("unexpected parsed board config: %+v", cfg1.Board)
@@ -199,9 +199,9 @@ func TestInit_BranchFallbackWithBoardAndNoSkills(t *testing.T) {
 	if res2.TargetBranch != "main" || res2.BoardOwner != "your-org-or-user" {
 		t.Fatalf("expected main / your-org-or-user fallbacks, got branch=%q owner=%q", res2.TargetBranch, res2.BoardOwner)
 	}
-	cfg2, err := shared.LoadConfigFromFile(repo2, filepath.Join(repo2, "reed.yaml"))
+	cfg2, err := shared.LoadConfigFromFile(repo2, filepath.Join(repo2, "andon.yaml"))
 	if err != nil {
-		t.Fatalf("fallback --with-board reed.yaml failed LoadConfigFromFile: %v", err)
+		t.Fatalf("fallback --with-board andon.yaml failed LoadConfigFromFile: %v", err)
 	}
 	if !cfg2.HasBoard() || cfg2.Board.Owner != "your-org-or-user" || cfg2.PR.TargetBranch != "main" {
 		t.Fatalf("unexpected fallback parsed config: %+v", cfg2)
@@ -257,11 +257,11 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 	if _, ok := mergedObj["my-custom-hook"]; !ok {
 		t.Fatal("merged hooks.json dropped my-custom-hook")
 	}
-	if _, ok := mergedObj["reed-workflow-gate"]; !ok {
-		t.Fatal("merged hooks.json missing reed-workflow-gate")
+	if _, ok := mergedObj["andon-workflow-gate"]; !ok {
+		t.Fatal("merged hooks.json missing andon-workflow-gate")
 	}
 
-	// 2. Existing different reed-workflow-gate without --force -> reject AND prevent partial writes!
+	// 2. Existing different andon-workflow-gate without --force -> reject AND prevent partial writes!
 	repoConflict := t.TempDir()
 	restoreConflict := mockGitAndGH(t, repoConflict, "refs/remotes/origin/main", "main", "")
 	defer restoreConflict()
@@ -272,7 +272,7 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 	}
 	conflictContent := `{
   "other-hook": {"enabled": true},
-  "reed-workflow-gate": {
+  "andon-workflow-gate": {
     "PreToolUse": [
       {
         "matcher": "run_command",
@@ -290,9 +290,9 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--force") {
 		t.Fatalf("expected conflict error mentioning --force, got: %v", err)
 	}
-	// Anti-partial-write: reed.yaml and .agents/skills MUST NOT have been written
-	if _, statErr := os.Stat(filepath.Join(repoConflict, "reed.yaml")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatal("hooks conflict must abort before writing reed.yaml")
+	// Anti-partial-write: andon.yaml and .agents/skills MUST NOT have been written
+	if _, statErr := os.Stat(filepath.Join(repoConflict, "andon.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("hooks conflict must abort before writing andon.yaml")
 	}
 	if _, statErr := os.Stat(filepath.Join(repoConflict, ".agents", "skills")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatal("hooks conflict must abort before writing .agents/skills")
@@ -301,7 +301,7 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 		t.Fatal("hooks.json must remain untouched on conflict")
 	}
 
-	// With --force: updates ONLY reed-workflow-gate and preserves other-hook
+	// With --force: updates ONLY andon-workflow-gate and preserves other-hook
 	resForce, err := initcmd.Run(context.Background(), initcmd.Options{Force: true, NoSkills: true})
 	if err != nil {
 		t.Fatalf("init --force failed: %v", err)
@@ -316,16 +316,16 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 	if !reflect.DeepEqual(updatedObj["other-hook"], map[string]any{"enabled": true}) {
 		t.Fatalf("other-hook was not preserved on --force update: %+v", updatedObj["other-hook"])
 	}
-	if !strings.Contains(string(mustReadFile(t, conflictHooksPath)), "reed hook pre-tool-use") {
-		t.Fatal("reed-workflow-gate was not updated on --force")
+	if !strings.Contains(string(mustReadFile(t, conflictHooksPath)), "andon hook pre-tool-use") {
+		t.Fatal("andon-workflow-gate was not updated on --force")
 	}
 
-	// 3. Modified skill conflict aborts before writing reed.yaml or hooks.json
+	// 3. Modified skill conflict aborts before writing andon.yaml or hooks.json
 	repoSkillConflict := t.TempDir()
 	restoreSkillConflict := mockGitAndGH(t, repoSkillConflict, "refs/remotes/origin/main", "main", "")
 	defer restoreSkillConflict()
 
-	modSkill := filepath.Join(repoSkillConflict, ".agents", "skills", "reed-ci", "SKILL.md")
+	modSkill := filepath.Join(repoSkillConflict, ".agents", "skills", "andon-ci", "SKILL.md")
 	if err := os.MkdirAll(filepath.Dir(modSkill), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -335,8 +335,8 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 	if _, err := initcmd.Run(context.Background(), initcmd.Options{}); err == nil || !strings.Contains(err.Error(), "--force") {
 		t.Fatalf("expected skill conflict error mentioning --force, got: %v", err)
 	}
-	if _, statErr := os.Stat(filepath.Join(repoSkillConflict, "reed.yaml")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatal("skill conflict must abort before writing reed.yaml")
+	if _, statErr := os.Stat(filepath.Join(repoSkillConflict, "andon.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatal("skill conflict must abort before writing andon.yaml")
 	}
 	if _, statErr := os.Stat(filepath.Join(repoSkillConflict, ".agents", "hooks.json")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatal("skill conflict must abort before writing .agents/hooks.json")
@@ -370,8 +370,8 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 			if string(mustReadFile(t, p)) != tc.content {
 				t.Fatalf("broken hooks.json (%s) must remain untouched", tc.name)
 			}
-			if _, statErr := os.Stat(filepath.Join(repoBroken, "reed.yaml")); !errors.Is(statErr, os.ErrNotExist) {
-				t.Fatalf("broken hooks.json (%s) must not write reed.yaml", tc.name)
+			if _, statErr := os.Stat(filepath.Join(repoBroken, "andon.yaml")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("broken hooks.json (%s) must not write andon.yaml", tc.name)
 			}
 		})
 	}
@@ -387,7 +387,7 @@ func TestInit_DryRunCLIAndOutsideGitRepo(t *testing.T) {
 	cmd.SetOut(&out)
 	cmd.SetArgs([]string{"--dry-run"})
 	if err := cmd.Execute(); err != nil {
-		t.Fatalf("reed init --dry-run failed: %v", err)
+		t.Fatalf("andon init --dry-run failed: %v", err)
 	}
 
 	var plan initcmd.Result
@@ -565,9 +565,9 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 		t.Fatalf("expected gh fail when unauthenticated, got %+v", c)
 	}
 
-	// 3. Invalid reed.yaml -> config fail
+	// 3. Invalid andon.yaml -> config fail
 	repoBadCfg := t.TempDir()
-	if err := os.WriteFile(filepath.Join(repoBadCfg, "reed.yaml"), []byte("unknownKey: 123\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(repoBadCfg, "andon.yaml"), []byte("unknownKey: 123\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	restoreOKAuth := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
@@ -585,7 +585,7 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 		Getenv:   func(string) string { return "" },
 	})
 	if c := findCheck(t, repBadCfg, "config"); c.Status != doctor.StatusFail {
-		t.Fatalf("expected config fail for invalid reed.yaml, got %+v", c)
+		t.Fatalf("expected config fail for invalid andon.yaml, got %+v", c)
 	}
 
 	// 4. Board connectivity failure -> board fail with projectNumber / gh auth refresh hint
@@ -613,30 +613,30 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 	// Direct command matching cases (macOS/Linux/Windows)
 	validCmds := []string{
-		"reed hook pre-tool-use",
-		"reed.exe hook pre-tool-use",
-		"REED.EXE hook pre-tool-use",
-		"/usr/local/bin/reed hook pre-tool-use",
-		`C:\Users\dev\bin\reed.exe hook pre-tool-use`,
-		`"C:\Program Files\Reed\reed.exe" hook pre-tool-use`,
-		`'/opt/my tools/reed' hook pre-tool-use`,
-		`REED_DEBUG=1 reed hook pre-tool-use`,
+		"andon hook pre-tool-use",
+		"andon.exe hook pre-tool-use",
+		"ANDON.EXE hook pre-tool-use",
+		"/usr/local/bin/andon hook pre-tool-use",
+		`C:\Users\dev\bin\andon.exe hook pre-tool-use`,
+		`"C:\Program Files\Andon\andon.exe" hook pre-tool-use`,
+		`'/opt/my tools/andon' hook pre-tool-use`,
+		`ANDON_DEBUG=1 andon hook pre-tool-use`,
 	}
 	for _, cmd := range validCmds {
-		if !doctor.IsReedPreToolUseCommand(cmd) {
-			t.Fatalf("expected IsReedPreToolUseCommand(%q) == true", cmd)
+		if !doctor.IsAndonPreToolUseCommand(cmd) {
+			t.Fatalf("expected IsAndonPreToolUseCommand(%q) == true", cmd)
 		}
 	}
 	invalidCmds := []string{
 		"",
-		"reed version",
-		"echo reed hook pre-tool-use",
-		"other-reed hook pre-tool-use",
-		"reed hook post-tool-use",
+		"andon version",
+		"echo andon hook pre-tool-use",
+		"other-andon hook pre-tool-use",
+		"andon hook post-tool-use",
 	}
 	for _, cmd := range invalidCmds {
-		if doctor.IsReedPreToolUseCommand(cmd) {
-			t.Fatalf("expected IsReedPreToolUseCommand(%q) == false", cmd)
+		if doctor.IsAndonPreToolUseCommand(cmd) {
+			t.Fatalf("expected IsAndonPreToolUseCommand(%q) == false", cmd)
 		}
 	}
 
@@ -649,17 +649,17 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 	})
 	defer restore()
 
-	// Windows reed.exe path inside hooks.json -> ok
+	// Windows andon.exe path inside hooks.json -> ok
 	repoWinHook := makeHealthyRepo(t, false)
 	winHooksJSON := `{
-  "reed-workflow-gate": {
+  "andon-workflow-gate": {
     "PreToolUse": [
       {
         "matcher": "run_command|edit_file|write_file",
         "hooks": [
           {
             "type": "command",
-            "command": "\"C:\\Program Files\\Reed\\reed.exe\" hook pre-tool-use",
+            "command": "\"C:\\Program Files\\Andon\\andon.exe\" hook pre-tool-use",
             "timeout": 10
           }
         ]
@@ -677,7 +677,7 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 		Getenv:   func(string) string { return "" },
 	})
 	if c := findCheck(t, repWin, "hooks"); c.Status != doctor.StatusOK {
-		t.Fatalf("expected hooks ok for Windows reed.exe path, got %+v", c)
+		t.Fatalf("expected hooks ok for Windows andon.exe path, got %+v", c)
 	}
 
 	// Corrupt hooks.json -> fail (blocking)
@@ -704,8 +704,8 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 		RepoRoot: func() (string, error) { return repoWinHook, nil },
 		Getenv:   func(string) string { return "" },
 	})
-	if c := findCheck(t, repMissing, "hooks"); c.Status != doctor.StatusWarn || !strings.Contains(c.Hint, "reed init") {
-		t.Fatalf("expected hooks warn with reed init hint when missing, got %+v", c)
+	if c := findCheck(t, repMissing, "hooks"); c.Status != doctor.StatusWarn || !strings.Contains(c.Hint, "andon init") {
+		t.Fatalf("expected hooks warn with andon init hint when missing, got %+v", c)
 	}
 	if repMissing.HasFailures() {
 		t.Fatalf("missing hooks.json should warn without blocking, got summary=%+v", repMissing.Summary)
@@ -730,7 +730,7 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 			HomeDir:  func() (string, error) { return home, nil },
 			RepoRoot: func() (string, error) { return repo, nil },
 			Getenv: func(k string) string {
-				if k == "REED_SKILL_DIR" {
+				if k == "ANDON_SKILL_DIR" {
 					return envDir
 				}
 				return ""
@@ -739,7 +739,7 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 	}
 
 	// 1. Windows CRLF line endings must NOT report drift
-	designPath := filepath.Join(repo, ".agents", "skills", "reed-design", "SKILL.md")
+	designPath := filepath.Join(repo, ".agents", "skills", "andon-design", "SKILL.md")
 	embeddedDesign, err := shared.ReadEmbeddedRoleSkill("design")
 	if err != nil {
 		t.Fatal(err)
@@ -753,7 +753,7 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 		t.Fatalf("CRLF-equivalent project skill must not warn as drift, got %+v", c)
 	}
 
-	// 2. Modified project skill -> warn (non-blocking) with `reed skill install --force` hint
+	// 2. Modified project skill -> warn (non-blocking) with `andon skill install --force` hint
 	if err := os.WriteFile(designPath, []byte("DRIFTED CONTENT"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -761,17 +761,17 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 	if repDrift.HasFailures() {
 		t.Fatalf("skill drift must warn without failing: %+v", repDrift.Summary)
 	}
-	if c := findCheck(t, repDrift, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "reed-design") || !strings.Contains(c.Hint, "reed skill install --force") {
+	if c := findCheck(t, repDrift, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "andon-design") || !strings.Contains(c.Hint, "andon skill install --force") {
 		t.Fatalf("expected skills drift warn with install --force hint, got %+v", c)
 	}
 
-	// Restore clean skill, then plant legacy global ~/.agents/skills/reed and reed-manage
+	// Restore clean skill, then plant legacy global ~/.agents/skills/andon and andon-manage
 	if err := os.WriteFile(designPath, embeddedDesign, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	legacyRoot := filepath.Join(home, ".agents", "skills")
-	legacyMonolith := filepath.Join(legacyRoot, "reed", "SKILL.md")
-	legacySplit := filepath.Join(legacyRoot, "reed-manage", "SKILL.md")
+	legacyMonolith := filepath.Join(legacyRoot, "andon", "SKILL.md")
+	legacySplit := filepath.Join(legacyRoot, "andon-manage", "SKILL.md")
 	for _, p := range []string{legacyMonolith, legacySplit} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
@@ -785,7 +785,7 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 	if repLegacy.HasFailures() {
 		t.Fatalf("legacy global skills must only warn, not fail: %+v", repLegacy.Summary)
 	}
-	if c := findCheck(t, repLegacy, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "reed-manage") || !strings.Contains(c.Message, "旧版全局") {
+	if c := findCheck(t, repLegacy, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "andon-manage") || !strings.Contains(c.Message, "旧版全局") {
 		t.Fatalf("expected legacy global skills warn, got %+v", c)
 	}
 	// Verify doctor is strictly read-only and did NOT delete legacy global skills
@@ -795,14 +795,14 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 		}
 	}
 
-	// 3. REED_SKILL_DIR incomplete -> warn; complete -> source=env
+	// 3. ANDON_SKILL_DIR incomplete -> warn; complete -> source=env
 	envSkillsDir := t.TempDir()
 	repEnvMissing := doctor.Run(context.Background(), baseDeps(envSkillsDir))
-	if c := findCheck(t, repEnvMissing, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "REED_SKILL_DIR") {
-		t.Fatalf("expected warn for incomplete REED_SKILL_DIR, got %+v", c)
+	if c := findCheck(t, repEnvMissing, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "ANDON_SKILL_DIR") {
+		t.Fatalf("expected warn for incomplete ANDON_SKILL_DIR, got %+v", c)
 	}
 	for _, role := range shared.ManagedSkillRoles {
-		p := filepath.Join(envSkillsDir, "reed-"+role, "SKILL.md")
+		p := filepath.Join(envSkillsDir, "andon-"+role, "SKILL.md")
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -821,12 +821,12 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 }
 
 func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
-	// Use a clean temporary repo with valid reed.yaml (no board) + broken hooks.json to verify fail exit + valid JSON output
+	// Use a clean temporary repo with valid andon.yaml (no board) + broken hooks.json to verify fail exit + valid JSON output
 	repo := makeHealthyRepo(t, false)
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("USERPROFILE", fakeHome)
-	t.Setenv("REED_SKILL_DIR", "")
+	t.Setenv("ANDON_SKILL_DIR", "")
 
 	// Put fake git and gh stubs on PATH so DefaultDeps().LookPath finds them offline (cross-platform)
 	binDir := t.TempDir()
@@ -863,11 +863,11 @@ func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
 	cmdOK.SetOut(&outOK)
 	cmdOK.SetArgs([]string{"--json"})
 	if err := cmdOK.Execute(); err != nil {
-		t.Fatalf("expected reed doctor --json to succeed, got: %v\nstdout=%s", err, outOK.String())
+		t.Fatalf("expected andon doctor --json to succeed, got: %v\nstdout=%s", err, outOK.String())
 	}
 	var parsedOK doctor.Report
 	if err := json.Unmarshal(outOK.Bytes(), &parsedOK); err != nil {
-		t.Fatalf("invalid JSON from reed doctor --json: %v\nraw=%s", err, outOK.String())
+		t.Fatalf("invalid JSON from andon doctor --json: %v\nraw=%s", err, outOK.String())
 	}
 	if parsedOK.HasFailures() || parsedOK.Summary.OK != 5 || parsedOK.Summary.Skip != 1 {
 		t.Fatalf("unexpected JSON report: %+v", parsedOK)
@@ -883,7 +883,7 @@ func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
 	cmdFail.SetArgs([]string{"--json"})
 	err := cmdFail.Execute()
 	if err == nil {
-		t.Fatalf("expected reed doctor --json to return error on blocking failure, stdout=%s", outFail.String())
+		t.Fatalf("expected andon doctor --json to return error on blocking failure, stdout=%s", outFail.String())
 	}
 	var parsedFail doctor.Report
 	if decErr := json.Unmarshal(outFail.Bytes(), &parsedFail); decErr != nil {

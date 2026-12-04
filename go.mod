@@ -1,4 +1,4 @@
-module github.com/AwayerCode/ReedHarness
+module github.com/AwayerCode/Andon
 
 go 1.24
 

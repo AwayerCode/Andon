@@ -10,7 +10,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/ReedHarness/internal/shared"
+	"github.com/AwayerCode/Andon/internal/shared"
 )
 
 var (
@@ -85,10 +85,10 @@ func newCreateCmd() *cobra.Command {
 			}
 			title = strings.TrimSpace(title)
 			if title == "" {
-				return fmt.Errorf("[reed-issue] 参数 --title 不能为空")
+				return fmt.Errorf("[andon-issue] 参数 --title 不能为空")
 			}
 			if strings.TrimSpace(bodyFile) == "" {
-				return fmt.Errorf("[reed-issue] 缺少参数 --body-file <path>")
+				return fmt.Errorf("[andon-issue] 缺少参数 --body-file <path>")
 			}
 			hasBoard := cfg.HasBoard()
 			statusKey = strings.TrimSpace(statusKey)
@@ -97,23 +97,23 @@ func newCreateCmd() *cobra.Command {
 				var ok bool
 				statusName, ok = cfg.Board.Statuses[statusKey]
 				if !ok {
-					return fmt.Errorf("[reed-issue] --status 仅支持: %s，收到: %q", sortedStatusKeys(cfg.Board.Statuses), statusKey)
+					return fmt.Errorf("[andon-issue] --status 仅支持: %s，收到: %q", sortedStatusKeys(cfg.Board.Statuses), statusKey)
 				}
 			} else if cmd.Flags().Changed("status") {
-				fmt.Fprintf(os.Stderr, "[reed-issue][warn] 当前项目未配置 reed.yaml.board，已忽略 --status %q\n", statusKey)
+				fmt.Fprintf(os.Stderr, "[andon-issue][warn] 当前项目未配置 andon.yaml.board，已忽略 --status %q\n", statusKey)
 			}
 
 			bodyPath := shared.ResolveBodyFilePath(cfg.RepoRoot, bodyFile)
 			bodyBytes, err := os.ReadFile(bodyPath)
 			if err != nil {
-				return fmt.Errorf("[reed-issue] 找不到 --body-file 指定的文件: %s", bodyPath)
+				return fmt.Errorf("[andon-issue] 找不到 --body-file 指定的文件: %s", bodyPath)
 			}
 
 			normalizedLabels := shared.SplitLabels(labels)
 			exempt := cfg.IsIssueExempt(normalizedLabels)
 			if !exempt {
 				if _, err := shared.ValidateYAMLContract(string(bodyBytes), cfg.Issue.RequiredKeys, "Issue"); err != nil {
-					return fmt.Errorf("[reed-issue] %w（请先执行 `reed guide design` 查看设计规范）", err)
+					return fmt.Errorf("[andon-issue] %w（请先执行 `andon guide design` 查看设计规范）", err)
 				}
 			}
 
@@ -127,10 +127,10 @@ func newCreateCmd() *cobra.Command {
 			if hasBoard && !exempt {
 				meta, err = LoadProjectMeta(ctx, cfg)
 				if err != nil {
-					return fmt.Errorf("[reed-issue] %w", err)
+					return fmt.Errorf("[andon-issue] %w", err)
 				}
 				if _, ok := meta.StatusOptions[statusName]; !ok {
-					return fmt.Errorf("[reed-issue] Project #%d 的 %q 字段缺少选项 %q", cfg.Board.ProjectNumber, cfg.Board.StatusField, statusName)
+					return fmt.Errorf("[andon-issue] Project #%d 的 %q 字段缺少选项 %q", cfg.Board.ProjectNumber, cfg.Board.StatusField, statusName)
 				}
 			}
 
@@ -157,29 +157,29 @@ func newCreateCmd() *cobra.Command {
 
 			out, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "gh", createArgs...)
 			if err != nil {
-				return fmt.Errorf("[reed-issue] %w", err)
+				return fmt.Errorf("[andon-issue] %w", err)
 			}
 			issueURL, issueNumStr := extractCreatedIssueURL(out)
 			if issueURL == "" {
-				return fmt.Errorf("[reed-issue] Issue 创建返回中未找到 Issue URL: %s", out)
+				return fmt.Errorf("[andon-issue] Issue 创建返回中未找到 Issue URL: %s", out)
 			}
 			if exempt {
 				if hasBoard {
-					fmt.Printf("[reed-issue] 已创建豁免 Issue: %s（不纳入 Project #%d）\n", issueURL, cfg.Board.ProjectNumber)
+					fmt.Printf("[andon-issue] 已创建豁免 Issue: %s（不纳入 Project #%d）\n", issueURL, cfg.Board.ProjectNumber)
 				} else {
-					fmt.Printf("[reed-issue] 已创建豁免 Issue: %s（未配置看板，已跳过同步）\n", issueURL)
+					fmt.Printf("[andon-issue] 已创建豁免 Issue: %s（未配置看板，已跳过同步）\n", issueURL)
 				}
 				return nil
 			}
 			if !hasBoard {
-				fmt.Printf("[reed-issue] 已创建 Issue: %s（未配置看板，已跳过同步）\n", issueURL)
+				fmt.Printf("[andon-issue] 已创建 Issue: %s（未配置看板，已跳过同步）\n", issueURL)
 				return nil
 			}
 			if err := AddAndSetStatus(ctx, cfg, issueURL, statusKey, meta); err != nil {
-				return fmt.Errorf("[reed-issue] Issue 已创建 (%s)，但同步至 Project #%d 失败（请勿重复建单，可直接执行 reed issue status %s %s 补同步）: %w",
+				return fmt.Errorf("[andon-issue] Issue 已创建 (%s)，但同步至 Project #%d 失败（请勿重复建单，可直接执行 andon issue status %s %s 补同步）: %w",
 					issueURL, cfg.Board.ProjectNumber, issueNumStr, statusKey, err)
 			}
-			fmt.Printf("[reed-issue] 已创建 Issue 并同步至 Project #%d (%s): %s\n", cfg.Board.ProjectNumber, statusName, issueURL)
+			fmt.Printf("[andon-issue] 已创建 Issue 并同步至 Project #%d (%s): %s\n", cfg.Board.ProjectNumber, statusName, issueURL)
 			return nil
 		},
 	}
@@ -207,26 +207,26 @@ func newUpdateCmd() *cobra.Command {
 			}
 			issueNum, err := shared.ParsePositiveInt(args[0], "issue#")
 			if err != nil {
-				return fmt.Errorf("[reed-issue] %w", err)
+				return fmt.Errorf("[andon-issue] %w", err)
 			}
 			if strings.TrimSpace(bodyFile) == "" {
-				return fmt.Errorf("[reed-issue] 缺少参数 --body-file <path>")
+				return fmt.Errorf("[andon-issue] 缺少参数 --body-file <path>")
 			}
 			bodyPath := shared.ResolveBodyFilePath(cfg.RepoRoot, bodyFile)
 			bodyBytes, err := os.ReadFile(bodyPath)
 			if err != nil {
-				return fmt.Errorf("[reed-issue] 找不到 --body-file 指定的文件: %s", bodyPath)
+				return fmt.Errorf("[andon-issue] 找不到 --body-file 指定的文件: %s", bodyPath)
 			}
 
 			ctx := cmd.Context()
 			info, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
 				"issue", "view", strconv.Itoa(issueNum), "--json", "number,url,labels")
 			if err != nil {
-				return fmt.Errorf("[reed-issue] %w", err)
+				return fmt.Errorf("[andon-issue] %w", err)
 			}
 			if !cfg.IsIssueExempt(labelNames(info.Labels)) {
 				if _, err := shared.ValidateYAMLContract(string(bodyBytes), cfg.Issue.RequiredKeys, "Issue"); err != nil {
-					return fmt.Errorf("[reed-issue] %w（请先执行 `reed guide design` 查看设计规范）", err)
+					return fmt.Errorf("[andon-issue] %w（请先执行 `andon guide design` 查看设计规范）", err)
 				}
 			}
 
@@ -241,9 +241,9 @@ func newUpdateCmd() *cobra.Command {
 			}
 
 			if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "gh", editArgs...); err != nil {
-				return fmt.Errorf("[reed-issue] %w", err)
+				return fmt.Errorf("[andon-issue] %w", err)
 			}
-			fmt.Printf("[reed-issue] 已更新 Issue #%d 正文: %s\n", info.Number, info.URL)
+			fmt.Printf("[andon-issue] 已更新 Issue #%d 正文: %s\n", info.Number, info.URL)
 			return nil
 		},
 	}
@@ -267,11 +267,11 @@ func newStatusCmd() *cobra.Command {
 				return err
 			}
 			if !cfg.HasBoard() {
-				return fmt.Errorf("[reed-issue] 当前项目未配置 reed.yaml.board，无法同步看板状态")
+				return fmt.Errorf("[andon-issue] 当前项目未配置 andon.yaml.board，无法同步看板状态")
 			}
 			issueNum, err := shared.ParsePositiveInt(args[0], "issue#")
 			if err != nil {
-				return fmt.Errorf("[reed-issue] %w", err)
+				return fmt.Errorf("[andon-issue] %w", err)
 			}
 			statusKey := "todo"
 			flagChanged := cmd.Flags().Changed("status")
@@ -279,7 +279,7 @@ func newStatusCmd() *cobra.Command {
 				pos := strings.TrimSpace(args[1])
 				flg := strings.TrimSpace(flagStatus)
 				if pos != flg {
-					return fmt.Errorf("[reed-issue] 不能同时指定冲突的位置状态 %q 与 --status %q", pos, flg)
+					return fmt.Errorf("[andon-issue] 不能同时指定冲突的位置状态 %q 与 --status %q", pos, flg)
 				}
 				statusKey = flg
 			} else if flagChanged {
@@ -289,28 +289,28 @@ func newStatusCmd() *cobra.Command {
 			}
 			statusName, ok := cfg.Board.Statuses[statusKey]
 			if !ok {
-				return fmt.Errorf("[reed-issue] 状态仅支持: %s，收到: %q", sortedStatusKeys(cfg.Board.Statuses), statusKey)
+				return fmt.Errorf("[andon-issue] 状态仅支持: %s，收到: %q", sortedStatusKeys(cfg.Board.Statuses), statusKey)
 			}
 
 			ctx := cmd.Context()
 			info, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
 				"issue", "view", strconv.Itoa(issueNum), "--json", "number,url,labels")
 			if err != nil {
-				return fmt.Errorf("[reed-issue] %w", err)
+				return fmt.Errorf("[andon-issue] %w", err)
 			}
 			for _, l := range info.Labels {
 				if cfg.IsIssueExempt([]string{l.Name}) {
-					return fmt.Errorf("[reed-issue] Issue #%d 带有豁免标签 %q，不纳入 Project #%d", info.Number, l.Name, cfg.Board.ProjectNumber)
+					return fmt.Errorf("[andon-issue] Issue #%d 带有豁免标签 %q，不纳入 Project #%d", info.Number, l.Name, cfg.Board.ProjectNumber)
 				}
 			}
 
 			meta, err := LoadProjectMeta(ctx, cfg)
 			if err != nil {
-				return fmt.Errorf("[reed-issue] %w", err)
+				return fmt.Errorf("[andon-issue] %w", err)
 			}
 			optionID, ok := meta.StatusOptions[statusName]
 			if !ok {
-				return fmt.Errorf("[reed-issue] Project #%d 的 %q 字段缺少选项 %q", cfg.Board.ProjectNumber, cfg.Board.StatusField, statusName)
+				return fmt.Errorf("[andon-issue] Project #%d 的 %q 字段缺少选项 %q", cfg.Board.ProjectNumber, cfg.Board.StatusField, statusName)
 			}
 			if dryRun {
 				return shared.PrintJSON(map[string]any{
@@ -325,9 +325,9 @@ func newStatusCmd() *cobra.Command {
 			}
 
 			if err := AddAndSetStatus(ctx, cfg, info.URL, statusKey, meta); err != nil {
-				return fmt.Errorf("[reed-issue] %w", err)
+				return fmt.Errorf("[andon-issue] %w", err)
 			}
-			fmt.Printf("[reed-issue] Issue #%d 已同步至 Project #%d (%s)\n", info.Number, cfg.Board.ProjectNumber, statusName)
+			fmt.Printf("[andon-issue] Issue #%d 已同步至 Project #%d (%s)\n", info.Number, cfg.Board.ProjectNumber, statusName)
 			return nil
 		},
 	}

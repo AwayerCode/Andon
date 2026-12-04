@@ -11,10 +11,10 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/ReedHarness/internal/shared"
+	"github.com/AwayerCode/Andon/internal/shared"
 )
 
-// NewCommand creates the `reed hook` command tree.
+// NewCommand creates the `andon hook` command tree.
 func NewCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "hook",
@@ -40,7 +40,7 @@ func newPreToolUseCmd() *cobra.Command {
 // and writes a single-line JSON Decision to out. All read/parse errors fail open
 // with {"decision":"allow"} and never return an error.
 // When loadExemptLabels is nil, exempt labels are lazily loaded by walking upward
-// from payload.Cwd (or os.Getwd) to find reed.yaml without spawning git.
+// from payload.Cwd (or os.Getwd) to find andon.yaml without spawning git.
 func RunPreToolUse(in io.Reader, out io.Writer, loadExemptLabels func() ExemptLabels) {
 	decision := Allow()
 
@@ -66,9 +66,9 @@ func RunPreToolUse(in io.Reader, out io.Writer, loadExemptLabels func() ExemptLa
 	writeDecision(out, decision)
 }
 
-// LoadExemptLabelsFromWorkdir locates reed.yaml by walking upward from startDir
+// LoadExemptLabelsFromWorkdir locates andon.yaml by walking upward from startDir
 // (falling back to os.Getwd() when startDir is empty) without invoking git rev-parse.
-// On any error or when no reed.yaml is found, it falls back to DefaultExemptLabels().
+// On any error or when no andon.yaml is found, it falls back to DefaultExemptLabels().
 func LoadExemptLabelsFromWorkdir(startDir string) ExemptLabels {
 	dir := strings.TrimSpace(startDir)
 	if dir == "" {
@@ -83,7 +83,7 @@ func LoadExemptLabelsFromWorkdir(startDir string) ExemptLabels {
 		return DefaultExemptLabels()
 	}
 	for cur := absDir; ; {
-		candidate := filepath.Join(cur, "reed.yaml")
+		candidate := filepath.Join(cur, "andon.yaml")
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return LoadExemptLabelsFromFile(candidate)
 		}
@@ -96,7 +96,7 @@ func LoadExemptLabelsFromWorkdir(startDir string) ExemptLabels {
 	return DefaultExemptLabels()
 }
 
-// LoadExemptLabelsFromFile loads exempt labels from an explicit reed.yaml path
+// LoadExemptLabelsFromFile loads exempt labels from an explicit andon.yaml path
 // using shared.LoadConfigFromFile. On any error it falls back to DefaultExemptLabels().
 func LoadExemptLabelsFromFile(configPath string) ExemptLabels {
 	cfg, err := shared.LoadConfigFromFile("", configPath)

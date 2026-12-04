@@ -72,26 +72,26 @@ func hasAnyLabel(labels, exempt []string) bool {
 	return false
 }
 
-// LoadConfig loads and validates reed.yaml from the repository root.
+// LoadConfig loads and validates andon.yaml from the repository root.
 func LoadConfig() (*Config, error) {
 	root, err := RepoRoot()
 	if err != nil {
 		return nil, err
 	}
-	return LoadConfigFromFile(root, filepath.Join(root, "reed.yaml"))
+	return LoadConfigFromFile(root, filepath.Join(root, "andon.yaml"))
 }
 
-// LoadConfigFromFile loads and validates a reed.yaml file from an explicit path.
+// LoadConfigFromFile loads and validates an andon.yaml file from an explicit path.
 func LoadConfigFromFile(repoRoot, configPath string) (*Config, error) {
 	raw, err := os.ReadFile(configPath)
 	if err != nil {
-		return nil, fmt.Errorf("[reed-config] 无法读取配置文件 %s: %w", configPath, err)
+		return nil, fmt.Errorf("[andon-config] 无法读取配置文件 %s: %w", configPath, err)
 	}
 	var cfg Config
 	dec := yaml.NewDecoder(bytes.NewReader(raw))
 	dec.KnownFields(true)
 	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
-		return nil, fmt.Errorf("[reed-config] 解析 %s 失败: %w", configPath, err)
+		return nil, fmt.Errorf("[andon-config] 解析 %s 失败: %w", configPath, err)
 	}
 	if cfg.Board != nil && isEmptyBoardMapping(raw) {
 		cfg.Board = nil
@@ -132,7 +132,7 @@ func validateConfig(cfg *Config) error {
 	cfg.MinVersion = strings.TrimSpace(cfg.MinVersion)
 	if cfg.MinVersion != "" {
 		if err := CheckMinVersion(Version, cfg.MinVersion); err != nil {
-			return fmt.Errorf("[reed-config] %w", err)
+			return fmt.Errorf("[andon-config] %w", err)
 		}
 	}
 
@@ -140,26 +140,26 @@ func validateConfig(cfg *Config) error {
 		cfg.Board.Owner = strings.TrimSpace(cfg.Board.Owner)
 		cfg.Board.StatusField = strings.TrimSpace(cfg.Board.StatusField)
 		if cfg.Board.Owner == "" {
-			return fmt.Errorf("[reed-config] reed.yaml 缺少 board.owner")
+			return fmt.Errorf("[andon-config] andon.yaml 缺少 board.owner")
 		}
 		if cfg.Board.ProjectNumber <= 0 {
-			return fmt.Errorf("[reed-config] reed.yaml 的 board.projectNumber 必须是正整数")
+			return fmt.Errorf("[andon-config] andon.yaml 的 board.projectNumber 必须是正整数")
 		}
 		if cfg.Board.StatusField == "" {
-			return fmt.Errorf("[reed-config] reed.yaml 缺少 board.statusField")
+			return fmt.Errorf("[andon-config] andon.yaml 缺少 board.statusField")
 		}
 		for k, v := range cfg.Board.Statuses {
 			cfg.Board.Statuses[k] = strings.TrimSpace(v)
 		}
 		for _, k := range []string{"todo", "in-progress", "done"} {
 			if cfg.Board.Statuses[k] == "" {
-				return fmt.Errorf("[reed-config] reed.yaml 缺少 board.statuses.%s", k)
+				return fmt.Errorf("[andon-config] andon.yaml 缺少 board.statuses.%s", k)
 			}
 		}
 	}
 
 	cfg.Issue.ExemptLabels = trimNonEmpty(cfg.Issue.ExemptLabels)
-	issueKeys, err := extractMapKeys(&cfg.Issue.Contract, "reed.yaml.issue.contract")
+	issueKeys, err := extractMapKeys(&cfg.Issue.Contract, "andon.yaml.issue.contract")
 	if err != nil {
 		return err
 	}
@@ -167,10 +167,10 @@ func validateConfig(cfg *Config) error {
 
 	cfg.PR.TargetBranch = strings.TrimSpace(cfg.PR.TargetBranch)
 	if cfg.PR.TargetBranch == "" {
-		return fmt.Errorf("[reed-config] reed.yaml 缺少 pr.targetBranch")
+		return fmt.Errorf("[andon-config] andon.yaml 缺少 pr.targetBranch")
 	}
 	cfg.PR.ExemptLabels = trimNonEmpty(cfg.PR.ExemptLabels)
-	prKeys, err := extractMapKeys(&cfg.PR.Contract, "reed.yaml.pr.contract")
+	prKeys, err := extractMapKeys(&cfg.PR.Contract, "andon.yaml.pr.contract")
 	if err != nil {
 		return err
 	}
@@ -193,26 +193,26 @@ func validateCloneDirs(dirs []string) ([]string, error) {
 	for _, raw := range dirs {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
-			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 不允许包含空项")
+			return nil, fmt.Errorf("[andon-config] andon.yaml.worktree.cloneDirs 不允许包含空项")
 		}
 		if strings.Contains(trimmed, "\\") {
-			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 不允许包含反斜杠路径分隔符: %q", raw)
+			return nil, fmt.Errorf("[andon-config] andon.yaml.worktree.cloneDirs 不允许包含反斜杠路径分隔符: %q", raw)
 		}
 		if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || hasWindowsDrivePrefix(trimmed) {
-			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 必须为相对路径: %q", raw)
+			return nil, fmt.Errorf("[andon-config] andon.yaml.worktree.cloneDirs 必须为相对路径: %q", raw)
 		}
 		c := filepath.ToSlash(filepath.Clean(trimmed))
 		if hasWindowsDrivePrefix(c) || hasWindowsDrivePrefix(strings.TrimPrefix(c, "./")) {
-			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 必须为相对路径: %q", raw)
+			return nil, fmt.Errorf("[andon-config] andon.yaml.worktree.cloneDirs 必须为相对路径: %q", raw)
 		}
 		if strings.Contains(trimmed, ":") || strings.Contains(c, ":") {
-			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 不允许包含盘符或冒号: %q", raw)
+			return nil, fmt.Errorf("[andon-config] andon.yaml.worktree.cloneDirs 不允许包含盘符或冒号: %q", raw)
 		}
 		if c == "." || c == ".." || strings.HasPrefix(c, "../") {
-			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 包含非法路径 %q（禁止 . 或 .. 越界）", raw)
+			return nil, fmt.Errorf("[andon-config] andon.yaml.worktree.cloneDirs 包含非法路径 %q（禁止 . 或 .. 越界）", raw)
 		}
 		if _, dup := seen[c]; dup {
-			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 包含重复路径: %q", c)
+			return nil, fmt.Errorf("[andon-config] andon.yaml.worktree.cloneDirs 包含重复路径: %q", c)
 		}
 		seen[c] = struct{}{}
 		cleaned = append(cleaned, c)
@@ -223,7 +223,7 @@ func validateCloneDirs(dirs []string) ([]string, error) {
 	for i := 0; i < len(sorted); i++ {
 		for j := i + 1; j < len(sorted); j++ {
 			if strings.HasPrefix(sorted[j], sorted[i]+"/") {
-				return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 包含父子嵌套路径 %q 与 %q", sorted[i], sorted[j])
+				return nil, fmt.Errorf("[andon-config] andon.yaml.worktree.cloneDirs 包含父子嵌套路径 %q 与 %q", sorted[i], sorted[j])
 			}
 		}
 	}
@@ -249,7 +249,7 @@ func trimNonEmpty(items []string) []string {
 
 func extractMapKeys(node *yaml.Node, source string) ([]string, error) {
 	if node == nil || node.Kind != yaml.MappingNode || len(node.Content) == 0 {
-		return nil, fmt.Errorf("[reed-config] %s 必须是非空映射对象", source)
+		return nil, fmt.Errorf("[andon-config] %s 必须是非空映射对象", source)
 	}
 	keys := make([]string, 0, len(node.Content)/2)
 	for i := 0; i+1 < len(node.Content); i += 2 {
@@ -259,7 +259,7 @@ func extractMapKeys(node *yaml.Node, source string) ([]string, error) {
 		}
 	}
 	if len(keys) == 0 {
-		return nil, fmt.Errorf("[reed-config] %s 中未定义任何必填字段", source)
+		return nil, fmt.Errorf("[andon-config] %s 中未定义任何必填字段", source)
 	}
 	return keys, nil
 }

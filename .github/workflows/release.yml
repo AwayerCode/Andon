@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Optional version label for dry-run build (e.g. v0.4.0-rc.1); does not publish a GitHub Release'
+        description: 'Optional version label for dry-run build (e.g. v0.5.0-rc.1); does not publish a GitHub Release'
         required: false
         default: ''
         type: string
@@ -120,10 +120,10 @@ jobs:
 
           COMMIT="$(git rev-parse --short HEAD)"
           DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          PKG_SHARED="github.com/AwayerCode/ReedHarness/internal/shared"
+          PKG_SHARED="github.com/AwayerCode/Andon/internal/shared"
           LDFLAGS="-s -w -X ${PKG_SHARED}.Version=${VERSION} -X ${PKG_SHARED}.Commit=${COMMIT} -X ${PKG_SHARED}.Date=${DATE}"
 
-          echo "Building ReedHarness ${VERSION} (commit=${COMMIT}, date=${DATE})"
+          echo "Building Andon ${VERSION} (commit=${COMMIT}, date=${DATE})"
           echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
 
           rm -rf dist
@@ -140,22 +140,22 @@ jobs:
             cp README.md LICENSE "${stage}/"
 
             if [[ "${os}" == "windows" ]]; then
-              archive="reed_${VERSION}_${os}_${arch}.zip"
+              archive="andon_${VERSION}_${os}_${arch}.zip"
               echo "Building ${archive}..."
-              CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${stage}/reed.exe" ./cmd/reed
-              (cd "${stage}" && zip -q "${DIST_ABS}/${archive}" reed.exe README.md LICENSE)
+              CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${stage}/andon.exe" ./cmd/andon
+              (cd "${stage}" && zip -q "${DIST_ABS}/${archive}" andon.exe README.md LICENSE)
             else
-              archive="reed_${VERSION}_${os}_${arch}.tar.gz"
+              archive="andon_${VERSION}_${os}_${arch}.tar.gz"
               echo "Building ${archive}..."
-              CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${stage}/reed" ./cmd/reed
-              chmod 0755 "${stage}/reed"
-              tar -C "${stage}" -czf "${DIST_ABS}/${archive}" reed README.md LICENSE
+              CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${stage}/andon" ./cmd/andon
+              chmod 0755 "${stage}/andon"
+              tar -C "${stage}" -czf "${DIST_ABS}/${archive}" andon README.md LICENSE
             fi
           done
 
           (
             cd "${DIST_ABS}"
-            LC_ALL=C sha256sum reed_*.tar.gz reed_*.zip > SHA256SUMS
+            LC_ALL=C sha256sum andon_*.tar.gz andon_*.zip > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
           echo "Generated dist/SHA256SUMS:"
@@ -169,5 +169,5 @@ jobs:
         run: |
           set -euo pipefail
           gh release create "${VERSION}" dist/* \
-            --title "ReedHarness ${VERSION}" \
+            --title "Andon ${VERSION}" \
             --generate-notes
