@@ -1,15 +1,13 @@
 package auto
 
 import (
-	"time"
-
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 )
 
 const (
-	approxCardHeight = 5
-	doubleClickGap   = 450 * time.Millisecond
+	cardTitleLines   = 3
+	approxCardHeight = 6 // top border + 1 meta line + 3 wrapped title lines + bottom border
 )
 
 type rect struct {
@@ -20,16 +18,15 @@ func (r rect) contains(x, y int) bool {
 	return x >= r.x1 && x <= r.x2 && y >= r.y1 && y <= r.y2
 }
 
-type buttonHit struct {
-	id  string
-	box rect
+type switchHit struct {
+	state LineState
+	box   rect
 }
 
 type cardHit struct {
-	col    int
-	rowIdx int
-	item   BoardItem
-	box    rect
+	col  int
+	item BoardItem
+	box  rect
 }
 
 type boardLayout struct {
@@ -39,19 +36,38 @@ type boardLayout struct {
 	panelInnerW int
 	panelInnerH int
 	colBoxes    [numColumns]rect
-	autoBadge   rect
-	buttons     []buttonHit
+	switches    []switchHit
 	cards       []cardHit
 }
 
-func (m *BoardModel) visibleWindow(colIdx int, total int, panelInnerH int) (start, end int) {
-	maxVisible := (panelInnerH - 2) / approxCardHeight
+func (m *BoardModel) maxVisibleCards(total int, panelInnerH int) int {
+	avail := panelInnerH - 2 // column header + divider
+	if avail < approxCardHeight {
+		return 1
+	}
+	maxVisible := avail / approxCardHeight
+	if total > maxVisible && avail >= 2 {
+		// Reserve space for scroll indicators (▲ / ▼) so they never clip.
+		maxVisible = (avail - 2) / approxCardHeight
+	}
 	if maxVisible < 1 {
 		maxVisible = 1
 	}
-	cur := m.rowCursor[colIdx]
-	if cur >= maxVisible {
-		start = cur - maxVisible + 1
+	return maxVisible
+}
+
+func (m *BoardModel) visibleWindow(colIdx int, total int, panelInnerH int) (start, end int) {
+	maxVisible := m.maxVisibleCards(total, panelInnerH)
+	start = m.colScroll[colIdx]
+	maxStart := total - maxVisible
+	if maxStart < 0 {
+		maxStart = 0
+	}
+	if start > maxStart {
+		start = maxStart
+	}
+	if start < 0 {
+		start = 0
 	}
 	end = start + maxVisible
 	if end > total {
@@ -60,8 +76,15 @@ func (m *BoardModel) visibleWindow(colIdx int, total int, panelInnerH int) (star
 	return start, end
 }
 
-// computeLayout computes exact single-line-safe cell coordinates for the top AUTO badge,
-// columns, cards, and bottom clickable action buttons so rendering and mouse clicks never drift.
+func cardLayoutWidth(panelInnerW int) (cardOuterW int, padX int) {
+	if panelInnerW <= 22 {
+		return maxInt(14, panelInnerW), 0
+	}
+	return maxInt(16, panelInnerW-2), 1
+}
+
+// computeLayout computes exact single-line-safe coordinates for the top ON/PAUSE/OFF switch,
+// column scroll hitboxes, and single-click card hitboxes.
 func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 	totalW := maxInt(80, m.width)
 	totalH := maxInt(20, m.height)
@@ -69,11 +92,8 @@ func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 	const gap = 1
 	panelOuterW := maxInt(19, (totalW-gap*(numColumns-1))/numColumns)
 	panelInnerW := panelOuterW - 2
-	panelInnerH := maxInt(10, totalH-5)
+	panelInnerH := maxInt(10, totalH-4) // top bar (1) + column borders (2) + footer (1)
 	panelOuterH := panelInnerH + 2
-
-	prefixW := lipgloss.Width(m.headerPrefix(totalW))
-	badgeW := lipgloss.Width(m.renderAutoBadge())
 
 	l := boardLayout{
 		totalW:      totalW,
@@ -81,7 +101,17 @@ func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 		panelOuterW: panelOuterW,
 		panelInnerW: panelInnerW,
 		panelInnerH: panelInnerH,
-		autoBadge:   rect{x1: prefixW, y1: 0, x2: prefixW + badgeW - 1, y2: 0},
+	}
+
+	// Top bar ON / PAUSE / OFF clickable segments on y = 0.
+	curX := lipgloss.Width(m.headerPrefix(totalW))
+	for _, seg := range lineSwitchSegments {
+		w := lipgloss.Width(m.renderSwitchSegment(seg))
+		l.switches = append(l.switches, switchHit{
+			state: seg.state,
+			box:   rect{x1: curX, y1: 0, x2: curX + w - 1, y2: 0},
+		})
+		curX += w + 1
 	}
 
 	for c := 0; c < numColumns; c++ {
@@ -98,28 +128,15 @@ func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 		if start > 0 {
 			curY++
 		}
+		_, padX := cardLayoutWidth(panelInnerW)
 		for i := start; i < end; i++ {
 			l.cards = append(l.cards, cardHit{
-				col:    c,
-				rowIdx: i,
-				item:   items[i],
-				box:    rect{x1: cx1 + 2, y1: curY, x2: cx2 - 2, y2: curY + approxCardHeight - 1},
+				col:  c,
+				item: items[i],
+				box:  rect{x1: cx1 + 1 + padX, y1: curY, x2: cx2 - 1 - padX, y2: curY + approxCardHeight - 1},
 			})
 			curY += approxCardHeight
 		}
-	}
-
-	// Strict single-line layout:
-	// y=0: topBar, y=1..panelOuterH: columns, y=panelOuterH+1: statusLine, y=panelOuterH+2: actionBar
-	btnY := 1 + panelOuterH + 1
-	curX := 1
-	for _, spec := range actionButtons {
-		w := lipgloss.Width(spec.label)
-		l.buttons = append(l.buttons, buttonHit{
-			id:  spec.id,
-			box: rect{x1: curX, y1: btnY, x2: curX + w - 1, y2: btnY},
-		})
-		curX += w + 2
 	}
 
 	return l
@@ -137,50 +154,21 @@ func (m *BoardModel) columnAtX(l boardLayout, x int) int {
 func (m *BoardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "q", "ctrl+c":
-		m.cancelAllWorkers()
+		m.stopAllWorkers()
 		return m, tea.Quit
 
 	case "esc":
-		m.showLogs = false
+		m.modalIssue = 0
 		return m, nil
 
-	case "enter":
-		if _, ok := m.selectedItem(); ok {
-			m.showLogs = !m.showLogs
-		}
-		return m, nil
+	case "1", "o":
+		return m, m.setLineState(LineOn)
 
-	case "left", "h":
-		if !m.showLogs && m.colCursor > 0 {
-			m.colCursor--
-			m.clampCursors(m.columnBuckets())
-		}
-		return m, nil
+	case "2", "p":
+		return m, m.setLineState(LinePause)
 
-	case "right", "l":
-		if !m.showLogs && m.colCursor < numColumns-1 {
-			m.colCursor++
-			m.clampCursors(m.columnBuckets())
-		}
-		return m, nil
-
-	case "up", "k":
-		if !m.showLogs && m.rowCursor[m.colCursor] > 0 {
-			m.rowCursor[m.colCursor]--
-		}
-		return m, nil
-
-	case "down", "j":
-		if !m.showLogs {
-			cols := m.columnBuckets()
-			if m.rowCursor[m.colCursor] < len(cols[m.colCursor])-1 {
-				m.rowCursor[m.colCursor]++
-			}
-		}
-		return m, nil
-
-	case "a":
-		return m, m.toggleAuto()
+	case "3", "x":
+		return m, m.setLineState(LineOff)
 
 	case "r":
 		if !m.scanning {
@@ -189,40 +177,41 @@ func (m *BoardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, m.scanCmd()
 		}
 		return m, nil
-
-	case "d":
-		return m, m.dispatchSelected()
-
-	case "s":
-		m.stopSelected()
-		return m, nil
-
-	case "c":
-		return m, m.closeSelected()
 	}
 	return m, nil
 }
 
 func (m *BoardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	if m.showLogs {
-		if msg.Action == tea.MouseActionPress && (msg.Button == tea.MouseButtonLeft || msg.Button == tea.MouseButtonRight) {
-			m.showLogs = false
+	cols := m.columnBuckets()
+	m.clampScrolls(cols)
+	l := m.computeLayout(cols)
+
+	// When inspection modal is open: click outside, click [×], or right-click to close.
+	if m.modalIssue != 0 {
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight {
+			m.modalIssue = 0
+			return m, nil
+		}
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			_, modalBox := m.buildLogModal(l.totalW, l.totalH)
+			closeBtn := rect{x1: modalBox.x2 - 4, y1: modalBox.y1 + 1, x2: modalBox.x2 - 1, y2: modalBox.y1 + 1}
+			if !modalBox.contains(msg.X, msg.Y) || closeBtn.contains(msg.X, msg.Y) {
+				m.modalIssue = 0
+			}
 		}
 		return m, nil
 	}
 
-	cols := m.columnBuckets()
-	m.clampCursors(cols)
-	l := m.computeLayout(cols)
-
-	// Mouse wheel scrolls the column under the pointer.
+	// Mouse wheel scrolls whichever column the pointer is hovering over.
 	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
 		if c := m.columnAtX(l, msg.X); c >= 0 {
-			m.colCursor = c
-			if msg.Button == tea.MouseButtonWheelUp && m.rowCursor[c] > 0 {
-				m.rowCursor[c]--
-			} else if msg.Button == tea.MouseButtonWheelDown && m.rowCursor[c] < len(cols[c])-1 {
-				m.rowCursor[c]++
+			if msg.Button == tea.MouseButtonWheelUp && m.colScroll[c] > 0 {
+				m.colScroll[c]--
+			} else if msg.Button == tea.MouseButtonWheelDown {
+				maxVisible := m.maxVisibleCards(len(cols[c]), l.panelInnerH)
+				if m.colScroll[c] < len(cols[c])-maxVisible {
+					m.colScroll[c]++
+				}
 			}
 		}
 		return m, nil
@@ -232,72 +221,21 @@ func (m *BoardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// 1. Click AUTO: ON/OFF badge on top bar.
-	if l.autoBadge.contains(msg.X, msg.Y) {
-		m.lastClickIssue = 0
-		return m, m.toggleAuto()
-	}
-
-	// 2. Click bottom action buttons.
-	for _, btn := range l.buttons {
-		if btn.box.contains(msg.X, msg.Y) {
-			m.lastClickIssue = 0
-			return m.handleButtonClick(btn.id)
+	// 1. Click top bar ON / PAUSE / OFF switch.
+	for _, sw := range l.switches {
+		if sw.box.contains(msg.X, msg.Y) {
+			return m, m.setLineState(sw.state)
 		}
 	}
 
-	// 3. Click card to select (double-click same card in same column to open logs/details).
+	// 2. Single-click any card to open its floating detail / live log modal.
 	for _, ch := range l.cards {
 		if ch.box.contains(msg.X, msg.Y) {
-			m.colCursor = ch.col
-			m.rowCursor[ch.col] = ch.rowIdx
-			now := time.Now()
-			if m.lastClickIssue == ch.item.IssueNumber && m.lastClickCol == ch.col && now.Sub(m.lastClickAt) <= doubleClickGap {
-				m.lastClickIssue = 0
-				m.showLogs = true
-				return m, nil
-			}
-			m.lastClickCol = ch.col
-			m.lastClickIssue = ch.item.IssueNumber
-			m.lastClickAt = now
-			return m, nil
-		}
-	}
-
-	// 4. Click empty area inside a column to focus that column.
-	for c := 0; c < numColumns; c++ {
-		if l.colBoxes[c].contains(msg.X, msg.Y) {
-			m.colCursor = c
-			m.clampCursors(cols)
+			m.modalIssue = ch.item.IssueNumber
+			m.modalCol = ch.col
 			return m, nil
 		}
 	}
 
 	return m, nil
-}
-
-func (m *BoardModel) handleButtonClick(id string) (tea.Model, tea.Cmd) {
-	switch id {
-	case "start":
-		return m, m.dispatchSelected()
-	case "stop":
-		m.stopSelected()
-		return m, nil
-	case "close":
-		return m, m.closeSelected()
-	case "logs":
-		if _, ok := m.selectedItem(); ok {
-			m.showLogs = true
-		}
-		return m, nil
-	case "refresh":
-		if !m.scanning {
-			m.scanning = true
-			m.statusNote = "Refreshing GitHub..."
-			return m, m.scanCmd()
-		}
-		return m, nil
-	default:
-		return m, nil
-	}
 }

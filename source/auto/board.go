@@ -10,6 +10,15 @@ import (
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
+// LineState represents the 3-state assembly-line power switch on the Andon board.
+type LineState string
+
+const (
+	LineOn    LineState = "on"    // Dispatch new scope-disjoint tasks continuously
+	LinePause LineState = "pause" // Stop dispatching new tasks; let active tasks finish cleanly
+	LineOff   LineState = "off"   // Stop dispatching and immediately cancel all active tasks
+)
+
 // BoardOptions configures the interactive `andon auto` TUI Kanban whiteboard.
 type BoardOptions struct {
 	Config      *shared.Config
@@ -64,17 +73,17 @@ type (
 	}
 )
 
-// BoardModel implements tea.Model for the 4-column horizontal Andon Kanban TUI
-// with full keyboard and mouse (click, double-click, wheel, drag-and-drop) support.
+// BoardModel implements tea.Model for the read-only-first Andon Kanban board
+// with a 3-state line switch (ON / PAUSE / OFF) and single-click card inspection modal.
 type BoardModel struct {
 	ctx        context.Context
 	opts       BoardOptions
-	autoOn     bool
+	lineState  LineState
 	width      int
 	height     int
-	colCursor  int
-	rowCursor  [numColumns]int
-	showLogs   bool
+	colScroll  [numColumns]int
+	modalIssue int // 0 means modal is closed
+	modalCol   int
 	scanning   bool
 	statusNote string
 	lastErr    string
@@ -83,11 +92,6 @@ type BoardModel struct {
 	history    map[int]*finishedRecord
 	doneItems  []BoardItem
 	now        time.Time
-
-	// Double-click tracking.
-	lastClickCol   int
-	lastClickIssue int
-	lastClickAt    time.Time
 }
 
 // NewBoardModel constructs a Bubble Tea model for the 4-column Andon Kanban board.
@@ -111,19 +115,21 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 		opts.ExecFn = ExecuteItem
 	}
 
-	autoOn := opts.StartAuto && opts.Agent.Name != ""
+	state := LineOff
+	if opts.StartAuto && opts.Agent.Name != "" {
+		state = LineOn
+	}
 	note := "Syncing GitHub..."
 	if opts.AgentErr != "" {
-		note = opts.AgentErr + " (board running in monitor/manual-close mode)"
+		note = opts.AgentErr + " (observation mode)"
 	}
 
 	return &BoardModel{
 		ctx:        ctx,
 		opts:       opts,
-		autoOn:     autoOn,
+		lineState:  state,
 		width:      120,
 		height:     34,
-		colCursor:  colTodo,
 		scanning:   true,
 		statusNote: note,
 		active:     make(map[int]*activeWorker),
@@ -132,7 +138,7 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 	}
 }
 
-// RunBoard launches the interactive 4-column Bubble Tea Kanban whiteboard with full mouse support.
+// RunBoard launches the interactive 4-column Bubble Tea Kanban whiteboard with mouse support.
 func RunBoard(ctx context.Context, opts BoardOptions) error {
 	model := NewBoardModel(ctx, opts)
 	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
@@ -172,7 +178,7 @@ func (m *BoardModel) scanCmd() tea.Cmd {
 	}
 }
 
-// Update handles Bubble Tea messages (keyboard, mouse, ticks, scans, worker completions).
+// Update handles Bubble Tea messages (ticks, scans, worker exits, mouse clicks, keys).
 func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -200,15 +206,14 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.lastErr = ""
 		m.snapshot = msg.snap
-		m.clampCursors(m.columnBuckets())
-		m.focusFirstNonEmptyColumn()
-		m.statusNote = fmt.Sprintf("Synced %d open item(s) at %s", len(msg.snap.Items), msg.snap.RefreshedAt.Format("15:04:05"))
+		m.clampScrolls(m.columnBuckets())
+		m.statusNote = fmt.Sprintf("Synced %d item(s) at %s", len(msg.snap.Items), msg.snap.RefreshedAt.Format("15:04:05"))
 		return m, tea.Batch(m.autoDispatchCmds()...)
 
 	case workerDoneMsg:
 		w, stillActive := m.active[msg.issueNumber]
 		if !stillActive {
-			// Worker was already manually stopped by the user; ignore late cancellation error.
+			// Worker was cancelled via OFF switch; ignore late cancellation error.
 			return m, nil
 		}
 		delete(m.active, msg.issueNumber)
@@ -223,12 +228,12 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err != nil {
 			rec.Err = msg.err.Error()
-			m.statusNote = fmt.Sprintf("ANDON: Issue #%d (%s) stopped: %v", msg.issueNumber, msg.stage, msg.err)
+			m.statusNote = fmt.Sprintf("ANDON: Issue #%d (%s) failed: %v", msg.issueNumber, msg.stage, msg.err)
 		} else {
 			if msg.stage == StageClose && w.Item.IssueNumber > 0 {
 				m.recordDone(w.Item)
 			}
-			m.statusNote = fmt.Sprintf("Finished Issue #%d (%s); syncing GitHub...", msg.issueNumber, msg.stage)
+			m.statusNote = fmt.Sprintf("Finished Issue #%d (%s)", msg.issueNumber, msg.stage)
 		}
 		m.history[msg.issueNumber] = rec
 		m.scanning = true
@@ -243,13 +248,44 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *BoardModel) setLineState(target LineState) tea.Cmd {
+	switch target {
+	case LineOn:
+		if m.opts.Agent.Name == "" {
+			m.statusNote = "Cannot start line: no headless coordinator agent configured (pass --agent \"<cmd>\")"
+			return nil
+		}
+		m.lineState = LineOn
+		m.statusNote = "Line ON — dispatching tasks"
+		return tea.Batch(m.autoDispatchCmds()...)
+
+	case LinePause:
+		m.lineState = LinePause
+		if len(m.active) > 0 {
+			m.statusNote = fmt.Sprintf("Line PAUSED — draining %d active task(s), no new dispatches", len(m.active))
+		} else {
+			m.statusNote = "Line PAUSED — no new dispatches"
+		}
+		return nil
+
+	case LineOff:
+		m.lineState = LineOff
+		stopped := m.stopAllWorkers()
+		if stopped > 0 {
+			m.statusNote = fmt.Sprintf("Line OFF — stopped %d active task(s)", stopped)
+		} else {
+			m.statusNote = "Line OFF"
+		}
+		return nil
+	}
+	return nil
+}
+
 func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 	if _, running := m.active[item.IssueNumber]; running {
-		m.statusNote = fmt.Sprintf("Issue #%d is already running", item.IssueNumber)
 		return nil
 	}
 	if item.Stage != StageClose && m.opts.Agent.Name == "" {
-		m.statusNote = "Cannot dispatch: no headless coordinator agent configured (pass --agent \"<cmd>\")"
 		return nil
 	}
 
@@ -262,7 +298,6 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 		Cancel:    cancel,
 	}
 	delete(m.history, item.IssueNumber)
-	m.statusNote = fmt.Sprintf("Started Issue #%d (%s)", item.IssueNumber, item.Stage)
 
 	cfg := m.opts.Config
 	agent := m.opts.Agent
@@ -278,84 +313,28 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 	}
 }
 
-func (m *BoardModel) stopItem(issueNum int) bool {
-	w, running := m.active[issueNum]
-	if !running {
-		return false
+func (m *BoardModel) stopAllWorkers() int {
+	stopped := len(m.active)
+	for num, w := range m.active {
+		delete(m.active, num)
+		if w.Cancel != nil {
+			w.Cancel()
+		}
+		if w.Logs != nil {
+			w.Logs.Append("Stopped by line OFF.")
+		}
+		m.history[num] = &finishedRecord{
+			Item:       w.Item,
+			Stage:      w.Item.Stage,
+			FinishedAt: time.Now(),
+			Logs:       w.Logs,
+		}
 	}
-	delete(m.active, issueNum)
-	if w.Cancel != nil {
-		w.Cancel()
-	}
-	if w.Logs != nil {
-		w.Logs.Append("Stopped manually from board.")
-	}
-	m.history[issueNum] = &finishedRecord{
-		Item:       w.Item,
-		Stage:      w.Item.Stage,
-		FinishedAt: time.Now(),
-		Logs:       w.Logs,
-	}
-	m.statusNote = fmt.Sprintf("Stopped coordinator for Issue #%d", issueNum)
-	return true
-}
-
-func (m *BoardModel) toggleAuto() tea.Cmd {
-	if !m.autoOn && m.opts.Agent.Name == "" {
-		m.statusNote = "Cannot enable AUTO: no headless coordinator agent configured (pass --agent \"<cmd>\")"
-		return nil
-	}
-	m.autoOn = !m.autoOn
-	if m.autoOn {
-		m.statusNote = "Auto dispatch ON"
-		return tea.Batch(m.autoDispatchCmds()...)
-	}
-	m.statusNote = "Auto dispatch OFF (manual mode)"
-	return nil
-}
-
-func (m *BoardModel) dispatchSelected() tea.Cmd {
-	if m.colCursor == colDone {
-		return nil
-	}
-	item, ok := m.selectedItem()
-	if !ok {
-		return nil
-	}
-	if item.Stage != StageImplement && item.Stage != StageReview && item.Stage != StageFix {
-		m.statusNote = fmt.Sprintf("Issue #%d is in stage %q (use [c] / [Close] on approved PRs)", item.IssueNumber, item.Stage)
-		return nil
-	}
-	return m.launchItem(item)
-}
-
-func (m *BoardModel) closeSelected() tea.Cmd {
-	if m.colCursor == colDone {
-		return nil
-	}
-	item, ok := m.selectedItem()
-	if !ok {
-		return nil
-	}
-	if item.Stage != StageClose {
-		m.statusNote = fmt.Sprintf("Issue #%d is not ready to close (stage: %s)", item.IssueNumber, item.Stage)
-		return nil
-	}
-	return m.launchItem(item)
-}
-
-func (m *BoardModel) stopSelected() {
-	item, ok := m.selectedItem()
-	if !ok {
-		return
-	}
-	if !m.stopItem(item.IssueNumber) {
-		m.statusNote = fmt.Sprintf("Issue #%d is not currently running", item.IssueNumber)
-	}
+	return stopped
 }
 
 func (m *BoardModel) autoDispatchCmds() []tea.Cmd {
-	if !m.autoOn || m.snapshot == nil {
+	if m.lineState != LineOn || m.snapshot == nil {
 		return nil
 	}
 	activeIssues := make(map[int]bool, len(m.active))
@@ -388,7 +367,6 @@ func (m *BoardModel) autoDispatchCmds() []tea.Cmd {
 func (m *BoardModel) columnBuckets() [numColumns][]BoardItem {
 	var cols [numColumns][]BoardItem
 	if m.snapshot != nil {
-		// Pin actively running items to the top of their column.
 		for _, it := range m.snapshot.Items {
 			if _, running := m.active[it.IssueNumber]; !running {
 				continue
@@ -417,45 +395,42 @@ func (m *BoardModel) columnBuckets() [numColumns][]BoardItem {
 	return cols
 }
 
-func (m *BoardModel) clampCursors(cols [numColumns][]BoardItem) {
-	if m.colCursor < 0 {
-		m.colCursor = 0
-	}
-	if m.colCursor >= numColumns {
-		m.colCursor = numColumns - 1
-	}
+func (m *BoardModel) clampScrolls(cols [numColumns][]BoardItem) {
 	for c := 0; c < numColumns; c++ {
+		if m.colScroll[c] < 0 {
+			m.colScroll[c] = 0
+		}
 		if len(cols[c]) == 0 {
-			m.rowCursor[c] = 0
-		} else if m.rowCursor[c] >= len(cols[c]) {
-			m.rowCursor[c] = len(cols[c]) - 1
-		} else if m.rowCursor[c] < 0 {
-			m.rowCursor[c] = 0
+			m.colScroll[c] = 0
+		} else if m.colScroll[c] >= len(cols[c]) {
+			m.colScroll[c] = len(cols[c]) - 1
 		}
 	}
 }
 
-func (m *BoardModel) selectedItem() (BoardItem, bool) {
-	cols := m.columnBuckets()
-	m.clampCursors(cols)
-	list := cols[m.colCursor]
-	if len(list) == 0 {
+func (m *BoardModel) findModalItem() (BoardItem, bool) {
+	if m.modalIssue == 0 {
 		return BoardItem{}, false
 	}
-	return list[m.rowCursor[m.colCursor]], true
-}
-
-func (m *BoardModel) focusFirstNonEmptyColumn() {
-	cols := m.columnBuckets()
-	if len(cols[m.colCursor]) > 0 {
-		return
+	if w, running := m.active[m.modalIssue]; running {
+		return w.Item, true
 	}
-	for c := 0; c < numColumns; c++ {
-		if len(cols[c]) > 0 {
-			m.colCursor = c
-			return
+	if m.snapshot != nil {
+		for _, it := range m.snapshot.Items {
+			if it.IssueNumber == m.modalIssue {
+				return it, true
+			}
 		}
 	}
+	for _, it := range m.doneItems {
+		if it.IssueNumber == m.modalIssue {
+			return it, true
+		}
+	}
+	if rec, ok := m.history[m.modalIssue]; ok && rec.Item.IssueNumber > 0 {
+		return rec.Item, true
+	}
+	return BoardItem{}, false
 }
 
 func (m *BoardModel) recordDone(item BoardItem) {
@@ -467,12 +442,4 @@ func (m *BoardModel) recordDone(item BoardItem) {
 	item.Stage = StageClose
 	item.Detail = "closed & merged"
 	m.doneItems = append([]BoardItem{item}, m.doneItems...)
-}
-
-func (m *BoardModel) cancelAllWorkers() {
-	for _, w := range m.active {
-		if w.Cancel != nil {
-			w.Cancel()
-		}
-	}
 }

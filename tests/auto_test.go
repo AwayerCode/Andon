@@ -297,7 +297,7 @@ func TestAuto_BoardModelInteractiveTransitions(t *testing.T) {
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	// Trigger a clean refresh when not scanning by testing direct key transitions after initial render.
 	viewBefore := m.View()
-	if !strings.Contains(viewBefore, "Andon ·") || !strings.Contains(viewBefore, "AUTO: OFF") {
+	if !strings.Contains(viewBefore, "Andon ·") || !strings.Contains(viewBefore, "ON") || !strings.Contains(viewBefore, "PAUSE") || !strings.Contains(viewBefore, "OFF") {
 		t.Fatalf("unexpected initial board view:\n%s", viewBefore)
 	}
 	for _, colTitle := range []string{"Todo", "In progress", "In review", "Done"} {
@@ -306,20 +306,18 @@ func TestAuto_BoardModelInteractiveTransitions(t *testing.T) {
 		}
 	}
 
-	// Navigate columns left/right with 'l' / 'h'.
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
-
-	// Toggle auto ON with 'a'.
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	if !strings.Contains(m.View(), "AUTO: ON") {
-		t.Fatalf("expected AUTO: ON after pressing 'a':\n%s", m.View())
+	// Switch line ON ('1') -> PAUSE ('2') -> OFF ('3').
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	if !strings.Contains(m.View(), "Line ON") {
+		t.Fatalf("expected Line ON after pressing '1':\n%s", m.View())
 	}
-
-	// Toggle auto OFF with 'a'.
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
-	if !strings.Contains(m.View(), "AUTO: OFF") {
-		t.Fatalf("expected AUTO: OFF after second 'a':\n%s", m.View())
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	if !strings.Contains(m.View(), "Line PAUSED") {
+		t.Fatalf("expected Line PAUSED after pressing '2':\n%s", m.View())
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	if !strings.Contains(m.View(), "Line OFF") {
+		t.Fatalf("expected Line OFF after pressing '3':\n%s", m.View())
 	}
 
 	// Quit with 'q'.
@@ -419,11 +417,11 @@ func TestAuto_CoordinatorPromptPreservesRoleAndManageSkill(t *testing.T) {
 	}
 }
 
-func TestAuto_BoardMouseClicksAndSingleLineLayout(t *testing.T) {
+func TestAuto_BoardLineSwitchAndSingleClickModal(t *testing.T) {
 	opts := auto.NewDemoBoardOptions(2, false)
 	m := auto.NewBoardModel(context.Background(), opts)
 
-	// Test in a narrow 88-column split terminal pane to guarantee zero top/bottom bar line-wrapping!
+	// Narrow 88-column split terminal pane: verify exact 30 lines (zero wrapping).
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 88, Height: 30})
 	batch := m.Init()()
 	if bm, ok := batch.(tea.BatchMsg); ok {
@@ -433,50 +431,51 @@ func TestAuto_BoardMouseClicksAndSingleLineLayout(t *testing.T) {
 	rendered := m.View()
 	lines := strings.Split(rendered, "\n")
 	if len(lines) != 30 {
-		t.Fatalf("expected exact 30 rendered lines for height=30 (no wrapping), got %d:\n%s", len(lines), rendered)
+		t.Fatalf("expected exact 30 rendered lines for height=30, got %d:\n%s", len(lines), rendered)
 	}
-	if !strings.Contains(lines[0], "AUTO: OFF") {
-		t.Fatalf("expected AUTO badge on exact line y=0, got: %q", lines[0])
+	if !strings.Contains(lines[0], "ON") || !strings.Contains(lines[0], "PAUSE") || !strings.Contains(lines[0], "OFF") {
+		t.Fatalf("expected ON/PAUSE/OFF switch on exact line y=0, got: %q", lines[0])
 	}
-	if !strings.Contains(lines[29], "[▶ Start]") || !strings.Contains(lines[29], "[■ Stop]") {
-		t.Fatalf("expected clickable action buttons on exact line y=29, got: %q", lines[29])
+	if !strings.Contains(rendered, "Add interactive") || !strings.Contains(rendered, "TUI live board") || !strings.Contains(rendered, "command") {
+		t.Fatalf("expected wrapped multi-line card title to be readable on 88-col board:\n%s", rendered)
 	}
 
-	// 1. Click card #14 in Todo (col 0, x=6, y=5), then click [▶ Start] button (x=3, y=29).
+	// Top bar prefix: " Andon · demo-repo (dev)  " = width 27.
+	// Segments: " ON " (27..30), gap (31), " PAUSE " (32..38), gap (39), " OFF " (40..44).
+	// 1. Click ON -> dispatches 2 tasks (2/2).
+	_, _ = m.Update(tea.MouseMsg{X: 28, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(m.View(), "Line ON") || !strings.Contains(m.View(), "2/2") {
+		t.Fatalf("expected clicking ON to dispatch 2 tasks:\n%s", m.View())
+	}
+
+	// 2. Click PAUSE -> keeps active 2/2 draining without killing them.
+	_, _ = m.Update(tea.MouseMsg{X: 35, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(m.View(), "Line PAUSED") || !strings.Contains(m.View(), "2/2") {
+		t.Fatalf("expected clicking PAUSE to keep 2 active tasks draining:\n%s", m.View())
+	}
+
+	// 3. Click OFF -> immediately cancels all active tasks (0/2).
+	_, _ = m.Update(tea.MouseMsg{X: 42, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(m.View(), "Line OFF") || !strings.Contains(m.View(), "0/2") {
+		t.Fatalf("expected clicking OFF to stop all active tasks (0/2):\n%s", m.View())
+	}
+
+	// 4. Single-click card #14 in Todo (col 0, x=6, y=5) -> immediately opens centered floating modal.
 	_, _ = m.Update(tea.MouseMsg{X: 6, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	_, startCmd := m.Update(tea.MouseMsg{X: 3, Y: 29, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if startCmd == nil {
-		t.Fatal("expected clicking [▶ Start] to launch coordinator command")
-	}
-	if !strings.Contains(m.View(), "1/2") {
-		t.Fatalf("expected active 1/2 after clicking [▶ Start]:\n%s", m.View())
+	modalView := m.View()
+	if !strings.Contains(modalView, "Issue #14") || !strings.Contains(modalView, "Click outside / [×] / Esc to close") || !strings.Contains(modalView, "Done") {
+		t.Fatalf("expected single-click on card to open floating modal over board:\n%s", modalView)
 	}
 
-	// 2. Click running card #14 in In progress (col 1, x=28, y=5), then click [■ Stop] button (x=14, y=29).
-	_, _ = m.Update(tea.MouseMsg{X: 28, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	_, _ = m.Update(tea.MouseMsg{X: 14, Y: 29, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if !strings.Contains(m.View(), "0/2") || !strings.Contains(m.View(), "Stopped coordinator for Issue #14") {
-		t.Fatalf("expected clicking [■ Stop] to cancel #14:\n%s", m.View())
+	// Click inside modal body (center x=44, y=15) -> stays open.
+	_, _ = m.Update(tea.MouseMsg{X: 44, Y: 15, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(m.View(), "Click outside / [×] / Esc to close") {
+		t.Fatalf("expected clicking inside modal body to keep modal open")
 	}
 
-	// 3. Click AUTO: OFF badge on top bar (y=0; " Andon · demo-repo (dev)  " is width 27 -> badge x=27..37).
-	_, _ = m.Update(tea.MouseMsg{X: 30, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if !strings.Contains(m.View(), "AUTO: ON") || !strings.Contains(m.View(), "2/2") {
-		t.Fatalf("expected clicking AUTO badge to enable AUTO: ON and dispatch 2 items:\n%s", m.View())
-	}
-	// Click again -> AUTO: OFF.
-	_, _ = m.Update(tea.MouseMsg{X: 30, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if !strings.Contains(m.View(), "AUTO: OFF") {
-		t.Fatalf("expected second click on AUTO badge to toggle AUTO: OFF:\n%s", m.View())
-	}
-
-	// 4. Click [Logs] button to open overlay, then click anywhere to close.
-	_, _ = m.Update(tea.MouseMsg{X: 36, Y: 29, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if !strings.Contains(m.View(), "back to board") {
-		t.Fatalf("expected clicking [Logs] to open log overlay:\n%s", m.View())
-	}
-	_, _ = m.Update(tea.MouseMsg{X: 10, Y: 10, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if strings.Contains(m.View(), "back to board") {
-		t.Fatalf("expected clicking inside log overlay to close it:\n%s", m.View())
+	// Click outside modal (top-left x=2, y=2) -> closes modal cleanly.
+	_, _ = m.Update(tea.MouseMsg{X: 2, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if strings.Contains(m.View(), "Click outside / [×] / Esc to close") {
+		t.Fatalf("expected clicking outside modal to close it:\n%s", m.View())
 	}
 }

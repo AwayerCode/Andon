@@ -7,63 +7,56 @@ import (
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
-type actionButtonSpec struct {
-	id    string
+type lineSwitchSpec struct {
+	state LineState
 	label string
 }
 
-var actionButtons = []actionButtonSpec{
-	{id: "start", label: "[▶ Start]"},
-	{id: "stop", label: "[■ Stop]"},
-	{id: "close", label: "[✓ Close]"},
-	{id: "logs", label: "[Logs]"},
-	{id: "refresh", label: "[↻ Refresh]"},
+var lineSwitchSegments = []lineSwitchSpec{
+	{state: LineOn, label: "ON"},
+	{state: LinePause, label: "PAUSE"},
+	{state: LineOff, label: "OFF"},
 }
 
-type columnStyleMeta struct {
-	icon        string
-	title       string
-	dimBorder   lipgloss.Color
-	focusBorder lipgloss.Color
-	titleColor  lipgloss.Color
+var columnTitles = [numColumns]string{
+	"Todo",
+	"In progress",
+	"In review",
+	"Done",
 }
 
-var columnMetas = [numColumns]columnStyleMeta{
-	{icon: "○", title: "Todo", dimBorder: colorTodoBorder, focusBorder: colorTodoFocus, titleColor: lipgloss.Color("252")},
-	{icon: "◔", title: "In progress", dimBorder: colorProgressBorder, focusBorder: colorProgressFocus, titleColor: lipgloss.Color("214")},
-	{icon: "◎", title: "In review", dimBorder: colorReviewBorder, focusBorder: colorReviewFocus, titleColor: lipgloss.Color("42")},
-	{icon: "✓", title: "Done", dimBorder: colorDoneBorder, focusBorder: colorDoneFocus, titleColor: lipgloss.Color("216")},
-}
-
-// Visual palette modeled on a dark 4-column Kanban board.
+// Strict Andon observation visual system:
+//   - Zero selection states (no focused column, no selected card).
+//   - All text is monochrome (white primary + muted gray secondary).
+//   - Card border COLOR is the sole status indicator on the board (gray / amber / green / red).
+//   - Top bar exposes the 3-state assembly-line switch: ON / PAUSE / OFF.
 var (
-	colorTodoBorder       = lipgloss.Color("240")
-	colorTodoFocus        = lipgloss.Color("252")
-	colorProgressBorder   = lipgloss.Color("136")
-	colorProgressFocus    = lipgloss.Color("214")
-	colorReviewBorder     = lipgloss.Color("29")
-	colorReviewFocus      = lipgloss.Color("42")
-	colorDoneBorder       = lipgloss.Color("138")
-	colorDoneFocus        = lipgloss.Color("216")
-	colorCardBorder       = lipgloss.Color("238")
-	colorCardSelectBorder = lipgloss.Color("229")
+	colorSurfaceBorder = lipgloss.Color("238") // uniform calm border for all 4 columns & empty box
+	colorIdleBorder    = lipgloss.Color("240") // idle card border
+	colorModalBorder   = lipgloss.Color("248") // floating modal border
+	colorModalBg       = lipgloss.Color("235") // opaque backdrop for floating modal
 
-	styleHeaderTitle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("15"))
-	styleBadgeOn     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(lipgloss.Color("42")).Padding(0, 1)
-	styleBadgeOff    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(lipgloss.Color("244")).Padding(0, 1)
-	styleCountBadge  = lipgloss.NewStyle().Foreground(lipgloss.Color("250")).Background(lipgloss.Color("237")).Padding(0, 1)
-	styleButton      = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237"))
-	styleButtonGreen = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42")).Background(lipgloss.Color("237"))
-	styleButtonRed   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("203")).Background(lipgloss.Color("237"))
+	colorSignalGreen = lipgloss.Color("78")  // ON / approved / done
+	colorSignalAmber = lipgloss.Color("179") // PAUSE / running / fix / conflict
+	colorSignalRed   = lipgloss.Color("167") // blocked / invalid / failed
+
+	styleHeaderTitle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255"))
+	styleColTitle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
+	styleCountBadge  = lipgloss.NewStyle().Foreground(lipgloss.Color("248")).Background(lipgloss.Color("237")).Padding(0, 1)
+	styleSwitchDim   = lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Background(lipgloss.Color("237")).Padding(0, 1)
+	styleSwitchOn    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
+	styleSwitchPause = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalAmber).Padding(0, 1)
+	styleSwitchOff   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(lipgloss.Color("248")).Padding(0, 1)
+	stylePrimaryText = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255"))
+	styleCardTitle   = lipgloss.NewStyle().Foreground(lipgloss.Color("255"))
+	styleCardID      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("248"))
+	styleBodyText    = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
 	styleMuted       = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	styleRunning     = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("214"))
-	styleGreen       = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("42"))
-	styleRed         = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("196"))
-	styleCyan        = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("45"))
-	styleFooter      = lipgloss.NewStyle().Foreground(lipgloss.Color("248"))
-	styleLogBox      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(lipgloss.Color("63")).Padding(0, 1)
+	styleModalClose  = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237"))
+	styleLogBox      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorModalBorder).Background(colorModalBg).Padding(0, 1)
 )
 
 func (m *BoardModel) headerPrefix(totalW int) string {
@@ -76,51 +69,46 @@ func (m *BoardModel) headerPrefix(totalW int) string {
 		targetBranch = m.opts.Config.PR.TargetBranch
 	}
 	title := fmt.Sprintf("Andon · %s (%s)", repoName, targetBranch)
-	maxTitle := maxInt(16, totalW/3)
+	maxTitle := maxInt(16, totalW/2)
 	return " " + styleHeaderTitle.Render(truncateText(title, maxTitle)) + "  "
 }
 
-func (m *BoardModel) renderAutoBadge() string {
-	if m.autoOn {
-		return styleBadgeOn.Render("AUTO: ON")
+func (m *BoardModel) renderSwitchSegment(seg lineSwitchSpec) string {
+	if m.lineState != seg.state {
+		return styleSwitchDim.Render(seg.label)
 	}
-	return styleBadgeOff.Render("AUTO: OFF")
+	switch seg.state {
+	case LineOn:
+		return styleSwitchOn.Render(seg.label)
+	case LinePause:
+		return styleSwitchPause.Render(seg.label)
+	default:
+		return styleSwitchOff.Render(seg.label)
+	}
 }
 
-// View renders the 4-column horizontal Kanban board (Todo | In progress | In review | Done).
-// Top bar, status bar, and bottom action bar are strictly single-line so mouse coordinates never drift.
+// View renders the 4-column Andon observation board (Todo | In progress | In review | Done).
 func (m *BoardModel) View() string {
 	var b strings.Builder
 
 	cols := m.columnBuckets()
-	m.clampCursors(cols)
+	m.clampScrolls(cols)
 	l := m.computeLayout(cols)
 
-	// Strict single-line top bar (y = 0).
-	prefix := m.headerPrefix(l.totalW)
-	badge := m.renderAutoBadge()
-	slots := styleCyan.Render(fmt.Sprintf("%d/%d", len(m.active), m.opts.MaxParallel))
-	topLeft := prefix + badge + "  " + slots
-	remTop := l.totalW - lipgloss.Width(topLeft) - 2
-	if remTop > 8 {
-		closeTag := "manual-close"
-		if m.opts.AutoClose {
-			closeTag = "auto-close"
-		}
-		metaText := fmt.Sprintf("%s · %s", closeTag, m.opts.Agent.Display())
-		topLeft += "  " + styleMuted.Render(truncateText(metaText, remTop))
+	// Single-line top bar (y = 0): repo title + [ON] [PAUSE] [OFF] switch + active slots.
+	var swParts []string
+	for _, seg := range lineSwitchSegments {
+		swParts = append(swParts, m.renderSwitchSegment(seg))
 	}
-	b.WriteString(topLeft + "\n")
-
-	if m.showLogs {
-		b.WriteString(m.renderLogOverlay(l.totalW, l.totalH))
-		b.WriteString("\n " + styleFooter.Render("[Click / Enter / Esc] back to board   [q] quit"))
-		return b.String()
+	slots := styleMuted.Render(fmt.Sprintf("%d/%d", len(m.active), m.opts.MaxParallel))
+	if len(m.active) > 0 {
+		slots = stylePrimaryText.Render(fmt.Sprintf("%d/%d", len(m.active), m.opts.MaxParallel))
 	}
+	b.WriteString(m.headerPrefix(l.totalW) + strings.Join(swParts, " ") + "  " + slots + "\n")
 
 	renderedCols := make([]string, numColumns)
 	for c := 0; c < numColumns; c++ {
-		renderedCols[c] = m.renderColumn(c, columnMetas[c], cols[c], l.panelInnerW, l.panelInnerH)
+		renderedCols[c] = m.renderColumn(c, columnTitles[c], cols[c], l.panelInnerW, l.panelInnerH)
 	}
 
 	boardRow := lipgloss.JoinHorizontal(lipgloss.Top,
@@ -131,55 +119,38 @@ func (m *BoardModel) View() string {
 	)
 	b.WriteString(boardRow + "\n")
 
-	// Strict single-line status bar (y = panelOuterH + 1).
-	statusBudget := maxInt(20, l.totalW-2)
-	switch {
-	case m.lastErr != "":
-		b.WriteString(" " + styleRed.Render(truncateText("ERROR: "+m.lastErr, statusBudget)) + "\n")
-	case m.statusNote != "":
-		b.WriteString(" " + styleMuted.Render(truncateText(m.statusNote, statusBudget)) + "\n")
-	default:
-		b.WriteString("\n")
+	// Single-line monochrome status + minimal key hints.
+	statusText := m.statusNote
+	if m.lastErr != "" {
+		statusText = "ERROR: " + m.lastErr
 	}
+	hint := "click card to inspect · [1/2/3] ON/PAUSE/OFF · [r] refresh · [q] quit"
+	footerLine := statusText
+	if footerLine != "" {
+		footerLine += "  ·  " + hint
+	} else {
+		footerLine = hint
+	}
+	b.WriteString(" " + styleMuted.Render(truncateText(footerLine, maxInt(20, l.totalW-2))))
 
-	// Strict single-line clickable bottom action bar (y = panelOuterH + 2).
-	var btnParts []string
-	for _, spec := range actionButtons {
-		switch spec.id {
-		case "start", "close":
-			btnParts = append(btnParts, styleButtonGreen.Render(spec.label))
-		case "stop":
-			btnParts = append(btnParts, styleButtonRed.Render(spec.label))
-		default:
-			btnParts = append(btnParts, styleButton.Render(spec.label))
-		}
+	baseView := b.String()
+	if m.modalIssue != 0 {
+		modal, modalBox := m.buildLogModal(l.totalW, l.totalH)
+		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
 	}
-	bar := " " + strings.Join(btnParts, "  ")
-	remBar := l.totalW - lipgloss.Width(bar) - 2
-	if remBar > 12 {
-		bar += "  " + styleMuted.Render(truncateText("click AUTO / cards / buttons · keys: ←/→ ↑/↓ a d s c r q", remBar))
-	}
-	b.WriteString(bar)
-	return b.String()
+	return baseView
 }
 
-func (m *BoardModel) renderColumn(colIdx int, meta columnStyleMeta, items []BoardItem, innerW, innerH int) string {
-	focused := colIdx == m.colCursor
-	borderColor := meta.dimBorder
-	if focused {
-		borderColor = meta.focusBorder
-	}
-
-	titleStyle := lipgloss.NewStyle().Bold(true).Foreground(meta.titleColor)
-	header := fmt.Sprintf(" %s %s %s",
-		titleStyle.Render(meta.icon),
-		titleStyle.Render(meta.title),
+func (m *BoardModel) renderColumn(colIdx int, title string, items []BoardItem, innerW, innerH int) string {
+	header := fmt.Sprintf(" %s %s",
+		styleColTitle.Render(title),
 		styleCountBadge.Render(fmt.Sprintf("%d", len(items))),
 	)
 	divider := styleMuted.Render(strings.Repeat("─", maxInt(1, innerW-2)))
 
 	bodyLines := []string{header, " " + divider}
-	cardW := maxInt(16, innerW-2)
+	cardW, padX := cardLayoutWidth(innerW)
+	padStr := strings.Repeat(" ", padX)
 
 	if len(items) == 0 {
 		emptyText := "Empty"
@@ -188,25 +159,23 @@ func (m *BoardModel) renderColumn(colIdx int, meta columnStyleMeta, items []Boar
 		}
 		emptyBox := lipgloss.NewStyle().
 			Width(cardW - 2).
-			Height(3).
+			Height(cardTitleLines + 1).
 			Align(lipgloss.Center, lipgloss.Center).
 			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorCardBorder).
+			BorderForeground(colorSurfaceBorder).
 			Foreground(lipgloss.Color("242")).
 			Render(emptyText)
-		bodyLines = append(bodyLines, indentBlock(emptyBox, " "))
+		bodyLines = append(bodyLines, indentBlock(emptyBox, padStr))
 	} else {
 		start, end := m.visibleWindow(colIdx, len(items), innerH)
-		cur := m.rowCursor[colIdx]
 		if start > 0 {
-			bodyLines = append(bodyLines, styleMuted.Render(fmt.Sprintf("  ▲ %d more above", start)))
+			bodyLines = append(bodyLines, styleMuted.Render(fmt.Sprintf("  ▲ %d more", start)))
 		}
 		for i := start; i < end; i++ {
-			selected := focused && i == cur
-			bodyLines = append(bodyLines, indentBlock(m.renderCard(colIdx, items[i], selected, cardW), " "))
+			bodyLines = append(bodyLines, indentBlock(m.renderCard(colIdx, items[i], cardW), padStr))
 		}
 		if end < len(items) {
-			bodyLines = append(bodyLines, styleMuted.Render(fmt.Sprintf("  ▼ %d more below", len(items)-end)))
+			bodyLines = append(bodyLines, styleMuted.Render(fmt.Sprintf("  ▼ %d more", len(items)-end)))
 		}
 	}
 
@@ -215,131 +184,79 @@ func (m *BoardModel) renderColumn(colIdx int, meta columnStyleMeta, items []Boar
 		Height(innerH).
 		MaxHeight(innerH + 2).
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(borderColor).
+		BorderForeground(colorSurfaceBorder).
 		Render(strings.Join(bodyLines, "\n"))
 }
 
-func (m *BoardModel) renderCard(colIdx int, it BoardItem, selected bool, cardOuterW int) string {
+func (m *BoardModel) renderCard(colIdx int, it BoardItem, cardOuterW int) string {
 	textW := maxInt(10, cardOuterW-4)
 	w, running := m.active[it.IssueNumber]
 	rec := m.history[it.IssueNumber]
 
-	glyph, glyphStyle, rightTag := m.cardHeaderMeta(colIdx, it, w, running, rec)
-
-	prefix := fmt.Sprintf("#%d ", it.IssueNumber)
-	glyphW := lipgloss.Width(glyph) + 1
-	rightW := 0
-	if rightTag != "" {
-		rightW = lipgloss.Width(rightTag) + 1
+	// Line 1: monochrome issue ID on the left + timer (running) or PR number on the right.
+	idRaw := fmt.Sprintf("#%d", it.IssueNumber)
+	rightTag := ""
+	if running {
+		rightTag = formatDurationShort(m.now.Sub(w.StartedAt))
+	} else if it.PRNumber > 0 {
+		rightTag = fmt.Sprintf("PR #%d", it.PRNumber)
 	}
-	titleBudget := textW - glyphW - lipgloss.Width(prefix) - rightW
-	var leftText string
-	if titleBudget > 0 {
-		leftText = prefix + truncateText(it.IssueTitle, titleBudget)
-	} else {
-		leftText = truncateText(prefix+it.IssueTitle, maxInt(1, textW-glyphW-rightW))
-	}
-	leftHead := glyphStyle.Render(glyph) + " " + lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Render(leftText)
-	line1 := leftHead
-	if rightTag != "" && textW-lipgloss.Width(leftHead)-lipgloss.Width(rightTag) >= 1 {
-		pad := textW - lipgloss.Width(leftHead) - lipgloss.Width(rightTag)
-		line1 = leftHead + strings.Repeat(" ", pad) + styleMuted.Render(rightTag)
+	metaLine := styleCardID.Render(truncateText(idRaw, textW))
+	if rightTag != "" && textW-lipgloss.Width(idRaw)-lipgloss.Width(rightTag) >= 1 {
+		pad := textW - lipgloss.Width(idRaw) - lipgloss.Width(rightTag)
+		metaLine = styleCardID.Render(idRaw) + strings.Repeat(" ", pad) + styleMuted.Render(rightTag)
 	}
 
-	sub := it.Detail
-	if it.PRNumber > 0 {
-		sub = fmt.Sprintf("PR #%d · %s", it.PRNumber, it.PRHeadRef)
-	} else if len(it.Scope) > 0 {
-		sub = strings.Join(it.Scope, ", ")
-	}
-	line2 := styleMuted.Render(truncateText(sub, textW))
-	pill := m.cardStatusPill(colIdx, it, w, running, rec, textW)
-
-	cardBorder := colorCardBorder
-	cardBg := lipgloss.Color("235")
-	if selected {
-		cardBorder = colorCardSelectBorder
-		cardBg = lipgloss.Color("237")
-	} else if (rec != nil && rec.Err != "") || it.Stage == StageBlocked || it.Stage == StageInvalid {
-		cardBorder = lipgloss.Color("160")
+	// Lines 2..4: cleanly wrapped monochrome Issue title so brief content is readable even on narrow splits.
+	wrapped := wrapText(it.IssueTitle, textW, cardTitleLines)
+	cardLines := make([]string, 0, cardTitleLines+1)
+	cardLines = append(cardLines, metaLine)
+	for i := 0; i < cardTitleLines; i++ {
+		if i < len(wrapped) && wrapped[i] != "" {
+			cardLines = append(cardLines, styleCardTitle.Render(wrapped[i]))
+		} else {
+			cardLines = append(cardLines, "")
+		}
 	}
 
 	return lipgloss.NewStyle().
 		Width(cardOuterW - 2).
-		Height(3).
+		Height(cardTitleLines + 1).
 		MaxHeight(approxCardHeight).
 		Padding(0, 1).
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(cardBorder).
-		Background(cardBg).
-		Render(strings.Join([]string{line1, line2, pill}, "\n"))
+		BorderForeground(cardStatusBorderColor(colIdx, it, running, rec)).
+		Render(strings.Join(cardLines, "\n"))
 }
 
-func (m *BoardModel) cardHeaderMeta(colIdx int, it BoardItem, w *activeWorker, running bool, rec *finishedRecord) (string, lipgloss.Style, string) {
+func cardStatusBorderColor(colIdx int, it BoardItem, running bool, rec *finishedRecord) lipgloss.Color {
 	switch {
-	case running:
-		return "◔", styleRunning, formatDurationShort(m.now.Sub(w.StartedAt))
-	case rec != nil && rec.Err != "":
-		return "✗", styleRed, ""
+	case (rec != nil && rec.Err != "") || it.Stage == StageBlocked || it.Stage == StageInvalid:
+		return colorSignalRed
 	case colIdx == colDone || it.Stage == StageClose:
-		return "✓", styleGreen, ""
-	case it.Stage == StageBlocked || it.Stage == StageInvalid:
-		return "✗", styleRed, ""
-	case it.Stage == StageReview:
-		return "◎", styleCyan, ""
-	case it.Stage == StageFix:
-		return "↻", styleRunning, ""
+		return colorSignalGreen
+	case running || it.Stage == StageFix || it.ConflictWith > 0:
+		return colorSignalAmber
 	default:
-		return "○", styleMuted, ""
+		return colorIdleBorder
 	}
 }
 
-func (m *BoardModel) cardStatusPill(colIdx int, it BoardItem, w *activeWorker, running bool, rec *finishedRecord, textW int) string {
-	switch {
-	case running:
-		tail := w.Logs.LastLine()
-		if tail == "" {
-			tail = "running..."
-		}
-		return styleRunning.Render(truncateText("⟳ "+tail, textW))
-	case rec != nil && rec.Err != "":
-		return styleRed.Render(truncateText("✗ ANDON · "+rec.Err, textW))
-	case colIdx == colDone:
-		return styleGreen.Render(truncateText("✓ merged & closed", textW))
-	case it.Stage == StageClose:
-		return styleGreen.Render(truncateText("✓ APPROVE · [c] close", textW))
-	case it.Stage == StageBlocked || it.Stage == StageInvalid:
-		return styleRed.Render(truncateText("✗ "+it.Detail, textW))
-	case it.ConflictWith > 0:
-		return styleRunning.Render(truncateText(fmt.Sprintf("⊘ conflicts #%d", it.ConflictWith), textW))
-	case it.Stage == StageFix:
-		return styleRunning.Render(truncateText("↻ "+it.Detail, textW))
-	case it.Stage == StageWaitCI:
-		return styleMuted.Render(truncateText("◷ "+it.Detail, textW))
-	case it.Stage == StageDraft:
-		return styleMuted.Render(truncateText("◌ Draft PR", textW))
-	case it.Stage == StageReview:
-		return styleCyan.Render(truncateText("◎ ready for review", textW))
-	default:
-		return styleMuted.Render(truncateText("· ready", textW))
-	}
-}
-
-func (m *BoardModel) renderLogOverlay(totalW, totalH int) string {
-	item, ok := m.selectedItem()
-	if !ok {
-		return styleMuted.Render("  No card selected.")
-	}
+func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
+	item, ok := m.findModalItem()
 	var lines []string
 	var heading string
-	if w, running := m.active[item.IssueNumber]; running {
-		heading = fmt.Sprintf("Live Coordinator Logs · Issue #%d (%s, running %s)", item.IssueNumber, w.Item.Stage, formatDurationShort(m.now.Sub(w.StartedAt)))
+	if !ok {
+		heading = "Card Details"
+		lines = []string{"Item no longer present."}
+	} else if w, running := m.active[item.IssueNumber]; running {
+		heading = fmt.Sprintf("Live Logs · #%d (%s · %s)", item.IssueNumber, w.Item.Stage, formatDurationShort(m.now.Sub(w.StartedAt)))
 		lines = w.Logs.Lines()
 	} else if rec, exists := m.history[item.IssueNumber]; exists && rec.Logs != nil {
-		heading = fmt.Sprintf("Last Coordinator Run · Issue #%d (%s)", item.IssueNumber, rec.Stage)
+		heading = fmt.Sprintf("Last Run · #%d (%s)", item.IssueNumber, rec.Stage)
 		lines = rec.Logs.Lines()
 	} else {
-		heading = fmt.Sprintf("Card Details · Issue #%d (%s)", item.IssueNumber, item.Stage)
+		heading = fmt.Sprintf("Issue #%d (%s)", item.IssueNumber, item.Stage)
 		lines = []string{
 			"Title:  " + item.IssueTitle,
 			"URL:    " + item.IssueURL,
@@ -357,16 +274,78 @@ func (m *BoardModel) renderLogOverlay(totalW, totalH int) string {
 		}
 	}
 
-	maxLines := maxInt(6, totalH-8)
-	if len(lines) > maxLines {
-		lines = lines[len(lines)-maxLines:]
+	outerW := totalW * 2 / 3
+	if outerW < 56 {
+		outerW = minInt(totalW-4, 56)
+	}
+	if outerW > 88 {
+		outerW = 88
+	}
+	if outerW > totalW-4 {
+		outerW = maxInt(30, totalW-4)
+	}
+	innerTextW := maxInt(20, outerW-4)
+
+	maxBodyLines := maxInt(5, totalH-10)
+	if len(lines) > maxBodyLines {
+		lines = lines[len(lines)-maxBodyLines:]
 	}
 	if len(lines) == 0 {
 		lines = []string{"(waiting for coordinator output...)"}
 	}
-	boxW := maxInt(40, totalW-4)
-	content := styleCyan.Render(heading) + "\n\n" + strings.Join(lines, "\n")
-	return styleLogBox.Width(boxW).Render(content)
+	bodyRendered := make([]string, len(lines))
+	for i, l := range lines {
+		bodyRendered[i] = styleBodyText.Render(truncateText(l, innerTextW))
+	}
+
+	closeLabel := "[×]"
+	headText := truncateText(heading, maxInt(10, innerTextW-lipgloss.Width(closeLabel)-1))
+	headPad := maxInt(1, innerTextW-lipgloss.Width(headText)-lipgloss.Width(closeLabel))
+	titleRow := stylePrimaryText.Render(headText) + strings.Repeat(" ", headPad) + styleModalClose.Render(closeLabel)
+	divider := styleMuted.Render(strings.Repeat("─", innerTextW))
+	footerRow := styleMuted.Render(truncateText("Click outside / [×] / Esc to close", innerTextW))
+
+	content := strings.Join([]string{
+		titleRow,
+		divider,
+		strings.Join(bodyRendered, "\n"),
+		divider,
+		footerRow,
+	}, "\n")
+
+	modal := styleLogBox.Width(outerW - 2).Render(content)
+	modalLines := strings.Split(modal, "\n")
+	actualW := lipgloss.Width(modal)
+	actualH := len(modalLines)
+
+	x1 := maxInt(1, (totalW-actualW)/2)
+	y1 := maxInt(1, (totalH-actualH)/2)
+	return modal, rect{x1: x1, y1: y1, x2: x1 + actualW - 1, y2: y1 + actualH - 1}
+}
+
+func overlayModal(baseView, modal string, x, y, totalW int) string {
+	bgLines := strings.Split(baseView, "\n")
+	modalLines := strings.Split(modal, "\n")
+	modalW := lipgloss.Width(modal)
+
+	for i, mLine := range modalLines {
+		row := y + i
+		if row < 0 || row >= len(bgLines) {
+			continue
+		}
+		bg := bgLines[row]
+		bgW := lipgloss.Width(bg)
+		if bgW < totalW {
+			bg += strings.Repeat(" ", totalW-bgW)
+		}
+		left := ansi.Cut(bg, 0, x)
+		if leftW := lipgloss.Width(left); leftW < x {
+			left += strings.Repeat(" ", x-leftW)
+		}
+		right := ansi.Cut(bg, x+modalW, totalW)
+		bgLines[row] = left + "\x1b[0m" + mLine + "\x1b[0m" + right
+	}
+	return strings.Join(bgLines, "\n")
 }
 
 func indentBlock(block, pad string) string {
@@ -397,6 +376,70 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func wrapText(s string, maxCols, maxLines int) []string {
+	if maxCols <= 0 || maxLines <= 0 {
+		return nil
+	}
+	rem := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "\t", " "))
+	if rem == "" {
+		return nil
+	}
+
+	var lines []string
+	for rem != "" && len(lines) < maxLines {
+		if lipgloss.Width(rem) <= maxCols {
+			lines = append(lines, rem)
+			break
+		}
+		if len(lines) == maxLines-1 {
+			lines = append(lines, truncateText(rem, maxCols))
+			break
+		}
+
+		curW := 0
+		fitIdx := 0
+		lastSpaceIdx := -1
+		for idx, r := range rem {
+			rw := lipgloss.Width(string(r))
+			if curW+rw > maxCols {
+				if r == ' ' {
+					lastSpaceIdx = idx
+				}
+				break
+			}
+			curW += rw
+			fitIdx = idx + len(string(r))
+			if r == ' ' {
+				lastSpaceIdx = idx
+			}
+		}
+
+		splitIdx := fitIdx
+		if lastSpaceIdx > 0 {
+			splitIdx = lastSpaceIdx
+		}
+		if splitIdx <= 0 {
+			// Ensure forward progress even for wide runes when maxCols == 1.
+			for idx, r := range rem {
+				splitIdx = idx + len(string(r))
+				break
+			}
+		}
+
+		line := strings.TrimRight(rem[:splitIdx], " ")
+		lines = append(lines, line)
+		rem = strings.TrimLeft(rem[splitIdx:], " ")
+	}
+	return lines
 }
 
 func truncateText(s string, maxCols int) string {
