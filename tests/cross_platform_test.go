@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/Andon/internal/hook"
-	"github.com/AwayerCode/Andon/internal/shared"
-	"github.com/AwayerCode/Andon/internal/worktree"
+	"github.com/AwayerCode/Andon/source/hook"
+	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/worktree"
 )
 
 func TestHookEvaluate_WindowsExtensionsAndCaseInsensitivity(t *testing.T) {

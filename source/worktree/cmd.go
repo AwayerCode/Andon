@@ -13,7 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/source/shared"
 )
 
 func NewCommand() *cobra.Command {

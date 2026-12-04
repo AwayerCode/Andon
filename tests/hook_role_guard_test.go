@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/Andon/internal/hook"
+	"github.com/AwayerCode/Andon/source/hook"
 )
 
 func writeTranscriptJSONL(t *testing.T, dir, filename string, lines []string) string {

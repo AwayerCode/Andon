@@ -12,11 +12,11 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/AwayerCode/Andon/internal/issue"
-	"github.com/AwayerCode/Andon/internal/pr"
-	"github.com/AwayerCode/Andon/internal/shared"
-	"github.com/AwayerCode/Andon/internal/task"
-	"github.com/AwayerCode/Andon/internal/worktree"
+	"github.com/AwayerCode/Andon/source/issue"
+	"github.com/AwayerCode/Andon/source/pr"
+	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/task"
+	"github.com/AwayerCode/Andon/source/worktree"
 )
 
 func setupTestRepo(t *testing.T) (string, *shared.Config) {

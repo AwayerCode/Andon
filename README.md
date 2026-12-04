@@ -10,18 +10,15 @@ Install scripts enforce `SHA256SUMS` verification and **install only the single 
 
 ```bash
 # macOS / Linux (defaults to ~/.local/bin; supports ANDON_VERSION / ANDON_BINDIR)
-curl -fsSL https://raw.githubusercontent.com/AwayerCode/Andon/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/AwayerCode/Andon/main/deploy/install.sh | sh
 ```
 
 ```powershell
 # Windows PowerShell 5.1 / 7+ (defaults to %LOCALAPPDATA%\Programs\andon\bin and appends to PATH)
-irm https://raw.githubusercontent.com/AwayerCode/Andon/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/AwayerCode/Andon/main/deploy/install.ps1 | iex
 ```
 
-```bash
-# Go 1.24+ or download prebuilt archives directly from GitHub Releases
-go install github.com/AwayerCode/Andon/cmd/andon@latest
-```
+Prebuilt archives are also available on [GitHub Releases](https://github.com/AwayerCode/Andon/releases), or build from source with `make install` (Go 1.24+).
 
 ## Project Onboarding
 
@@ -63,4 +60,4 @@ make install  # Build and install to ~/.local/bin/andon
 make dist     # Build 6-platform release archives and SHA256SUMS into dist/
 ```
 
-Full architecture, layer boundaries, and design constraints: [docs/system-design.md](docs/system-design.md) · [Releases](https://github.com/AwayerCode/Andon/releases) · [MIT License](LICENSE)
+Full architecture, layer boundaries, and design constraints: [design/system-design.md](design/system-design.md) · [Releases](https://github.com/AwayerCode/Andon/releases) · [MIT License](LICENSE)

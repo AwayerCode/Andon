@@ -12,10 +12,10 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/Andon/internal/doctor"
-	"github.com/AwayerCode/Andon/internal/initcmd"
-	"github.com/AwayerCode/Andon/internal/shared"
-	"github.com/AwayerCode/Andon/internal/skill"
+	"github.com/AwayerCode/Andon/source/doctor"
+	"github.com/AwayerCode/Andon/source/initcmd"
+	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/skill"
 )
 
 func mockGitAndGH(t *testing.T, repoRoot, originHead, currentBranch, repoOwner string) func() {

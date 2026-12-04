@@ -12,8 +12,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/Andon/internal/shared"
-	"github.com/AwayerCode/Andon/internal/skill"
+	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/skill"
 )
 
 func TestBuildInfo_DefaultsAndOverrides(t *testing.T) {
@@ -67,7 +67,7 @@ func TestCLI_VersionLdflagsAndNonGitGuide(t *testing.T) {
 
 	// 1. Default build (no ldflags) -> defaults to dev/none/unknown
 	defaultBin := filepath.Join(binDir, "andon-default"+ext)
-	buildCmd := exec.Command("go", "build", "-o", defaultBin, "./cmd/andon")
+	buildCmd := exec.Command("go", "build", "-o", defaultBin, "./source")
 	buildCmd.Dir = repoRoot
 	if out, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("go build default failed: %v\n%s", err, out)
@@ -95,9 +95,9 @@ func TestCLI_VersionLdflagsAndNonGitGuide(t *testing.T) {
 
 	// 2. Build with -ldflags injection
 	injectedBin := filepath.Join(binDir, "andon-injected"+ext)
-	pkg := "github.com/AwayerCode/Andon/internal/shared"
+	pkg := "github.com/AwayerCode/Andon/source/shared"
 	ldflags := "-X " + pkg + ".Version=v1.2.3 -X " + pkg + ".Commit=abc1234 -X " + pkg + ".Date=2026-06-07T08:09:10Z"
-	injBuild := exec.Command("go", "build", "-ldflags", ldflags, "-o", injectedBin, "./cmd/andon")
+	injBuild := exec.Command("go", "build", "-ldflags", ldflags, "-o", injectedBin, "./source")
 	injBuild.Dir = repoRoot
 	if out, err := injBuild.CombinedOutput(); err != nil {
 		t.Fatalf("go build with ldflags failed: %v\n%s", err, out)

@@ -10,15 +10,15 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/Andon/internal/doctor"
-	"github.com/AwayerCode/Andon/internal/hook"
-	"github.com/AwayerCode/Andon/internal/initcmd"
-	"github.com/AwayerCode/Andon/internal/issue"
-	"github.com/AwayerCode/Andon/internal/pr"
-	"github.com/AwayerCode/Andon/internal/shared"
-	"github.com/AwayerCode/Andon/internal/skill"
-	"github.com/AwayerCode/Andon/internal/task"
-	"github.com/AwayerCode/Andon/internal/worktree"
+	"github.com/AwayerCode/Andon/source/doctor"
+	"github.com/AwayerCode/Andon/source/hook"
+	"github.com/AwayerCode/Andon/source/initcmd"
+	"github.com/AwayerCode/Andon/source/issue"
+	"github.com/AwayerCode/Andon/source/pr"
+	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/skill"
+	"github.com/AwayerCode/Andon/source/task"
+	"github.com/AwayerCode/Andon/source/worktree"
 )
 
 func newGuideCmd() *cobra.Command {

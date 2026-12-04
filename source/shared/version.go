@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// Build-time metadata injected via -ldflags "-X github.com/AwayerCode/Andon/internal/shared.<Var>=...".
+// Build-time metadata injected via -ldflags "-X github.com/AwayerCode/Andon/source/shared.<Var>=...".
 var (
 	Version = "dev"
 	Commit  = "none"

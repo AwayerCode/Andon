@@ -42,7 +42,7 @@ jobs:
           set -euo pipefail
           go vet ./...
           go test -v -race ./tests/...
-          sh -n scripts/install.sh
+          sh -n deploy/install.sh
 
       - name: Vet & Test (Windows)
         if: runner.os == 'Windows'
@@ -59,7 +59,7 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          $path = (Resolve-Path 'scripts/install.ps1').Path
+          $path = (Resolve-Path 'deploy/install.ps1').Path
           $tokens = $null
           $errors = $null
           [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
@@ -76,7 +76,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $path = (Resolve-Path 'scripts/install.ps1').Path
+          $path = (Resolve-Path 'deploy/install.ps1').Path
           $tokens = $null
           $errors = $null
           [void][System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
@@ -120,7 +120,7 @@ jobs:
 
           COMMIT="$(git rev-parse --short HEAD)"
           DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          PKG_SHARED="github.com/AwayerCode/Andon/internal/shared"
+          PKG_SHARED="github.com/AwayerCode/Andon/source/shared"
           LDFLAGS="-s -w -X ${PKG_SHARED}.Version=${VERSION} -X ${PKG_SHARED}.Commit=${COMMIT} -X ${PKG_SHARED}.Date=${DATE}"
 
           echo "Building Andon ${VERSION} (commit=${COMMIT}, date=${DATE})"
@@ -142,12 +142,12 @@ jobs:
             if [[ "${os}" == "windows" ]]; then
               archive="andon_${VERSION}_${os}_${arch}.zip"
               echo "Building ${archive}..."
-              CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${stage}/andon.exe" ./cmd/andon
+              CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${stage}/andon.exe" ./source
               (cd "${stage}" && zip -q "${DIST_ABS}/${archive}" andon.exe README.md LICENSE)
             else
               archive="andon_${VERSION}_${os}_${arch}.tar.gz"
               echo "Building ${archive}..."
-              CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${stage}/andon" ./cmd/andon
+              CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -trimpath -ldflags="${LDFLAGS}" -o "${stage}/andon" ./source
               chmod 0755 "${stage}/andon"
               tar -C "${stage}" -czf "${DIST_ABS}/${archive}" andon README.md LICENSE
             fi

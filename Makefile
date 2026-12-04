@@ -2,7 +2,7 @@
 
 BINDIR ?= $(HOME)/.local/bin
 DISTDIR ?= dist
-PKG_SHARED := github.com/AwayerCode/Andon/internal/shared
+PKG_SHARED := github.com/AwayerCode/Andon/source/shared
 VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo dev)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -10,7 +10,7 @@ LDFLAGS := -s -w -X $(PKG_SHARED).Version=$(VERSION) -X $(PKG_SHARED).Commit=$(C
 
 install:
 	mkdir -p "$(BINDIR)"
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o "$(BINDIR)/andon" ./cmd/andon
+	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o "$(BINDIR)/andon" ./source
 
 uninstall:
 	rm -f "$(BINDIR)/andon"
@@ -32,11 +32,11 @@ dist:
 		cp README.md LICENSE "$$stage/"; \
 		if [ "$$os" = "windows" ]; then \
 			echo "Building andon_$(VERSION)_$${os}_$${arch}.zip..."; \
-			CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/andon.exe" ./cmd/andon; \
+			CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/andon.exe" ./source; \
 			(cd "$$stage" && zip -q "$$dist_abs/andon_$(VERSION)_$${os}_$${arch}.zip" andon.exe README.md LICENSE); \
 		else \
 			echo "Building andon_$(VERSION)_$${os}_$${arch}.tar.gz..."; \
-			CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/andon" ./cmd/andon; \
+			CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" go build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/andon" ./source; \
 			chmod 0755 "$$stage/andon"; \
 			tar -C "$$stage" -czf "$$dist_abs/andon_$(VERSION)_$${os}_$${arch}.tar.gz" andon README.md LICENSE; \
 		fi; \

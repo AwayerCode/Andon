@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/Andon/internal/hook"
-	"github.com/AwayerCode/Andon/internal/issue"
-	"github.com/AwayerCode/Andon/internal/pr"
-	"github.com/AwayerCode/Andon/internal/shared"
-	"github.com/AwayerCode/Andon/internal/task"
+	"github.com/AwayerCode/Andon/source/hook"
+	"github.com/AwayerCode/Andon/source/issue"
+	"github.com/AwayerCode/Andon/source/pr"
+	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/task"
 )
 
 func TestSemVer_ParseCompareAndCheckMinVersion(t *testing.T) {

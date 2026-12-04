@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/source/shared"
 )
 
 // ActionStatus describes the per-skill outcome for install or uninstall operations.

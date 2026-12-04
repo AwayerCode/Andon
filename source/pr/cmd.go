@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/Andon/internal/issue"
-	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/source/issue"
+	"github.com/AwayerCode/Andon/source/shared"
 )
 
 var remoteRefNotExistRe = regexp.MustCompile(`(?i)remote ref does not exist`)

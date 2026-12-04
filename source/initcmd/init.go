@@ -14,8 +14,8 @@ import (
 	"strings"
 
 	andon "github.com/AwayerCode/Andon"
-	"github.com/AwayerCode/Andon/internal/shared"
-	"github.com/AwayerCode/Andon/internal/skill"
+	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/skill"
 )
 
 const (

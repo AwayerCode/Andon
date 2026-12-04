@@ -4,7 +4,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/source/shared"
 )
 
 func TestValidateYAMLContract_IssueAndPR(t *testing.T) {

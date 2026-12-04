@@ -14,8 +14,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/AwayerCode/Andon/internal/issue"
-	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/source/issue"
+	"github.com/AwayerCode/Andon/source/shared"
 )
 
 // Status represents the outcome of a single diagnostic check.

@@ -14,7 +14,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	andon "github.com/AwayerCode/Andon"
-	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/source/shared"
 )
 
 func TestLoadRepoConfigAndValidation(t *testing.T) {

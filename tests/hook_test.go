@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/Andon/internal/hook"
+	"github.com/AwayerCode/Andon/source/hook"
 )
 
 func makeRunCommandPayload(cmdLine string) hook.Payload {

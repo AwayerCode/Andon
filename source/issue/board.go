@@ -6,7 +6,7 @@ import (
 	"strconv"
 	"sync"
 
-	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/source/shared"
 )
 
 type ProjectMeta struct {

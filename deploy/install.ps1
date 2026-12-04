@@ -1,5 +1,5 @@
 # Andon (andon) Windows installer
-# Usage: irm https://raw.githubusercontent.com/AwayerCode/Andon/main/scripts/install.ps1 | iex
+# Usage: irm https://raw.githubusercontent.com/AwayerCode/Andon/main/deploy/install.ps1 | iex
 # Optional environment variables:
 #   ANDON_VERSION        Target version (e.g. v0.5.0 or 0.5.0); defaults to latest GitHub Release
 #   ANDON_BINDIR         Install directory; defaults to $env:LOCALAPPDATA\Programs\andon\bin
