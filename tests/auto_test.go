@@ -297,7 +297,7 @@ func TestAuto_BoardModelInteractiveTransitions(t *testing.T) {
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	// Trigger a clean refresh when not scanning by testing direct key transitions after initial render.
 	viewBefore := m.View()
-	if !strings.Contains(viewBefore, "Andon Board") || !strings.Contains(viewBefore, "AUTO: OFF") {
+	if !strings.Contains(viewBefore, "Andon ·") || !strings.Contains(viewBefore, "AUTO: OFF") {
 		t.Fatalf("unexpected initial board view:\n%s", viewBefore)
 	}
 	for _, colTitle := range []string{"Todo", "In progress", "In review", "Done"} {
@@ -416,5 +416,67 @@ func TestAuto_CoordinatorPromptPreservesRoleAndManageSkill(t *testing.T) {
 	}
 	if role := hook.DetectRole(hook.Payload{Cwd: cfg.RepoRoot, TranscriptPath: transcriptPath}); role != hook.RoleCoordinator {
 		t.Fatalf("expected RoleCoordinator for BuildCoordinatorPrompt, got %q", role)
+	}
+}
+
+func TestAuto_BoardMouseClicksAndSingleLineLayout(t *testing.T) {
+	opts := auto.NewDemoBoardOptions(2, false)
+	m := auto.NewBoardModel(context.Background(), opts)
+
+	// Test in a narrow 88-column split terminal pane to guarantee zero top/bottom bar line-wrapping!
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 88, Height: 30})
+	batch := m.Init()()
+	if bm, ok := batch.(tea.BatchMsg); ok {
+		_, _ = m.Update(bm[0]())
+	}
+
+	rendered := m.View()
+	lines := strings.Split(rendered, "\n")
+	if len(lines) != 30 {
+		t.Fatalf("expected exact 30 rendered lines for height=30 (no wrapping), got %d:\n%s", len(lines), rendered)
+	}
+	if !strings.Contains(lines[0], "AUTO: OFF") {
+		t.Fatalf("expected AUTO badge on exact line y=0, got: %q", lines[0])
+	}
+	if !strings.Contains(lines[29], "[▶ Start]") || !strings.Contains(lines[29], "[■ Stop]") {
+		t.Fatalf("expected clickable action buttons on exact line y=29, got: %q", lines[29])
+	}
+
+	// 1. Click card #14 in Todo (col 0, x=6, y=5), then click [▶ Start] button (x=3, y=29).
+	_, _ = m.Update(tea.MouseMsg{X: 6, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	_, startCmd := m.Update(tea.MouseMsg{X: 3, Y: 29, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if startCmd == nil {
+		t.Fatal("expected clicking [▶ Start] to launch coordinator command")
+	}
+	if !strings.Contains(m.View(), "1/2") {
+		t.Fatalf("expected active 1/2 after clicking [▶ Start]:\n%s", m.View())
+	}
+
+	// 2. Click running card #14 in In progress (col 1, x=28, y=5), then click [■ Stop] button (x=14, y=29).
+	_, _ = m.Update(tea.MouseMsg{X: 28, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	_, _ = m.Update(tea.MouseMsg{X: 14, Y: 29, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(m.View(), "0/2") || !strings.Contains(m.View(), "Stopped coordinator for Issue #14") {
+		t.Fatalf("expected clicking [■ Stop] to cancel #14:\n%s", m.View())
+	}
+
+	// 3. Click AUTO: OFF badge on top bar (y=0; " Andon · demo-repo (dev)  " is width 27 -> badge x=27..37).
+	_, _ = m.Update(tea.MouseMsg{X: 30, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(m.View(), "AUTO: ON") || !strings.Contains(m.View(), "2/2") {
+		t.Fatalf("expected clicking AUTO badge to enable AUTO: ON and dispatch 2 items:\n%s", m.View())
+	}
+	// Click again -> AUTO: OFF.
+	_, _ = m.Update(tea.MouseMsg{X: 30, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(m.View(), "AUTO: OFF") {
+		t.Fatalf("expected second click on AUTO badge to toggle AUTO: OFF:\n%s", m.View())
+	}
+
+	// 4. Click [Logs] button to open overlay, then click anywhere to close.
+	_, _ = m.Update(tea.MouseMsg{X: 36, Y: 29, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(m.View(), "back to board") {
+		t.Fatalf("expected clicking [Logs] to open log overlay:\n%s", m.View())
+	}
+	_, _ = m.Update(tea.MouseMsg{X: 10, Y: 10, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if strings.Contains(m.View(), "back to board") {
+		t.Fatalf("expected clicking inside log overlay to close it:\n%s", m.View())
 	}
 }

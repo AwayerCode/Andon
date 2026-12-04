@@ -185,7 +185,7 @@ func NewDemoBoardOptions(maxParallel int, autoClose bool) BoardOptions {
 			case <-ctx.Done():
 				logs.Append("[demo] Cancelled.")
 				return ctx.Err()
-			case <-time.After(450 * time.Millisecond):
+			case <-time.After(900 * time.Millisecond):
 			}
 		}
 
