@@ -302,7 +302,7 @@ func TestAuto_BoardModelInteractiveTransitions(t *testing.T) {
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	// Trigger a clean refresh when not scanning by testing direct key transitions after initial render.
 	viewBefore := m.View()
-	if !strings.Contains(viewBefore, "Andon") || !strings.Contains(viewBefore, "ON") || !strings.Contains(viewBefore, "PAUSE") || !strings.Contains(viewBefore, "OFF") {
+	if !strings.Contains(viewBefore, filepath.Base(cfg.RepoRoot)) || !strings.Contains(viewBefore, "(dev)") || !strings.Contains(viewBefore, "ON") || !strings.Contains(viewBefore, "PAUSE") || !strings.Contains(viewBefore, "OFF") {
 		t.Fatalf("unexpected initial board view:\n%s", viewBefore)
 	}
 	for _, colTitle := range []string{"Todo", "In progress", "In review", "Done"} {
@@ -445,28 +445,39 @@ func TestAuto_BoardLineSwitchAndSingleClickModal(t *testing.T) {
 		t.Fatalf("expected wrapped multi-line card title to be readable on 88-col board:\n%s", rendered)
 	}
 
-	// Locate ON / PAUSE / OFF button X coordinates dynamically on line 0 (display-width safe).
+	// Locate ON / PAUSE / OFF / CLEAR button X coordinates dynamically on line 0 (display-width safe).
 	plainLine0 := stripANSIForTest(lines[0])
+	if strings.Contains(plainLine0, "0/2") || strings.Contains(plainLine0, "2/2") {
+		t.Fatalf("expected slot counter (0/2) to be removed from top bar, got: %q", plainLine0)
+	}
 	onX := lipgloss.Width(plainLine0[:strings.Index(plainLine0, " ON ")]) + 1
 	pauseX := lipgloss.Width(plainLine0[:strings.Index(plainLine0, " PAUSE ")]) + 1
 	offX := lipgloss.Width(plainLine0[:strings.Index(plainLine0, " OFF ")]) + 1
-	// 1. Click ON -> dispatches 2 tasks (2/2).
+	clearX := lipgloss.Width(plainLine0[:strings.Index(plainLine0, " CLEAR ")]) + 1
+	// 1. Click ON -> dispatches 2 tasks.
 	_, _ = m.Update(tea.MouseMsg{X: onX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if !strings.Contains(m.View(), "Line ON") || !strings.Contains(m.View(), "2/2") {
-		t.Fatalf("expected clicking ON to dispatch 2 tasks:\n%s", m.View())
+	if !strings.Contains(m.View(), "Line ON") {
+		t.Fatalf("expected clicking ON to start Line ON:\n%s", m.View())
 	}
 
-	// 2. Click PAUSE -> keeps active 2/2 draining without killing them.
+	// 2. Click PAUSE -> keeps active tasks draining without killing them.
 	_, _ = m.Update(tea.MouseMsg{X: pauseX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if !strings.Contains(m.View(), "Line PAUSED") || !strings.Contains(m.View(), "2/2") {
+	if !strings.Contains(m.View(), "Line PAUSED") || !strings.Contains(m.View(), "draining 2 active task(s)") {
 		t.Fatalf("expected clicking PAUSE to keep 2 active tasks draining:\n%s", m.View())
 	}
 
-	// 3. Click OFF -> immediately cancels all active tasks (0/2).
+	// 3. Click OFF -> immediately cancels all active tasks.
 	_, _ = m.Update(tea.MouseMsg{X: offX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
-	if !strings.Contains(m.View(), "Line OFF") || !strings.Contains(m.View(), "0/2") {
-		t.Fatalf("expected clicking OFF to stop all active tasks (0/2):\n%s", m.View())
+	if !strings.Contains(m.View(), "Line OFF") || !strings.Contains(m.View(), "stopped 2 active task(s)") {
+		t.Fatalf("expected clicking OFF to stop all active tasks:\n%s", m.View())
 	}
+
+	// 3b. Click CLEAR -> opens CLEAR confirmation modal, Esc closes it.
+	_, _ = m.Update(tea.MouseMsg{X: clearX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(m.View(), "Confirm Clear All Local State") {
+		t.Fatalf("expected clicking CLEAR to open confirmation modal:\n%s", m.View())
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
 	// 4. Single-click card #14 in Todo (col 0, x=6, y=5) -> immediately opens centered floating modal.
 	_, _ = m.Update(tea.MouseMsg{X: 6, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
@@ -948,7 +959,7 @@ func TestAuto_BranchGateModalAndClearActionModal(t *testing.T) {
 	isDirty = false
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	if switchedTo != "dev" || !strings.Contains(m.View(), "Line ON") || !strings.Contains(m.View(), "1/2") {
+	if switchedTo != "dev" || !strings.Contains(m.View(), "Line ON") {
 		t.Fatalf("expected confirming branch modal to switch to dev and start ON, switched=%q view:\n%s", switchedTo, m.View())
 	}
 
@@ -959,7 +970,7 @@ func TestAuto_BranchGateModalAndClearActionModal(t *testing.T) {
 		t.Fatalf("expected clear preview modal listing isolated worktree:\n%s", clearView)
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
-	if !execCleared || !strings.Contains(m.View(), "Cleared: stopped 1 task(s), removed 1 worktree(s), deleted 1 branch(es)") || !strings.Contains(m.View(), "0/2") {
+	if !execCleared || !strings.Contains(m.View(), "Cleared: stopped 1 task(s), removed 1 worktree(s), deleted 1 branch(es)") {
 		t.Fatalf("expected CLEAR confirmation to stop workers, remove worktrees/branches, and return to OFF:\n%s", m.View())
 	}
 }
@@ -1183,5 +1194,155 @@ func TestAuto_MultiStageLogPersistenceAndClearReset(t *testing.T) {
 	}
 	if !strings.Contains(clearedModal, "No console output yet") {
 		t.Fatalf("expected idle metadata prompt after CLEAR, got:\n%s", clearedModal)
+	}
+}
+
+func TestAuto_HeaderFooterAlignmentAndCardStatusPills(t *testing.T) {
+	cfg := &shared.Config{
+		RepoRoot: "/tmp/myrepo",
+		PR:       shared.PRConfig{TargetBranch: "dev"},
+	}
+
+	blockExec := make(chan struct{})
+	defer close(blockExec)
+
+	snap := &auto.Snapshot{
+		RefreshedAt: time.Date(2026, 12, 4, 19, 33, 18, 0, time.UTC),
+		Items: []auto.BoardItem{
+			{IssueNumber: 10, IssueTitle: "Idle todo task", Stage: auto.StageImplement, Scope: []string{"source/a"}},
+			{IssueNumber: 11, IssueTitle: "Conflicting todo task", Stage: auto.StageImplement, ConflictWith: 10, Scope: []string{"source/a"}},
+			{IssueNumber: 12, IssueTitle: "Blocked todo task", Stage: auto.StageBlocked, Scope: []string{"source/b"}},
+			{IssueNumber: 21, IssueTitle: "Draft PR task", Stage: auto.StageDraft, PRNumber: 101, Scope: []string{"source/c"}},
+			{IssueNumber: 22, IssueTitle: "Wait CI task", Stage: auto.StageWaitCI, PRNumber: 102, Scope: []string{"source/d"}},
+		},
+	}
+
+	opts := auto.BoardOptions{
+		Config:      cfg,
+		Agent:       auto.AgentSpec{Name: "codex"},
+		MaxParallel: 2,
+		Interval:    time.Hour,
+		ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			return snap, nil
+		},
+		ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-blockExec:
+				return nil
+			}
+		},
+		CheckBranchFn: func(_ context.Context, _, devBranch string) auto.BranchCheck {
+			return auto.BranchCheck{CurrentBranch: devBranch, DevBranch: devBranch, OnDev: true}
+		},
+		PlanClearFn: func(_ context.Context, _ *shared.Config, _ map[string]bool) auto.ClearPlan {
+			return auto.ClearPlan{}
+		},
+		ExecClearFn: func(_ context.Context, _ string, _ auto.ClearPlan) auto.ClearResult {
+			return auto.ClearResult{}
+		},
+	}
+
+	for _, tc := range []struct {
+		name string
+		w, h int
+	}{
+		{"narrow_88", 88, 30},
+		{"wide_124", 124, 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := auto.NewBoardModel(context.Background(), opts)
+			_, _ = m.Update(tea.WindowSizeMsg{Width: tc.w, Height: tc.h})
+			batch := m.Init()()
+			if bm, ok := batch.(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+				_, _ = m.Update(bm[0]())
+			}
+
+			view := m.View()
+			plain := stripANSIForTest(view)
+			lines := strings.Split(plain, "\n")
+			if len(lines) != tc.h {
+				t.Fatalf("expected %d lines, got %d:\n%s", tc.h, len(lines), plain)
+			}
+
+			panelOuterW := (tc.w - 3) / 4
+			if panelOuterW < 19 {
+				panelOuterW = 19
+			}
+			boardOuterW := 4*panelOuterW + 3
+
+			// Verify top bar left & right alignment.
+			line0 := lines[0]
+			if !strings.Contains(line0, "myrepo (dev)") {
+				t.Fatalf("expected repo (branch) in top bar, got: %q", line0)
+			}
+			if strings.Contains(line0, "0/2") || strings.Contains(line0, "Andon ") {
+				t.Fatalf("expected no slot counter or redundant Andon prefix in top bar, got: %q", line0)
+			}
+			if lipgloss.Width(line0) != boardOuterW {
+				t.Fatalf("expected top bar width %d == boardOuterW, got %d (%q)", boardOuterW, lipgloss.Width(line0), line0)
+			}
+			if !strings.HasSuffix(line0, " CLEAR ") {
+				t.Fatalf("expected CLEAR flush right on top bar, got: %q", line0)
+			}
+
+			// Verify footer left & right alignment without redundant hints.
+			footer := lines[len(lines)-1]
+			if !strings.Contains(footer, "Synced 19:33:18") {
+				t.Fatalf("expected compact Synced HH:MM:SS in footer, got: %q", footer)
+			}
+			if strings.Contains(footer, "[1/2/3]") || strings.Contains(footer, "[4/c]") {
+				t.Fatalf("expected redundant key hints removed from footer, got: %q", footer)
+			}
+			if !strings.HasSuffix(footer, "[r] refresh  [q] quit") {
+				t.Fatalf("expected '[r] refresh  [q] quit' flush right in footer, got: %q", footer)
+			}
+			if lipgloss.Width(footer) != boardOuterW {
+				t.Fatalf("expected footer width %d == boardOuterW, got %d (%q)", boardOuterW, lipgloss.Width(footer), footer)
+			}
+
+			// Verify 3-signal card status pills and absence of PR #N on card top rows.
+			for _, want := range []string{"wait #10", "blocked", "draft", "wait ci"} {
+				if !strings.Contains(plain, want) {
+					t.Fatalf("expected card status pill %q in board view:\n%s", want, plain)
+				}
+			}
+			if strings.Contains(plain, "PR #101") || strings.Contains(plain, "PR #102") {
+				t.Fatalf("expected PR #N tags replaced by status pills, got:\n%s", plain)
+			}
+
+			// Verify right-aligned mouse hitboxes for ON, PAUSE, OFF, CLEAR.
+			onX := lipgloss.Width(line0[:strings.Index(line0, " ON ")]) + 1
+			pauseX := lipgloss.Width(line0[:strings.Index(line0, " PAUSE ")]) + 1
+			offX := lipgloss.Width(line0[:strings.Index(line0, " OFF ")]) + 1
+			clearX := lipgloss.Width(line0[:strings.Index(line0, " CLEAR ")]) + 1
+
+			_, _ = m.Update(tea.MouseMsg{X: onX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+			onView := stripANSIForTest(m.View())
+			if !strings.Contains(onView, "Line ON") {
+				t.Fatalf("expected clicking ON at x=%d to start Line ON:\n%s", onX, onView)
+			}
+			// Running card #10 should now display a timer pill (e.g. "0s").
+			if !strings.Contains(onView, "0s") {
+				t.Fatalf("expected running card #10 to show timer pill:\n%s", onView)
+			}
+
+			_, _ = m.Update(tea.MouseMsg{X: pauseX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+			if !strings.Contains(stripANSIForTest(m.View()), "Line PAUSED") {
+				t.Fatalf("expected clicking PAUSE at x=%d to pause line", pauseX)
+			}
+
+			_, _ = m.Update(tea.MouseMsg{X: offX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+			if !strings.Contains(stripANSIForTest(m.View()), "Line OFF") {
+				t.Fatalf("expected clicking OFF at x=%d to stop line", offX)
+			}
+
+			_, _ = m.Update(tea.MouseMsg{X: clearX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+			if !strings.Contains(stripANSIForTest(m.View()), "Confirm Clear All Local State") {
+				t.Fatalf("expected clicking CLEAR at x=%d to open clear modal", clearX)
+			}
+			_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		})
 	}
 }

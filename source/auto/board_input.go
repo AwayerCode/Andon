@@ -32,6 +32,7 @@ type cardHit struct {
 type boardLayout struct {
 	totalW      int
 	totalH      int
+	boardOuterW int
 	panelOuterW int
 	panelInnerW int
 	panelInnerH int
@@ -92,6 +93,7 @@ func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 
 	const gap = 1
 	panelOuterW := maxInt(19, (totalW-gap*(numColumns-1))/numColumns)
+	boardOuterW := numColumns*panelOuterW + (numColumns-1)*gap
 	panelInnerW := panelOuterW - 2
 	panelInnerH := maxInt(10, totalH-4) // top bar (1) + column borders (2) + footer (1)
 	panelOuterH := panelInnerH + 2
@@ -99,13 +101,14 @@ func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 	l := boardLayout{
 		totalW:      totalW,
 		totalH:      totalH,
+		boardOuterW: boardOuterW,
 		panelOuterW: panelOuterW,
 		panelInnerW: panelInnerW,
 		panelInnerH: panelInnerH,
 	}
 
-	// Top bar ON / PAUSE / OFF switch segments + CLEAR action button on y = 0.
-	curX := lipgloss.Width(m.headerPrefix(totalW))
+	// Top bar ON / PAUSE / OFF switch segments + CLEAR action button on y = 0, flush right-aligned to boardOuterW.
+	curX := m.topBarRightStartX(boardOuterW)
 	for _, seg := range lineSwitchSegments {
 		w := lipgloss.Width(m.renderSwitchSegment(seg))
 		l.switches = append(l.switches, switchHit{
