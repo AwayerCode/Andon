@@ -13,7 +13,7 @@ func NewCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:          "doctor",
-		Short:        "纯只读诊断开发环境与项目 Andon 接入健康度（支持 --json）",
+		Short:        "Read-only diagnostics for dev environment and Andon project onboarding health (supports --json)",
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -29,12 +29,12 @@ func NewCommand() *cobra.Command {
 			}
 
 			if report.HasFailures() {
-				return fmt.Errorf("[andon-doctor] 检测到 %d 项阻断问题", report.Summary.Fail)
+				return fmt.Errorf("[andon-doctor] detected %d blocking issue(s)", report.Summary.Fail)
 			}
 			return nil
 		},
 	}
 
-	cmd.Flags().BoolVar(&jsonOut, "json", false, "以结构化 JSON 格式输出诊断报告")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output diagnostic report as structured JSON")
 	return cmd
 }

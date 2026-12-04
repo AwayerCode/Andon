@@ -68,22 +68,22 @@ func TestDetectRole_TranscriptPriorityAndFallbacks(t *testing.T) {
 		userInputLine(t, "# Task: Implement Issue #54\n\n- Target Issue: #54"),
 	})
 	implQuotingReview := writeTranscriptJSONL(t, tmpDir, "impl-quote.jsonl", []string{
-		userInputLine(t, "=== TASK ===\n# Task: Implement Issue #289\n\n## Authoritative Issue Snapshot\n- 命中 '# Task: Review PR #' 且含 '- Workspace Mode: readonly'"),
+		userInputLine(t, "=== TASK ===\n# Task: Implement Issue #289\n\n## Authoritative Issue Snapshot\n- Matches '# Task: Review PR #' with '- Workspace Mode: readonly'"),
 	})
 	reviewReadonly := writeTranscriptJSONL(t, tmpDir, "review-readonly.jsonl", []string{
-		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: readonly（只读静态/diff 审查）"),
+		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: readonly (read-only static/diff review)"),
 	})
 	reviewLegacyReuseImpl := writeTranscriptJSONL(t, tmpDir, "review-reuse.jsonl", []string{
-		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: reuse-impl（复用开发 worktree 只读审查）"),
+		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: reuse-impl (reuse impl worktree read-only review)"),
 	})
 	reviewLegacyCurrent := writeTranscriptJSONL(t, tmpDir, "review-current.jsonl", []string{
-		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: current（只读静态/diff 审查）"),
+		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: current (read-only static/diff review)"),
 	})
 	reviewIsolatedQuotingReadonly := writeTranscriptJSONL(t, tmpDir, "review-isolated.jsonl", []string{
-		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #289\n- Workspace Mode: isolated（独立隔离 worktree）\n## Authoritative Issue Snapshot\n- Workspace Mode: readonly"),
+		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #289\n- Workspace Mode: isolated (dedicated isolated worktree)\n## Authoritative Issue Snapshot\n- Workspace Mode: readonly"),
 	})
 	reviewLegacyNewChild := writeTranscriptJSONL(t, tmpDir, "review-new-child.jsonl", []string{
-		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #289\n- Workspace Mode: new-child（独立隔离 worktree）"),
+		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #289\n- Workspace Mode: new-child (dedicated isolated worktree)"),
 	})
 	reviewNoMode := writeTranscriptJSONL(t, tmpDir, "review-nomode.jsonl", []string{
 		userInputLine(t, "# Task: Review PR #88 for Issue #54\n\nCheck everything."),
@@ -127,7 +127,7 @@ func TestDetectRole_TranscriptPriorityAndFallbacks(t *testing.T) {
 	})
 
 	normalChatTranscript := writeTranscriptJSONL(t, tmpDir, "chat.jsonl", []string{
-		userInputLine(t, "请帮我看一下最近提交的 PR"),
+		userInputLine(t, "Please help me inspect the recently submitted PR"),
 	})
 
 	// Native subagent transcripts: step_index 0 is SYSTEM_MESSAGE with [Message] ... content= envelope.
@@ -135,10 +135,10 @@ func TestDetectRole_TranscriptPriorityAndFallbacks(t *testing.T) {
 		systemMessageLine(t, 0, "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:20:33Z sender=parent-conv priority=MESSAGE_PRIORITY_HIGH content=# Task: Implement Issue #320\n\n- Target Issue: #320"),
 	})
 	sysReviewReadonly := writeTranscriptJSONL(t, tmpDir, "sys-rev-ro.jsonl", []string{
-		systemMessageLine(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:24:15Z sender=parent-conv priority=MESSAGE_PRIORITY_HIGH content=# Task: Review PR #324 for Issue #323\n\n- Workspace Mode: readonly（只读静态/diff 审查）"),
+		systemMessageLine(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:24:15Z sender=parent-conv priority=MESSAGE_PRIORITY_HIGH content=# Task: Review PR #324 for Issue #323\n\n- Workspace Mode: readonly (read-only static/diff review)"),
 	})
 	sysReviewIsolated := writeTranscriptJSONL(t, tmpDir, "sys-rev-iso.jsonl", []string{
-		systemMessageLine(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:24:15Z sender=parent-conv priority=MESSAGE_PRIORITY_HIGH content=# Task: Review PR #324 for Issue #323\n\n- Workspace Mode: isolated（独立隔离 worktree）"),
+		systemMessageLine(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:24:15Z sender=parent-conv priority=MESSAGE_PRIORITY_HIGH content=# Task: Review PR #324 for Issue #323\n\n- Workspace Mode: isolated (dedicated isolated worktree)"),
 	})
 	// Truncated step 0 SYSTEM_MESSAGE falls back to sibling transcript_full.jsonl.
 	sysTruncDir := filepath.Join(tmpDir, "sys-trunc-session")
@@ -160,7 +160,7 @@ func TestDetectRole_TranscriptPriorityAndFallbacks(t *testing.T) {
 	})
 	// Coordinator receiving a later SYSTEM_MESSAGE containing a task header MUST remain RoleCoordinator.
 	coordWithLaterSysMsg := writeTranscriptJSONL(t, tmpDir, "coord-later-sys.jsonl", []string{
-		userInputLine(t, "请帮我派发 Issue #320"),
+		userInputLine(t, "Please help me dispatch Issue #320"),
 		systemMessageLine(t, 1, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:25:00Z sender=task-1 content=# Task: Implement Issue #320"),
 	})
 	// Non-zero step_index SYSTEM_MESSAGE at line 0 must not elevate to worker.
@@ -230,7 +230,7 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 		userInputLine(t, "# Task: Review PR #88 for Issue #54\n- Workspace Mode: isolated"),
 	})
 	coordTranscript := writeTranscriptJSONL(t, tmpDir, "coord.jsonl", []string{
-		userInputLine(t, "请帮我派发 Issue #54 的开发任务"),
+		userInputLine(t, "Please help me dispatch the implementation task for Issue #54"),
 	})
 
 	type checkCase struct {
@@ -418,7 +418,7 @@ func TestHookRoleGuard_AdversarialReviewBlockers(t *testing.T) {
 
 	// Coordinator first message quotes '# Task: Review PR #' and '- Workspace Mode: readonly' inline.
 	coordQuotingReview := writeTranscriptJSONL(t, tmpDir, "coord-quote-review.jsonl", []string{
-		userInputLine(t, "请帮我给 Issue #318 写文档：当首条 USER_INPUT 含 '# Task: Review PR #' 且含 '- Workspace Mode: readonly' 时拦截 edit_file"),
+		userInputLine(t, "Please document Issue #318: when the first USER_INPUT contains '# Task: Review PR #' and '- Workspace Mode: readonly', deny edit_file"),
 	})
 	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: coordQuotingReview}); got != hook.RoleCoordinator {
 		t.Fatalf("coordinator quoting review header inline: got %q, want %q", got, hook.RoleCoordinator)
@@ -442,7 +442,7 @@ func TestHookRoleGuard_AdversarialReviewBlockers(t *testing.T) {
 
 	// Coordinator first message quotes '# Task: Implement Issue #' inline.
 	coordQuotingImpl := writeTranscriptJSONL(t, tmpDir, "coord-quote-impl.jsonl", []string{
-		userInputLine(t, "帮我排查为什么 '# Task: Implement Issue #' 的角色识别没有生效"),
+		userInputLine(t, "Help me debug why role detection for '# Task: Implement Issue #' did not trigger"),
 	})
 	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: coordQuotingImpl}); got != hook.RoleCoordinator {
 		t.Fatalf("coordinator quoting implement header inline: got %q, want %q", got, hook.RoleCoordinator)

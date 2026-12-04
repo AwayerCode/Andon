@@ -24,7 +24,7 @@ import (
 func newGuideCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "guide <design|implement|ci|review|manage>",
-		Short: "输出阶段 Skill 规范（优先 ANDON_SKILL_DIR，其次项目级 .agents/skills/andon-<role>，最后二进制内嵌 SkillsFS 兜底）",
+		Short: "Print a stage skill specification (checks ANDON_SKILL_DIR, then .agents/skills/andon-<role>, then embedded SkillsFS)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			root, err := shared.RepoRoot()
@@ -45,7 +45,7 @@ func newVersionCmd() *cobra.Command {
 	var jsonOut bool
 	cmd := &cobra.Command{
 		Use:   "version",
-		Short: "输出 andon 构建版本信息（支持 --json）",
+		Short: "Print andon build version metadata (supports --json)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			info := shared.BuildInfo()
@@ -61,7 +61,7 @@ func newVersionCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&jsonOut, "json", false, "以 JSON 格式输出版本信息")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output version metadata as JSON")
 	return cmd
 }
 
@@ -71,7 +71,7 @@ func main() {
 
 	root := &cobra.Command{
 		Use:           "andon",
-		Short:         "Andon（安东）— 面向 AI-Native 工程 Pipeline 的无状态 GitHub 底座 CLI 与自动验收门禁（Init / Doctor / Issue / PR / Task / Worktree / Hook / Skill / Guide / Version）",
+		Short:         "Andon — stateless GitHub foundation CLI and automated verification gate for AI-native engineering pipelines (Init / Doctor / Issue / PR / Task / Worktree / Hook / Skill / Guide / Version)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

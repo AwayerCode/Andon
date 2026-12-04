@@ -152,9 +152,9 @@ func TestSemVer_ParseCompareAndCheckMinVersion(t *testing.T) {
 		{"equal with build metadata passes", "0.4.0+sha.abc", "v0.4.0", ""},
 		{"higher version passes", "v0.5.0", "0.4.0", ""},
 		{"release satisfies prerelease min", "v0.4.0", "0.4.0-rc.1", ""},
-		{"prerelease below release rejected", "v0.4.0-rc.1", "0.4.0", "升级"},
-		{"lower version rejected", "v0.3.9", "0.4.0", "升级"},
-		{"invalid non-dev current rejected", "nightly", "0.4.0", "非法"},
+		{"prerelease below release rejected", "v0.4.0-rc.1", "0.4.0", "upgrade"},
+		{"lower version rejected", "v0.3.9", "0.4.0", "upgrade"},
+		{"invalid non-dev current rejected", "nightly", "0.4.0", "invalid"},
 	}
 	for _, tc := range checkCases {
 		t.Run("check_"+tc.name, func(t *testing.T) {
@@ -288,7 +288,7 @@ pr:
 	}
 
 	shared.Version = "v0.3.9"
-	if _, err := writeAndLoad("low-version.yaml", "minVersion: \"0.4.0\"\n"+coreValid); err == nil || !strings.Contains(err.Error(), "升级") {
+	if _, err := writeAndLoad("low-version.yaml", "minVersion: \"0.4.0\"\n"+coreValid); err == nil || !strings.Contains(err.Error(), "upgrade") {
 		t.Fatalf("expected version below minVersion to fail with upgrade prompt, got: %v", err)
 	}
 
@@ -372,7 +372,7 @@ func TestBoardHelpers_DefensiveNilBoardGuard(t *testing.T) {
 func TestBoardlessMode_IssueCommands(t *testing.T) {
 	repoRoot, _ := setupBoardlessTestRepo(t)
 	bodyPath := filepath.Join(repoRoot, "issue.md")
-	validBody := "```yaml\nscope: [a]\ninvariants: [b]\nnon_goals: [c]\nacceptance: [d]\n```\n\n## 目标\n"
+	validBody := "```yaml\nscope: [a]\ninvariants: [b]\nnon_goals: [c]\nacceptance: [d]\n```\n\n## Goal\n"
 	if err := os.WriteFile(bodyPath, []byte(validBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -408,7 +408,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 	// 1. issue create still enforces YAML contract in boardless mode
 	cBad := issue.NewCommand()
 	cBad.SetArgs([]string{"create", "--title", "Bad", "--body-file", badBodyPath})
-	if err := cBad.Execute(); err == nil || !strings.Contains(err.Error(), "契约块") {
+	if err := cBad.Execute(); err == nil || !strings.Contains(err.Error(), "contract block") {
 		t.Fatalf("expected invalid contract to fail in boardless mode, got: %v", err)
 	}
 
@@ -452,7 +452,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue create failed: %v", err)
 	}
-	if !strings.Contains(stdout, "未配置看板") || !strings.Contains(stdout, "issues/101") {
+	if !strings.Contains(stdout, "no board configured") || !strings.Contains(stdout, "issues/101") {
 		t.Fatalf("unexpected stdout: %q", stdout)
 	}
 	if stderr != "" {
@@ -468,7 +468,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue create with explicit --status should not fail in boardless mode, got: %v", err)
 	}
-	if !strings.Contains(stderr, "未配置 andon.yaml.board") {
+	if !strings.Contains(stderr, "andon.yaml.board is not configured") {
 		t.Fatalf("expected gentle stderr warning for explicit --status, got: %q", stderr)
 	}
 	if !strings.Contains(stdout, "issues/101") {
@@ -484,7 +484,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("exempt issue create failed in boardless mode: %v", err)
 	}
-	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "未配置看板") {
+	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "no board configured") {
 		t.Fatalf("unexpected exempt stdout in boardless mode: %q", stdout)
 	}
 
@@ -497,7 +497,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue update failed in boardless mode: %v", err)
 	}
-	if !strings.Contains(stdout, "已更新 Issue #101") {
+	if !strings.Contains(stdout, "Updated Issue #101") {
 		t.Fatalf("unexpected issue update stdout: %q", stdout)
 	}
 
@@ -516,10 +516,10 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 
 func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 	repoRoot, _ := setupBoardlessTestRepo(t)
-	validIssueBody := "```yaml\\nscope: [a]\\ninvariants: [b]\\nnon_goals: [c]\\nacceptance: [d]\\n```\\n\\n## 目标"
+	validIssueBody := "```yaml\\nscope: [a]\\ninvariants: [b]\\nnon_goals: [c]\\nacceptance: [d]\\n```\\n\\n## Goal"
 	validPRBody := "```yaml\\nissue: \\\"#77\\\"\\ndeviations: none\\nevidence: [ok]\\n```\\n"
 
-	prReviewJSON := `[{"state":"APPROVED","body":"## 验收结论：APPROVE","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"head1234"}}]`
+	prReviewJSON := `[{"state":"APPROVED","body":"## Verdict: APPROVE","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"head1234"}}]`
 	issueLabelsJSON := "[]"
 
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
@@ -546,10 +546,10 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 	prReviewJSON = "[]"
 	cReject := pr.NewCommand()
 	cReject.SetArgs([]string{"close", "77", "88"})
-	if err := cReject.Execute(); err == nil || !strings.Contains(err.Error(), "验收门禁") {
+	if err := cReject.Execute(); err == nil || !strings.Contains(err.Error(), "review gate failed") {
 		t.Fatalf("expected boardless pr close to enforce review gate, got: %v", err)
 	}
-	prReviewJSON = `[{"state":"APPROVED","body":"## 验收结论：APPROVE","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"head1234"}}]`
+	prReviewJSON = `[{"state":"APPROVED","body":"## Verdict: APPROVE","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"head1234"}}]`
 
 	// 2. pr close --dry-run skips LoadProjectMeta and contains no gh project commands
 	stdout, _, err := captureOutputs(t, func() error {
@@ -585,7 +585,7 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pr close failed: %v", err)
 	}
-	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "未配置看板") {
+	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "no board configured") {
 		t.Fatalf("unexpected pr close stdout: %q", stdout)
 	}
 	if stderr != "" {
@@ -603,7 +603,7 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pr close exempt issue failed: %v", err)
 	}
-	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "豁免 Issue #77") {
+	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "exempt Issue #77") {
 		t.Fatalf("unexpected pr close exempt stdout: %q", stdout)
 	}
 

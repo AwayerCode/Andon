@@ -19,7 +19,7 @@ import (
 func NewCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "worktree",
-		Short: "Git worktree 辅助工具（CoW 依赖加速初始化）",
+		Short: "Git worktree utilities (atomic CoW dependency setup)",
 	}
 	cmd.AddCommand(newSetupCmd())
 	return cmd
@@ -97,7 +97,7 @@ func CowCloneArgs(goos, src, tmp string) ([]string, error) {
 	case "linux":
 		return []string{"-a", "--reflink=always", src, tmp}, nil
 	default:
-		return nil, fmt.Errorf("当前系统 %s 不支持原子 CoW 克隆", goos)
+		return nil, fmt.Errorf("atomic CoW cloning is not supported on OS %s", goos)
 	}
 }
 
@@ -105,7 +105,7 @@ func newSetupCmd() *cobra.Command {
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:   "setup",
-		Short: "在子 worktree 中按 andon.yaml.worktree.cloneDirs 并行执行原子 CoW 克隆（主仓幂等跳过）",
+		Short: "Parallel atomic CoW clone of andon.yaml.worktree.cloneDirs in a child worktree (no-op in main repo)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := shared.LoadConfig()
@@ -186,21 +186,21 @@ func newSetupCmd() *cobra.Command {
 				if err != nil {
 					return cloneResult{
 						rel:     rel,
-						warning: fmt.Sprintf("CoW 克隆 %s 失败，已跳过（不降级全量拷贝、不建软链以保护工作区隔离）: %v", rel, err),
+						warning: fmt.Sprintf("CoW clone of %s failed; skipped (will not fall back to full copy or symlink to preserve workspace isolation): %v", rel, err),
 					}
 				}
 				if _, _, err := shared.RunCommand(ctx, repoRoot, "cp", cpArgs...); err != nil {
 					_ = os.RemoveAll(tmp)
 					return cloneResult{
 						rel:     rel,
-						warning: fmt.Sprintf("CoW 克隆 %s 失败，已跳过（不降级全量拷贝、不建软链以保护工作区隔离）: %v", rel, err),
+						warning: fmt.Sprintf("CoW clone of %s failed; skipped (will not fall back to full copy or symlink to preserve workspace isolation): %v", rel, err),
 					}
 				}
 				if err := os.Rename(tmp, dst); err != nil {
 					_ = os.RemoveAll(tmp)
 					return cloneResult{
 						rel:     rel,
-						warning: fmt.Sprintf("CoW 克隆 %s 后原子重命名失败，已清理临时目录: %v", rel, err),
+						warning: fmt.Sprintf("atomic rename after CoW clone of %s failed; temporary directory cleaned up: %v", rel, err),
 					}
 				}
 				return cloneResult{rel: rel}
@@ -214,6 +214,6 @@ func newSetupCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "仅预览将执行的 CoW 克隆计划")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview the CoW clone plan without modifying files")
 	return cmd
 }

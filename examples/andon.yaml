@@ -1,10 +1,10 @@
-# Andon（安东）工程 Pipeline 统一配置示例（放到目标项目根目录并命名为 andon.yaml）
+# Andon engineering pipeline configuration example (place at the target repository root as andon.yaml)
 
-# 可选：声明目标项目要求的最低 andon CLI 版本（SemVer 2.0.0，如 "0.5.0" 或 "v0.5.0"）；dev 本地构建不阻断
+# Optional: minimum required andon CLI version (SemVer 2.0.0, e.g. "0.5.0" or "v0.5.0"); local dev builds are not blocked
 # minVersion: "0.5.0"
 
-# 可选：GitHub Project 看板同步配置；不使用看板时可整块省略或置为 board: {}
-# 若配置任意子字段（半配置），以下全部字段均会严格校验为必填
+# Optional: GitHub Projects board sync configuration; omit this block or set board: {} when not using a board
+# If any sub-field is configured (partial config), all fields below are strictly required
 board:
   owner: your-org-or-user
   projectNumber: 1
@@ -23,11 +23,11 @@ issue:
       - path/to/file_or_dir
       - tests/...
     invariants:
-      - "不可倒退的红线"
+      - "Non-negotiable invariant that must not regress"
     non_goals:
-      - "本期明确不处理的范围"
+      - "Work explicitly out of scope for this issue"
     acceptance:
-      - "可复现、可验证的行为或边界条件"
+      - "Reproducible, verifiable behavior or edge condition"
 
 pr:
   targetBranch: dev
@@ -37,7 +37,7 @@ pr:
     issue: "#123"
     deviations: none
     evidence:
-      - "执行的检查/测试命令与真实结果，或源码/真机核实依据"
+      - "Verification/test commands run with real outputs, or source/device inspection evidence"
 
 worktree:
   cloneDirs:

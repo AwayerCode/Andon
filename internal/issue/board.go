@@ -18,7 +18,7 @@ type ProjectMeta struct {
 // LoadProjectMeta queries live GitHub Project metadata without writing any local cache file.
 func LoadProjectMeta(ctx context.Context, cfg *shared.Config) (*ProjectMeta, error) {
 	if !cfg.HasBoard() {
-		return nil, fmt.Errorf("当前项目未配置 andon.yaml.board，无法查询看板元数据")
+		return nil, fmt.Errorf("andon.yaml.board is not configured; cannot query board metadata")
 	}
 	type projectView struct {
 		ID string `json:"id"`
@@ -64,7 +64,7 @@ func LoadProjectMeta(ctx context.Context, cfg *shared.Config) (*ProjectMeta, err
 		return nil, fieldErr
 	}
 	if proj.ID == "" {
-		return nil, fmt.Errorf("Project #%d 响应缺少 project id", cfg.Board.ProjectNumber)
+		return nil, fmt.Errorf("Project #%d response is missing project id", cfg.Board.ProjectNumber)
 	}
 
 	var statusField *fieldItem
@@ -75,7 +75,7 @@ func LoadProjectMeta(ctx context.Context, cfg *shared.Config) (*ProjectMeta, err
 		}
 	}
 	if statusField == nil || len(statusField.Options) == 0 {
-		return nil, fmt.Errorf("Project #%d 中找不到单选字段 %q", cfg.Board.ProjectNumber, cfg.Board.StatusField)
+		return nil, fmt.Errorf("Project #%d does not contain single-select field %q", cfg.Board.ProjectNumber, cfg.Board.StatusField)
 	}
 
 	opts := make(map[string]string, len(statusField.Options))
@@ -92,11 +92,11 @@ func LoadProjectMeta(ctx context.Context, cfg *shared.Config) (*ProjectMeta, err
 // AddAndSetStatus idempotently adds an issue URL to the configured Project and updates its status.
 func AddAndSetStatus(ctx context.Context, cfg *shared.Config, issueURL, statusKey string, preloadedMeta *ProjectMeta) error {
 	if !cfg.HasBoard() {
-		return fmt.Errorf("当前项目未配置 andon.yaml.board，无法同步看板状态")
+		return fmt.Errorf("andon.yaml.board is not configured; cannot sync board status")
 	}
 	statusName, ok := cfg.Board.Statuses[statusKey]
 	if !ok || statusName == "" {
-		return fmt.Errorf("不支持的状态键: %q", statusKey)
+		return fmt.Errorf("unsupported status key: %q", statusKey)
 	}
 	meta := preloadedMeta
 	if meta == nil {
@@ -108,7 +108,7 @@ func AddAndSetStatus(ctx context.Context, cfg *shared.Config, issueURL, statusKe
 	}
 	optionID, ok := meta.StatusOptions[statusName]
 	if !ok {
-		return fmt.Errorf("Project #%d 的 %q 字段缺少选项 %q", cfg.Board.ProjectNumber, cfg.Board.StatusField, statusName)
+		return fmt.Errorf("Project #%d field %q is missing option %q", cfg.Board.ProjectNumber, cfg.Board.StatusField, statusName)
 	}
 
 	type addedItem struct {
@@ -121,7 +121,7 @@ func AddAndSetStatus(ctx context.Context, cfg *shared.Config, issueURL, statusKe
 		return err
 	}
 	if added.ID == "" {
-		return fmt.Errorf("Project #%d item-add 响应缺少 item id", cfg.Board.ProjectNumber)
+		return fmt.Errorf("Project #%d item-add response is missing item id", cfg.Board.ProjectNumber)
 	}
 
 	_, _, err = shared.RunCommand(ctx, cfg.RepoRoot, "gh",

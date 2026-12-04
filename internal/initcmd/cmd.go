@@ -14,7 +14,7 @@ func NewCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "init",
-		Short: "一键初始化目标项目接入资产（andon.yaml / .agents/hooks.json / .agents/skills/andon-*）",
+		Short: "Initialize Andon onboarding assets in the current repo (andon.yaml / .agents/hooks.json / .agents/skills/andon-*)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := Run(cmd.Context(), opts)
@@ -29,11 +29,11 @@ func NewCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().StringVar(&opts.TargetBranch, "target-branch", "", "指定 pr.targetBranch（默认自动探测 origin/HEAD，回退当前分支或 main）")
-	cmd.Flags().BoolVar(&opts.WithBoard, "with-board", false, "在生成的 andon.yaml 中启用 board 看板配置段")
-	cmd.Flags().BoolVar(&opts.NoSkills, "no-skills", false, "跳过项目级 .agents/skills/andon-* 装载")
-	cmd.Flags().BoolVar(&opts.Force, "force", false, "强制覆盖已存在的 andon.yaml、冲突的 andon-workflow-gate 或已修改的 Skill")
-	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "以 JSON 预览计划写入与合并的文件清单，不写磁盘")
+	cmd.Flags().StringVar(&opts.TargetBranch, "target-branch", "", "Set pr.targetBranch (auto-detects origin/HEAD, falling back to current branch or main)")
+	cmd.Flags().BoolVar(&opts.WithBoard, "with-board", false, "Enable the board configuration block in generated andon.yaml")
+	cmd.Flags().BoolVar(&opts.NoSkills, "no-skills", false, "Skip installing project-level .agents/skills/andon-* skills")
+	cmd.Flags().BoolVar(&opts.Force, "force", false, "Force overwrite existing andon.yaml, conflicting andon-workflow-gate, or modified skills")
+	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Preview planned writes and merges as JSON without writing to disk")
 
 	return cmd
 }
@@ -48,7 +48,7 @@ func writeJSON(w io.Writer, v any) error {
 }
 
 func printSummary(w io.Writer, res *Result) {
-	fmt.Fprintf(w, "Andon 项目接入完成: %s (targetBranch: %s)\n", res.RepoRoot, res.TargetBranch)
+	fmt.Fprintf(w, "Andon project onboarding complete: %s (targetBranch: %s)\n", res.RepoRoot, res.TargetBranch)
 	printFileAction(w, res.Config)
 	printFileAction(w, res.Hooks)
 	if res.Skills != nil {

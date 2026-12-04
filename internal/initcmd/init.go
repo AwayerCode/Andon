@@ -82,7 +82,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		var err error
 		repoRoot, err = shared.RepoRoot()
 		if err != nil {
-			return nil, fmt.Errorf("andon init 必须在 Git 仓库内执行: %w", err)
+			return nil, fmt.Errorf("andon init must be run inside a Git repository: %w", err)
 		}
 	}
 	repoRoot = filepath.Clean(repoRoot)
@@ -139,7 +139,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	if len(res.Conflicts) > 0 {
 		return res, fmt.Errorf(
-			"检测到 %d 个已修改的接入资产冲突，已中止写入以防半成品（如需覆盖冲突项请传入 --force）:\n  - %s",
+			"detected %d modified onboarding asset conflict(s); aborted writes to avoid partial state (pass --force to overwrite):\n  - %s",
 			len(res.Conflicts),
 			strings.Join(res.Conflicts, "\n  - "),
 		)
@@ -148,16 +148,16 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	// 4. Execute writes
 	if res.Config.Status == StatusCreated || res.Config.Status == StatusUpdated {
 		if err := os.WriteFile(configPath, []byte(configContent), 0o644); err != nil {
-			return nil, fmt.Errorf("写入 %s 失败: %w", configPath, err)
+			return nil, fmt.Errorf("failed to write %s: %w", configPath, err)
 		}
 	}
 
 	if res.Hooks.Status == StatusCreated || res.Hooks.Status == StatusMerged || res.Hooks.Status == StatusUpdated {
 		if err := os.MkdirAll(filepath.Dir(hooksPath), 0o755); err != nil {
-			return nil, fmt.Errorf("创建目录 %s 失败: %w", filepath.Dir(hooksPath), err)
+			return nil, fmt.Errorf("failed to create directory %s: %w", filepath.Dir(hooksPath), err)
 		}
 		if err := os.WriteFile(hooksPath, hooksContent, 0o644); err != nil {
-			return nil, fmt.Errorf("写入 %s 失败: %w", hooksPath, err)
+			return nil, fmt.Errorf("failed to write %s: %w", hooksPath, err)
 		}
 	}
 
@@ -216,22 +216,22 @@ func planConfigFile(configPath string, force bool) (FileAction, error) {
 			Status: StatusCreated,
 		}, nil
 	case err != nil:
-		return FileAction{}, fmt.Errorf("无法检查 %s: %w", configPath, err)
+		return FileAction{}, fmt.Errorf("failed to inspect %s: %w", configPath, err)
 	case info.IsDir():
-		return FileAction{}, fmt.Errorf("目标路径 %s 是目录而非文件", configPath)
+		return FileAction{}, fmt.Errorf("target path %s is a directory, expected a file", configPath)
 	case force:
 		return FileAction{
 			Name:   "andon.yaml",
 			Path:   configPath,
 			Status: StatusUpdated,
-			Detail: "强制覆盖已有 andon.yaml",
+			Detail: "Force-overwriting existing andon.yaml",
 		}, nil
 	default:
 		return FileAction{
 			Name:   "andon.yaml",
 			Path:   configPath,
 			Status: StatusSkipped,
-			Detail: "已存在 andon.yaml，保留原配置（如需覆盖请传入 --force）",
+			Detail: "andon.yaml already exists; preserving existing config (pass --force to overwrite)",
 		}, nil
 	}
 }
@@ -239,7 +239,7 @@ func planConfigFile(configPath string, force bool) (FileAction, error) {
 func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, error) {
 	templateBytes, err := andon.ExamplesFS.ReadFile("examples/hooks.json")
 	if err != nil {
-		return FileAction{}, nil, false, fmt.Errorf("无法读取内嵌模板 examples/hooks.json: %w", err)
+		return FileAction{}, nil, false, fmt.Errorf("failed to read embedded template examples/hooks.json: %w", err)
 	}
 	templateMap, err := decodeJSONObject(templateBytes, "examples/hooks.json")
 	if err != nil {
@@ -247,14 +247,14 @@ func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, erro
 	}
 	templateGate, ok := templateMap[hooksGateKey]
 	if !ok {
-		return FileAction{}, nil, false, fmt.Errorf("内嵌模板 examples/hooks.json 缺少 %q 字段", hooksGateKey)
+		return FileAction{}, nil, false, fmt.Errorf("embedded template examples/hooks.json is missing key %q", hooksGateKey)
 	}
 
 	existingBytes, err := os.ReadFile(hooksPath)
 	if errors.Is(err, os.ErrNotExist) {
 		out, encErr := marshalPrettyJSON(map[string]any{hooksGateKey: templateGate})
 		if encErr != nil {
-			return FileAction{}, nil, false, fmt.Errorf("序列化 hooks.json 失败: %w", encErr)
+			return FileAction{}, nil, false, fmt.Errorf("failed to serialize hooks.json: %w", encErr)
 		}
 		return FileAction{
 			Name:   ".agents/hooks.json",
@@ -263,12 +263,12 @@ func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, erro
 		}, out, false, nil
 	}
 	if err != nil {
-		return FileAction{}, nil, false, fmt.Errorf("无法读取 %s: %w", hooksPath, err)
+		return FileAction{}, nil, false, fmt.Errorf("failed to read %s: %w", hooksPath, err)
 	}
 
 	existingMap, err := decodeJSONObject(existingBytes, hooksPath)
 	if err != nil {
-		return FileAction{}, nil, false, fmt.Errorf("%w（未修改原文件）", err)
+		return FileAction{}, nil, false, fmt.Errorf("%w (original file left unmodified)", err)
 	}
 
 	existingGate, exists := existingMap[hooksGateKey]
@@ -276,19 +276,19 @@ func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, erro
 		existingMap[hooksGateKey] = templateGate
 		out, encErr := marshalPrettyJSON(existingMap)
 		if encErr != nil {
-			return FileAction{}, nil, false, fmt.Errorf("序列化合并后的 %s 失败: %w", hooksPath, encErr)
+			return FileAction{}, nil, false, fmt.Errorf("failed to serialize merged %s: %w", hooksPath, encErr)
 		}
 		return FileAction{
 			Name:   ".agents/hooks.json",
 			Path:   hooksPath,
 			Status: StatusMerged,
-			Detail: "已保留原有 hook 配置并合并注入 " + hooksGateKey,
+			Detail: "Preserved existing hook config and merged " + hooksGateKey,
 		}, out, false, nil
 	}
 
 	equal, err := jsonValuesEqual(existingGate, templateGate)
 	if err != nil {
-		return FileAction{}, nil, false, fmt.Errorf("比对 %s 中 %s 失败: %w", hooksPath, hooksGateKey, err)
+		return FileAction{}, nil, false, fmt.Errorf("failed to compare %s in %s: %w", hooksGateKey, hooksPath, err)
 	}
 	if equal {
 		return FileAction{
@@ -303,20 +303,20 @@ func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, erro
 			Name:   ".agents/hooks.json",
 			Path:   hooksPath,
 			Status: StatusConflict,
-			Detail: fmt.Sprintf("已存在内容不同的 %s，拒绝覆盖（如需更新请传入 --force）", hooksGateKey),
+			Detail: fmt.Sprintf("Existing %s differs from template; refusing overwrite (pass --force to update)", hooksGateKey),
 		}, nil, true, nil
 	}
 
 	existingMap[hooksGateKey] = templateGate
 	out, encErr := marshalPrettyJSON(existingMap)
 	if encErr != nil {
-		return FileAction{}, nil, false, fmt.Errorf("序列化更新后的 %s 失败: %w", hooksPath, encErr)
+		return FileAction{}, nil, false, fmt.Errorf("failed to serialize updated %s: %w", hooksPath, encErr)
 	}
 	return FileAction{
 		Name:   ".agents/hooks.json",
 		Path:   hooksPath,
 		Status: StatusUpdated,
-		Detail: "已保留其他 hook 配置并强制更新 " + hooksGateKey,
+		Detail: "Preserved other hook configs and force-updated " + hooksGateKey,
 	}, out, false, nil
 }
 
@@ -325,15 +325,15 @@ func decodeJSONObject(raw []byte, source string) (map[string]any, error) {
 	dec.UseNumber()
 	var val any
 	if err := dec.Decode(&val); err != nil {
-		return nil, fmt.Errorf("解析 %s 失败（非法 JSON）: %w", source, err)
+		return nil, fmt.Errorf("failed to parse %s (invalid JSON): %w", source, err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("解析 %s 失败（存在多余的尾部内容）", source)
+		return nil, fmt.Errorf("failed to parse %s (unexpected trailing content)", source)
 	}
 	obj, ok := val.(map[string]any)
 	if !ok || obj == nil {
-		return nil, fmt.Errorf("%s 顶层必须是 JSON 对象", source)
+		return nil, fmt.Errorf("%s top-level value must be a JSON object", source)
 	}
 	return obj, nil
 }
@@ -380,12 +380,12 @@ func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) st
 	}
 
 	var b strings.Builder
-	b.WriteString("# Andon 工程 Pipeline 配置文件（由 andon init 生成）\n\n")
-	b.WriteString("# 可选：声明目标项目要求的最低 andon CLI 版本（SemVer 2.0.0，dev 本地构建不阻断）\n")
+	b.WriteString("# Andon engineering pipeline configuration (generated by `andon init`)\n\n")
+	b.WriteString("# Optional: minimum required andon CLI version (SemVer 2.0.0; local dev builds are not blocked)\n")
 	b.WriteString("# minVersion: \"0.5.0\"\n\n")
 
 	if withBoard {
-		b.WriteString("# GitHub Project 看板同步配置（请按实际项目调整 projectNumber / statusField / statuses）\n")
+		b.WriteString("# GitHub Projects board sync configuration (adjust projectNumber / statusField / statuses for your project)\n")
 		b.WriteString("board:\n")
 		fmt.Fprintf(&b, "  owner: %s\n", formatYAMLScalar(owner))
 		b.WriteString("  projectNumber: 1\n")
@@ -395,7 +395,7 @@ func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) st
 		b.WriteString("    in-progress: In Progress\n")
 		b.WriteString("    done: Done\n\n")
 	} else {
-		b.WriteString("# 可选：GitHub Project 看板同步配置；默认启用零看板模式，需要时取消注释并填写\n")
+		b.WriteString("# Optional: GitHub Projects board sync configuration (board-free mode by default; uncomment to enable)\n")
 		b.WriteString("# board:\n")
 		b.WriteString("#   owner: your-org-or-user\n")
 		b.WriteString("#   projectNumber: 1\n")
@@ -414,11 +414,11 @@ func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) st
 	b.WriteString("    scope:\n")
 	b.WriteString("      - path/to/file_or_dir\n")
 	b.WriteString("    invariants:\n")
-	b.WriteString("      - \"不可倒退的红线\"\n")
+	b.WriteString("      - \"Non-negotiable invariant that must not regress\"\n")
 	b.WriteString("    non_goals:\n")
-	b.WriteString("      - \"本期明确不处理的范围\"\n")
+	b.WriteString("      - \"Work explicitly out of scope for this issue\"\n")
 	b.WriteString("    acceptance:\n")
-	b.WriteString("      - \"可复现、可验证的行为或边界条件\"\n\n")
+	b.WriteString("      - \"Reproducible, verifiable behavior or edge condition\"\n\n")
 
 	b.WriteString("pr:\n")
 	fmt.Fprintf(&b, "  targetBranch: %s\n", formatYAMLScalar(branch))
@@ -428,9 +428,9 @@ func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) st
 	b.WriteString("    issue: \"#123\"\n")
 	b.WriteString("    deviations: none\n")
 	b.WriteString("    evidence:\n")
-	b.WriteString("      - \"执行的检查/测试命令与真实结果\"\n\n")
+	b.WriteString("      - \"Verification/test commands run with real outputs\"\n\n")
 
-	b.WriteString("# 可选：供 andon worktree setup 并行 CoW 克隆的相对依赖目录\n")
+	b.WriteString("# Optional: relative dependency directories to CoW-clone in parallel via `andon worktree setup`\n")
 	b.WriteString("# worktree:\n")
 	b.WriteString("#   cloneDirs:\n")
 	b.WriteString("#     - node_modules\n")

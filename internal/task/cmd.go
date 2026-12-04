@@ -18,7 +18,7 @@ import (
 func NewCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "task",
-		Short: "生成标准无头任务上下文包（implement / review），供任意宿主直接作为首条 Prompt 注入子 Agent",
+		Short: "Generate headless task context packets (implement / review) to inject directly as a sub-agent's first prompt",
 	}
 	cmd.AddCommand(newImplementCmd(), newReviewCmd())
 	return cmd
@@ -27,11 +27,11 @@ func NewCommand() *cobra.Command {
 func writePromptFile(outPath, prompt string) error {
 	if dir := filepath.Dir(outPath); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return fmt.Errorf("创建输出目录 %s 失败: %w", dir, err)
+			return fmt.Errorf("failed to create output directory %s: %w", dir, err)
 		}
 	}
 	if err := os.WriteFile(outPath, []byte(prompt), 0o644); err != nil {
-		return fmt.Errorf("写入任务包文件 %s 失败: %w", outPath, err)
+		return fmt.Errorf("failed to write task packet file %s: %w", outPath, err)
 	}
 	return nil
 }
@@ -44,7 +44,7 @@ func newImplementCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "implement <issue#>",
-		Short: "校验 Issue 契约、同步看板 In Progress 并生成开发任务包（调用子 Agent 时请将原文直接作为首条 Prompt 注入）",
+		Short: "Validate Issue contract, sync board to In Progress, and generate an implementation packet (inject verbatim as the sub-agent's first prompt)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := shared.LoadConfig()
@@ -94,7 +94,7 @@ func newImplementCmd() *cobra.Command {
 				return fmt.Errorf("[andon-task] %w", issErr)
 			}
 			if strings.ToUpper(strings.TrimSpace(iss.State)) != "OPEN" {
-				return fmt.Errorf("[andon-task] Issue #%d 状态为 %q，仅允许生成 OPEN 状态的任务单", iss.Number, iss.State)
+				return fmt.Errorf("[andon-task] Issue #%d state is %q; only OPEN issues can generate task packets", iss.Number, iss.State)
 			}
 
 			labels := make([]string, 0, len(iss.Labels))
@@ -118,8 +118,8 @@ func newImplementCmd() *cobra.Command {
 				"",
 				fmt.Sprintf("- Target Issue: #%d (%s)", iss.Number, iss.URL),
 				fmt.Sprintf("- Issue Title: %s", iss.Title),
-				"- 执行任何操作前，请阅读仓库根目录 `AGENTS.md` 并严格按下方内联的权威 Issue 正文实施（仅在收到协调者更新通知时再执行 `gh issue view` 刷新，开局无需重复拉取）。",
-				"- 若当前处于新建的独立 git worktree 且尚未准备依赖目录，请先运行 `andon worktree setup` 加速依赖初始化。",
+				"- Before taking any action, read `AGENTS.md` at the repository root and implement strictly against the authoritative Issue snapshot inlined below (only re-run `gh issue view` if the coordinator notifies you of an update; no need to re-fetch at startup).",
+				"- If you are in a newly created isolated git worktree without prepared dependency directories, run `andon worktree setup` first to accelerate dependency setup.",
 				"",
 				"## Authoritative Issue Snapshot",
 				"",
@@ -152,12 +152,12 @@ func newImplementCmd() *cobra.Command {
 			statusSynced := false
 			if hasBoard && !exempt {
 				if metaErr != nil {
-					fmt.Fprintf(os.Stderr, "[andon-task][warn] 看板元数据拉取失败（继续生成任务包）: %v\n", metaErr)
+					fmt.Fprintf(os.Stderr, "[andon-task][warn] failed to fetch board metadata (continuing to generate task packet): %v\n", metaErr)
 				} else if err := issue.AddAndSetStatus(ctx, cfg, iss.URL, "in-progress", meta); err != nil {
-					fmt.Fprintf(os.Stderr, "[andon-task][warn] Issue #%d 自动置 In Progress 失败（继续生成任务包）: %v\n", iss.Number, err)
+					fmt.Fprintf(os.Stderr, "[andon-task][warn] failed to set Issue #%d to In Progress (continuing to generate task packet): %v\n", iss.Number, err)
 				} else {
 					statusSynced = true
-					fmt.Fprintf(os.Stderr, "[andon-issue] Issue #%d 已同步至 Project #%d (%s)\n", iss.Number, cfg.Board.ProjectNumber, cfg.Board.Statuses["in-progress"])
+					fmt.Fprintf(os.Stderr, "[andon-issue] Synced Issue #%d to Project #%d (%s)\n", iss.Number, cfg.Board.ProjectNumber, cfg.Board.Statuses["in-progress"])
 				}
 			}
 
@@ -185,7 +185,7 @@ func newImplementCmd() *cobra.Command {
 			}
 
 			if outPath != "" {
-				fmt.Fprintf(os.Stderr, "[andon-task] 已将 Issue #%d 开发任务包写入 %s (%d bytes)\n", iss.Number, outPath, len(prompt))
+				fmt.Fprintf(os.Stderr, "[andon-task] Wrote implementation task packet for Issue #%d to %s (%d bytes)\n", iss.Number, outPath, len(prompt))
 				return nil
 			}
 
@@ -193,9 +193,9 @@ func newImplementCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&outPath, "out", "", "将任务包写入指定文件路径（调用子 Agent 时仍需将原文直接作为首条 Prompt 注入）")
-	cmd.Flags().BoolVar(&jsonOut, "json", false, "以结构化 JSON 输出任务包元数据与正文")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "仅校验并预览任务包，不同步看板也不写入 --out 文件")
+	cmd.Flags().StringVar(&outPath, "out", "", "Write task packet to file (still inject its verbatim content as the sub-agent's first prompt)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output task packet metadata and body as structured JSON")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Validate and preview task packet without syncing board or writing --out")
 	return cmd
 }
 
@@ -209,7 +209,7 @@ func newReviewCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "review <issue#> <pr#>",
-		Short: "校验 Issue/PR 契约与防空转，生成全量或增量独立审查任务包（调用子 Agent 时请将原文直接作为首条 Prompt 注入）",
+		Short: "Validate Issue/PR contracts and guard against redundant re-reviews, generating a full or incremental review packet (inject verbatim as the sub-agent's first prompt)",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := shared.LoadConfig()
@@ -236,7 +236,7 @@ func newReviewCmd() *cobra.Command {
 				workspaceMode = "readonly"
 			}
 			if workspaceMode != "readonly" && workspaceMode != "isolated" {
-				return fmt.Errorf("[andon-task] 参数 --workspace 仅支持 readonly | isolated，收到: %q", workspaceMode)
+				return fmt.Errorf("[andon-task] --workspace supports only readonly | isolated, got: %q", workspaceMode)
 			}
 
 			type issueData struct {
@@ -290,13 +290,13 @@ func newReviewCmd() *cobra.Command {
 				return fmt.Errorf("[andon-task] %w", prErr)
 			}
 			if strings.ToUpper(strings.TrimSpace(prInfo.State)) != "OPEN" {
-				return fmt.Errorf("[andon-task] PR #%d 状态为 %q，仅允许审查 OPEN 状态的 PR", prInfo.Number, prInfo.State)
+				return fmt.Errorf("[andon-task] PR #%d state is %q; only OPEN PRs can be reviewed", prInfo.Number, prInfo.State)
 			}
 			if prInfo.IsDraft {
-				return fmt.Errorf("[andon-task] PR #%d 仍处于 Draft 状态，请转为 Ready for review 后再发起验收", prInfo.Number)
+				return fmt.Errorf("[andon-task] PR #%d is still a Draft; mark it Ready for review before requesting review", prInfo.Number)
 			}
 			if prInfo.BaseRefName != cfg.PR.TargetBranch {
-				return fmt.Errorf("[andon-task] PR #%d 目标分支为 %q，不是配置分支 %q", prInfo.Number, prInfo.BaseRefName, cfg.PR.TargetBranch)
+				return fmt.Errorf("[andon-task] PR #%d targets branch %q, expected configured targetBranch %q", prInfo.Number, prInfo.BaseRefName, cfg.PR.TargetBranch)
 			}
 
 			if _, err := shared.ValidateYAMLContract(iss.Body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
@@ -308,7 +308,7 @@ func newReviewCmd() *cobra.Command {
 			}
 			linked, ok := shared.ExtractLinkedIssueNumber(prFields)
 			if !ok || linked != iss.Number {
-				return fmt.Errorf("[andon-task] PR #%d 顶部 YAML 的 issue 字段 (%v) 与参数 Issue #%d 不一致", prInfo.Number, prFields["issue"], iss.Number)
+				return fmt.Errorf("[andon-task] PR #%d top YAML issue field (%v) does not match argument Issue #%d", prInfo.Number, prFields["issue"], iss.Number)
 			}
 
 			timeline := pr.BuildReviewTimeline(prInfo.Reviews, prInfo.Comments)
@@ -332,7 +332,7 @@ func newReviewCmd() *cobra.Command {
 				if len(short) > 8 {
 					short = short[:8]
 				}
-				return fmt.Errorf("[andon-task] PR #%d 自上轮 REQUEST_CHANGES (%s) 以来尚未推送新提交，无需重复复审", prInfo.Number, short)
+				return fmt.Errorf("[andon-task] PR #%d has no new commits since the last REQUEST_CHANGES (%s); redundant re-review skipped", prInfo.Number, short)
 			}
 
 			sinceSHA := explicitSince
@@ -360,9 +360,9 @@ func newReviewCmd() *cobra.Command {
 					fmt.Sprintf("- Current Head Commit: %s", prInfo.HeadRefOID),
 				}
 				if shouldInlinePriorReq {
-					modeLines = append(modeLines, fmt.Sprintf("- 增量复审：下方已内联上轮 `REQUEST_CHANGES` 原文；请聚焦 `%s..%s` 增量变更与新增回归测试逐项验证闭环。", sinceSHA, prInfo.HeadRefOID))
+					modeLines = append(modeLines, fmt.Sprintf("- Incremental re-review: the prior `REQUEST_CHANGES` review is inlined verbatim below; focus on the incremental diff `%s..%s` and added regression tests to verify every finding is closed.", sinceSHA, prInfo.HeadRefOID))
 				} else {
-					modeLines = append(modeLines, fmt.Sprintf("- 增量复审：请聚焦 `%s..%s` 增量变更与对应回归测试验证（如需对照历史评审记录请运行 `gh pr view %d --json reviews,comments`）。", sinceSHA, prInfo.HeadRefOID, prInfo.Number))
+					modeLines = append(modeLines, fmt.Sprintf("- Incremental re-review: focus on the incremental diff `%s..%s` and corresponding regression tests (run `gh pr view %d --json reviews,comments` if you need prior review history).", sinceSHA, prInfo.HeadRefOID, prInfo.Number))
 				}
 			} else {
 				modeLines = []string{
@@ -374,15 +374,15 @@ func newReviewCmd() *cobra.Command {
 
 			diffHint := fmt.Sprintf("git diff origin/%s...%s", prInfo.BaseRefName, prInfo.HeadRefOID)
 			if sinceSHA != "" {
-				diffHint = fmt.Sprintf("git diff %s..%s（若分支曾 rebase/force-push 导致旧提交不可达，请回退 gh pr diff %d）", sinceSHA, prInfo.HeadRefOID, prInfo.Number)
+				diffHint = fmt.Sprintf("git diff %s..%s (if rebase/force-push made the old commit unreachable, fall back to `gh pr diff %d`)", sinceSHA, prInfo.HeadRefOID, prInfo.Number)
 			}
 
 			var workspaceLine string
 			if workspaceMode == "isolated" {
-				workspaceLine = fmt.Sprintf("- Workspace Mode: isolated（独立隔离 worktree：可直接用 `gh pr diff %d` 审阅；仅当需运行 PR 对抗样本或复现可疑边界时，可在当前隔离 worktree 内 `gh pr checkout %d` 后运行最小单测）",
+				workspaceLine = fmt.Sprintf("- Workspace Mode: isolated (dedicated isolated worktree: inspect directly via `gh pr diff %d`; only if you need to run adversarial samples or reproduce a suspected edge case, run `gh pr checkout %d` inside this isolated worktree and execute targeted unit tests)",
 					prInfo.Number, prInfo.Number)
 			} else {
-				workspaceLine = fmt.Sprintf("- Workspace Mode: readonly（只读静态/diff 审查：当前工作区可能停在目标分支 `%s` 而非 PR 分支，**严禁直接 read_file 工作区源码判定 PR 内容，也严禁修改或新增文件、严禁切换分支**；请先 `git fetch origin %s %s`，再通过 `gh pr diff %d`、`%s` 与 `git show %s:<path>` 只读审查 PR 代码）",
+				workspaceLine = fmt.Sprintf("- Workspace Mode: readonly (read-only static/diff review: the current workspace may still be on `%s` rather than the PR branch — **never rely on reading working-tree files directly to judge PR code, never modify or create files, and never switch branches**; run `git fetch origin %s %s` first, then inspect read-only via `gh pr diff %d`, `%s`, and `git show %s:<path>`)",
 					prInfo.BaseRefName, prInfo.BaseRefName, prInfo.HeadRefName, prInfo.Number, diffHint, prInfo.HeadRefOID)
 			}
 
@@ -402,7 +402,7 @@ func newReviewCmd() *cobra.Command {
 			promptLines = append(promptLines, modeLines...)
 			promptLines = append(promptLines,
 				workspaceLine,
-				"- 下方已内联权威 Issue 正文、PR 正文与 CI 快照（开局无需重复 `gh issue view` / `gh pr view`）；若 CI 仍在进行中，请先审查静态 diff、契约与源码，发表最终结论前再执行一次 `gh pr checks` 复核终态。",
+				"- The authoritative Issue snapshot, PR description, and CI snapshot are inlined below (no need to re-run `gh issue view` / `gh pr view` at startup); if CI is still pending, inspect the static diff, contract, and source first, then run `gh pr checks` once before posting your final verdict.",
 				"",
 				"## Authoritative Issue Snapshot",
 				"",
@@ -471,7 +471,7 @@ func newReviewCmd() *cobra.Command {
 			}
 
 			if outPath != "" {
-				fmt.Fprintf(os.Stderr, "[andon-task] 已将 PR #%d (Issue #%d) 审查任务包写入 %s (%d bytes)\n", prInfo.Number, iss.Number, outPath, len(prompt))
+				fmt.Fprintf(os.Stderr, "[andon-task] Wrote review task packet for PR #%d (Issue #%d) to %s (%d bytes)\n", prInfo.Number, iss.Number, outPath, len(prompt))
 				return nil
 			}
 
@@ -479,10 +479,10 @@ func newReviewCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVar(&explicitSince, "since", "", "手动指定增量复审起始 Commit SHA（7~40 位十六进制）")
-	cmd.Flags().StringVar(&workspaceMode, "workspace", "readonly", "审查工作区模式: readonly（默认）| isolated")
-	cmd.Flags().StringVar(&outPath, "out", "", "将任务包写入指定文件路径（调用子 Agent 时仍需将原文直接作为首条 Prompt 注入）")
-	cmd.Flags().BoolVar(&jsonOut, "json", false, "以结构化 JSON 输出任务包元数据与正文")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "仅校验并预览任务包，不写入 --out 文件")
+	cmd.Flags().StringVar(&explicitSince, "since", "", "Explicit starting commit SHA for incremental re-review (7-40 hex chars)")
+	cmd.Flags().StringVar(&workspaceMode, "workspace", "readonly", "Review workspace mode: readonly (default) | isolated")
+	cmd.Flags().StringVar(&outPath, "out", "", "Write task packet to file (still inject its verbatim content as the sub-agent's first prompt)")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output task packet metadata and body as structured JSON")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Validate and preview task packet without writing --out")
 	return cmd
 }

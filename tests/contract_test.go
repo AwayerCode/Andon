@@ -10,22 +10,22 @@ import (
 func TestValidateYAMLContract_IssueAndPR(t *testing.T) {
 	validIssue := "\uFEFF```yaml\n" +
 		"scope:\n  - backend/source/a.ts\n" +
-		"invariants:\n  - \"保留 #123 兼容红线\"\n" +
-		"non_goals:\n  - \"本期不做迁移\"\n" +
-		"acceptance:\n  - \"单测全绿\"\n" +
-		"```\n\n## 目标\n"
+		"invariants:\n  - \"Preserve #123 compatibility invariant\"\n" +
+		"non_goals:\n  - \"No migration in this iteration\"\n" +
+		"acceptance:\n  - \"All unit tests pass\"\n" +
+		"```\n\n## Goal\n"
 
 	fields, err := shared.ValidateYAMLContract(validIssue, []string{"scope", "invariants", "non_goals", "acceptance"}, "Issue")
 	if err != nil {
 		t.Fatalf("expected valid issue contract, got error: %v", err)
 	}
 	inv, ok := fields["invariants"].([]any)
-	if !ok || len(inv) != 1 || inv[0] != "保留 #123 兼容红线" {
+	if !ok || len(inv) != 1 || inv[0] != "Preserve #123 compatibility invariant" {
 		t.Fatalf("unexpected invariants value: %#v", fields["invariants"])
 	}
 
 	// Trailing spaces/tabs after closing fence must still parse cleanly
-	trailingSpaceFence := "```yaml\nscope: [a.ts]\n```   \t\n\n## 目标\n"
+	trailingSpaceFence := "```yaml\nscope: [a.ts]\n```   \t\n\n## Goal\n"
 	if _, err := shared.ValidateYAMLContract(trailingSpaceFence, []string{"scope"}, "Issue"); err != nil {
 		t.Fatalf("expected trailing spaces after closing fence to be accepted, got: %v", err)
 	}

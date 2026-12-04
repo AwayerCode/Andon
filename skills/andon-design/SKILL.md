@@ -1,38 +1,38 @@
 ---
 name: andon-design
-description: AI-Native 工程 Pipeline 设计阶段通用流程：基于源码与真实数据实证，产出带极简 YAML 契约的四段式 Issue 作为唯一权威快照。
+description: "AI-native engineering pipeline design-stage workflow: gather evidence from source code and live data, then produce a four-section Issue with a minimal YAML contract as the single authoritative snapshot."
 ---
 
-# 任务设计（Design）
+# Task Design (Design)
 
-专注把需求收敛为**实证充分、边界清晰、可独立验收**的权威 Issue，再交由 `andon-manage`（`andon` CLI）建单入板与派发。
+Focus on converging requirements into an **evidence-backed, sharply bounded, independently verifiable** authoritative Issue before handing off to `andon-manage` (`andon` CLI) for issue creation, board sync, and dispatch.
 
-## 1. 前置实证
-1. 先核对项目核心目标与红线，确认任务边界与真实价值成立。
-2. 必查最新主干代码、底层依赖源码或线上真实数据；**禁止凭旧会话记忆或经验假设**（尤其是第三方库/OS 行为、错误码、本地化格式）。
-3. **全仓调用方扫描**：改动任意数据字段、错误码、枚举、状态原因或鉴权 Guard 前，必须用 `git grep` 扫描全仓库所有读/写调用方与上下游鉴权策略，将受影响端点与接口契约快照一并纳入 `scope`，避免因漏改下游导致首轮打回。
+## 1. Pre-Design Verification
+1. Check project core goals and red lines first to confirm task boundaries and real value.
+2. Always inspect the latest trunk source code, underlying dependency source, or real runtime data; **never rely on stale session memory or guesswork** (especially for third-party library/OS behavior, error codes, or locale formatting).
+3. **Repository-wide caller scan**: Before changing any data field, error code, enum, status reason, or auth guard, run `git grep` across the entire repository to locate every read/write caller and upstream/downstream auth policy. Include all affected endpoints and interface contract snapshots in `scope` to prevent first-round rejections from missed callers.
 
-## 2. 产出 Issue 契约
-每个可执行任务顶部必须包含极简 `yaml` 块（必填字段以项目根目录 `andon.yaml` 的 `issue.contract` 为唯一数据源），下方保留四段式正文：
+## 2. Author the Issue Contract
+Every executable Issue must start with a minimal `yaml` block (required keys are defined solely by `issue.contract` in repository-root `andon.yaml`), followed by a four-section body:
 
 ```yaml
-scope: [path/to/file_or_dir, tests/...]   # 允许改动边界（并行任务须互斥）
+scope: [path/to/file_or_dir, tests/...]   # Allowed modification boundary (must be disjoint across parallel tasks)
 invariants:
-  - "不可倒退的红线 1"
+  - "Non-negotiable invariant 1"
 non_goals:
-  - "本期明确不处理的范围"
+  - "Work explicitly excluded from this issue"
 acceptance:
-  - "可复现、可验证的行为或边界条件"
+  - "Reproducible, verifiable behavior or edge condition"
 ```
 
-下方正文包含：
-1. **目标**：要解决的核心问题与预期结果。
-2. **设计方案**：架构边界、数据模型/接口契约、关键状态流转、异常兜底与实证依据。
-3. **执行计划**：涉及文件边界、分步清单与前置依赖。
-4. **验收标准**：可验证的功能行为、对抗边界场景及检查/测试/构建项。
+Include these four sections below the YAML block:
+1. **Goal**: Core problem being solved and expected outcome.
+2. **Design**: Architectural boundaries, data models/interface contracts, key state transitions, error handling, and empirical evidence.
+3. **Execution Plan**: File boundaries, step-by-step checklist, and prerequisites.
+4. **Acceptance Criteria**: Verifiable behaviors, adversarial edge cases, and required checks/tests/builds.
 
-> Issue 正文是唯一权威快照，必须对**完全失忆的陌生执行者**自洽。后续设计变更或权衡放宽必须直接回写正文，禁止靠评论区层层覆盖。
+> The Issue body is the single authoritative snapshot and must be self-contained for a **completely stateless implementer with zero prior context**. Any later design change or relaxed trade-off must be written back directly into the Issue body — never layered in comments.
 
-## 3. 交付给编排层
-1. 将正文写入文件后，交由 `andon-manage`（`andon issue create`）完成契约校验、建单与入板；后续设计变更通过 `andon issue update` 回写正文。
-2. 并行任务派发前，确认各任务 `scope` 完全互斥；长会话按阶段及时压缩或换新，防止记忆腐化。
+## 3. Hand Off to Orchestration
+1. Write the body to a file and hand off to `andon-manage` (`andon issue create`) for contract validation, issue creation, and board sync; write subsequent design updates back via `andon issue update`.
+2. Before dispatching tasks in parallel, verify that their `scope` boundaries are completely disjoint; compact or refresh long sessions between phases to prevent context drift.
