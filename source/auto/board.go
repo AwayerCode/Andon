@@ -32,6 +32,7 @@ type BoardOptions struct {
 	MaxRounds     int
 	StageTimeout  time.Duration
 	StartAuto     bool
+	Compact       bool
 
 	// Optional hooks for deterministic offline testing (default to live Scan, ExecuteItem, git helpers).
 	ScanFn         func(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, error)
@@ -49,6 +50,9 @@ const (
 	colInReview   = 2
 	colDone       = 3
 	numColumns    = 4
+
+	compactWidthThreshold = 76
+	minCompactWidth       = 22
 )
 
 type activeWorker struct {
@@ -99,9 +103,11 @@ type BoardModel struct {
 	ctx        context.Context
 	opts       BoardOptions
 	lineState  LineState
-	width      int
-	height     int
-	colScroll   [numColumns]int
+	width         int
+	height        int
+	compactMode   bool
+	compactScroll int
+	colScroll     [numColumns]int
 	modalIssue  int          // 0 means inspection modal is closed
 	modalCol    int
 	modalScroll int          // lines scrolled up from bottom of modal log view
@@ -167,12 +173,13 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 	}
 
 	return &BoardModel{
-		ctx:        ctx,
-		opts:       opts,
-		lineState:  state,
-		width:      120,
-		height:     34,
-		scanning:   true,
+		ctx:         ctx,
+		opts:        opts,
+		lineState:   state,
+		width:       120,
+		height:      34,
+		compactMode: opts.Compact,
+		scanning:    true,
 		statusNote: note,
 		active:      make(map[int]*activeWorker),
 		history:     make(map[int]*finishedRecord),
@@ -325,6 +332,10 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m.handleKey(msg)
 	}
 	return m, nil
+}
+
+func (m *BoardModel) isCompactLayout() bool {
+	return m.compactMode || (m.width > 0 && m.width < compactWidthThreshold)
 }
 
 func (m *BoardModel) hasAnyModal() bool {

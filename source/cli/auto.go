@@ -23,6 +23,7 @@ func NewAutoCommand() *cobra.Command {
 		autoClose    bool
 		dryRun       bool
 		demo         bool
+		compact      bool
 	)
 
 	cmd := &cobra.Command{
@@ -48,6 +49,7 @@ func NewAutoCommand() *cobra.Command {
 				opts.Interval = interval
 				opts.MaxRounds = maxRounds
 				opts.StageTimeout = stageTimeout
+				opts.Compact = compact
 				return auto.RunBoard(cmd.Context(), opts)
 			}
 
@@ -119,6 +121,7 @@ func NewAutoCommand() *cobra.Command {
 				MaxRounds:     maxRounds,
 				StageTimeout:  stageTimeout,
 				StartAuto:     false,
+				Compact:       compact,
 			})
 		},
 	}
@@ -131,6 +134,7 @@ func NewAutoCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&autoClose, "close", true, "Automatically run 'andon pr close' into the dev branch once APPROVE + CI green (pass --close=false to disable)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Scan live GitHub state and print the dispatch plan as JSON without opening the TUI")
 	cmd.Flags().BoolVar(&demo, "demo", false, "Launch the TUI whiteboard with offline simulated Issues/PRs and workers (zero GitHub/LLM calls)")
+	cmd.Flags().BoolVar(&compact, "compact", false, "Use vertical compact TUI layout (auto-enabled when terminal width < 76 cols)")
 
 	return cmd
 }
