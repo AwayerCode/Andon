@@ -14,7 +14,7 @@ make uninstall  # 卸载 $(BINDIR)/reed
 
 在目标项目根目录准备以下接入文件（参考 [examples/reed.yaml](examples/reed.yaml) 与 [examples/hooks.json](examples/hooks.json)）：
 
-1. **`reed.yaml`**：声明项目看板、Issue/PR 契约必填字段、豁免标签、目标分支与 `worktree.cloneDirs`。
+1. **`reed.yaml`**：声明可选 `minVersion`（SemVer 2.0.0 最低 CLI 版本约束，`dev` 本地构建不阻断）、可选 `board`（GitHub Project 看板配置；整块省略或 `board: {}` 时自动跳过看板同步，半配置仍严格校验）、Issue/PR 契约必填字段、豁免标签、目标分支与 `worktree.cloneDirs`。
 2. **`.agents/hooks.json`**：接入 `PreToolUse` 卡口，调用 `reed hook pre-tool-use`。
 3. **阶段 Skill**：`skills/` 下维护 5 个独立顶层 Skill（`reed-manage` / `reed-design` / `reed-implement` / `reed-ci` / `reed-review`），并内嵌于 `reed` 二进制。在目标项目仓库内执行 `reed skill install` 即可将 5 个白名单 `reed-*` Skill 释放到 `<repoRoot>/.agents/skills/`（不读写全局 `~/.agents/skills/`）；目标文件存在人工修改时（CRLF 归一化比对）默认拒绝覆盖并提示 `--force`。CLI 按 `REED_SKILL_DIR` → 项目级 `.agents/skills/reed-<role>/SKILL.md` → 二进制内嵌 `SkillsFS` 顺序读取，非 Git 目录下 `reed guide` 自动回退内嵌 Skill。
 
