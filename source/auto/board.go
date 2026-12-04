@@ -2,6 +2,7 @@ package auto
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -29,6 +30,7 @@ type BoardOptions struct {
 	Interval      time.Duration
 	AutoClose     bool
 	MaxRounds     int
+	StageTimeout  time.Duration
 	StartAuto     bool
 
 	// Optional hooks for deterministic offline testing (default to live Scan, ExecuteItem, git helpers).
@@ -132,6 +134,9 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 	}
 	if opts.MaxRounds <= 0 {
 		opts.MaxRounds = DefaultMaxRounds
+	}
+	if opts.StageTimeout <= 0 {
+		opts.StageTimeout = DefaultStageTimeout
 	}
 	if opts.ScanFn == nil {
 		opts.ScanFn = Scan
@@ -482,6 +487,17 @@ func (m *BoardModel) confirmClear() tea.Cmd {
 	return nil
 }
 
+func (m *BoardModel) effectiveStageTimeout(stage Stage) time.Duration {
+	timeout := m.opts.StageTimeout
+	if timeout <= 0 {
+		timeout = DefaultStageTimeout
+	}
+	if stage == StageClose && timeout > DefaultCloseTimeout {
+		return DefaultCloseTimeout
+	}
+	return timeout
+}
+
 func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 	if _, running := m.active[item.IssueNumber]; running {
 		return nil
@@ -498,7 +514,8 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 		}
 	}
 
-	wctx, cancel := context.WithCancel(m.ctx)
+	timeout := m.effectiveStageTimeout(item.Stage)
+	wctx, cancel := context.WithTimeout(m.ctx, timeout)
 	if m.logsByIssue == nil {
 		m.logsByIssue = make(map[int]*LogBuffer)
 	}
@@ -530,6 +547,10 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 	execFn := m.opts.ExecFn
 	return func() tea.Msg {
 		err := execFn(wctx, cfg, agent, item, autoClose, logs)
+		if errors.Is(wctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil {
+			logs.Append(fmt.Sprintf("[watchdog] stage %s timed out after %s; worker terminated", item.Stage, timeout))
+			err = fmt.Errorf("stage %s timed out after %s", item.Stage, timeout)
+		}
 		return workerDoneMsg{
 			issueNumber: item.IssueNumber,
 			stage:       item.Stage,

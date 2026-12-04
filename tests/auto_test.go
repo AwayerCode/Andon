@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1592,5 +1594,236 @@ func TestAuto_PollingLifecycleRefreshButtonAndErrorSmoothing(t *testing.T) {
 	_, _ = m.Update(rCmdErr())
 	if !strings.Contains(stripANSIForTest(m.View()), "ERROR: manual auth failure") {
 		t.Fatalf("expected manual refresh error to surface ERROR: immediately, got:\n%s", stripANSIForTest(m.View()))
+	}
+}
+
+func TestAuto_StageWatchdogTimeoutAndManualOffCancel(t *testing.T) {
+	cfg := &shared.Config{
+		RepoRoot: t.TempDir(),
+		Branches: shared.BranchesConfig{Dev: "dev"},
+		PR:       shared.PRConfig{TargetBranch: "dev"},
+	}
+
+	// 1. Watchdog timeout: Issue #101 hangs and times out at 40ms; Issue #102 is queued behind MaxParallel=1.
+	var exec101 atomic.Int32
+	var exec102 atomic.Int32
+	var issue102Done atomic.Bool
+	m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+		Config:       cfg,
+		Agent:        auto.AgentSpec{Name: "fake-agent"},
+		MaxParallel:  1,
+		MaxRounds:    2,
+		StageTimeout: 40 * time.Millisecond,
+		CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+			return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+		},
+		ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			items := []auto.BoardItem{
+				{
+					IssueNumber: 101,
+					IssueTitle:  "Hung worker",
+					Stage:       auto.StageImplement,
+					Scope:       []string{"source/a"},
+				},
+			}
+			if !issue102Done.Load() {
+				items = append(items, auto.BoardItem{
+					IssueNumber: 102,
+					IssueTitle:  "Queued worker",
+					Stage:       auto.StageImplement,
+					Scope:       []string{"source/b"},
+				})
+			}
+			return &auto.Snapshot{
+				RefreshedAt: time.Now(),
+				Items:       items,
+			}, nil
+		},
+		ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+			if item.IssueNumber == 101 {
+				n := exec101.Add(1)
+				if n == 1 {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				logs.Append("recovered after OFF->ON")
+				return nil
+			}
+			exec102.Add(1)
+			issue102Done.Store(true)
+			return nil
+		},
+	})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	if bm, ok := m.Init()().(tea.BatchMsg); ok {
+		_, _ = m.Update(bm[0]())
+	}
+
+	// Helper that drains non-timer tea.Cmds with a generous timeout for the 40ms watchdog.
+	drainCmds := func(cmd tea.Cmd) {
+		queue := []tea.Cmd{cmd}
+		for steps := 0; len(queue) > 0 && steps < 20; steps++ {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur == nil {
+				continue
+			}
+			ch := make(chan tea.Msg, 1)
+			go func(c tea.Cmd) { ch <- c() }(cur)
+			var msg tea.Msg
+			select {
+			case msg = <-ch:
+			case <-time.After(300 * time.Millisecond):
+				continue
+			}
+			if msg == nil {
+				continue
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				queue = append(queue, batch...)
+				continue
+			}
+			typeName := fmt.Sprintf("%T", msg)
+			if strings.Contains(typeName, "TickMsg") {
+				continue
+			}
+			_, next := m.Update(msg)
+			if next != nil {
+				queue = append(queue, next)
+			}
+		}
+	}
+
+	// Turn ON -> #101 starts and times out at 40ms, freeing slot for #102, without retrying #101.
+	_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	drainCmds(startCmd)
+
+	if got := exec101.Load(); got != 1 {
+		t.Fatalf("expected #101 to run exactly once (no auto-retry after watchdog timeout), got %d", got)
+	}
+	if got := exec102.Load(); got != 1 {
+		t.Fatalf("expected #102 to run once #101 released the slot, got %d", got)
+	}
+
+	// Verify #101 card is rendered blocked (not re-dispatched) and footer/modal show watchdog details.
+	// Trigger a scan while #101 is blocked to ensure it does not re-dispatch.
+	_, refreshCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	drainCmds(refreshCmd)
+	if got := exec101.Load(); got != 1 {
+		t.Fatalf("expected #101 to stay blocked across refresh, got %d runs", got)
+	}
+
+	viewAfterTimeout := stripANSIForTest(m.View())
+	if !strings.Contains(viewAfterTimeout, "blocked") {
+		t.Fatalf("expected blocked status pill on #101 after watchdog timeout:\n%s", viewAfterTimeout)
+	}
+
+	// Open modal for #101 (first card in Todo/col 0, x=15, y=5) to verify [watchdog] log line.
+	_, _ = m.Update(tea.MouseMsg{X: 15, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	modalView := stripANSIForTest(m.View())
+	if !strings.Contains(modalView, "[watchdog] stage implement timed out after 40ms; worker terminated") {
+		t.Fatalf("expected [watchdog] log entry in modal for #101:\n%s", modalView)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Toggle OFF -> ON clears the blocked lock and allows manual retry of #101.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	_, retryCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	drainCmds(retryCmd)
+	if got := exec101.Load(); got != 2 {
+		t.Fatalf("expected OFF->ON to clear watchdog lock and retry #101 (total 2), got %d", got)
+	}
+
+	// 2. Manual OFF cancellation remains distinct from watchdog timeout.
+	startedCh := make(chan struct{}, 1)
+	var cancelErr error
+	var cancelErrMu sync.Mutex
+	mOff := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+		Config:       cfg,
+		Agent:        auto.AgentSpec{Name: "fake-agent"},
+		MaxParallel:  1,
+		StageTimeout: 5 * time.Second,
+		CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+			return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+		},
+		ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			return &auto.Snapshot{
+				RefreshedAt: time.Now(),
+				Items: []auto.BoardItem{
+					{IssueNumber: 201, IssueTitle: "Manual cancel", Stage: auto.StageImplement, Scope: []string{"source/c"}},
+				},
+			}, nil
+		},
+		ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+			select {
+			case startedCh <- struct{}{}:
+			default:
+			}
+			<-ctx.Done()
+			cancelErrMu.Lock()
+			cancelErr = ctx.Err()
+			cancelErrMu.Unlock()
+			return ctx.Err()
+		},
+	})
+	_, _ = mOff.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+	if bm, ok := mOff.Init()().(tea.BatchMsg); ok {
+		_, _ = mOff.Update(bm[0]())
+	}
+
+	_, onCmd := mOff.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	if onCmd == nil {
+		t.Fatal("expected onCmd for #201")
+	}
+
+	doneMsgCh := make(chan tea.Msg, 4)
+	var dispatchBatch func(c tea.Cmd)
+	dispatchBatch = func(c tea.Cmd) {
+		if c == nil {
+			return
+		}
+		go func() {
+			msg := c()
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				for _, sub := range batch {
+					dispatchBatch(sub)
+				}
+				return
+			}
+			if fmt.Sprintf("%T", msg) == "auto.workerDoneMsg" {
+				doneMsgCh <- msg
+			}
+		}()
+	}
+	dispatchBatch(onCmd)
+
+	select {
+	case <-startedCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for #201 worker to start")
+	}
+
+	// Press '3' (OFF) while worker is running.
+	_, _ = mOff.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	var lateDone tea.Msg
+	select {
+	case lateDone = <-doneMsgCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for #201 worker cancellation")
+	}
+	_, _ = mOff.Update(lateDone)
+
+	cancelErrMu.Lock()
+	gotErr := cancelErr
+	cancelErrMu.Unlock()
+	if !errors.Is(gotErr, context.Canceled) {
+		t.Fatalf("expected manual OFF to produce context.Canceled, got %v", gotErr)
+	}
+	offView := stripANSIForTest(mOff.View())
+	if strings.Contains(offView, "timed out") || strings.Contains(offView, "ANDON:") {
+		t.Fatalf("expected manual OFF to not record spurious timeout error:\n%s", offView)
+	}
+	if !strings.Contains(offView, "Line OFF") {
+		t.Fatalf("expected Line OFF in footer:\n%s", offView)
 	}
 }
