@@ -411,7 +411,7 @@ func TestInit_DryRunCLIAndOutsideGitRepo(t *testing.T) {
 	restoreOutside := mockGitAndGH(t, "", "", "", "")
 	defer restoreOutside()
 	cmdOut := initcmd.NewCommand()
-	if err := cmdOut.Execute(); err == nil || !strings.Contains(err.Error(), "Git 仓库") {
+	if err := cmdOut.Execute(); err == nil || !strings.Contains(err.Error(), "Git repository") {
 		t.Fatalf("expected git repo error outside repo, got: %v", err)
 	}
 }
@@ -785,7 +785,7 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 	if repLegacy.HasFailures() {
 		t.Fatalf("legacy global skills must only warn, not fail: %+v", repLegacy.Summary)
 	}
-	if c := findCheck(t, repLegacy, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "andon-manage") || !strings.Contains(c.Message, "旧版全局") {
+	if c := findCheck(t, repLegacy, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "andon-manage") || !strings.Contains(c.Message, "legacy global") {
 		t.Fatalf("expected legacy global skills warn, got %+v", c)
 	}
 	// Verify doctor is strictly read-only and did NOT delete legacy global skills

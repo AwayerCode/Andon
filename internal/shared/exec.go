@@ -70,7 +70,7 @@ func defaultRunCommand(ctx context.Context, dir, stdin, name string, args ...str
 		if detail == "" {
 			detail = err.Error()
 		}
-		return stdout, stderr, fmt.Errorf("执行 %s %s 失败: %s", name, strings.Join(args, " "), detail)
+		return stdout, stderr, fmt.Errorf("command %s %s failed: %s", name, strings.Join(args, " "), detail)
 	}
 	return stdout, stderr, nil
 }
@@ -97,7 +97,7 @@ func RunJSON[T any](ctx context.Context, dir, name string, args ...string) (T, e
 	}
 	var out T
 	if err := json.Unmarshal([]byte(stdout), &out); err != nil {
-		return zero, fmt.Errorf("解析 %s %s JSON 输出失败: %w", name, strings.Join(args, " "), err)
+		return zero, fmt.Errorf("failed to parse JSON output from %s %s: %w", name, strings.Join(args, " "), err)
 	}
 	return out, nil
 }

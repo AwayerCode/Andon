@@ -57,7 +57,7 @@ type UninstallResult struct {
 func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
 	if trimmedRoot == "" {
-		return nil, fmt.Errorf("无法定位 Git 仓库根目录：andon skill install 仅支持在目标项目仓库内执行")
+		return nil, fmt.Errorf("failed to locate Git repository root: `andon skill install` must run inside a target repository")
 	}
 	cleanRoot := filepath.Clean(trimmedRoot)
 	skillsDir := filepath.Join(cleanRoot, ".agents", "skills")
@@ -91,7 +91,7 @@ func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
 		case errors.Is(err, os.ErrNotExist):
 			status = StatusCreated
 		case err != nil:
-			return nil, fmt.Errorf("无法读取目标 Skill 文件 %s: %w", targetFile, err)
+			return nil, fmt.Errorf("failed to read target skill file %s: %w", targetFile, err)
 		case bytes.Equal(shared.NormalizeLF(existing), shared.NormalizeLF(embedded)):
 			status = StatusUnchanged
 		case force:
@@ -116,7 +116,7 @@ func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
 
 	if len(result.Conflicts) > 0 {
 		return result, fmt.Errorf(
-			"检测到 %d 个阶段 Skill 已被修改，拒绝覆盖（如需强制覆盖请传入 --force）:\n  - %s",
+			"detected %d locally modified stage skill(s); refusing overwrite (pass --force to overwrite):\n  - %s",
 			len(result.Conflicts),
 			strings.Join(result.Conflicts, "\n  - "),
 		)
@@ -127,10 +127,10 @@ func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
 			continue
 		}
 		if err := os.MkdirAll(filepath.Dir(entry.item.Path), 0o755); err != nil {
-			return nil, fmt.Errorf("创建 Skill 目录失败 %s: %w", filepath.Dir(entry.item.Path), err)
+			return nil, fmt.Errorf("failed to create skill directory %s: %w", filepath.Dir(entry.item.Path), err)
 		}
 		if err := os.WriteFile(entry.item.Path, entry.content, 0o644); err != nil {
-			return nil, fmt.Errorf("写入 Skill 文件失败 %s: %w", entry.item.Path, err)
+			return nil, fmt.Errorf("failed to write skill file %s: %w", entry.item.Path, err)
 		}
 	}
 
@@ -142,7 +142,7 @@ func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
 func Uninstall(repoRoot string, dryRun bool) (*UninstallResult, error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
 	if trimmedRoot == "" {
-		return nil, fmt.Errorf("无法定位 Git 仓库根目录：andon skill uninstall 仅支持在目标项目仓库内执行")
+		return nil, fmt.Errorf("failed to locate Git repository root: `andon skill uninstall` must run inside a target repository")
 	}
 	cleanRoot := filepath.Clean(trimmedRoot)
 	skillsDir := filepath.Join(cleanRoot, ".agents", "skills")
@@ -164,7 +164,7 @@ func Uninstall(repoRoot string, dryRun bool) (*UninstallResult, error) {
 		case errors.Is(err, os.ErrNotExist):
 			status = StatusAbsent
 		case err != nil:
-			return nil, fmt.Errorf("无法检查目标 Skill 目录 %s: %w", targetDir, err)
+			return nil, fmt.Errorf("failed to inspect target skill directory %s: %w", targetDir, err)
 		default:
 			status = StatusRemoved
 		}
@@ -185,7 +185,7 @@ func Uninstall(repoRoot string, dryRun bool) (*UninstallResult, error) {
 			continue
 		}
 		if err := os.RemoveAll(item.Path); err != nil {
-			return nil, fmt.Errorf("删除 Skill 目录失败 %s: %w", item.Path, err)
+			return nil, fmt.Errorf("failed to remove skill directory %s: %w", item.Path, err)
 		}
 	}
 

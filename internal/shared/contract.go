@@ -32,12 +32,12 @@ func ExtractTopYAMLBlock(markdown string) (string, bool) {
 func ValidateYAMLContract(markdown string, requiredKeys []string, kind string) (map[string]any, error) {
 	block, ok := ExtractTopYAMLBlock(markdown)
 	if !ok {
-		return nil, fmt.Errorf("%s 正文顶部缺少 ```yaml 契约块（必填字段: %s）。", kind, strings.Join(requiredKeys, ", "))
+		return nil, fmt.Errorf("%s body is missing top ```yaml contract block (required fields: %s).", kind, strings.Join(requiredKeys, ", "))
 	}
 
 	var fields map[string]any
 	if err := yaml.Unmarshal([]byte(block), &fields); err != nil {
-		return nil, fmt.Errorf("%s 顶部 YAML 契约解析失败: %w", kind, err)
+		return nil, fmt.Errorf("failed to parse top YAML contract in %s: %w", kind, err)
 	}
 	if fields == nil {
 		fields = map[string]any{}
@@ -51,7 +51,7 @@ func ValidateYAMLContract(markdown string, requiredKeys []string, kind string) (
 		}
 	}
 	if len(missing) > 0 {
-		return nil, fmt.Errorf("%s 顶部 YAML 契约缺少或为空的必填字段: %s。", kind, strings.Join(missing, ", "))
+		return nil, fmt.Errorf("%s top YAML contract has missing or empty required fields: %s.", kind, strings.Join(missing, ", "))
 	}
 	return fields, nil
 }
@@ -102,7 +102,7 @@ func ExtractLinkedIssueNumber(fields map[string]any) (int, bool) {
 func ParsePositiveInt(raw, label string) (int, error) {
 	cleaned := strings.TrimPrefix(strings.TrimSpace(raw), "#")
 	if !positiveIntRe.MatchString(cleaned) {
-		return 0, fmt.Errorf("参数 <%s> 必须是正整数，收到: %q", label, raw)
+		return 0, fmt.Errorf("argument <%s> must be a positive integer, got: %q", label, raw)
 	}
 	return strconv.Atoi(cleaned)
 }
@@ -111,7 +111,7 @@ func ParsePositiveInt(raw, label string) (int, error) {
 func ParseCommitSHA(raw string) (string, error) {
 	cleaned := strings.TrimSpace(raw)
 	if !commitSHARe.MatchString(cleaned) {
-		return "", fmt.Errorf("--since 必须是 7~40 位十六进制 Git Commit SHA（禁止传入自由文本），收到: %q", raw)
+		return "", fmt.Errorf("--since must be a 7-40 character hex Git commit SHA (free text is not allowed), got: %q", raw)
 	}
 	return cleaned, nil
 }

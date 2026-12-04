@@ -41,7 +41,7 @@ func NormalizeSkillRole(role string) (string, error) {
 	case "design", "implement", "ci", "review", "manage":
 		return normalized, nil
 	default:
-		return "", fmt.Errorf("未知阶段 Skill %q，仅支持: design | implement | ci | review | manage", role)
+		return "", fmt.Errorf("unknown stage skill %q, supported values: design | implement | ci | review | manage", role)
 	}
 }
 
@@ -54,7 +54,7 @@ func ReadEmbeddedRoleSkill(role string) ([]byte, error) {
 	embedPath := path.Join("skills", "andon-"+normalized, "SKILL.md")
 	raw, err := andon.SkillsFS.ReadFile(embedPath)
 	if err != nil {
-		return nil, fmt.Errorf("无法读取内嵌阶段 Skill %s: %w", embedPath, err)
+		return nil, fmt.Errorf("failed to read embedded stage skill %s: %w", embedPath, err)
 	}
 	return raw, nil
 }
@@ -74,7 +74,7 @@ func ReadRoleSkill(repoRoot, role string) (string, error) {
 		skillPath := filepath.Join(envDir, skillDirName, "SKILL.md")
 		raw, err := os.ReadFile(skillPath)
 		if err != nil {
-			return "", fmt.Errorf("无法读取阶段 Skill %s (ANDON_SKILL_DIR): %w", skillPath, err)
+			return "", fmt.Errorf("failed to read stage skill %s (ANDON_SKILL_DIR): %w", skillPath, err)
 		}
 		return strings.TrimSpace(string(raw)), nil
 	}
@@ -86,7 +86,7 @@ func ReadRoleSkill(repoRoot, role string) (string, error) {
 			return strings.TrimSpace(string(raw)), nil
 		}
 		if !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("无法读取项目阶段 Skill %s: %w", projectPath, err)
+			return "", fmt.Errorf("failed to read project stage skill %s: %w", projectPath, err)
 		}
 	}
 

@@ -14,7 +14,7 @@ import (
 func NewCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "skill",
-		Short: "管理当前项目 .agents/skills/ 下的 5 个 andon-* 阶段 Skill",
+		Short: "Manage the 5 project-level andon-* stage skills under .agents/skills/",
 	}
 	cmd.AddCommand(newInstallCmd(), newUninstallCmd())
 	return cmd
@@ -36,7 +36,7 @@ func newInstallCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "install",
-		Short: "将内嵌的 5 个 andon-* 阶段 Skill 释放到当前仓库 .agents/skills/",
+		Short: "Extract the 5 embedded andon-* stage skills into <repoRoot>/.agents/skills/",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			repoRoot, err := shared.RepoRoot()
@@ -56,8 +56,8 @@ func newInstallCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&force, "force", false, "强制覆盖已被人工修改的 andon-* Skill 文件")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "以 JSON 预览安装计划且不写磁盘")
+	cmd.Flags().BoolVar(&force, "force", false, "Force overwrite locally modified andon-* skill files")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview install plan as JSON without writing to disk")
 	return cmd
 }
 
@@ -65,7 +65,7 @@ func newUninstallCmd() *cobra.Command {
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:   "uninstall",
-		Short: "仅移除当前仓库 .agents/skills/ 下白名单 5 个 andon-* 目录并保留无关 Skill",
+		Short: "Remove only the 5 allowlisted andon-* directories under .agents/skills/, preserving unrelated skills",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			repoRoot, err := shared.RepoRoot()
@@ -85,6 +85,6 @@ func newUninstallCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "以 JSON 预览卸载计划且不删磁盘文件")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview uninstall plan as JSON without deleting files")
 	return cmd
 }

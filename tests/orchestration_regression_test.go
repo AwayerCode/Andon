@@ -131,7 +131,7 @@ func TestPRMerge_BlocksUnexemptTargetBranchAndAllowsExempt(t *testing.T) {
 	}
 
 	err := runMerge(`{"number":99,"body":"no yaml block at all","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/bypass","labels":[]}`)
-	if err == nil || !strings.Contains(err.Error(), "未带豁免标签") || strings.Contains(err.Error(), "--cleanup") {
+	if err == nil || !strings.Contains(err.Error(), "without an exempt label") || strings.Contains(err.Error(), "--cleanup") {
 		t.Fatalf("expected unexempt PR targeting dev to be blocked without --cleanup hint, got: %v", err)
 	}
 
@@ -149,7 +149,7 @@ func TestPRMerge_BlocksUnexemptTargetBranchAndAllowsExempt(t *testing.T) {
 func TestIssueCreate_BoardSyncFailureReportsCreatedURL(t *testing.T) {
 	repoRoot, _ := setupTestRepo(t)
 	bodyPath := filepath.Join(repoRoot, "issue.md")
-	body := "```yaml\nscope: [a]\ninvariants: [b]\nnon_goals: [c]\nacceptance: [d]\n```\n\n## 目标\n"
+	body := "```yaml\nscope: [a]\ninvariants: [b]\nnon_goals: [c]\nacceptance: [d]\n```\n\n## Goal\n"
 	if err := os.WriteFile(bodyPath, []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -206,20 +206,20 @@ func TestIssueStatus_ConflictingArgsAndDryRunOptionCheck(t *testing.T) {
 
 	cmd := issue.NewCommand()
 	cmd.SetArgs([]string{"status", "42", "done", "--status", "todo"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "冲突") {
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "conflicting") {
 		t.Fatalf("expected conflicting status error, got: %v", err)
 	}
 
 	cmd2 := issue.NewCommand()
 	cmd2.SetArgs([]string{"status", "42", "done", "--dry-run"})
-	if err := cmd2.Execute(); err == nil || !strings.Contains(err.Error(), "缺少选项") {
+	if err := cmd2.Execute(); err == nil || !strings.Contains(err.Error(), "missing option") {
 		t.Fatalf("expected dry-run missing option error, got: %v", err)
 	}
 }
 
 func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	repoRoot, _ := setupTestRepo(t)
-	validIssueBody := "```yaml\\nscope: [a]\\ninvariants: [b]\\nnon_goals: [c]\\nacceptance: [d]\\n```\\n\\n## 目标"
+	validIssueBody := "```yaml\\nscope: [a]\\ninvariants: [b]\\nnon_goals: [c]\\nacceptance: [d]\\n```\\n\\n## Goal"
 
 	var (
 		mu             sync.Mutex
@@ -282,7 +282,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	if !strings.Contains(stdout, "andon worktree setup") || !strings.Contains(stdout, "# Role implement") {
 		t.Fatalf("stdout missing worktree setup hint or implement skill: %q", stdout)
 	}
-	if !strings.Contains(stderr, "[andon-issue] Issue #55 已同步") {
+	if !strings.Contains(stderr, "[andon-issue] Synced Issue #55") {
 		t.Fatalf("expected board sync log on stderr, got: %q", stderr)
 	}
 
@@ -405,7 +405,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 
 func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	repoRoot, _ := setupTestRepo(t)
-	validIssueBody := "```yaml\\nscope: [a]\\ninvariants: [b]\\nnon_goals: [c]\\nacceptance: [d]\\n```\\n\\n## 目标"
+	validIssueBody := "```yaml\\nscope: [a]\\ninvariants: [b]\\nnon_goals: [c]\\nacceptance: [d]\\n```\\n\\n## Goal"
 	validPRBody := "```yaml\\nissue: \\\"#55\\\"\\ndeviations: none\\nevidence: [ok]\\n```\\n"
 
 	var (
@@ -457,16 +457,16 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	prBase = "main"
 	cmd = task.NewCommand()
 	cmd.SetArgs([]string{"review", "55", "88"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "目标分支") {
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "targetBranch") {
 		t.Fatalf("expected wrong baseRefName rejection, got: %v", err)
 	}
 	prBase = "dev"
 
 	// 2. Anti-spin guard: REQUEST_CHANGES on current headRefOid without --since
-	reviewsJSON = `[{"state":"CHANGES_REQUESTED","body":"## 验收结论：REQUEST_CHANGES\n- Blocker A","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"bbbbbbb2"}}]`
+	reviewsJSON = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\n- Blocker A","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"bbbbbbb2"}}]`
 	cmd = task.NewCommand()
 	cmd.SetArgs([]string{"review", "55", "88"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "尚未推送新提交") {
+	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "no new commits") {
 		t.Fatalf("expected anti-spin guard error, got: %v", err)
 	}
 
@@ -483,7 +483,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	if !strings.HasPrefix(stdout, "# Task: Review PR #88 for Issue #55\n") {
 		t.Fatalf("unexpected review header: %q", stdout)
 	}
-	if !strings.Contains(stdout, "- Workspace Mode: readonly") || !strings.Contains(stdout, "严禁直接 read_file 工作区源码判定 PR 内容") {
+	if !strings.Contains(stdout, "- Workspace Mode: readonly") || !strings.Contains(stdout, "never rely on reading working-tree files directly to judge PR code") {
 		t.Fatalf("expected readonly mode and read_file warning in prompt: %q", stdout)
 	}
 	if !strings.Contains(stdout, "CI(SUCCESS)") {
@@ -491,7 +491,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	}
 
 	// 4. Auto incremental review after REQUEST_CHANGES on older commit inlines prior verbatim body
-	reviewsJSON = `[{"state":"CHANGES_REQUESTED","body":"## 验收结论：REQUEST_CHANGES\n- Blocker 1: fix nil check","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"aaaaaaa1"}}]`
+	reviewsJSON = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\n- Blocker 1: fix nil check","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"aaaaaaa1"}}]`
 	stdout, _, err = captureOutputs(t, func() error {
 		c := task.NewCommand()
 		c.SetArgs([]string{"review", "55", "88", "--json"})

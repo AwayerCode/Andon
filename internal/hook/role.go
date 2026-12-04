@@ -214,7 +214,7 @@ func matchesModePrefix(line, prefix string) bool {
 	if rest == "" {
 		return true
 	}
-	return rest[0] == ' ' || rest[0] == '\t' || rest[0] == '(' || strings.HasPrefix(rest, "（")
+	return rest[0] == ' ' || rest[0] == '\t' || rest[0] == '('
 }
 
 func classifyReviewWorkspaceMode(lines []string) Role {

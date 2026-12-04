@@ -18,7 +18,7 @@ import (
 func NewCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "hook",
-		Short: "编辑器与工具调用前置卡口（PreToolUse 等）",
+		Short: "Editor and tool-call preflight guardrails (PreToolUse, etc.)",
 	}
 	cmd.AddCommand(newPreToolUseCmd())
 	return cmd
@@ -27,7 +27,7 @@ func NewCommand() *cobra.Command {
 func newPreToolUseCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:           "pre-tool-use",
-		Short:         "执行 Antigravity PreToolUse 命令防绕过拦截（fail-open，stdout 仅输出单行 JSON）",
+		Short:         "Run Antigravity PreToolUse bypass prevention gate (fail-open; prints single-line JSON to stdout)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Run: func(_ *cobra.Command, _ []string) {

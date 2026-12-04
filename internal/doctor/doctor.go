@@ -175,14 +175,14 @@ func checkGit(deps Deps) CheckItem {
 		return CheckItem{
 			Name:    "git",
 			Status:  StatusFail,
-			Message: fmt.Sprintf("未在 PATH 中找到 git: %v", err),
-			Hint:    "请安装 git 并确保其在 PATH 中可用",
+			Message: fmt.Sprintf("git not found in PATH: %v", err),
+			Hint:    "Install git and ensure it is available in PATH",
 		}
 	}
 	return CheckItem{
 		Name:    "git",
 		Status:  StatusOK,
-		Message: fmt.Sprintf("git 可用 (%s)", gitPath),
+		Message: fmt.Sprintf("git available (%s)", gitPath),
 	}
 }
 
@@ -192,22 +192,22 @@ func checkGH(ctx context.Context, deps Deps, repoRoot string) (CheckItem, bool) 
 		return CheckItem{
 			Name:    "gh",
 			Status:  StatusFail,
-			Message: fmt.Sprintf("未在 PATH 中找到 gh: %v", err),
-			Hint:    "请安装 GitHub CLI (gh) 并执行 gh auth login",
+			Message: fmt.Sprintf("gh not found in PATH: %v", err),
+			Hint:    "Install GitHub CLI (gh) and run `gh auth login`",
 		}, false
 	}
 	if _, _, err := shared.RunCommand(ctx, repoRoot, "gh", "auth", "status"); err != nil {
 		return CheckItem{
 			Name:    "gh",
 			Status:  StatusFail,
-			Message: fmt.Sprintf("gh 已安装 (%s)，但未登录或认证失效: %v", ghPath, err),
-			Hint:    "请执行 gh auth login 完成 GitHub CLI 登录",
+			Message: fmt.Sprintf("gh is installed (%s) but not authenticated: %v", ghPath, err),
+			Hint:    "Run `gh auth login` to authenticate GitHub CLI",
 		}, false
 	}
 	return CheckItem{
 		Name:    "gh",
 		Status:  StatusOK,
-		Message: fmt.Sprintf("gh 可用且已登录 (%s)", ghPath),
+		Message: fmt.Sprintf("gh available and authenticated (%s)", ghPath),
 	}, true
 }
 
@@ -216,7 +216,7 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 		return CheckItem{
 			Name:    "config",
 			Status:  StatusSkip,
-			Message: "当前目录不在 Git 仓库内，跳过 andon.yaml 检查",
+			Message: "Not inside a Git repository; skipping andon.yaml check",
 		}, nil
 	}
 
@@ -225,8 +225,8 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 		return CheckItem{
 			Name:    "config",
 			Status:  StatusFail,
-			Message: fmt.Sprintf("缺少项目配置文件 %s", cfgPath),
-			Hint:    "请执行 andon init 生成最小可用 andon.yaml",
+			Message: fmt.Sprintf("Missing project config file %s", cfgPath),
+			Hint:    "Run `andon init` to generate a minimal valid andon.yaml",
 		}, nil
 	}
 
@@ -235,24 +235,24 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 		return CheckItem{
 			Name:    "config",
 			Status:  StatusFail,
-			Message: fmt.Sprintf("andon.yaml 校验失败: %v", err),
-			Hint:    "请根据错误提示修复 andon.yaml 配置",
+			Message: fmt.Sprintf("andon.yaml validation failed: %v", err),
+			Hint:    "Fix andon.yaml based on the validation error",
 		}, nil
 	}
 
 	minVer := cfg.MinVersion
 	if minVer == "" {
-		minVer = "未设置"
+		minVer = "unset"
 	}
-	boardDesc := "未启用"
+	boardDesc := "disabled"
 	if cfg.HasBoard() {
-		boardDesc = fmt.Sprintf("已启用 (%s#%d)", cfg.Board.Owner, cfg.Board.ProjectNumber)
+		boardDesc = fmt.Sprintf("enabled (%s#%d)", cfg.Board.Owner, cfg.Board.ProjectNumber)
 	}
 
 	return CheckItem{
 		Name:    "config",
 		Status:  StatusOK,
-		Message: fmt.Sprintf("andon.yaml 合法（targetBranch=%s, minVersion=%s, board=%s）", cfg.PR.TargetBranch, minVer, boardDesc),
+		Message: fmt.Sprintf("andon.yaml is valid (targetBranch=%s, minVersion=%s, board=%s)", cfg.PR.TargetBranch, minVer, boardDesc),
 	}, cfg
 }
 
@@ -261,28 +261,28 @@ func checkBoard(ctx context.Context, repoRoot string, cfg *shared.Config, ghOK b
 		return CheckItem{
 			Name:    "board",
 			Status:  StatusSkip,
-			Message: "当前目录不在 Git 仓库内，跳过看板连通性检查",
+			Message: "Not inside a Git repository; skipping board connectivity check",
 		}
 	}
 	if cfg == nil {
 		return CheckItem{
 			Name:    "board",
 			Status:  StatusSkip,
-			Message: "andon.yaml 未通过校验，跳过看板连通性检查",
+			Message: "andon.yaml failed validation; skipping board connectivity check",
 		}
 	}
 	if !cfg.HasBoard() {
 		return CheckItem{
 			Name:    "board",
 			Status:  StatusSkip,
-			Message: "未配置 andon.yaml.board（零看板模式），跳过看板连通性检查",
+			Message: "andon.yaml.board is not configured (board-free mode); skipping board connectivity check",
 		}
 	}
 	if !ghOK {
 		return CheckItem{
 			Name:    "board",
 			Status:  StatusSkip,
-			Message: "gh 不可用或未登录，跳过看板连通性检查",
+			Message: "gh is unavailable or unauthenticated; skipping board connectivity check",
 		}
 	}
 
@@ -291,8 +291,8 @@ func checkBoard(ctx context.Context, repoRoot string, cfg *shared.Config, ghOK b
 		return CheckItem{
 			Name:    "board",
 			Status:  StatusFail,
-			Message: fmt.Sprintf("GitHub Project 看板不可达（%s#%d）: %v", cfg.Board.Owner, cfg.Board.ProjectNumber, err),
-			Hint:    "请检查 andon.yaml 中的 board.owner / board.projectNumber / board.statusField，或执行 gh auth refresh -s project 补充权限",
+			Message: fmt.Sprintf("GitHub Project board unreachable (%s#%d): %v", cfg.Board.Owner, cfg.Board.ProjectNumber, err),
+			Hint:    "Check board.owner / board.projectNumber / board.statusField in andon.yaml, or run `gh auth refresh -s project`",
 		}
 	}
 
@@ -307,15 +307,15 @@ func checkBoard(ctx context.Context, repoRoot string, cfg *shared.Config, ghOK b
 		return CheckItem{
 			Name:    "board",
 			Status:  StatusFail,
-			Message: fmt.Sprintf("Project #%d 的字段 %q 缺少配置的状态选项: %s", cfg.Board.ProjectNumber, cfg.Board.StatusField, strings.Join(missingOpts, ", ")),
-			Hint:    "请核对 andon.yaml.board.statuses 与 GitHub Project 看板状态选项名称",
+			Message: fmt.Sprintf("Project #%d field %q is missing configured status option(s): %s", cfg.Board.ProjectNumber, cfg.Board.StatusField, strings.Join(missingOpts, ", ")),
+			Hint:    "Verify andon.yaml.board.statuses matches the GitHub Project status option names",
 		}
 	}
 
 	return CheckItem{
 		Name:    "board",
 		Status:  StatusOK,
-		Message: fmt.Sprintf("GitHub Project 看板连通正常（%s#%d, field=%s, id=%s）", cfg.Board.Owner, cfg.Board.ProjectNumber, cfg.Board.StatusField, meta.ProjectID),
+		Message: fmt.Sprintf("GitHub Project board reachable (%s#%d, field=%s, id=%s)", cfg.Board.Owner, cfg.Board.ProjectNumber, cfg.Board.StatusField, meta.ProjectID),
 	}
 }
 
@@ -324,7 +324,7 @@ func checkHooks(repoRoot string) CheckItem {
 		return CheckItem{
 			Name:    "hooks",
 			Status:  StatusSkip,
-			Message: "当前目录不在 Git 仓库内，跳过 .agents/hooks.json 检查",
+			Message: "Not inside a Git repository; skipping .agents/hooks.json check",
 		}
 	}
 
@@ -334,16 +334,16 @@ func checkHooks(repoRoot string) CheckItem {
 		return CheckItem{
 			Name:    "hooks",
 			Status:  StatusWarn,
-			Message: fmt.Sprintf("未找到 %s，PreToolUse 卡口尚未接入", hooksPath),
-			Hint:    "请执行 andon init 接入 .agents/hooks.json",
+			Message: fmt.Sprintf("%s not found; PreToolUse gate is not configured", hooksPath),
+			Hint:    "Run `andon init` to configure .agents/hooks.json",
 		}
 	}
 	if err != nil {
 		return CheckItem{
 			Name:    "hooks",
 			Status:  StatusFail,
-			Message: fmt.Sprintf("无法读取 %s: %v", hooksPath, err),
-			Hint:    "请检查 .agents/hooks.json 文件权限与路径",
+			Message: fmt.Sprintf("Failed to read %s: %v", hooksPath, err),
+			Hint:    "Check permissions and path for .agents/hooks.json",
 		}
 	}
 
@@ -353,7 +353,7 @@ func checkHooks(repoRoot string) CheckItem {
 			Name:    "hooks",
 			Status:  StatusFail,
 			Message: err.Error(),
-			Hint:    "请修复 .agents/hooks.json 的 JSON 格式后重试",
+			Hint:    "Fix the JSON syntax in .agents/hooks.json and retry",
 		}
 	}
 
@@ -362,8 +362,8 @@ func checkHooks(repoRoot string) CheckItem {
 		return CheckItem{
 			Name:    "hooks",
 			Status:  StatusWarn,
-			Message: fmt.Sprintf("%s 语法合法，但未检测到调用 andon hook pre-tool-use 的 PreToolUse 卡口", hooksPath),
-			Hint:    "请执行 andon init 合并注入 andon-workflow-gate",
+			Message: fmt.Sprintf("%s is valid JSON, but no PreToolUse hook invoking `andon hook pre-tool-use` was found", hooksPath),
+			Hint:    "Run `andon init` to merge andon-workflow-gate",
 		}
 	}
 
@@ -371,13 +371,13 @@ func checkHooks(repoRoot string) CheckItem {
 		return CheckItem{
 			Name:    "hooks",
 			Status:  StatusOK,
-			Message: fmt.Sprintf(".agents/hooks.json 已接入 PreToolUse 卡口（group=%s, command=%q）", groupName, matchedCmd),
+			Message: fmt.Sprintf(".agents/hooks.json has PreToolUse gate wired (group=%s, command=%q)", groupName, matchedCmd),
 		}
 	}
 	return CheckItem{
 		Name:    "hooks",
 		Status:  StatusOK,
-		Message: fmt.Sprintf(".agents/hooks.json 已接入 PreToolUse 卡口（command=%q）", matchedCmd),
+		Message: fmt.Sprintf(".agents/hooks.json has PreToolUse gate wired (command=%q)", matchedCmd),
 	}
 }
 
@@ -385,15 +385,15 @@ func decodeJSONObject(raw []byte, source string) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var val any
 	if err := dec.Decode(&val); err != nil {
-		return nil, fmt.Errorf("%s 不是合法 JSON: %w", source, err)
+		return nil, fmt.Errorf("%s is not valid JSON: %w", source, err)
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("%s 存在多余尾部内容，不是合法 JSON", source)
+		return nil, fmt.Errorf("%s has trailing content and is not valid JSON", source)
 	}
 	obj, ok := val.(map[string]any)
 	if !ok || obj == nil {
-		return nil, fmt.Errorf("%s 顶层必须是 JSON 对象", source)
+		return nil, fmt.Errorf("%s top-level value must be a JSON object", source)
 	}
 	return obj, nil
 }
@@ -576,10 +576,10 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 		}
 		if len(envMissing) > 0 {
 			status = StatusWarn
-			messages = append(messages, fmt.Sprintf("ANDON_SKILL_DIR=%s 缺失或不可读: %s", envDir, strings.Join(envMissing, ", ")))
-			hints = append(hints, "请补全 ANDON_SKILL_DIR 下的 5 个 andon-* Skill，或取消设置 ANDON_SKILL_DIR")
+			messages = append(messages, fmt.Sprintf("ANDON_SKILL_DIR=%s missing or unreadable: %s", envDir, strings.Join(envMissing, ", ")))
+			hints = append(hints, "Populate all 5 andon-* skills under ANDON_SKILL_DIR or unset ANDON_SKILL_DIR")
 		} else {
-			messages = append(messages, fmt.Sprintf("ANDON_SKILL_DIR=%s 完整（5/5）", envDir))
+			messages = append(messages, fmt.Sprintf("ANDON_SKILL_DIR=%s complete (5/5)", envDir))
 		}
 	}
 
@@ -622,28 +622,28 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 		}
 
 		if len(missing) == 0 && len(drifted) == 0 && len(unreadable) == 0 {
-			messages = append(messages, fmt.Sprintf("项目级 .agents/skills/andon-* 完整（5/5）且与内嵌版本一致（source=%s）", effectiveSource))
+			messages = append(messages, fmt.Sprintf("Project .agents/skills/andon-* complete (5/5) and matches embedded version (source=%s)", effectiveSource))
 		} else {
 			status = StatusWarn
 			var issues []string
 			if len(missing) > 0 {
-				issues = append(issues, fmt.Sprintf("缺失: %s", strings.Join(missing, ", ")))
+				issues = append(issues, fmt.Sprintf("missing: %s", strings.Join(missing, ", ")))
 			}
 			if len(drifted) > 0 {
-				issues = append(issues, fmt.Sprintf("与内嵌版本存在漂移: %s", strings.Join(drifted, ", ")))
+				issues = append(issues, fmt.Sprintf("drifted from embedded: %s", strings.Join(drifted, ", ")))
 			}
 			if len(unreadable) > 0 {
-				issues = append(issues, fmt.Sprintf("不可读: %s", strings.Join(unreadable, ", ")))
+				issues = append(issues, fmt.Sprintf("unreadable: %s", strings.Join(unreadable, ", ")))
 			}
-			messages = append(messages, fmt.Sprintf("项目级 .agents/skills/andon-* 异常（source=%s；%s）", effectiveSource, strings.Join(issues, "；")))
-			hints = append(hints, "请执行 andon skill install --force 同步项目级 5 个 andon-* Skill")
+			messages = append(messages, fmt.Sprintf("Project .agents/skills/andon-* issues (source=%s; %s)", effectiveSource, strings.Join(issues, "; ")))
+			hints = append(hints, "Run `andon skill install --force` to sync all 5 project-level andon-* skills")
 		}
 	} else {
 		if envDir != "" {
 			effectiveSource = "env"
 		} else {
 			effectiveSource = "embedded"
-			messages = append(messages, "当前目录不在 Git 仓库内，使用内嵌 SkillsFS 兜底（5/5，source=embedded）")
+			messages = append(messages, "Not inside a Git repository; falling back to embedded SkillsFS (5/5, source=embedded)")
 		}
 	}
 
@@ -668,15 +668,15 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 		}
 		if len(legacyFound) > 0 {
 			status = StatusWarn
-			messages = append(messages, fmt.Sprintf("检测到旧版全局 Skill 残留（%s）: %s", globalSkillsDir, strings.Join(legacyFound, ", ")))
-			hints = append(hints, fmt.Sprintf("建议手动清理 %s 下的旧版 andon* 目录，避免与项目级 Skill 冲突", globalSkillsDir))
+			messages = append(messages, fmt.Sprintf("Detected legacy global skill residue (%s): %s", globalSkillsDir, strings.Join(legacyFound, ", ")))
+			hints = append(hints, fmt.Sprintf("Remove legacy andon* directories under %s to avoid conflicts with project-level skills", globalSkillsDir))
 		}
 	}
 
 	return CheckItem{
 		Name:    "skills",
 		Status:  status,
-		Message: strings.Join(messages, "；"),
-		Hint:    strings.Join(hints, "；"),
+		Message: strings.Join(messages, "; "),
+		Hint:    strings.Join(hints, "; "),
 	}
 }

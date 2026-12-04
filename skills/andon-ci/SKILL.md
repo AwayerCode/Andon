@@ -1,26 +1,26 @@
 ---
 name: andon-ci
-description: AI-Native 工程 Pipeline CI 自动质检阶段规范：负责第一道机械质检流水线（.github/workflows/ci.yml 及离线校验/回归门禁）的设计、增删改、红灯排查，以及将第二道 Review 或线上教训沉淀为确定性自动检查。
+description: "AI-native engineering pipeline CI automated quality-gate specification: design, maintain, and troubleshoot the first-line mechanical verification pipeline (.github/workflows/ci.yml and offline checks/regression gates), and codify review or production lessons into deterministic CI checks."
 ---
 
-# CI 机械质检（CI）
+# CI Mechanical Quality Gate (CI)
 
-CI 是代码合入前的**第一道自动质检防线**（云端干净环境机械验证），与第二道人工/独立对抗审查（`review`）分工协作。日常 PR 的 CI 执行由 GitHub Actions 自动触发、`andon pr close` 自动卡门禁；本规范仅在**设计/修改 CI、排查红灯、或把新教训沉淀进 CI** 时按需加载。
+CI is the **first line of automated defense** before merge (deterministic mechanical verification in a clean cloud environment), complementing the second line of independent adversarial review (`review`). Routine PR CI runs automatically on GitHub Actions and is enforced by `andon pr close`; load this skill when **designing/editing CI, debugging red builds, or codifying new lessons into CI**.
 
-## 1. 触发与省额度原则
-1. **避免重复跑**：CI 仅由 `pull_request`（及手动 `workflow_dispatch` 兜底）触发，不在合并后的 `push` 上重复跑完全相同的检查；同一分支/PR 开启 `cancel-in-progress: true`。
-2. **改哪跑哪**：通过路径过滤只运行改动涉及的子项目检查；改动共享契约/模型（如 `shared/*`）时联动运行所有消费端；改动 `ci.yml` 自身或手动触发时全量运行；纯根文档改动跳过构建与测试。
-3. **控制高倍率机器**：macOS（10x 扣分钟）与 Windows（2x 扣分钟）Runner 仅用于正式打包发布工作流，日常 PR 检查统一使用 `ubuntu-latest`。
+## 1. Triggers & Quota Discipline
+1. **Avoid duplicate runs**: Trigger CI on `pull_request` (plus manual `workflow_dispatch` fallback), not duplicate identical checks on post-merge `push`; enable `cancel-in-progress: true` per branch/PR.
+2. **Test what changed**: Use path filtering so only affected sub-projects run; when shared contracts/models (e.g. `shared/*`) change, run all consumers; run the full suite when `ci.yml` itself changes or on manual dispatch; skip builds and tests for docs-only root edits.
+3. **Control multiplier runners**: Reserve macOS (10x minutes) and Windows (2x minutes) runners for release/packaging workflows; standardize routine PR checks on `ubuntu-latest`.
 
-## 2. 检查内容与分层原则
-1. **PR 快检只放纯离线、确定性项**：在全新干净环境里严格执行依赖安装（`npm ci`）、类型检查、架构/协议/契约边界检查、生产构建与离线单测；严禁把依赖外网、易抖动或靠运气的用例放进 PR 必过门禁。
-2. **重型检查单独分层**：需要起真实数据库或耗时较长的全链路集成测试，不塞进每次日常 PR 快检，按需放到发版 PR（如指向 `main`）或手动触发任务里执行。
-3. **同步维护映射**：新增子项目、技术栈、架构检查脚本或测试套件时，必须同步更新 `.github/workflows/ci.yml` 中的变更探测映射与对应 Job。
+## 2. Check Scope & Layering
+1. **Keep PR fast gates purely offline and deterministic**: Run clean dependency installs (`npm ci` or equivalent), type checks, architecture/protocol/contract boundary checks, production builds, and offline unit tests; never put network-dependent or flaky tests in required PR gates.
+2. **Separate heavy suites**: Do not pack real-database or long end-to-end integration tests into every routine PR check; run them on release PRs (e.g. targeting `main`) or manual dispatches.
+3. **Keep routing maps in sync**: Whenever adding a sub-project, stack, architecture script, or test suite, update change-detection mappings and corresponding jobs in `.github/workflows/ci.yml`.
 
-## 3. 第二道向第一道沉淀（Review → CI）
-1. 独立 Review 或线上故障每次抓出“能用代码稳定复现”的通用缺陷（如跨子项目误引依赖、越权边界、软删除漏过滤、契约漂移），优先补成确定性单测或静态边界脚本纳入 CI，让第一道防线以后永久自动拦截，不靠人肉或提示词记忆重复防呆。
+## 3. Promote Second-Line Findings to First-Line Checks (Review -> CI)
+1. Whenever independent review or production incidents uncover a reproducible class of defect (e.g. forbidden cross-package imports, authorization gaps, missing soft-delete filters, contract drift), codify it into a deterministic unit test or static check in CI so the first line catches it permanently without relying on human or prompt memory.
 
-## 4. 红灯排查与防作弊红线
-1. CI 报红时先查明真实根因（代码缺陷、漏写依赖、跨目录引用或工作流配置错误），彻底修复后重跑验证。
-2. **严禁伪造绿灯**：禁止通过删除/注释失败用例、添加 `continue-on-error: true`、放宽检查范围或强行跳过门禁让 CI 变绿。
-3. 修改 `.github/workflows/ci.yml` 后，提交前必须做本地 YAML 语法解析校验并核对变更路由逻辑无遗漏。
+## 4. Red-Build Triage & Anti-Cheating Red Lines
+1. When CI fails, identify and fix the real root cause (code bug, missing dependency, cross-directory import, or workflow misconfiguration) and re-verify.
+2. **Never fake a green build**: Never delete or comment out failing tests, add `continue-on-error: true`, narrow check coverage, or bypass gates to turn CI green.
+3. After editing `.github/workflows/ci.yml`, validate YAML syntax locally and verify change-routing logic covers every case before committing.

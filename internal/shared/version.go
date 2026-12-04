@@ -66,17 +66,17 @@ func (v VersionInfo) String() string {
 func ParseSemVer(raw string) (SemVer, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return SemVer{}, fmt.Errorf("版本号不能为空")
+		return SemVer{}, fmt.Errorf("version string cannot be empty")
 	}
 	s = strings.TrimPrefix(s, "v")
 	if s == "" {
-		return SemVer{}, fmt.Errorf("版本号 %q 缺少主/次/修订号", raw)
+		return SemVer{}, fmt.Errorf("version %q is missing MAJOR.MINOR.PATCH", raw)
 	}
 
 	var build string
 	if coreAndPre, buildPart, hasBuild := strings.Cut(s, "+"); hasBuild {
 		if err := validateBuildMetadata(buildPart); err != nil {
-			return SemVer{}, fmt.Errorf("版本号 %q 构建元数据非法: %w", raw, err)
+			return SemVer{}, fmt.Errorf("version %q has invalid build metadata: %w", raw, err)
 		}
 		build = buildPart
 		s = coreAndPre
@@ -86,7 +86,7 @@ func ParseSemVer(raw string) (SemVer, error) {
 	if corePart, prePart, hasPre := strings.Cut(s, "-"); hasPre {
 		parsedPre, err := parsePreRelease(prePart)
 		if err != nil {
-			return SemVer{}, fmt.Errorf("版本号 %q 预发布标识非法: %w", raw, err)
+			return SemVer{}, fmt.Errorf("version %q has invalid pre-release identifier: %w", raw, err)
 		}
 		pre = parsedPre
 		s = corePart
@@ -94,20 +94,20 @@ func ParseSemVer(raw string) (SemVer, error) {
 
 	parts := strings.Split(s, ".")
 	if len(parts) != 3 {
-		return SemVer{}, fmt.Errorf("版本号 %q 必须为 MAJOR.MINOR.PATCH 格式", raw)
+		return SemVer{}, fmt.Errorf("version %q must use MAJOR.MINOR.PATCH format", raw)
 	}
 
 	major, err := parseCoreNumber(parts[0])
 	if err != nil {
-		return SemVer{}, fmt.Errorf("版本号 %q 主版本号非法: %w", raw, err)
+		return SemVer{}, fmt.Errorf("version %q has invalid major number: %w", raw, err)
 	}
 	minor, err := parseCoreNumber(parts[1])
 	if err != nil {
-		return SemVer{}, fmt.Errorf("版本号 %q 次版本号非法: %w", raw, err)
+		return SemVer{}, fmt.Errorf("version %q has invalid minor number: %w", raw, err)
 	}
 	patch, err := parseCoreNumber(parts[2])
 	if err != nil {
-		return SemVer{}, fmt.Errorf("版本号 %q 修订号非法: %w", raw, err)
+		return SemVer{}, fmt.Errorf("version %q has invalid patch number: %w", raw, err)
 	}
 
 	return SemVer{
@@ -186,7 +186,7 @@ func CheckMinVersion(current, minRequired string) error {
 	}
 	minVer, err := ParseSemVer(minTrimmed)
 	if err != nil {
-		return fmt.Errorf("andon.yaml 的 minVersion 格式非法（需符合 SemVer 2.0.0，如 \"0.5.0\" 或 \"v0.5.0\"）: %w", err)
+		return fmt.Errorf("invalid minVersion in andon.yaml (must be SemVer 2.0.0, e.g. \"0.5.0\" or \"v0.5.0\"): %w", err)
 	}
 
 	curTrimmed := strings.TrimSpace(current)
@@ -195,42 +195,42 @@ func CheckMinVersion(current, minRequired string) error {
 	}
 	curVer, err := ParseSemVer(curTrimmed)
 	if err != nil {
-		return fmt.Errorf("当前 andon 版本 (%s) 非法，无法校验 andon.yaml 要求的最低版本 (%s): %w", curTrimmed, minTrimmed, err)
+		return fmt.Errorf("current andon version (%s) is invalid and cannot satisfy andon.yaml minVersion (%s): %w", curTrimmed, minTrimmed, err)
 	}
 	if CompareSemVer(curVer, minVer) < 0 {
-		return fmt.Errorf("当前 andon 版本 (%s) 低于 andon.yaml 要求的最低版本 (%s)，请升级 andon CLI 后重试", curTrimmed, minTrimmed)
+		return fmt.Errorf("current andon version (%s) is lower than andon.yaml minVersion (%s); please upgrade andon CLI and retry", curTrimmed, minTrimmed)
 	}
 	return nil
 }
 
 func parseCoreNumber(part string) (int, error) {
 	if part == "" || !isASCIIDigits(part) {
-		return 0, fmt.Errorf("必须是十进制非负整数，收到 %q", part)
+		return 0, fmt.Errorf("must be a non-negative decimal integer, got %q", part)
 	}
 	if len(part) > 1 && part[0] == '0' {
-		return 0, fmt.Errorf("不允许前导零，收到 %q", part)
+		return 0, fmt.Errorf("leading zeros are not allowed, got %q", part)
 	}
 	n, err := strconv.Atoi(part)
 	if err != nil || n < 0 {
-		return 0, fmt.Errorf("整数溢出或非法，收到 %q", part)
+		return 0, fmt.Errorf("integer overflow or invalid number, got %q", part)
 	}
 	return n, nil
 }
 
 func parsePreRelease(raw string) ([]string, error) {
 	if raw == "" {
-		return nil, fmt.Errorf("不能为空")
+		return nil, fmt.Errorf("cannot be empty")
 	}
 	ids := strings.Split(raw, ".")
 	for _, id := range ids {
 		if id == "" {
-			return nil, fmt.Errorf("包含空标识符")
+			return nil, fmt.Errorf("contains empty identifier")
 		}
 		if !isSemVerIdent(id) {
-			return nil, fmt.Errorf("标识符 %q 包含非法字符", id)
+			return nil, fmt.Errorf("identifier %q contains invalid characters", id)
 		}
 		if isASCIIDigits(id) && len(id) > 1 && id[0] == '0' {
-			return nil, fmt.Errorf("数字标识符 %q 不允许前导零", id)
+			return nil, fmt.Errorf("numeric identifier %q must not have leading zeros", id)
 		}
 	}
 	return ids, nil
@@ -238,14 +238,14 @@ func parsePreRelease(raw string) ([]string, error) {
 
 func validateBuildMetadata(raw string) error {
 	if raw == "" {
-		return fmt.Errorf("不能为空")
+		return fmt.Errorf("cannot be empty")
 	}
 	for _, id := range strings.Split(raw, ".") {
 		if id == "" {
-			return fmt.Errorf("包含空标识符")
+			return fmt.Errorf("contains empty identifier")
 		}
 		if !isSemVerIdent(id) {
-			return fmt.Errorf("标识符 %q 包含非法字符", id)
+			return fmt.Errorf("identifier %q contains invalid characters", id)
 		}
 	}
 	return nil

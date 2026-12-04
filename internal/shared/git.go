@@ -11,11 +11,11 @@ import (
 func RepoRoot() (string, error) {
 	out, _, err := RunCommand(context.Background(), "", "git", "rev-parse", "--show-toplevel")
 	if err != nil {
-		return "", fmt.Errorf("无法定位 Git 仓库根目录: %w", err)
+		return "", fmt.Errorf("failed to locate Git repository root: %w", err)
 	}
 	root := strings.TrimSpace(out)
 	if root == "" {
-		return "", fmt.Errorf("无法定位 Git 仓库根目录: git 返回空路径")
+		return "", fmt.Errorf("failed to locate Git repository root: git returned empty path")
 	}
 	return filepath.Clean(filepath.FromSlash(root)), nil
 }

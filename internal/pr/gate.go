@@ -31,7 +31,7 @@ type StatusCheckRecord struct {
 
 var (
 	standaloneVerdictRe = regexp.MustCompile(`(?i)^(?:#{1,6}\s*|[-*]\s*)*(?:\*{1,2})?` + "`?" + `(APPROVE|REQUEST_CHANGES)` + "`?" + `(?:\*{1,2})?\s*$`)
-	labeledVerdictRe    = regexp.MustCompile(`(?i)^(?:#{1,6}\s*|[-*]\s*)*(?:\*{1,2})?(?:验收结论|审查结论|结论|verdict|decision)(?:\*{1,2})?\s*[:：]\s*(?:\*{1,2})?\s*(?:\*{1,2})?` + "`?" + `(APPROVE|REQUEST_CHANGES)` + "`?" + `(?:\*{1,2})?(?:\s*[（(][^）)\r\n]*[）)])?\s*[。.]?\s*$`)
+	labeledVerdictRe    = regexp.MustCompile(`(?i)^(?:#{1,6}\s*|[-*]\s*)*(?:\*{1,2})?(?:verdict|decision)(?:\*{1,2})?\s*:\s*(?:\*{1,2})?\s*(?:\*{1,2})?` + "`?" + `(APPROVE|REQUEST_CHANGES)` + "`?" + `(?:\*{1,2})?(?:\s*\([^)\r\n]*\))?\s*\.?\s*$`)
 )
 
 func parseFenceMarker(trimmed string) (byte, int, bool) {
@@ -146,28 +146,28 @@ func EvaluateCIChecks(checks []StatusCheckRecord) CICheckResult {
 	}
 	if len(res.Failed) > 0 {
 		res.OK = false
-		res.Reason = "存在失败的 CI 检查: " + strings.Join(res.Failed, ", ")
+		res.Reason = "failed CI check(s): " + strings.Join(res.Failed, ", ")
 	} else if len(res.Pending) > 0 {
 		res.OK = false
-		res.Reason = "存在未完成的 CI 检查: " + strings.Join(res.Pending, ", ")
+		res.Reason = "pending CI check(s): " + strings.Join(res.Pending, ", ")
 	}
 	return res
 }
 
 func FormatCIChecksSummary(checks []StatusCheckRecord) string {
 	if len(checks) == 0 {
-		return "暂无 CI 检查记录"
+		return "no CI check records"
 	}
 	res := EvaluateCIChecks(checks)
 	var parts []string
 	if len(res.Passed) > 0 {
-		parts = append(parts, fmt.Sprintf("已通过(%d): %s", len(res.Passed), strings.Join(res.Passed, ", ")))
+		parts = append(parts, fmt.Sprintf("passed(%d): %s", len(res.Passed), strings.Join(res.Passed, ", ")))
 	}
 	if len(res.Pending) > 0 {
-		parts = append(parts, fmt.Sprintf("进行中(%d): %s", len(res.Pending), strings.Join(res.Pending, ", ")))
+		parts = append(parts, fmt.Sprintf("pending(%d): %s", len(res.Pending), strings.Join(res.Pending, ", ")))
 	}
 	if len(res.Failed) > 0 {
-		parts = append(parts, fmt.Sprintf("失败(%d): %s", len(res.Failed), strings.Join(res.Failed, ", ")))
+		parts = append(parts, fmt.Sprintf("failed(%d): %s", len(res.Failed), strings.Join(res.Failed, ", ")))
 	}
 	return strings.Join(parts, " | ")
 }
@@ -214,11 +214,12 @@ func BuildReviewTimeline(reviews, comments []ReviewRecord) []ReviewTimelineEntry
 			if v := ExtractStructuredVerdict(body); v != "" {
 				timeline = append(timeline, ReviewTimelineEntry{Time: ts, Verdict: v, CommitOID: oid, Body: body, FromReview: true})
 			}
-			// DISMISSED / PENDING 等非有效评审态一律忽略
+			// Ignore non-effective review states such as DISMISSED / PENDING.
 		}
 	}
 
-	// 普通 PR 评论无 commit.oid：绝不接受来自 comments 的 APPROVE，但保留显式 REQUEST_CHANGES 以保守拦截
+	// Regular PR comments lack commit.oid: never accept APPROVE from comments,
+	// but keep explicit REQUEST_CHANGES to fail safely.
 	for _, item := range comments {
 		body := strings.TrimSpace(item.Body)
 		if ExtractStructuredVerdict(body) == "REQUEST_CHANGES" {
@@ -239,23 +240,23 @@ func BuildReviewTimeline(reviews, comments []ReviewRecord) []ReviewTimelineEntry
 
 func EvaluateReviewApproval(headRefOID, reviewDecision string, reviews, comments []ReviewRecord) (bool, string) {
 	if strings.EqualFold(strings.TrimSpace(reviewDecision), "CHANGES_REQUESTED") {
-		return false, "GitHub reviewDecision 为 CHANGES_REQUESTED"
+		return false, "GitHub reviewDecision is CHANGES_REQUESTED"
 	}
 	timeline := BuildReviewTimeline(reviews, comments)
 	if len(timeline) == 0 {
-		return false, "未找到独立验收的结构化 APPROVE 结论（请先执行 andon task review 生成审查任务包，并通过 gh pr review 发表评审）"
+		return false, "no structured APPROVE verdict from independent review found (generate a review packet via `andon task review` and submit via `gh pr review`)"
 	}
 	latest := timeline[len(timeline)-1]
 	if latest.Verdict != "APPROVE" {
-		return false, "最新一条验收评审结论为 REQUEST_CHANGES，请修复并重新干净复审"
+		return false, "latest review verdict is REQUEST_CHANGES; fix findings and run a clean re-review"
 	}
 	if !latest.FromReview {
-		return false, "APPROVE 结论必须通过 gh pr review 发表，不能仅使用普通 PR 评论"
+		return false, "APPROVE verdict must be submitted via `gh pr review`, not a regular PR comment"
 	}
 	headRefOID = strings.TrimSpace(headRefOID)
 	if headRefOID != "" {
 		if latest.CommitOID == "" {
-			return false, "最新 APPROVE 缺少绑定提交记录（commit.oid），请通过 gh pr review 发表评审"
+			return false, "latest APPROVE is missing a bound commit (commit.oid); submit the review via `gh pr review`"
 		}
 		if latest.CommitOID != headRefOID {
 			shortOld := latest.CommitOID
@@ -266,7 +267,7 @@ func EvaluateReviewApproval(headRefOID, reviewDecision string, reviews, comments
 			if len(shortHead) > 8 {
 				shortHead = shortHead[:8]
 			}
-			return false, fmt.Sprintf("最新 APPROVE 针对旧提交 %s，当前 HEAD 为 %s，请执行增量复审", shortOld, shortHead)
+			return false, fmt.Sprintf("latest APPROVE targets stale commit %s, while current HEAD is %s; run an incremental re-review", shortOld, shortHead)
 		}
 	}
 	return true, ""

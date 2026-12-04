@@ -148,7 +148,7 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 	}
 	if payload.ToolCall.Name == "edit_file" || payload.ToolCall.Name == "write_file" {
 		if DetectRole(payload) == RoleReviewReadonly {
-			return Deny("只读审查 Worker（readonly 模式）禁止调用 " + payload.ToolCall.Name + " 修改或新增工作区文件，避免污染工作区。")
+			return Deny("Read-only review worker (readonly mode) is forbidden from calling " + payload.ToolCall.Name + " to modify or create workspace files.")
 		}
 		return Allow()
 	}
@@ -204,16 +204,16 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 
 		cmd := commandBaseName(tokens[0])
 
-		// 1. 分角色拦截 andon 越权操作，以及主协调者 andon pr close --force 人工确认（deny 优先于 force_ask）
+		// 1. Role-based checks for andon commands and coordinator force-close confirmation (deny takes precedence over force_ask)
 		if cmd == "andon" {
 			sub1, sub2 := extractTwoSubcommands(tokens, nil)
 			if sub1 == "pr" && sub2 == "close" {
 				if r := getRole(); r != RoleCoordinator {
-					return Deny("子 Worker（" + string(r) + "）禁止调用 andon pr close 自行合并收口，请交由主协调者执行。")
+					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon pr close`; hand off merge/closeout to the coordinator.")
 				}
 				if hasForceCloseFlag(tokens) {
 					if pendingForceAsk == nil {
-						d := ForceAsk("检测到 --force 强行跳过验收与 CI 门禁收口，需由人工显式确认。")
+						d := ForceAsk("Detected --force overriding review and CI gates; explicit human confirmation is required.")
 						pendingForceAsk = &d
 					}
 				}
@@ -221,37 +221,37 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			}
 			if sub1 == "pr" && sub2 == "merge" {
 				if r := getRole(); r != RoleCoordinator {
-					return Deny("子 Worker（" + string(r) + "）禁止调用 andon pr merge 自行合并 PR，请交由主协调者执行。")
+					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon pr merge`; hand off PR merge to the coordinator.")
 				}
 				continue
 			}
 			if sub1 == "pr" && sub2 == "create" {
 				if r := getRole(); r == RoleReviewIsolated || r == RoleReviewReadonly {
-					return Deny("审查 Worker（" + string(r) + "）禁止调用 andon pr create 创建 PR。")
+					return Deny("Review worker (" + string(r) + ") is forbidden from calling `andon pr create`.")
 				}
 				continue
 			}
 			if sub1 == "task" && (sub2 == "implement" || sub2 == "review") {
 				if r := getRole(); r != RoleCoordinator {
-					return Deny("子 Worker（" + string(r) + "）禁止调用 andon task " + sub2 + " 递归生成子任务包，请交由主协调者执行。")
+					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon task " + sub2 + "` to recursively spawn task packets; hand off to the coordinator.")
 				}
 				continue
 			}
 			if sub1 == "worktree" && sub2 == "setup" {
 				if getRole() == RoleReviewReadonly {
-					return Deny("只读审查 Worker（readonly 模式）禁止调用 andon worktree setup 修改工作区目录。")
+					return Deny("Read-only review worker (readonly mode) is forbidden from calling `andon worktree setup` to mutate workspace directories.")
 				}
 				continue
 			}
 			continue
 		}
 
-		// 2. 只读审查 Worker（readonly）禁止写 git 命令污染工作区
+		// 2. Read-only review worker (readonly) cannot run mutating git subcommands
 		if cmd == "git" {
 			gitSub1, _ := extractTwoSubcommands(tokens, gitValueFlags)
 			if readonlyDeniedGitSubcmds[gitSub1] {
 				if getRole() == RoleReviewReadonly {
-					return Deny("只读审查 Worker（readonly 模式）禁止执行 git " + gitSub1 + " 修改或切换工作区，请仅使用只读命令（git fetch / git diff / git show）。")
+					return Deny("Read-only review worker (readonly mode) is forbidden from running `git " + gitSub1 + "` to mutate or switch the workspace; use read-only commands (`git fetch` / `git diff` / `git show`).")
 				}
 			}
 			continue
@@ -262,39 +262,39 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 		}
 		ghSub1, ghSub2 := extractTwoSubcommands(tokens, ghValueFlags)
 
-		// 3. 拦截裸调 gh issue create（豁免标签除外），强制走 andon issue create
+		// 3. Block raw `gh issue create` (except exempt labels); enforce `andon issue create`
 		if ghSub1 == "issue" && ghSub2 == "create" {
 			if hasExemptLabel(tokens, getExempt().Issue) {
 				continue
 			}
-			return Deny("禁止直接调用 gh issue create；请统一使用 `andon issue create --title <title> --body-file <path>`（自动校验契约并同步纳入看板）。")
+			return Deny("Direct `gh issue create` is forbidden; use `andon issue create --title <title> --body-file <path>` (validates contract and syncs board).")
 		}
 
-		// 4. 拦截修改正文的裸调 gh issue edit，强制走 andon issue update
+		// 4. Block body-mutating raw `gh issue edit`; enforce `andon issue update`
 		if ghSub1 == "issue" && ghSub2 == "edit" {
 			if hasBodyEditFlag(tokens) {
-				return Deny("禁止直接通过 gh issue edit 修改正文；请统一使用 `andon issue update <issue#> --body-file <path>`（自动校验契约）。")
+				return Deny("Direct body editing via `gh issue edit` is forbidden; use `andon issue update <issue#> --body-file <path>` (validates contract).")
 			}
 			continue
 		}
 
-		// 5. 拦截裸调 gh pr create（豁免标签放行），强制走 andon pr create
+		// 5. Block raw `gh pr create` (except exempt labels); enforce `andon pr create`
 		if ghSub1 == "pr" && ghSub2 == "create" {
 			if hasExemptLabel(tokens, getExempt().PR) {
 				continue
 			}
-			return Deny("禁止直接调用 gh pr create；请统一使用 `andon pr create --title <title> --body-file <path>`（自动校验契约并指向目标分支）。")
+			return Deny("Direct `gh pr create` is forbidden; use `andon pr create --title <title> --body-file <path>` (validates contract and targets configured branch).")
 		}
 
-		// 6. 拦截裸调 gh pr merge，确保收口必经 andon pr close / merge
+		// 6. Block raw `gh pr merge`; enforce `andon pr close` / `andon pr merge`
 		if ghSub1 == "pr" && ghSub2 == "merge" {
-			return Deny("禁止直接调用 gh pr merge；任务收口请使用 `andon pr close <issue#> <pr#>`，无关联 Issue 的非任务合并请使用 `andon pr merge <pr#>`。")
+			return Deny("Direct `gh pr merge` is forbidden; use `andon pr close <issue#> <pr#>` for task PRs, or `andon pr merge <pr#>` for non-issue PRs.")
 		}
 
-		// 7. 只读审查 Worker 禁止 gh pr checkout 切换分支污染工作区
+		// 7. Block `gh pr checkout` for read-only review workers
 		if ghSub1 == "pr" && ghSub2 == "checkout" {
 			if getRole() == RoleReviewReadonly {
-				return Deny("只读审查 Worker（readonly 模式）禁止调用 gh pr checkout 切换分支，请使用 gh pr diff / git diff / git show 只读审查。")
+				return Deny("Read-only review worker (readonly mode) is forbidden from calling `gh pr checkout`; use `gh pr diff` / `git diff` / `git show` for read-only inspection.")
 			}
 		}
 	}
@@ -454,12 +454,12 @@ func tokenizeSegment(segment string) []string {
 		tokens = append(tokens, current.String())
 	}
 
-	// 跳过开头的环境变量赋值，如 FOO=1 gh issue create ...
+	// Skip leading environment variable assignments, e.g. FOO=1 gh issue create ...
 	idx := 0
 	for idx < len(tokens) && envAssignRe.MatchString(tokens[idx]) {
 		idx++
 	}
-	// 跳过 PowerShell 调用运算符 &，如 & "C:\Program Files\GitHub CLI\gh.exe" ...
+	// Skip PowerShell call operator &, e.g. & "C:\Program Files\GitHub CLI\gh.exe" ...
 	if idx < len(tokens) && tokens[idx] == "&" {
 		idx++
 	}

@@ -31,7 +31,7 @@ func extractLabelNames(labels []ghLabel) []string {
 func NewCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pr",
-		Short: "提交 PR、校验验收与 CI 门禁并执行合并收口",
+		Short: "Create PRs, verify review/CI gates, and run merge closeout",
 	}
 	cmd.AddCommand(newCreateCmd(), newCloseCmd(), newMergeCmd())
 	return cmd
@@ -48,7 +48,7 @@ func newCreateCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "create",
-		Short: "校验 PR YAML 契约并向目标分支提交 PR",
+		Short: "Validate PR YAML contract and open a PR against the target branch",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, err := shared.LoadConfig()
 			if err != nil {
@@ -56,10 +56,10 @@ func newCreateCmd() *cobra.Command {
 			}
 			title = strings.TrimSpace(title)
 			if title == "" {
-				return fmt.Errorf("[andon-pr] 参数 --title 不能为空")
+				return fmt.Errorf("[andon-pr] --title cannot be empty")
 			}
 			if strings.TrimSpace(bodyFile) == "" {
-				return fmt.Errorf("[andon-pr] 缺少参数 --body-file <path>")
+				return fmt.Errorf("[andon-pr] missing required flag --body-file <path>")
 			}
 			base = strings.TrimSpace(base)
 			if base == "" {
@@ -69,7 +69,7 @@ func newCreateCmd() *cobra.Command {
 			bodyPath := shared.ResolveBodyFilePath(cfg.RepoRoot, bodyFile)
 			bodyBytes, err := os.ReadFile(bodyPath)
 			if err != nil {
-				return fmt.Errorf("[andon-pr] 找不到 --body-file 指定的文件: %s", bodyPath)
+				return fmt.Errorf("[andon-pr] file specified by --body-file not found: %s", bodyPath)
 			}
 
 			normalizedLabels := shared.SplitLabels(labels)
@@ -82,7 +82,7 @@ func newCreateCmd() *cobra.Command {
 				}
 				num, ok := shared.ExtractLinkedIssueNumber(fields)
 				if !ok {
-					return fmt.Errorf("[andon-pr] PR 顶部 YAML 的 issue 字段必须是合法 Issue 编号（如 \"#123\"），收到: %v", fields["issue"])
+					return fmt.Errorf("[andon-pr] PR top YAML issue field must be a valid Issue number (e.g. \"#123\"), got: %v", fields["issue"])
 				}
 				linkedIssue = num
 			}
@@ -108,7 +108,7 @@ func newCreateCmd() *cobra.Command {
 				})
 			}
 
-			// 在调用方当前工作目录（例如开发子 worktree）执行 gh pr create，确保基于当前分支提交 PR
+			// Run `gh pr create` in the caller's working directory (e.g. an implementation worktree) so it targets the active branch.
 			out, _, err := shared.RunCommand(cmd.Context(), cwd, "gh", prArgs...)
 			if err != nil {
 				return fmt.Errorf("[andon-pr] %w", err)
@@ -117,12 +117,12 @@ func newCreateCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().StringVarP(&title, "title", "t", "", "PR 标题")
-	cmd.Flags().StringVarP(&bodyFile, "body-file", "F", "", "PR 正文文件路径")
-	cmd.Flags().StringVarP(&base, "base", "B", "", "目标分支（默认取 andon.yaml.pr.targetBranch）")
-	cmd.Flags().StringArrayVarP(&labels, "label", "l", nil, "PR 标签")
-	cmd.Flags().BoolVarP(&draft, "draft", "d", false, "以 Draft 模式创建 PR")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "仅预览将执行的命令")
+	cmd.Flags().StringVarP(&title, "title", "t", "", "PR title")
+	cmd.Flags().StringVarP(&bodyFile, "body-file", "F", "", "Path to PR body markdown file")
+	cmd.Flags().StringVarP(&base, "base", "B", "", "Base branch (defaults to andon.yaml.pr.targetBranch)")
+	cmd.Flags().StringArrayVarP(&labels, "label", "l", nil, "PR labels")
+	cmd.Flags().BoolVarP(&draft, "draft", "d", false, "Create PR as a draft")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview commands without executing")
 	return cmd
 }
 
@@ -133,7 +133,7 @@ func newCloseCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "close <issue#> <pr#>",
-		Short: "校验验收与 CI 门禁，合并 PR、关单、置 Done 并清理分支",
+		Short: "Verify review and CI gates, merge PR, close Issue, mark Done, and clean branch",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			cfg, err := shared.LoadConfig()
@@ -216,13 +216,13 @@ func newCloseCmd() *cobra.Command {
 			}
 
 			if prData.BaseRefName != cfg.PR.TargetBranch {
-				return fmt.Errorf("[andon-pr] PR #%d 目标分支为 %q，不是配置分支 %q", prData.Number, prData.BaseRefName, cfg.PR.TargetBranch)
+				return fmt.Errorf("[andon-pr] PR #%d targets branch %q, expected configured targetBranch %q", prData.Number, prData.BaseRefName, cfg.PR.TargetBranch)
 			}
 			if prData.IsDraft {
-				return fmt.Errorf("[andon-pr] PR #%d 仍处于 Draft 状态，禁止合并收口", prData.Number)
+				return fmt.Errorf("[andon-pr] PR #%d is still a Draft; cannot merge and close", prData.Number)
 			}
 			if prData.State != "OPEN" && prData.State != "MERGED" {
-				return fmt.Errorf("[andon-pr] PR #%d 状态为 %q，无法收口", prData.Number, prData.State)
+				return fmt.Errorf("[andon-pr] PR #%d state is %q; cannot close", prData.Number, prData.State)
 			}
 
 			fields, err := shared.ValidateYAMLContract(prData.Body, cfg.PR.RequiredKeys, "PR")
@@ -231,17 +231,17 @@ func newCloseCmd() *cobra.Command {
 			}
 			linked, ok := shared.ExtractLinkedIssueNumber(fields)
 			if !ok || linked != issInfo.Number {
-				return fmt.Errorf("[andon-pr] PR #%d 顶部 YAML 的 issue 字段 (%v) 与参数 Issue #%d 不一致", prData.Number, fields["issue"], issInfo.Number)
+				return fmt.Errorf("[andon-pr] PR #%d top YAML issue field (%v) does not match argument Issue #%d", prData.Number, fields["issue"], issInfo.Number)
 			}
 
 			if prData.State == "OPEN" && !force {
 				approved, reason := EvaluateReviewApproval(prData.HeadRefOID, prData.ReviewDecision, prData.Reviews, prData.Comments)
 				if !approved {
-					return fmt.Errorf("[andon-pr] PR #%d 验收门禁未通过: %s", prData.Number, reason)
+					return fmt.Errorf("[andon-pr] PR #%d review gate failed: %s", prData.Number, reason)
 				}
 				ci := EvaluateCIChecks(prData.StatusCheckRollup)
 				if !ci.OK {
-					return fmt.Errorf("[andon-pr] PR #%d CI 门禁未通过: %s", prData.Number, ci.Reason)
+					return fmt.Errorf("[andon-pr] PR #%d CI gate failed: %s", prData.Number, ci.Reason)
 				}
 			}
 
@@ -252,7 +252,7 @@ func newCloseCmd() *cobra.Command {
 				var ok bool
 				doneOptionID, ok = meta.StatusOptions[doneName]
 				if !ok {
-					return fmt.Errorf("[andon-pr] Project #%d 缺少 %q 状态选项", cfg.Board.ProjectNumber, doneName)
+					return fmt.Errorf("[andon-pr] Project #%d is missing status option %q", cfg.Board.ProjectNumber, doneName)
 				}
 			}
 
@@ -289,14 +289,14 @@ func newCloseCmd() *cobra.Command {
 				})
 			}
 
-			// 1. 合并 PR（不带 --delete-branch，避免 worktree 占用导致非零退出）
+			// 1. Merge PR without --delete-branch so an active worktree checkout does not cause a non-zero exit.
 			if prData.State == "OPEN" {
 				if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "gh", "pr", "merge", strconv.Itoa(prData.Number), "--squash"); err != nil {
 					return fmt.Errorf("[andon-pr] %w", err)
 				}
 			}
 
-			// 2. 并行执行关单、看板置 Done、远端分支清理
+			// 2. Run Issue close, board Done sync, and remote branch cleanup in parallel.
 			var (
 				closeErr  error
 				boardErr  error
@@ -337,7 +337,7 @@ func newCloseCmd() *cobra.Command {
 
 			var warnings []string
 			if remoteErr != nil && !remoteRefNotExistRe.MatchString(remoteErr.Error()) {
-				warnings = append(warnings, fmt.Sprintf("远端分支 %s 删除失败（请手动确认）: %v", prData.HeadRefName, remoteErr))
+				warnings = append(warnings, fmt.Sprintf("failed to delete remote branch %s (please verify manually): %v", prData.HeadRefName, remoteErr))
 			}
 
 			removedLocal := false
@@ -345,27 +345,27 @@ func newCloseCmd() *cobra.Command {
 				if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "branch", "-D", prData.HeadRefName); err == nil {
 					removedLocal = true
 				} else {
-					warnings = append(warnings, fmt.Sprintf("本地分支 %s 暂未删除（可能仍被 worktree 占用，请清理 worktree 后删除）", prData.HeadRefName))
+					warnings = append(warnings, fmt.Sprintf("local branch %s was not deleted (may still be checked out in a worktree; delete after removing the worktree)", prData.HeadRefName))
 				}
 			}
 
 			if !hasBoard {
 				if issueExempt {
-					fmt.Printf("[andon-pr] 收口完成: PR #%d -> %s, 豁免 Issue #%d 已关闭（未配置看板，已跳过同步）。\n",
+					fmt.Printf("[andon-pr] Closeout complete: PR #%d -> %s, exempt Issue #%d closed (no board configured; skipped sync).\n",
 						prData.Number, cfg.PR.TargetBranch, issInfo.Number)
 				} else {
-					fmt.Printf("[andon-pr] 收口完成: PR #%d -> %s, Issue #%d 已关闭（未配置看板，已跳过同步）。\n",
+					fmt.Printf("[andon-pr] Closeout complete: PR #%d -> %s, Issue #%d closed (no board configured; skipped sync).\n",
 						prData.Number, cfg.PR.TargetBranch, issInfo.Number)
 				}
 			} else if issueExempt {
-				fmt.Printf("[andon-pr] 收口完成: PR #%d -> %s, 豁免 Issue #%d 已关闭（不纳入 Project #%d）。\n",
+				fmt.Printf("[andon-pr] Closeout complete: PR #%d -> %s, exempt Issue #%d closed (excluded from Project #%d).\n",
 					prData.Number, cfg.PR.TargetBranch, issInfo.Number, cfg.Board.ProjectNumber)
 			} else {
-				fmt.Printf("[andon-pr] 收口完成: PR #%d -> %s, Issue #%d 已关闭并置 Project #%d 为 %s。\n",
+				fmt.Printf("[andon-pr] Closeout complete: PR #%d -> %s, Issue #%d closed and Project #%d updated to %s.\n",
 					prData.Number, cfg.PR.TargetBranch, issInfo.Number, cfg.Board.ProjectNumber, doneName)
 			}
 			if removedLocal {
-				fmt.Printf("[andon-pr] 已清理本地分支: %s\n", prData.HeadRefName)
+				fmt.Printf("[andon-pr] Deleted local branch: %s\n", prData.HeadRefName)
 			}
 			for _, w := range warnings {
 				fmt.Fprintf(os.Stderr, "[andon-pr][warn] %s\n", w)
@@ -373,8 +373,8 @@ func newCloseCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&force, "force", false, "跳过验收与 CI 门禁强制收口")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "仅预览将执行的命令")
+	cmd.Flags().BoolVar(&force, "force", false, "Bypass review and CI gates to force closeout")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview commands without executing")
 	return cmd
 }
 
@@ -386,11 +386,11 @@ func newMergeCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "merge <pr#>",
-		Short: "合并豁免或非目标分支的常规 PR（自动拦截任务 PR 防绕过 close）",
+		Short: "Merge an exempt or non-target-branch PR (blocks task PRs from bypassing close)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if useMerge && useSquash {
-				return fmt.Errorf("[andon-pr] --merge 与 --squash 不能同时指定")
+				return fmt.Errorf("[andon-pr] --merge and --squash cannot be specified together")
 			}
 			cfg, err := shared.LoadConfig()
 			if err != nil {
@@ -418,23 +418,23 @@ func newMergeCmd() *cobra.Command {
 				return fmt.Errorf("[andon-pr] %w", err)
 			}
 			if prData.IsDraft {
-				return fmt.Errorf("[andon-pr] PR #%d 处于 Draft 状态，禁止合并", prData.Number)
+				return fmt.Errorf("[andon-pr] PR #%d is a Draft; cannot merge", prData.Number)
 			}
 			if prData.State != "OPEN" {
-				return fmt.Errorf("[andon-pr] PR #%d 状态为 %q，无需合并", prData.Number, prData.State)
+				return fmt.Errorf("[andon-pr] PR #%d state is %q; nothing to merge", prData.Number, prData.State)
 			}
 
-			// 封堵后门 1：若 PR 关联了 Issue，禁止走 merge 绕过 close 门禁
+			// Guard 1: If the PR links an Issue, forbid bypassing `andon pr close` gates via `merge`.
 			if fields, err := shared.ValidateYAMLContract(prData.Body, []string{"issue"}, "PR"); err == nil {
 				if linked, ok := shared.ExtractLinkedIssueNumber(fields); ok {
-					return fmt.Errorf("[andon-pr] PR #%d 关联了 Issue #%d，禁止通过 merge 绕过验收与关单门禁；请使用 andon pr close %d %d",
+					return fmt.Errorf("[andon-pr] PR #%d is linked to Issue #%d; cannot bypass review and closeout gates via merge (use `andon pr close %d %d`)",
 						prData.Number, linked, linked, prData.Number)
 				}
 			}
 
-			// 封堵后门 2：指向开发目标分支（如 dev）且未带豁免标签的 PR，一律禁止绕过 close 门禁
+			// Guard 2: Any PR targeting the controlled targetBranch without an exempt label must go through `andon pr close`.
 			if !cfg.IsPRExempt(extractLabelNames(prData.Labels), prData.BaseRefName) {
-				return fmt.Errorf("[andon-pr] PR #%d 指向受控分支 %q 且未带豁免标签（%s），禁止通过 merge 绕过验收与契约门禁；任务 PR 请使用 andon pr close <issue#> %d",
+				return fmt.Errorf("[andon-pr] PR #%d targets controlled branch %q without an exempt label (%s); cannot bypass review/contract gates via merge (use `andon pr close <issue#> %d`)",
 					prData.Number, prData.BaseRefName, strings.Join(cfg.PR.ExemptLabels, ", "), prData.Number)
 			}
 
@@ -466,23 +466,23 @@ func newMergeCmd() *cobra.Command {
 			var warnings []string
 			if canDeleteHeadBranch {
 				if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "push", "origin", "--delete", prData.HeadRefName); err != nil && !remoteRefNotExistRe.MatchString(err.Error()) {
-					warnings = append(warnings, fmt.Sprintf("远端分支 %s 删除失败（请手动确认）: %v", prData.HeadRefName, err))
+					warnings = append(warnings, fmt.Sprintf("failed to delete remote branch %s (please verify manually): %v", prData.HeadRefName, err))
 				}
 				if shared.LocalBranchExists(ctx, cfg.RepoRoot, prData.HeadRefName, cfg.PR.TargetBranch) {
 					if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "branch", "-D", prData.HeadRefName); err != nil {
-						warnings = append(warnings, fmt.Sprintf("本地分支 %s 删除失败: %v", prData.HeadRefName, err))
+						warnings = append(warnings, fmt.Sprintf("failed to delete local branch %s: %v", prData.HeadRefName, err))
 					}
 				}
 			}
-			fmt.Printf("[andon-pr] 已完成非任务 PR #%d 合并 (%s -> %s)\n", prData.Number, prData.HeadRefName, prData.BaseRefName)
+			fmt.Printf("[andon-pr] Merged non-task PR #%d (%s -> %s)\n", prData.Number, prData.HeadRefName, prData.BaseRefName)
 			for _, w := range warnings {
 				fmt.Fprintf(os.Stderr, "[andon-pr][warn] %s\n", w)
 			}
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&useMerge, "merge", false, "使用 merge commit 策略")
-	cmd.Flags().BoolVar(&useSquash, "squash", false, "使用 squash 策略（默认）")
-	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "仅预览将执行的命令")
+	cmd.Flags().BoolVar(&useMerge, "merge", false, "Use merge commit strategy")
+	cmd.Flags().BoolVar(&useSquash, "squash", false, "Use squash strategy (default)")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Preview commands without executing")
 	return cmd
 }

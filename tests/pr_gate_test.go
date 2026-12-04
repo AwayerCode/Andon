@@ -12,19 +12,22 @@ func TestExtractStructuredVerdict(t *testing.T) {
 		body string
 		want string
 	}{
-		{"## 验收结论：`APPROVE`", "APPROVE"},
-		{"**验收结论：** `APPROVE`", "APPROVE"},
-		{"## 验收结论：**APPROVE**（全部通过）", "APPROVE"},
-		{"- **结论**：REQUEST_CHANGES", "REQUEST_CHANGES"},
+		{"## Verdict: `APPROVE`", "APPROVE"},
+		{"**Verdict:** `APPROVE`", "APPROVE"},
+		{"## Verdict: **APPROVE** (all checks passed)", "APPROVE"},
+		{"## Decision: `APPROVE`.", "APPROVE"},
+		{"- **Decision**: REQUEST_CHANGES", "REQUEST_CHANGES"},
 		{"Verdict: APPROVE", "APPROVE"},
-		{"普通讨论：请帮我看完后 APPROVE 一下，谢谢", ""},
-		{"结论：尚未 APPROVE，需先修复单测", ""},
-		{"- 结论：修复完成，请再次 APPROVE", ""},
+		{"APPROVE", "APPROVE"},
+		{"### `REQUEST_CHANGES`", "REQUEST_CHANGES"},
+		{"General comment: please APPROVE this once you finish reviewing, thanks", ""},
+		{"Verdict: not ready to APPROVE yet, please fix unit tests first", ""},
+		{"- Decision: fixes pushed, ready for APPROVE", ""},
 		{"Decision: do not APPROVE yet", ""},
-		{"> ## 验收结论：`APPROVE`", ""},
-		{"```markdown\n## 验收结论：`APPROVE`\n```", ""},
+		{"> ## Verdict: `APPROVE`", ""},
+		{"```markdown\n## Verdict: `APPROVE`\n```", ""},
 		{"~~~\nAPPROVE\n~~~", ""},
-		{"## 验收结论：`REQUEST_CHANGES`\n修复后：\n## 验收结论：`APPROVE`", "APPROVE"},
+		{"## Verdict: `REQUEST_CHANGES`\nAfter fixes:\n## Verdict: `APPROVE`", "APPROVE"},
 	}
 	for _, tc := range cases {
 		if got := pr.ExtractStructuredVerdict(tc.body); got != tc.want {
@@ -43,7 +46,7 @@ func TestEvaluateReviewApproval(t *testing.T) {
 			Commit:      &pr.ReviewCommit{OID: "oldhead5678"},
 		},
 	}, nil)
-	if ok || !strings.Contains(reason, "旧提交") {
+	if ok || !strings.Contains(reason, "stale commit") {
 		t.Fatalf("expected stale APPROVED reviewDecision rejection, got (%v, %q)", ok, reason)
 	}
 
@@ -57,7 +60,7 @@ func TestEvaluateReviewApproval(t *testing.T) {
 		},
 		{
 			State:       "COMMENTED",
-			Body:        "## 验收结论：`REQUEST_CHANGES`",
+			Body:        "## Verdict: `REQUEST_CHANGES`",
 			SubmittedAt: "2026-11-29T10:05:00Z",
 			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
 		},
@@ -70,13 +73,13 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	ok, _ = pr.EvaluateReviewApproval("newhead1234", "", []pr.ReviewRecord{
 		{
 			State:       "DISMISSED",
-			Body:        "## 验收结论：`APPROVE`",
+			Body:        "## Verdict: `APPROVE`",
 			SubmittedAt: "2026-11-29T10:00:00Z",
 			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
 		},
 		{
 			State:       "PENDING",
-			Body:        "## 验收结论：`APPROVE`",
+			Body:        "## Verdict: `APPROVE`",
 			SubmittedAt: "2026-11-29T10:05:00Z",
 			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
 		},
@@ -88,7 +91,7 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	// Ordinary PR comment cannot grant APPROVE (lacks commit.oid binding)
 	ok, _ = pr.EvaluateReviewApproval("newhead1234", "", nil, []pr.ReviewRecord{
 		{
-			Body:      "## 验收结论：`APPROVE`",
+			Body:      "## Verdict: `APPROVE`",
 			CreatedAt: "2026-11-29T11:00:00Z",
 		},
 	})
@@ -100,13 +103,13 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	ok, reason = pr.EvaluateReviewApproval("newhead1234", "", []pr.ReviewRecord{
 		{
 			State:       "COMMENTED",
-			Body:        "## 验收结论：`APPROVE`",
+			Body:        "## Verdict: `APPROVE`",
 			SubmittedAt: "2026-11-29T10:00:00Z",
 			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
 		},
 	}, []pr.ReviewRecord{
 		{
-			Body:      "## 验收结论：`REQUEST_CHANGES`",
+			Body:      "## Verdict: `REQUEST_CHANGES`",
 			CreatedAt: "2026-11-29T10:10:00Z",
 		},
 	})
@@ -118,7 +121,7 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	ok, reason = pr.EvaluateReviewApproval("newhead1234", "", []pr.ReviewRecord{
 		{
 			State:       "COMMENTED",
-			Body:        "## 验收结论：`APPROVE`",
+			Body:        "## Verdict: `APPROVE`",
 			SubmittedAt: "2026-11-29T11:00:00Z",
 		},
 	}, nil)
@@ -130,13 +133,13 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	ok, reason = pr.EvaluateReviewApproval("newhead1234", "", []pr.ReviewRecord{
 		{
 			State:       "COMMENTED",
-			Body:        "## 验收结论：`REQUEST_CHANGES`",
+			Body:        "## Verdict: `REQUEST_CHANGES`",
 			SubmittedAt: "2026-11-29T10:00:00Z",
 			Commit:      &pr.ReviewCommit{OID: "oldhead5678"},
 		},
 		{
 			State:       "COMMENTED",
-			Body:        "## 验收结论：`APPROVE`",
+			Body:        "## Verdict: `APPROVE`",
 			SubmittedAt: "2026-11-29T11:00:00Z",
 			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
 		},
