@@ -202,8 +202,11 @@ func validateCloneDirs(dirs []string) ([]string, error) {
 			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 必须为相对路径: %q", raw)
 		}
 		c := filepath.ToSlash(filepath.Clean(trimmed))
-		if hasWindowsDrivePrefix(c) {
+		if hasWindowsDrivePrefix(c) || hasWindowsDrivePrefix(strings.TrimPrefix(c, "./")) {
 			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 必须为相对路径: %q", raw)
+		}
+		if strings.Contains(trimmed, ":") || strings.Contains(c, ":") {
+			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 不允许包含盘符或冒号: %q", raw)
 		}
 		if c == "." || c == ".." || strings.HasPrefix(c, "../") {
 			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 包含非法路径 %q（禁止 . 或 .. 越界）", raw)

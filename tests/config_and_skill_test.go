@@ -260,6 +260,7 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 		if err != nil || len(text) < 50 {
 			t.Fatalf("expected skill for %s, got err=%v len=%d", role, err, len(text))
 		}
+		text = string(shared.NormalizeLF([]byte(text)))
 		if !strings.HasPrefix(text, "---\n") {
 			t.Fatalf("skill %s missing YAML frontmatter start", role)
 		}

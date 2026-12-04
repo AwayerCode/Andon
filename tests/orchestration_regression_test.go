@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -725,7 +726,7 @@ worktree:
 		t.Fatalf("missing_pkg parent dir must not be created, err=%v", err)
 	}
 
-	// 4. Success during cp atomically renames tmp -> backend/node_modules
+	// 4. Success during cp atomically renames tmp -> backend/node_modules (on Windows, CoW is safely skipped with warning)
 	restore = shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
 		cmdStr := name + " " + strings.Join(args, " ")
 		switch {
@@ -747,6 +748,31 @@ worktree:
 		}
 	})
 	defer restore()
+
+	if runtime.GOOS == "windows" {
+		_, stderr, err = captureOutputs(t, func() error {
+			cmd := worktree.NewCommand()
+			cmd.SetArgs([]string{"setup"})
+			return cmd.Execute()
+		})
+		if err != nil {
+			t.Fatalf("worktree setup on windows should warn and succeed, got: %v", err)
+		}
+		if !strings.Contains(stderr, "[reed-worktree][warn]") {
+			t.Fatalf("expected warning on stderr on windows when CoW is unsupported, got: %q", stderr)
+		}
+		if _, err := os.Lstat(filepath.Join(subWT, "backend", "node_modules")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected backend/node_modules not to be created on windows, err=%v", err)
+		}
+		entries, err := os.ReadDir(filepath.Join(subWT, "backend"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 0 {
+			t.Fatalf("expected zero leftovers in backend/ on windows, got: %d entries", len(entries))
+		}
+		return
+	}
 
 	cmd := worktree.NewCommand()
 	cmd.SetArgs([]string{"setup"})
