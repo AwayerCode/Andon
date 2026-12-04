@@ -368,7 +368,8 @@ func (m *BoardModel) resetFailureLocks() {
 
 // reconcileHistoryWithSnapshot enforces two safety invariants after each GitHub scan:
 //  1. Circuit-break tasks whose coordinator exited 0 without advancing GitHub state
-//     (or exceeded MaxRounds fix attempts across CI/review retries) to prevent infinite token burn.
+//     (or exceeded MaxRounds fix attempts across StageFix -> StageWaitCI/StageReview -> StageFix
+//     cycles) to prevent infinite token burn.
 //  2. Automatically clear stale failure/circuit-breaker locks whenever remote GitHub state changes
 //     (e.g., a human pushed a new commit or resolved the PR blocker).
 func (m *BoardModel) reconcileHistoryWithSnapshot(snap *Snapshot) {
@@ -386,6 +387,9 @@ func (m *BoardModel) reconcileHistoryWithSnapshot(snap *Snapshot) {
 			delete(m.fixAttempts, num)
 			continue
 		}
+		if it.Stage == StageClose {
+			delete(m.fixAttempts, num)
+		}
 		curSig := progressSignature(it)
 		if rec.CheckPending {
 			rec.CheckPending = false
@@ -396,22 +400,22 @@ func (m *BoardModel) reconcileHistoryWithSnapshot(snap *Snapshot) {
 				}
 				continue
 			}
-			if rec.Stage == StageFix && it.Stage == StageFix && m.fixAttempts[num] >= m.opts.MaxRounds {
-				rec.Err = fmt.Sprintf("ANDON: reached max fix attempts (%d/%d) without leaving fix stage", m.fixAttempts[num], m.opts.MaxRounds)
-				if rec.Logs != nil {
-					rec.Logs.Append(rec.Err)
-				}
-				continue
-			}
-			if it.Stage != StageFix {
+			rec.StartSignature = curSig
+		}
+		if rec.Err != "" {
+			if rec.StartSignature != "" && curSig != rec.StartSignature {
+				rec.Err = ""
+				rec.StartSignature = curSig
 				delete(m.fixAttempts, num)
 			}
 			continue
 		}
-		if rec.Err != "" && rec.StartSignature != "" && curSig != rec.StartSignature {
-			rec.Err = ""
+		if it.Stage == StageFix && m.fixAttempts[num] >= m.opts.MaxRounds {
+			rec.Err = fmt.Sprintf("ANDON: reached max fix attempts (%d/%d) without resolving fix stage", m.fixAttempts[num], m.opts.MaxRounds)
 			rec.StartSignature = curSig
-			delete(m.fixAttempts, num)
+			if rec.Logs != nil {
+				rec.Logs.Append(rec.Err)
+			}
 		}
 	}
 }

@@ -681,6 +681,80 @@ func TestAuto_CircuitBreakerRecoveryFixConflictAndModalScroll(t *testing.T) {
 	if execCount != 3 {
 		t.Fatalf("expected OFF->ON to clear failure lock and allow retry (total 3), got %d", execCount)
 	}
+
+	// 3. Multi-cycle StageFix -> StageWaitCI -> StageFix preserves fixAttempts and trips MaxRounds=2!
+	ciFixHead := "ci000001"
+	ciFixStage := auto.StageFix
+	ciFixRuns := 0
+	mCI := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+		Config:      cfg,
+		Agent:       auto.AgentSpec{Name: "fake-agent"},
+		MaxParallel: 1,
+		MaxRounds:   2,
+		ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			return &auto.Snapshot{
+				RefreshedAt: time.Now(),
+				Items: []auto.BoardItem{
+					{
+						IssueNumber: 50,
+						IssueTitle:  "CI fix loop test",
+						PRNumber:    90,
+						PRHeadOID:   ciFixHead,
+						Stage:       ciFixStage,
+						Scope:       []string{"source/github"},
+					},
+				},
+			}, nil
+		},
+		ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+			ciFixRuns++
+			// Simulate pushing a new commit whose CI starts in StageWaitCI right after worker exits 0.
+			ciFixHead = fmt.Sprintf("ci00000%d", ciFixRuns+1)
+			ciFixStage = auto.StageWaitCI
+			return nil
+		},
+	})
+	if bm, ok := mCI.Init()().(tea.BatchMsg); ok {
+		_, _ = mCI.Update(bm[0]())
+	}
+
+	// Turn ON -> Attempt #1 runs, pushes ci000002, transitions to StageWaitCI.
+	_, ciCmd1 := mCI.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	runCmdMessages(t, mCI, ciCmd1)
+	if ciFixRuns != 1 {
+		t.Fatalf("expected CI fix attempt #1 to run, got %d", ciFixRuns)
+	}
+
+	// CI on ci000002 fails -> returns to StageFix -> Attempt #2 runs, pushes ci000003, transitions to StageWaitCI.
+	ciFixStage = auto.StageFix
+	_, ciRefresh1 := mCI.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	runCmdMessages(t, mCI, ciRefresh1)
+	if ciFixRuns != 2 {
+		t.Fatalf("expected CI fix attempt #2 to run after first StageWaitCI, got %d", ciFixRuns)
+	}
+
+	// CI on ci000003 ALSO fails -> returns to StageFix -> fixAttempts (2) == MaxRounds (2) MUST circuit-break (no Attempt #3)!
+	ciFixStage = auto.StageFix
+	_, ciRefresh2 := mCI.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	runCmdMessages(t, mCI, ciRefresh2)
+	if ciFixRuns != 2 {
+		t.Fatalf("expected MaxRounds=2 circuit breaker to block 3rd CI fix attempt across StageWaitCI cycles, got %d runs", ciFixRuns)
+	}
+
+	// Subsequent periodic refresh on the same failing commit must keep the lock intact.
+	_, ciRefresh3 := mCI.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	runCmdMessages(t, mCI, ciRefresh3)
+	if ciFixRuns != 2 {
+		t.Fatalf("expected circuit breaker lock to persist on unchanged failing HEAD, got %d runs", ciFixRuns)
+	}
+
+	// Human pushes manual commit ci000099 -> unlocks and allows fresh attempt!
+	ciFixHead = "ci000099"
+	_, ciRefresh4 := mCI.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	runCmdMessages(t, mCI, ciRefresh4)
+	if ciFixRuns != 3 {
+		t.Fatalf("expected human commit push to clear max-fix-attempts lock and run once (total 3), got %d", ciFixRuns)
+	}
 }
 
 func runCmdMessages(t *testing.T, m *auto.BoardModel, cmd tea.Cmd) {

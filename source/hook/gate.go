@@ -14,11 +14,13 @@ type ToolCall struct {
 	Args map[string]any `json:"args"`
 }
 
-// Payload represents the JSON object passed on stdin by Antigravity PreToolUse hooks.
+// Payload represents the JSON object passed on stdin by PreToolUse hooks
+// (supports both Antigravity and Claude Code wire formats).
 type Payload struct {
 	Cwd            string    `json:"cwd,omitempty"`
 	TranscriptPath string    `json:"transcriptPath,omitempty"`
 	ToolCall       *ToolCall `json:"toolCall"`
+	ClaudeFormat   bool      `json:"-"`
 }
 
 // UnmarshalJSON supports both Antigravity (`toolCall` + `transcriptPath`)
@@ -28,6 +30,7 @@ func (p *Payload) UnmarshalJSON(data []byte) error {
 		Cwd                 string         `json:"cwd"`
 		TranscriptPath      string         `json:"transcriptPath"`
 		TranscriptPathSnake string         `json:"transcript_path"`
+		HookEventName       string         `json:"hook_event_name"`
 		ToolCall            *ToolCall      `json:"toolCall"`
 		ToolName            string         `json:"tool_name"`
 		ToolInput           map[string]any `json:"tool_input"`
@@ -42,6 +45,7 @@ func (p *Payload) UnmarshalJSON(data []byte) error {
 		p.TranscriptPath = aux.TranscriptPathSnake
 	}
 	p.ToolCall = aux.ToolCall
+	p.ClaudeFormat = aux.ToolCall == nil && (strings.TrimSpace(aux.ToolName) != "" || strings.TrimSpace(aux.HookEventName) != "" || aux.ToolInput != nil)
 	if p.ToolCall == nil && strings.TrimSpace(aux.ToolName) != "" {
 		p.ToolCall = &ToolCall{
 			Name: aux.ToolName,
@@ -498,6 +502,10 @@ func tokenizeSegment(segment string) []string {
 					break
 				}
 				if arg == "-u" || arg == "-C" || arg == "-S" || arg == "--unset" || arg == "--chdir" {
+					if idx+2 > len(tokens) {
+						idx = len(tokens)
+						break
+					}
 					idx += 2
 					continue
 				}
@@ -536,6 +544,9 @@ func tokenizeSegment(segment string) []string {
 			continue
 		}
 		break
+	}
+	if idx >= len(tokens) {
+		return nil
 	}
 	return tokens[idx:]
 }

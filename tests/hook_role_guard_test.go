@@ -506,7 +506,7 @@ func TestHookEvaluate_SelfReviewEnvWrappersReadonlyGitAndClaudePayload(t *testin
 		}
 	}
 
-	// 2. Leading `env` / `command` wrappers must not bypass gh or role rules; `command -v gh` remains allowed.
+	// 2. Leading `env` / `command` wrappers must not bypass gh or role rules; `command -v gh` and dangling `env -u` remain safe (no panic).
 	wrapperCases := []struct {
 		cmd  string
 		want string
@@ -517,6 +517,11 @@ func TestHookEvaluate_SelfReviewEnvWrappersReadonlyGitAndClaudePayload(t *testin
 		{"command -p gh pr merge 2", "deny"},
 		{"command -v gh", "allow"},
 		{"command -V gh", "allow"},
+		{"git status && env -u", "allow"},
+		{"git status && env -C", "allow"},
+		{"git status && env --unset", "allow"},
+		{"git status && env", "allow"},
+		{"git status && command", "allow"},
 	}
 	for _, tc := range wrapperCases {
 		d := hook.Evaluate(makeRoleRunCmd(tc.cmd, "/Users/dev/repo", ""), hook.DefaultExemptLabels)
@@ -540,7 +545,7 @@ func TestHookEvaluate_SelfReviewEnvWrappersReadonlyGitAndClaudePayload(t *testin
 		}
 	}
 
-	// 4. Claude Code PreToolUse JSON payloads (`tool_name`, `tool_input`, `transcript_path` with `type:"user"`).
+	// 4. Claude Code PreToolUse end-to-end wire protocol (`RunPreToolUse` stdin -> stdout `hookSpecificOutput` JSON).
 	claudeReadonlyLine, err := json.Marshal(map[string]any{
 		"type": "user",
 		"message": map[string]any{
@@ -554,39 +559,81 @@ func TestHookEvaluate_SelfReviewEnvWrappersReadonlyGitAndClaudePayload(t *testin
 	claudeReadonlyTranscript := writeTranscriptJSONL(t, tmpDir, "claude-readonly.jsonl", []string{string(claudeReadonlyLine)})
 
 	claudePayloads := []struct {
-		name string
-		raw  string
-		want string
+		name           string
+		raw            string
+		wantPerm       string // "" expects `{}` passthrough; otherwise expects hookSpecificOutput.permissionDecision
+		wantReasonPart string
 	}{
 		{
-			name: "claude bash gh pr merge denied",
-			raw:  `{"cwd":"/Users/dev/repo","tool_name":"Bash","tool_input":{"command":"gh pr merge 91 --squash"}}`,
-			want: "deny",
+			name:           "claude bash gh pr merge denied with hookSpecificOutput",
+			raw:            `{"hook_event_name":"PreToolUse","cwd":"/Users/dev/repo","tool_name":"Bash","tool_input":{"command":"gh pr merge 91 --squash"}}`,
+			wantPerm:       "deny",
+			wantReasonPart: "andon pr close",
 		},
 		{
-			name: "claude readonly edit denied via transcript_path",
-			raw:  `{"cwd":"/Users/dev/repo","transcript_path":` + strconvQuote(claudeReadonlyTranscript) + `,"tool_name":"Edit","tool_input":{"file_path":"README.md"}}`,
-			want: "deny",
+			name:           "claude coordinator force close mapped to permissionDecision ask",
+			raw:            `{"hook_event_name":"PreToolUse","cwd":"/Users/dev/repo","tool_name":"Bash","tool_input":{"command":"andon pr close 77 91 --force"}}`,
+			wantPerm:       "ask",
+			wantReasonPart: "--force",
 		},
 		{
-			name: "claude readonly git restore denied",
-			raw:  `{"cwd":"/Users/dev/repo","transcript_path":` + strconvQuote(claudeReadonlyTranscript) + `,"tool_name":"Bash","tool_input":{"command":"git restore README.md"}}`,
-			want: "deny",
+			name:           "claude readonly edit denied via transcript_path",
+			raw:            `{"hook_event_name":"PreToolUse","cwd":"/Users/dev/repo","transcript_path":` + strconvQuote(claudeReadonlyTranscript) + `,"tool_name":"Edit","tool_input":{"file_path":"README.md"}}`,
+			wantPerm:       "deny",
+			wantReasonPart: "Edit",
 		},
 		{
-			name: "claude readonly gh pr review allowed",
-			raw:  `{"cwd":"/Users/dev/repo","transcript_path":` + strconvQuote(claudeReadonlyTranscript) + `,"tool_name":"Bash","tool_input":{"command":"gh pr review 91 --comment -b ok"}}`,
-			want: "allow",
+			name:           "claude readonly git restore denied",
+			raw:            `{"hook_event_name":"PreToolUse","cwd":"/Users/dev/repo","transcript_path":` + strconvQuote(claudeReadonlyTranscript) + `,"tool_name":"Bash","tool_input":{"command":"git restore README.md"}}`,
+			wantPerm:       "deny",
+			wantReasonPart: "git restore",
+		},
+		{
+			name:     "claude readonly gh pr review allowed with empty JSON passthrough",
+			raw:      `{"hook_event_name":"PreToolUse","cwd":"/Users/dev/repo","transcript_path":` + strconvQuote(claudeReadonlyTranscript) + `,"tool_name":"Bash","tool_input":{"command":"gh pr review 91 --comment -b ok"}}`,
+			wantPerm: "",
+		},
+		{
+			name:     "claude bash dangling env -u fails open without panic",
+			raw:      `{"hook_event_name":"PreToolUse","cwd":"/Users/dev/repo","tool_name":"Bash","tool_input":{"command":"git status && env -u"}}`,
+			wantPerm: "",
 		},
 	}
 	for _, tc := range claudePayloads {
 		t.Run(tc.name, func(t *testing.T) {
-			var p hook.Payload
-			if err := json.Unmarshal([]byte(tc.raw), &p); err != nil {
-				t.Fatalf("unmarshal failed: %v", err)
+			var out bytes.Buffer
+			hook.RunPreToolUse(strings.NewReader(tc.raw), &out, hook.DefaultExemptLabels)
+			rawLine := strings.TrimSuffix(out.String(), "\n")
+			if strings.Contains(rawLine, "\n") {
+				t.Fatalf("expected single-line JSON on stdout, got: %q", out.String())
 			}
-			if d := hook.Evaluate(p, hook.DefaultExemptLabels); d.Decision != tc.want {
-				t.Fatalf("got %+v, want %q", d, tc.want)
+			if tc.wantPerm == "" {
+				if rawLine != "{}" {
+					t.Fatalf("expected `{}` passthrough on Claude Code allow so native permissions are preserved, got: %s", rawLine)
+				}
+				return
+			}
+			var env struct {
+				HookSpecificOutput *struct {
+					HookEventName            string `json:"hookEventName"`
+					PermissionDecision       string `json:"permissionDecision"`
+					PermissionDecisionReason string `json:"permissionDecisionReason"`
+				} `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal([]byte(rawLine), &env); err != nil {
+				t.Fatalf("invalid Claude Code JSON output %q: %v", rawLine, err)
+			}
+			if env.HookSpecificOutput == nil {
+				t.Fatalf("missing hookSpecificOutput in Claude Code response: %s", rawLine)
+			}
+			if env.HookSpecificOutput.HookEventName != "PreToolUse" {
+				t.Fatalf("hookEventName = %q, want PreToolUse", env.HookSpecificOutput.HookEventName)
+			}
+			if env.HookSpecificOutput.PermissionDecision != tc.wantPerm {
+				t.Fatalf("permissionDecision = %q, want %q (raw=%s)", env.HookSpecificOutput.PermissionDecision, tc.wantPerm, rawLine)
+			}
+			if tc.wantReasonPart != "" && !strings.Contains(env.HookSpecificOutput.PermissionDecisionReason, tc.wantReasonPart) {
+				t.Fatalf("permissionDecisionReason = %q, expected substring %q", env.HookSpecificOutput.PermissionDecisionReason, tc.wantReasonPart)
 			}
 		})
 	}

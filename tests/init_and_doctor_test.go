@@ -892,7 +892,7 @@ func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
 		t.Fatalf("expected 1 fail in JSON report, got %+v", parsedFail)
 	}
 
-	// 3. Human-readable text rendering for doctor (`FormatText`) and `andon init --dry-run` summary.
+	// 3. Human-readable text rendering for doctor (`FormatText`) and real `andon init` summary (`printOnboardSummary`).
 	var textOut bytes.Buffer
 	cmdText := cli.NewDoctorCommand()
 	cmdText.SetOut(&textOut)
@@ -907,11 +907,11 @@ func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
 	var initOut bytes.Buffer
 	initCmd := cli.NewInitCommand()
 	initCmd.SetOut(&initOut)
-	initCmd.SetArgs([]string{"--dry-run", "--target-branch", "main"})
+	initCmd.SetArgs([]string{"--target-branch", "main"})
 	if err := initCmd.Execute(); err != nil {
-		t.Fatalf("expected andon init --dry-run to succeed, got: %v\nout=%s", err, initOut.String())
+		t.Fatalf("expected andon init to succeed, got: %v\nout=%s", err, initOut.String())
 	}
-	if !strings.Contains(initOut.String(), "andon.yaml") || !strings.Contains(initOut.String(), ".agents/hooks.json") {
+	if !strings.Contains(initOut.String(), "Andon project onboarding complete:") || !strings.Contains(initOut.String(), ".agents/hooks.json") {
 		t.Fatalf("expected formatted init summary text, got:\n%s", initOut.String())
 	}
 }

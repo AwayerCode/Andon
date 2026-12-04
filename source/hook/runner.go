@@ -13,12 +13,19 @@ import (
 )
 
 // RunPreToolUse reads a PreToolUse JSON payload from in, evaluates the gate rules,
-// and writes a single-line JSON Decision to out. All read/parse errors fail open
-// with {"decision":"allow"} and never return an error.
-// When loadExemptLabels is nil, exempt labels are lazily loaded by walking upward
-// from payload.Cwd (or os.Getwd) to find andon.yaml without spawning git.
+// and writes a single-line JSON Decision to out (emitting Antigravity's top-level
+// decision object by default, or Claude Code's hookSpecificOutput envelope when the
+// incoming payload uses Claude Code's PreToolUse schema).
+// All read, parse, or unexpected runtime errors fail open and never return an error.
 func RunPreToolUse(in io.Reader, out io.Writer, loadExemptLabels func() ExemptLabels) {
 	decision := Allow()
+	claudeFormat := false
+	defer func() {
+		if recover() != nil {
+			decision = Allow()
+		}
+		writeDecision(out, decision, claudeFormat)
+	}()
 
 	if in != nil {
 		raw, err := io.ReadAll(in)
@@ -27,6 +34,7 @@ func RunPreToolUse(in io.Reader, out io.Writer, loadExemptLabels func() ExemptLa
 			if len(trimmed) > 0 {
 				var payload Payload
 				if err := json.Unmarshal(trimmed, &payload); err == nil {
+					claudeFormat = payload.ClaudeFormat
 					loader := loadExemptLabels
 					if loader == nil {
 						loader = func() ExemptLabels {
@@ -38,8 +46,6 @@ func RunPreToolUse(in io.Reader, out io.Writer, loadExemptLabels func() ExemptLa
 			}
 		}
 	}
-
-	writeDecision(out, decision)
 }
 
 // LoadExemptLabelsFromWorkdir locates andon.yaml by walking upward from startDir
@@ -85,10 +91,47 @@ func LoadExemptLabelsFromFile(configPath string) ExemptLabels {
 	}
 }
 
-func writeDecision(out io.Writer, d Decision) {
+type claudeHookSpecificOutput struct {
+	HookEventName            string `json:"hookEventName"`
+	PermissionDecision       string `json:"permissionDecision"`
+	PermissionDecisionReason string `json:"permissionDecisionReason,omitempty"`
+}
+
+type claudeDecisionEnvelope struct {
+	HookSpecificOutput claudeHookSpecificOutput `json:"hookSpecificOutput"`
+}
+
+func writeDecision(out io.Writer, d Decision, claudeFormat bool) {
 	if out == nil {
 		return
 	}
+	if claudeFormat {
+		// In Claude Code PreToolUse hooks, returning an empty JSON object `{}` with exit 0
+		// acts as a non-objection passthrough so Claude Code's own permission rules/prompts
+		// still apply normally (whereas permissionDecision:"allow" would auto-approve).
+		if d.Decision == "allow" || d.Decision == "" {
+			_, _ = fmt.Fprintln(out, `{}`)
+			return
+		}
+		perm := "deny"
+		if d.Decision == "force_ask" {
+			perm = "ask"
+		}
+		encoded, err := json.Marshal(claudeDecisionEnvelope{
+			HookSpecificOutput: claudeHookSpecificOutput{
+				HookEventName:            "PreToolUse",
+				PermissionDecision:       perm,
+				PermissionDecisionReason: d.Reason,
+			},
+		})
+		if err != nil {
+			_, _ = fmt.Fprintln(out, `{}`)
+			return
+		}
+		_, _ = fmt.Fprintf(out, "%s\n", encoded)
+		return
+	}
+
 	encoded, err := json.Marshal(d)
 	if err != nil {
 		_, _ = fmt.Fprintln(out, `{"decision":"allow"}`)
