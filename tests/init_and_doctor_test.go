@@ -104,9 +104,12 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 		t.Fatalf("generated hooks.json missing andon-workflow-gate: %s", string(hooksRaw))
 	}
 
-	// Must NEVER write to global ~/.agents/skills/
+	// Must NEVER write to global ~/.agents/skills/ or add andon.yaml to .gitignore
 	if _, err := os.Stat(filepath.Join(fakeHome, ".agents")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("andon init must never touch global ~/.agents, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".gitignore")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("andon init must not create or modify .gitignore for andon.yaml, got err=%v", err)
 	}
 
 	// 2. Idempotent second run preserves existing andon.yaml (skipped), hooks (unchanged), skills (unchanged)

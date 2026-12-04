@@ -1,4 +1,4 @@
-# Andon personal local configuration example (place at repository root as andon.yaml; gitignored, not committed)
+# Andon project pipeline configuration example (place at repository root as andon.yaml)
 
 # Optional: minimum required andon CLI version (SemVer 2.0.0, e.g. "0.7.0"); local dev builds are not blocked
 # minVersion: "0.7.0"

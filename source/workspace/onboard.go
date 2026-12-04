@@ -50,7 +50,6 @@ type OnboardResult struct {
 	TargetBranch string              `json:"targetBranch"`
 	BoardOwner   string              `json:"boardOwner,omitempty"`
 	Config       FileAction          `json:"config"`
-	GitIgnore    FileAction          `json:"gitIgnore,omitempty"`
 	Hooks        FileAction          `json:"hooks"`
 	Skills       *SkillInstallResult `json:"skills,omitempty"`
 	Conflicts    []string            `json:"conflicts,omitempty"`
@@ -90,7 +89,7 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 		BoardOwner:   boardOwner,
 	}
 
-	// 1. Plan andon.yaml + .gitignore entry (andon.yaml is personal local config, not committed)
+	// 1. Plan andon.yaml (committed project pipeline configuration)
 	configPath := filepath.Join(repoRoot, "andon.yaml")
 	configContent := RenderConfigYAML(targetBranch, opts.WithBoard, boardOwner)
 	configAction, err := planConfigFile(configPath, opts.Force)
@@ -98,13 +97,6 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 		return nil, err
 	}
 	res.Config = configAction
-
-	gitIgnorePath := filepath.Join(repoRoot, ".gitignore")
-	gitIgnoreAction, gitIgnoreContent, err := planGitIgnoreFile(gitIgnorePath)
-	if err != nil {
-		return nil, err
-	}
-	res.GitIgnore = gitIgnoreAction
 
 	// 2. Plan .agents/hooks.json (strictly validates existing JSON before any write)
 	hooksPath := filepath.Join(repoRoot, ".agents", "hooks.json")
@@ -143,11 +135,6 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 	if res.Config.Status == StatusCreated || res.Config.Status == StatusUpdated {
 		if err := os.WriteFile(configPath, []byte(configContent), 0o644); err != nil {
 			return nil, fmt.Errorf("failed to write %s: %w", configPath, err)
-		}
-	}
-	if res.GitIgnore.Status == StatusCreated || res.GitIgnore.Status == StatusMerged {
-		if err := os.WriteFile(gitIgnorePath, gitIgnoreContent, 0o644); err != nil {
-			return nil, fmt.Errorf("failed to write %s: %w", gitIgnorePath, err)
 		}
 	}
 
@@ -349,43 +336,6 @@ func marshalPrettyJSON(v any) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
-func planGitIgnoreFile(gitIgnorePath string) (FileAction, []byte, error) {
-	raw, err := os.ReadFile(gitIgnorePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return FileAction{
-			Name:   ".gitignore",
-			Path:   gitIgnorePath,
-			Status: StatusCreated,
-			Detail: "Added andon.yaml (personal local config)",
-		}, []byte("andon.yaml\n"), nil
-	}
-	if err != nil {
-		return FileAction{}, nil, fmt.Errorf("failed to read %s: %w", gitIgnorePath, err)
-	}
-	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "andon.yaml" || trimmed == "/andon.yaml" {
-			return FileAction{
-				Name:   ".gitignore",
-				Path:   gitIgnorePath,
-				Status: StatusUnchanged,
-			}, nil, nil
-		}
-	}
-	var buf bytes.Buffer
-	buf.Write(raw)
-	if len(raw) > 0 && raw[len(raw)-1] != '\n' {
-		buf.WriteByte('\n')
-	}
-	buf.WriteString("andon.yaml\n")
-	return FileAction{
-		Name:   ".gitignore",
-		Path:   gitIgnorePath,
-		Status: StatusMerged,
-		Detail: "Added andon.yaml (personal local config)",
-	}, buf.Bytes(), nil
-}
-
 // RenderConfigYAML renders a minimal valid andon.yaml that passes shared.LoadConfigFromFile.
 func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) string {
 	branch := strings.TrimSpace(targetBranch)
@@ -398,7 +348,7 @@ func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) st
 	}
 
 	var b strings.Builder
-	b.WriteString("# Andon personal local configuration (gitignored, not committed)\n\n")
+	b.WriteString("# Andon project pipeline configuration\n\n")
 	b.WriteString("branches:\n")
 	fmt.Fprintf(&b, "  dev: %s\n", formatYAMLScalar(branch))
 	b.WriteString("  prod: main\n\n")

@@ -5,4 +5,3 @@ bin/
 *.test
 *.out
 coverage.txt
-andon.yaml
