@@ -2,6 +2,8 @@ package cli
 
 import (
 	"fmt"
+	"io"
+	"os"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -42,6 +44,10 @@ func NewAutoCommand() *cobra.Command {
 				opts.Interval = interval
 				opts.MaxRounds = maxRounds
 				return auto.RunBoard(cmd.Context(), opts)
+			}
+
+			if !dryRun && !isInteractiveTerminal(cmd.InOrStdin(), cmd.OutOrStdout()) {
+				return fmt.Errorf("[andon-auto] interactive TUI requires a TTY; use 'andon status' for a read-only summary or 'andon auto --dry-run' for JSON")
 			}
 
 			cfg, err := shared.LoadConfig()
@@ -115,4 +121,20 @@ func NewAutoCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&demo, "demo", false, "Launch the TUI whiteboard with offline simulated Issues/PRs and workers (zero GitHub/LLM calls)")
 
 	return cmd
+}
+
+func isCharDevice(v any) bool {
+	f, ok := v.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func isInteractiveTerminal(in io.Reader, out io.Writer) bool {
+	return isCharDevice(in) && isCharDevice(out)
 }
