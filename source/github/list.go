@@ -1,0 +1,60 @@
+package github
+
+import (
+	"context"
+
+	"github.com/AwayerCode/Andon/source/shared"
+)
+
+// IssueSummary represents an open GitHub Issue returned by `gh issue list`.
+type IssueSummary struct {
+	Number int       `json:"number"`
+	Title  string    `json:"title"`
+	Body   string    `json:"body"`
+	URL    string    `json:"url"`
+	State  string    `json:"state"`
+	Labels []ghLabel `json:"labels"`
+}
+
+// LabelNames returns the plain label strings attached to the issue.
+func (i IssueSummary) LabelNames() []string {
+	return extractLabelNames(i.Labels)
+}
+
+// PRSummary represents an open GitHub Pull Request returned by `gh pr list`.
+type PRSummary struct {
+	Number            int                 `json:"number"`
+	Title             string              `json:"title"`
+	Body              string              `json:"body"`
+	URL               string              `json:"url"`
+	State             string              `json:"state"`
+	IsDraft           bool                `json:"isDraft"`
+	IsCrossRepository bool                `json:"isCrossRepository"`
+	BaseRefName       string              `json:"baseRefName"`
+	HeadRefName       string              `json:"headRefName"`
+	HeadRefOID        string              `json:"headRefOid"`
+	ReviewDecision    string              `json:"reviewDecision"`
+	Labels            []ghLabel           `json:"labels"`
+	Reviews           []ReviewRecord      `json:"reviews"`
+	Comments          []ReviewRecord      `json:"comments"`
+	StatusCheckRollup []StatusCheckRecord `json:"statusCheckRollup"`
+}
+
+// LabelNames returns the plain label strings attached to the PR.
+func (p PRSummary) LabelNames() []string {
+	return extractLabelNames(p.Labels)
+}
+
+// ListOpenIssues queries live open Issues from GitHub without local caching.
+func ListOpenIssues(ctx context.Context, cfg *shared.Config) ([]IssueSummary, error) {
+	return shared.RunJSON[[]IssueSummary](ctx, cfg.RepoRoot, "gh",
+		"issue", "list", "--state", "open", "--limit", "100",
+		"--json", "number,title,body,url,state,labels")
+}
+
+// ListOpenPRs queries live open PRs targeting cfg.PR.TargetBranch without local caching.
+func ListOpenPRs(ctx context.Context, cfg *shared.Config) ([]PRSummary, error) {
+	return shared.RunJSON[[]PRSummary](ctx, cfg.RepoRoot, "gh",
+		"pr", "list", "--state", "open", "--base", cfg.PR.TargetBranch, "--limit", "100",
+		"--json", "number,title,body,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,labels,reviews,comments,statusCheckRollup")
+}

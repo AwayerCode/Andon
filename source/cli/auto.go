@@ -1,0 +1,101 @@
+package cli
+
+import (
+	"fmt"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/AwayerCode/Andon/source/auto"
+	"github.com/AwayerCode/Andon/source/shared"
+)
+
+// NewAutoCommand creates the `andon auto` live TUI whiteboard command.
+func NewAutoCommand() *cobra.Command {
+	var (
+		agentCmd    string
+		parallel    int
+		interval    time.Duration
+		maxRounds   int
+		autoClose   bool
+		dryRun      bool
+		demo        bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "auto",
+		Short: "Open the live Andon TUI task whiteboard with real-time GitHub refresh and manual/auto dispatch",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if parallel <= 0 {
+				return fmt.Errorf("[andon-auto] --parallel must be >= 1, got %d", parallel)
+			}
+			if interval < 5*time.Second {
+				return fmt.Errorf("[andon-auto] --interval must be >= 5s, got %s", interval)
+			}
+			if maxRounds <= 0 {
+				return fmt.Errorf("[andon-auto] --max-rounds must be >= 1, got %d", maxRounds)
+			}
+
+			if demo {
+				opts := auto.NewDemoBoardOptions(parallel, autoClose)
+				opts.Interval = interval
+				opts.MaxRounds = maxRounds
+				return auto.RunBoard(cmd.Context(), opts)
+			}
+
+			cfg, err := shared.LoadConfig()
+			if err != nil {
+				return err
+			}
+
+			agent, agentErr := auto.ResolveAgent(agentCmd, nil, nil)
+			if dryRun {
+				snap, err := auto.Scan(cmd.Context(), cfg, maxRounds)
+				if err != nil {
+					return fmt.Errorf("[andon-auto] %w", err)
+				}
+				planned := auto.PlanDispatch(snap.Items, nil, nil, parallel, autoClose)
+				agentNote := agent.Display()
+				if agentErr != nil {
+					agentNote = agentErr.Error()
+				}
+				return writeJSON(cmd.OutOrStdout(), map[string]any{
+					"dryRun":       true,
+					"targetBranch": snap.TargetBranch,
+					"agent":        agentNote,
+					"maxParallel":  parallel,
+					"autoClose":    autoClose,
+					"items":        snap.Items,
+					"planned":      planned,
+					"warnings":     snap.Warnings,
+				})
+			}
+
+			var agentErrMsg string
+			if agentErr != nil {
+				agentErrMsg = agentErr.Error()
+			}
+			return auto.RunBoard(cmd.Context(), auto.BoardOptions{
+				Config:      cfg,
+				Agent:       agent,
+				AgentErr:    agentErrMsg,
+				MaxParallel: parallel,
+				Interval:    interval,
+				AutoClose:   autoClose,
+				MaxRounds:   maxRounds,
+				StartAuto:   false,
+			})
+		},
+	}
+
+	cmd.Flags().StringVar(&agentCmd, "agent", "", "Headless agent CLI command receiving task packets on stdin (defaults to ANDON_AGENT or auto-detected claude/codex/agy)")
+	cmd.Flags().IntVar(&parallel, "parallel", auto.DefaultParallel, "Maximum concurrent workers")
+	cmd.Flags().DurationVar(&interval, "interval", auto.DefaultInterval, "GitHub live refresh interval")
+	cmd.Flags().IntVar(&maxRounds, "max-rounds", auto.DefaultMaxRounds, "Maximum review rework rounds before marking an Issue blocked")
+	cmd.Flags().BoolVar(&autoClose, "close", false, "Automatically run 'andon pr close' when a PR has APPROVE and green CI")
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Scan live GitHub state and print the dispatch plan as JSON without opening the TUI")
+	cmd.Flags().BoolVar(&demo, "demo", false, "Launch the TUI whiteboard with offline simulated Issues/PRs and workers (zero GitHub/LLM calls)")
+
+	return cmd
+}

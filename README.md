@@ -43,6 +43,7 @@ andon doctor  # Read-only health check for git/gh, andon.yaml, hook wiring, and 
 | Review | `andon task review <issue#> <pr#>` | Generate full or incremental review packet (inlines `andon-review`) |
 | Merge & Close | `andon pr close <issue#> <pr#>` | Verify `APPROVE` + green CI, then merge, close issue, mark Done, clean branch |
 | Guardrails | `andon hook pre-tool-use` | `.agents/hooks.json` PreToolUse gate against raw `gh` bypasses and role violations |
+| Live Board | `andon auto` | Interactive TUI task whiteboard with real-time GitHub refresh and manual/auto dispatch |
 | Utilities | `andon guide <role>` / `andon version` | Print stage guidelines (falls back to embedded outside git) / show version |
 
 All write commands support `--dry-run` preview.

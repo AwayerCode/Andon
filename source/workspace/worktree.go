@@ -98,14 +98,19 @@ func SetupWorktree(ctx context.Context, dryRun bool) error {
 	if err != nil {
 		return err
 	}
+	return SetupWorktreeDir(ctx, cfg, cfg.RepoRoot, dryRun)
+}
 
-	porcelain, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "worktree", "list", "--porcelain")
+// SetupWorktreeDir performs parallel atomic CoW cloning of cfg.Worktree.CloneDirs
+// from the main repository into targetRepoRoot (idempotent no-op when targetRepoRoot is the main repo).
+func SetupWorktreeDir(ctx context.Context, cfg *shared.Config, targetRepoRoot string, dryRun bool) error {
+	porcelain, _, err := shared.RunCommand(ctx, targetRepoRoot, "git", "worktree", "list", "--porcelain")
 	if err != nil {
 		return fmt.Errorf("[andon-worktree] %w", err)
 	}
 
 	mainRoot := canonicalPath(ParseMainWorktreeRoot(porcelain))
-	repoRoot := canonicalPath(cfg.RepoRoot)
+	repoRoot := canonicalPath(targetRepoRoot)
 	skippedMain := mainRoot == "" || SamePath(runtime.GOOS, mainRoot, repoRoot)
 
 	if skippedMain {
