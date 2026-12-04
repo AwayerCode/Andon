@@ -1284,7 +1284,7 @@ func TestAuto_HeaderFooterAlignmentAndCardStatusPills(t *testing.T) {
 			}
 			boardOuterW := 4*panelOuterW + 3
 
-			// Verify top bar left & right alignment.
+			// Verify top bar keeps controls next to title and leaves top-right clear of host terminal overlays.
 			line0 := lines[0]
 			if !strings.Contains(line0, "myrepo (dev)") {
 				t.Fatalf("expected repo (branch) in top bar, got: %q", line0)
@@ -1292,11 +1292,21 @@ func TestAuto_HeaderFooterAlignmentAndCardStatusPills(t *testing.T) {
 			if strings.Contains(line0, "0/2") || strings.Contains(line0, "Andon ") {
 				t.Fatalf("expected no slot counter or redundant Andon prefix in top bar, got: %q", line0)
 			}
-			if lipgloss.Width(line0) != boardOuterW {
-				t.Fatalf("expected top bar width %d == boardOuterW, got %d (%q)", boardOuterW, lipgloss.Width(line0), line0)
+			line0W := lipgloss.Width(line0)
+			if line0W > boardOuterW {
+				t.Fatalf("expected top bar width %d <= boardOuterW %d (%q)", line0W, boardOuterW, line0)
+			}
+			if boardOuterW-line0W < 10 {
+				t.Fatalf("expected top-right clearance >= 10 cols on %d-col terminal, got %d (%q)", tc.w, boardOuterW-line0W, line0)
 			}
 			if !strings.HasSuffix(line0, " CLEAR ") {
-				t.Fatalf("expected CLEAR flush right on top bar, got: %q", line0)
+				t.Fatalf("expected CLEAR at end of controls strip on top bar, got: %q", line0)
+			}
+
+			// Verify column headers right-align their count badge flush with the divider right edge (1 pad inside badge + 1 right margin).
+			colHeaderLine := lines[2]
+			if !strings.Contains(colHeaderLine, " 2  │") || !strings.Contains(colHeaderLine, " 3  │") || !strings.Contains(colHeaderLine, " 0  │") {
+				t.Fatalf("expected right-aligned count badges flush before column right border, got: %q", colHeaderLine)
 			}
 
 			// Verify footer left & right alignment without redundant hints.
@@ -1337,8 +1347,8 @@ func TestAuto_HeaderFooterAlignmentAndCardStatusPills(t *testing.T) {
 				t.Fatalf("expected clicking REFRESH at x=%d to return a scan command", refreshX)
 			}
 			scanningLine0 := stripANSIForTest(strings.Split(m.View(), "\n")[0])
-			if lipgloss.Width(scanningLine0) != boardOuterW {
-				t.Fatalf("expected top bar width %d while scanning (zero width shift), got %d (%q)", boardOuterW, lipgloss.Width(scanningLine0), scanningLine0)
+			if lipgloss.Width(scanningLine0) != line0W {
+				t.Fatalf("expected top bar width %d while scanning (zero width shift), got %d (%q)", line0W, lipgloss.Width(scanningLine0), scanningLine0)
 			}
 			if !strings.Contains(scanningLine0, " REFRESH ") {
 				t.Fatalf("expected REFRESH label to remain fixed-width while scanning, got: %q", scanningLine0)

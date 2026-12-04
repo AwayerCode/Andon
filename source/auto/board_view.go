@@ -78,11 +78,7 @@ func (m *BoardModel) renderTopBarControls() string {
 	return strings.Join(swParts, " ") + "  " + m.renderRefreshButton() + " " + m.renderClearButton()
 }
 
-func (m *BoardModel) topBarRightStartX(boardOuterW int) int {
-	return maxInt(0, boardOuterW-lipgloss.Width(m.renderTopBarControls()))
-}
-
-func (m *BoardModel) renderTopBar(boardOuterW int) string {
+func (m *BoardModel) topBarLeftRendered(boardOuterW int) string {
 	repoName := "Andon"
 	targetBranch := ""
 	if m.opts.Config != nil {
@@ -97,9 +93,9 @@ func (m *BoardModel) renderTopBar(boardOuterW int) string {
 	}
 	version := strings.TrimSpace(shared.BuildInfo().Version)
 
-	controls := m.renderTopBarControls()
-	rightStartX := maxInt(0, boardOuterW-lipgloss.Width(controls))
-	availLeft := maxInt(0, rightStartX-2)
+	controlsW := lipgloss.Width(m.renderTopBarControls())
+	// Reserve 1 leading space + 3-space gap between title block and controls.
+	availLeft := maxInt(0, boardOuterW-1-controlsW-3)
 
 	var leftContent string
 	if version != "" && lipgloss.Width(repoLabel)+2+lipgloss.Width(version) <= availLeft {
@@ -107,9 +103,15 @@ func (m *BoardModel) renderTopBar(boardOuterW int) string {
 	} else {
 		leftContent = styleHeaderTitle.Render(truncateText(repoLabel, availLeft))
 	}
-	leftRendered := " " + leftContent
-	pad := maxInt(1, rightStartX-lipgloss.Width(leftRendered))
-	return leftRendered + strings.Repeat(" ", pad) + controls
+	return " " + leftContent
+}
+
+func (m *BoardModel) topBarControlsStartX(boardOuterW int) int {
+	return lipgloss.Width(m.topBarLeftRendered(boardOuterW)) + 3
+}
+
+func (m *BoardModel) renderTopBar(boardOuterW int) string {
+	return m.topBarLeftRendered(boardOuterW) + "   " + m.renderTopBarControls()
 }
 
 func (m *BoardModel) renderSwitchSegment(seg lineSwitchSpec) string {
@@ -148,7 +150,7 @@ func (m *BoardModel) View() string {
 	m.clampScrolls(cols)
 	l := m.computeLayout(cols)
 
-	// Single-line top bar (y = 0): <repo> (<branch>)  <version> on left, flush-right ON PAUSE OFF  REFRESH CLEAR.
+	// Single-line top bar (y = 0): <repo> (<branch>)  <version>   ON PAUSE OFF  REFRESH CLEAR (leaving top-right clear for host terminal overlays).
 	b.WriteString(m.renderTopBar(l.boardOuterW) + "\n")
 
 	renderedCols := make([]string, numColumns)
@@ -197,11 +199,12 @@ func (m *BoardModel) View() string {
 }
 
 func (m *BoardModel) renderColumn(colIdx int, title string, items []BoardItem, innerW, innerH int) string {
-	header := fmt.Sprintf(" %s %s",
-		styleColTitle.Render(title),
-		styleCountBadge.Render(fmt.Sprintf("%d", len(items))),
-	)
-	divider := styleMuted.Render(strings.Repeat("─", maxInt(1, innerW-2)))
+	dividerW := maxInt(1, innerW-2)
+	titleStr := styleColTitle.Render(title)
+	badgeStr := styleCountBadge.Render(fmt.Sprintf("%d", len(items)))
+	headerGap := maxInt(1, dividerW-lipgloss.Width(titleStr)-lipgloss.Width(badgeStr))
+	header := " " + titleStr + strings.Repeat(" ", headerGap) + badgeStr
+	divider := styleMuted.Render(strings.Repeat("─", dividerW))
 
 	bodyLines := []string{header, " " + divider}
 	cardW, padX := cardLayoutWidth(innerW)

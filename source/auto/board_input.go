@@ -108,8 +108,8 @@ func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 		panelInnerH: panelInnerH,
 	}
 
-	// Top bar ON / PAUSE / OFF switch segments + REFRESH + CLEAR action buttons on y = 0, flush right-aligned to boardOuterW.
-	curX := m.topBarRightStartX(boardOuterW)
+	// Top bar ON / PAUSE / OFF switch segments + REFRESH + CLEAR action buttons on y = 0, placed next to the title so the top-right corner stays clear.
+	curX := m.topBarControlsStartX(boardOuterW)
 	for _, seg := range lineSwitchSegments {
 		w := lipgloss.Width(m.renderSwitchSegment(seg))
 		l.switches = append(l.switches, switchHit{
