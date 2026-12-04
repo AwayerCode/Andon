@@ -6,7 +6,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "andon hook pre-tool-use",
+            "command": "PATH=\"$HOME/.local/bin:$PATH\"; if command -v andon >/dev/null 2>&1; then exec andon hook pre-tool-use; else printf '{\"decision\":\"allow\"}\\n'; fi",
             "timeout": 10
           }
         ]

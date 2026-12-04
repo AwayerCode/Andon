@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/AwayerCode/Andon/source/hook"
+	"github.com/AwayerCode/Andon/source/workspace"
 )
 
 func writeTranscriptJSONL(t *testing.T, dir, filename string, lines []string) string {
@@ -408,8 +409,12 @@ func TestRunPreToolUse_CamelAndSnakeTranscriptPathAndHooksJSON(t *testing.T) {
 	if len(parsed.Gate.PreToolUse) == 0 || parsed.Gate.PreToolUse[0].Matcher != "run_command|edit_file|write_file" {
 		t.Fatalf("unexpected hooks.json matcher: %+v", parsed.Gate.PreToolUse)
 	}
-	if len(parsed.Gate.PreToolUse[0].Hooks) == 0 || parsed.Gate.PreToolUse[0].Hooks[0].Command != "andon hook pre-tool-use" {
-		t.Fatalf("unexpected hooks.json command: %+v", parsed.Gate.PreToolUse[0].Hooks)
+	if len(parsed.Gate.PreToolUse[0].Hooks) == 0 {
+		t.Fatalf("unexpected hooks.json hooks: %+v", parsed.Gate.PreToolUse)
+	}
+	hookCmd := parsed.Gate.PreToolUse[0].Hooks[0].Command
+	if !workspace.IsAndonPreToolUseCommand(hookCmd) || !strings.Contains(hookCmd, `{"decision":"allow"}`) {
+		t.Fatalf("expected fail-open andon pre-tool-use command in examples/hooks.json, got: %q", hookCmd)
 	}
 }
 

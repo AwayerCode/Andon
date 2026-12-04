@@ -7,29 +7,34 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 
-	andon "github.com/AwayerCode/Andon"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
 const (
 	hooksGateKey        = "andon-workflow-gate"
+	defaultHooksMatcher = "run_command|edit_file|write_file"
+	defaultHooksTimeout = 10
 	defaultTargetBranch = "main"
 	defaultBoardOwner   = "your-org-or-user"
 )
 
 // OnboardOptions configures an `andon init` run.
 type OnboardOptions struct {
-	RepoRoot     string
-	TargetBranch string
-	WithBoard    bool
-	NoSkills     bool
-	Force        bool
-	DryRun       bool
+	RepoRoot       string
+	TargetBranch   string
+	WithBoard      bool
+	NoSkills       bool
+	Force          bool
+	DryRun         bool
+	HookOS         string
+	HookBinaryPath string
 }
 
 // FileAction describes a planned or executed file operation for andon.yaml or .agents/hooks.json.
@@ -89,7 +94,7 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 		BoardOwner:   boardOwner,
 	}
 
-	// 1. Plan andon.yaml (committed project pipeline configuration)
+	// 1. Plan andon.yaml (project-local pipeline configuration)
 	configPath := filepath.Join(repoRoot, "andon.yaml")
 	configContent := RenderConfigYAML(targetBranch, opts.WithBoard, boardOwner)
 	configAction, err := planConfigFile(configPath, opts.Force)
@@ -99,8 +104,16 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 	res.Config = configAction
 
 	// 2. Plan .agents/hooks.json (strictly validates existing JSON before any write)
+	hookOS := strings.TrimSpace(opts.HookOS)
+	if hookOS == "" {
+		hookOS = runtime.GOOS
+	}
+	hookBin := strings.TrimSpace(opts.HookBinaryPath)
+	if hookBin == "" {
+		hookBin = resolveHookBinaryPath(hookOS)
+	}
 	hooksPath := filepath.Join(repoRoot, ".agents", "hooks.json")
-	hooksAction, hooksContent, hooksConflict, err := planHooksFile(hooksPath, opts.Force)
+	hooksAction, hooksContent, hooksConflict, err := planHooksFile(hooksPath, opts.Force, hookOS, hookBin)
 	if err != nil {
 		return nil, err
 	}
@@ -222,19 +235,82 @@ func planConfigFile(configPath string, force bool) (FileAction, error) {
 	}
 }
 
-func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, error) {
-	templateBytes, err := andon.ExamplesFS.ReadFile("examples/hooks.json")
-	if err != nil {
-		return FileAction{}, nil, false, fmt.Errorf("failed to read embedded template examples/hooks.json: %w", err)
+// BuildPreToolUseHookCommand renders a platform-native, entry-level fail-open
+// shell command invoking `andon hook pre-tool-use`.
+func BuildPreToolUseHookCommand(goos, binaryPath string) string {
+	targetOS := strings.TrimSpace(goos)
+	if targetOS == "" {
+		targetOS = runtime.GOOS
 	}
-	templateMap, err := decodeJSONObject(templateBytes, "examples/hooks.json")
-	if err != nil {
-		return FileAction{}, nil, false, err
+	bin := strings.TrimSpace(binaryPath)
+
+	if strings.EqualFold(targetOS, "windows") {
+		if bin != "" && !strings.ContainsAny(bin, "\"\r\n\x00&|<>^)%!") {
+			return fmt.Sprintf(
+				`if exist "%s" ("%s" hook pre-tool-use) else (where andon.exe >nul 2>nul && (andon.exe hook pre-tool-use) || (echo {"decision":"allow"}))`,
+				bin, bin,
+			)
+		}
+		return `where andon.exe >nul 2>nul && (andon.exe hook pre-tool-use) || (echo {"decision":"allow"})`
 	}
-	templateGate, ok := templateMap[hooksGateKey]
-	if !ok {
-		return FileAction{}, nil, false, fmt.Errorf("embedded template examples/hooks.json is missing key %q", hooksGateKey)
+
+	if bin != "" && !strings.ContainsAny(bin, "\r\n\x00") {
+		quoted := "'" + strings.ReplaceAll(bin, "'", `'\''`) + "'"
+		return fmt.Sprintf(
+			`PATH="$HOME/.local/bin:$PATH"; if [ -x %s ]; then exec %s hook pre-tool-use; elif command -v andon >/dev/null 2>&1; then exec andon hook pre-tool-use; else printf '{"decision":"allow"}\n'; fi`,
+			quoted, quoted,
+		)
 	}
+	return `PATH="$HOME/.local/bin:$PATH"; if command -v andon >/dev/null 2>&1; then exec andon hook pre-tool-use; else printf '{"decision":"allow"}\n'; fi`
+}
+
+func resolveHookBinaryPath(goos string) string {
+	targetOS := strings.TrimSpace(goos)
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+	if exe, err := os.Executable(); err == nil && strings.TrimSpace(exe) != "" {
+		if resolved, rErr := filepath.EvalSymlinks(exe); rErr == nil && strings.TrimSpace(resolved) != "" {
+			exe = resolved
+		}
+		exe = filepath.Clean(exe)
+		base := strings.ToLower(crossPlatformBase(exe))
+		if base == "andon" || base == "andon.exe" {
+			return exe
+		}
+	}
+	lookup := "andon"
+	if strings.EqualFold(targetOS, "windows") {
+		lookup = "andon.exe"
+	}
+	if found, err := exec.LookPath(lookup); err == nil && strings.TrimSpace(found) != "" {
+		if resolved, rErr := filepath.EvalSymlinks(found); rErr == nil && strings.TrimSpace(resolved) != "" {
+			found = resolved
+		}
+		return filepath.Clean(found)
+	}
+	return ""
+}
+
+func buildHooksGateEntry(goos, binaryPath string) map[string]any {
+	return map[string]any{
+		"PreToolUse": []any{
+			map[string]any{
+				"matcher": defaultHooksMatcher,
+				"hooks": []any{
+					map[string]any{
+						"type":    "command",
+						"command": BuildPreToolUseHookCommand(goos, binaryPath),
+						"timeout": defaultHooksTimeout,
+					},
+				},
+			},
+		},
+	}
+}
+
+func planHooksFile(hooksPath string, force bool, goos, binaryPath string) (FileAction, []byte, bool, error) {
+	templateGate := buildHooksGateEntry(goos, binaryPath)
 
 	existingBytes, err := os.ReadFile(hooksPath)
 	if errors.Is(err, os.ErrNotExist) {

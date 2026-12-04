@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -613,7 +614,7 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 }
 
 func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
-	// Direct command matching cases (macOS/Linux/Windows)
+	// Direct and shell-wrapped fail-open command matching cases (macOS/Linux/Windows)
 	validCmds := []string{
 		"andon hook pre-tool-use",
 		"andon.exe hook pre-tool-use",
@@ -623,6 +624,11 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 		`"C:\Program Files\Andon\andon.exe" hook pre-tool-use`,
 		`'/opt/my tools/andon' hook pre-tool-use`,
 		`ANDON_DEBUG=1 andon hook pre-tool-use`,
+		workspace.BuildPreToolUseHookCommand("darwin", "/Users/dev/.local/bin/andon"),
+		workspace.BuildPreToolUseHookCommand("linux", "/opt/my's tools/andon"),
+		workspace.BuildPreToolUseHookCommand("linux", ""),
+		workspace.BuildPreToolUseHookCommand("windows", `C:\Users\dev\AppData\Local\Programs\andon\bin\andon.exe`),
+		workspace.BuildPreToolUseHookCommand("windows", ""),
 	}
 	for _, cmd := range validCmds {
 		if !workspace.IsAndonPreToolUseCommand(cmd) {
@@ -916,6 +922,39 @@ func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
 	}
 	if !strings.Contains(initOut.String(), "Andon project onboarding complete:") || !strings.Contains(initOut.String(), ".agents/hooks.json") {
 		t.Fatalf("expected formatted init summary text, got:\n%s", initOut.String())
+	}
+}
+
+func TestInit_FailOpenHookCommandCrossPlatform(t *testing.T) {
+	unixAbs := workspace.BuildPreToolUseHookCommand("darwin", "/Users/o'neil/my bin/andon")
+	if !strings.Contains(unixAbs, `'/Users/o'\''neil/my bin/andon'`) || !strings.Contains(unixAbs, `{"decision":"allow"}`) {
+		t.Fatalf("unexpected Unix abs hook command: %q", unixAbs)
+	}
+	unixFallback := workspace.BuildPreToolUseHookCommand("linux", "")
+	if !strings.Contains(unixFallback, `$HOME/.local/bin`) || !strings.Contains(unixFallback, `{"decision":"allow"}`) {
+		t.Fatalf("unexpected Unix fallback hook command: %q", unixFallback)
+	}
+	winAbs := workspace.BuildPreToolUseHookCommand("windows", `C:\Program Files\Andon\andon.exe`)
+	if !strings.Contains(winAbs, `if exist "C:\Program Files\Andon\andon.exe"`) || !strings.Contains(winAbs, `echo {"decision":"allow"}`) {
+		t.Fatalf("unexpected Windows abs hook command: %q", winAbs)
+	}
+	winUnsafe := workspace.BuildPreToolUseHookCommand("windows", `C:\bad&path\andon.exe`)
+	if strings.Contains(winUnsafe, `C:\bad&path`) || !strings.Contains(winUnsafe, `where andon.exe`) {
+		t.Fatalf("unsafe Windows path must fall back to PATH lookup, got: %q", winUnsafe)
+	}
+
+	if runtime.GOOS != "windows" {
+		missingBin := filepath.Join(t.TempDir(), "nonexistent", "andon")
+		shCmd := exec.Command("sh", "-c", workspace.BuildPreToolUseHookCommand(runtime.GOOS, missingBin))
+		shCmd.Env = []string{"PATH=/nonexistent", "HOME=" + t.TempDir()}
+		shCmd.Stdin = strings.NewReader("{}")
+		out, err := shCmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("fail-open hook command must exit 0 when andon is absent, got err=%v out=%q", err, string(out))
+		}
+		if strings.TrimSpace(string(out)) != `{"decision":"allow"}` {
+			t.Fatalf("expected fail-open allow JSON, got %q", string(out))
+		}
 	}
 }
 

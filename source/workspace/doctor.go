@@ -508,30 +508,74 @@ func matchHookObject(obj map[string]any) (string, bool) {
 }
 
 // IsAndonPreToolUseCommand reports whether a hook command invokes `andon hook pre-tool-use`
-// (case-insensitive binary name, compatible with andon.exe and Unix/Windows paths).
+// directly or via an OS-native fail-open shell wrapper (case-insensitive binary name,
+// compatible with andon.exe and Unix/Windows paths).
 func IsAndonPreToolUseCommand(raw string) bool {
-	tokens := splitHookCommand(raw)
-	// Skip optional leading KEY=VALUE env assignments or `env` wrapper.
-	i := 0
-	for i < len(tokens) {
-		if strings.EqualFold(tokens[i], "env") {
+	for _, seg := range splitHookShellSegments(raw) {
+		tokens := splitHookCommand(seg)
+		i := 0
+		for i < len(tokens) {
+			lower := strings.ToLower(tokens[i])
+			if lower == "then" || lower == "else" || lower == "elif" || lower == "do" || lower == "exec" || lower == "env" || isEnvAssign(tokens[i]) {
+				i++
+				continue
+			}
+			break
+		}
+		if len(tokens)-i >= 3 {
+			base := strings.ToLower(crossPlatformBase(tokens[i]))
+			if (base == "andon" || base == "andon.exe") &&
+				strings.EqualFold(tokens[i+1], "hook") &&
+				strings.EqualFold(tokens[i+2], "pre-tool-use") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func splitHookShellSegments(s string) []string {
+	runes := []rune(s)
+	var segments []string
+	var cur strings.Builder
+	var quote rune
+	flush := func() {
+		if trimmed := strings.TrimSpace(cur.String()); trimmed != "" {
+			segments = append(segments, trimmed)
+		}
+		cur.Reset()
+	}
+	for i := 0; i < len(runes); i++ {
+		ch := runes[i]
+		if quote != 0 {
+			cur.WriteRune(ch)
+			if ch == quote {
+				quote = 0
+			}
+			continue
+		}
+		if ch == '"' || ch == '\'' {
+			quote = ch
+			cur.WriteRune(ch)
+			continue
+		}
+		var next rune
+		if i+1 < len(runes) {
+			next = runes[i+1]
+		}
+		if (ch == '&' && next == '&') || (ch == '|' && next == '|') {
+			flush()
 			i++
 			continue
 		}
-		if isEnvAssign(tokens[i]) {
-			i++
+		if ch == ';' || ch == '(' || ch == ')' || ch == '\n' || ch == '\r' {
+			flush()
 			continue
 		}
-		break
+		cur.WriteRune(ch)
 	}
-	if len(tokens)-i < 3 {
-		return false
-	}
-	base := strings.ToLower(crossPlatformBase(tokens[i]))
-	if base != "andon" && base != "andon.exe" {
-		return false
-	}
-	return strings.EqualFold(tokens[i+1], "hook") && strings.EqualFold(tokens[i+2], "pre-tool-use")
+	flush()
+	return segments
 }
 
 // splitHookCommand splits a command line on whitespace while respecting single/double quotes
