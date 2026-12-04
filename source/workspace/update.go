@@ -220,24 +220,51 @@ func RunUpdate(ctx context.Context, opts UpdateOptions) (*UpdateReport, error) {
 
 // FormatText renders UpdateReport as concise human-readable terminal output.
 func (r *UpdateReport) FormatText() string {
+	return r.FormatTextWithColor(false)
+}
+
+// FormatTextWithColor renders UpdateReport as concise human-readable terminal output,
+// optionally applying restrained ANSI status colors.
+func (r *UpdateReport) FormatTextWithColor(useColor bool) string {
 	var b strings.Builder
 	title := "Andon Update"
 	if r.DryRun {
 		title += " (dry-run)"
 	}
 	b.WriteString(title + "\n")
-	fmt.Fprintf(&b, "  [CLI   ] %-12s %s\n", r.CLIStatus, r.CLIDetail)
+	cliStatus := fmt.Sprintf("%-12s", r.CLIStatus)
+	if useColor {
+		cliStatus = colorizeUpdateStatus(r.CLIStatus, cliStatus)
+	}
+	fmt.Fprintf(&b, "  [CLI   ] %s %s\n", cliStatus, r.CLIDetail)
 	if r.SHA256 != "" {
 		fmt.Fprintf(&b, "           sha256: %s\n", r.SHA256)
 	}
 	if r.BinaryPath != "" && (r.CLIStatus == "updated" || r.CLIStatus == "would-update") {
 		fmt.Fprintf(&b, "           binary: %s\n", r.BinaryPath)
 	}
-	fmt.Fprintf(&b, "  [Skills] %-12s %s\n", r.SkillsStatus, r.SkillsDetail)
+	skillsStatus := fmt.Sprintf("%-12s", r.SkillsStatus)
+	if useColor {
+		skillsStatus = colorizeUpdateStatus(r.SkillsStatus, skillsStatus)
+	}
+	fmt.Fprintf(&b, "  [Skills] %s %s\n", skillsStatus, r.SkillsDetail)
 	if r.RepoRoot != "" && r.SkillsStatus != "skipped" {
 		fmt.Fprintf(&b, "           repo:   %s\n", r.RepoRoot)
 	}
 	return b.String()
+}
+
+func colorizeUpdateStatus(status, padded string) string {
+	switch status {
+	case "updated", "up-to-date", "unchanged":
+		return "\033[32m" + padded + "\033[0m"
+	case "would-update":
+		return "\033[33m" + padded + "\033[0m"
+	case "skipped":
+		return "\033[90m" + padded + "\033[0m"
+	default:
+		return "\033[31m" + padded + "\033[0m"
+	}
 }
 
 func resolveCurrentExecutable() (string, error) {

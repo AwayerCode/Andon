@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -91,9 +92,32 @@ func CowCloneArgs(goos, src, tmp string) ([]string, error) {
 	}
 }
 
+// WorktreeSetupOptions configures `andon worktree setup`.
+type WorktreeSetupOptions struct {
+	DryRun  bool
+	JSONOut bool
+	Stdout  io.Writer
+	Stderr  io.Writer
+}
+
 // SetupWorktree performs parallel atomic CoW cloning of andon.yaml.worktree.cloneDirs
 // from the main repository into a child worktree (idempotent no-op in the main repository).
 func SetupWorktree(ctx context.Context, dryRun bool) error {
+	return SetupWorktreeWithOptions(ctx, WorktreeSetupOptions{DryRun: dryRun})
+}
+
+// SetupWorktreeWithOptions performs parallel atomic CoW cloning of andon.yaml.worktree.cloneDirs
+// from the main repository into a child worktree using injectable Stdout/Stderr writers.
+func SetupWorktreeWithOptions(ctx context.Context, opts WorktreeSetupOptions) error {
+	outW := opts.Stdout
+	if outW == nil {
+		outW = os.Stdout
+	}
+	errW := opts.Stderr
+	if errW == nil {
+		errW = os.Stderr
+	}
+
 	cfg, err := shared.LoadConfig()
 	if err != nil {
 		return err
@@ -109,13 +133,15 @@ func SetupWorktree(ctx context.Context, dryRun bool) error {
 	skippedMain := mainRoot == "" || SamePath(runtime.GOOS, mainRoot, repoRoot)
 
 	if skippedMain {
-		if dryRun {
-			return shared.PrintJSON(map[string]any{
-				"dryRun":      true,
+		if opts.DryRun || opts.JSONOut {
+			return shared.WriteJSON(outW, map[string]any{
+				"dryRun":      opts.DryRun,
 				"mainRoot":    mainRoot,
 				"repoRoot":    repoRoot,
 				"skippedMain": true,
 				"planned":     []string{},
+				"cloned":      []string{},
+				"warnings":    []string{},
 			})
 		}
 		return nil
@@ -141,8 +167,8 @@ func SetupWorktree(ctx context.Context, dryRun bool) error {
 		planned = append(planned, rel)
 	}
 
-	if dryRun {
-		return shared.PrintJSON(map[string]any{
+	if opts.DryRun {
+		return shared.WriteJSON(outW, map[string]any{
 			"dryRun":      true,
 			"mainRoot":    mainRoot,
 			"repoRoot":    repoRoot,
@@ -152,6 +178,17 @@ func SetupWorktree(ctx context.Context, dryRun bool) error {
 	}
 
 	if len(planned) == 0 {
+		if opts.JSONOut {
+			return shared.WriteJSON(outW, map[string]any{
+				"dryRun":      false,
+				"mainRoot":    mainRoot,
+				"repoRoot":    repoRoot,
+				"skippedMain": false,
+				"planned":     []string{},
+				"cloned":      []string{},
+				"warnings":    []string{},
+			})
+		}
 		return nil
 	}
 
@@ -191,10 +228,26 @@ func SetupWorktree(ctx context.Context, dryRun bool) error {
 		return cloneResult{rel: rel}
 	})
 
+	cloned := make([]string, 0, len(results))
+	warnings := make([]string, 0)
 	for _, r := range results {
 		if r.warning != "" {
-			fmt.Fprintf(os.Stderr, "[andon-worktree][warn] %s\n", r.warning)
+			warnings = append(warnings, r.warning)
+			fmt.Fprintf(errW, "[andon-worktree][warn] %s\n", r.warning)
+		} else {
+			cloned = append(cloned, r.rel)
 		}
+	}
+	if opts.JSONOut {
+		return shared.WriteJSON(outW, map[string]any{
+			"dryRun":      false,
+			"mainRoot":    mainRoot,
+			"repoRoot":    repoRoot,
+			"skippedMain": false,
+			"planned":     planned,
+			"cloned":      cloned,
+			"warnings":    warnings,
+		})
 	}
 	return nil
 }

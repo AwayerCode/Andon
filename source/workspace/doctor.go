@@ -73,6 +73,12 @@ func (r *DoctorReport) Add(item CheckItem) {
 
 // FormatText renders a concise human-readable diagnostic report.
 func (r *DoctorReport) FormatText() string {
+	return r.FormatTextWithColor(false)
+}
+
+// FormatTextWithColor renders a concise human-readable diagnostic report,
+// optionally applying restrained ANSI status colors.
+func (r *DoctorReport) FormatTextWithColor(useColor bool) string {
 	var b strings.Builder
 	b.WriteString("Andon Doctor Report\n")
 	if r.RepoRoot != "" {
@@ -82,8 +88,11 @@ func (r *DoctorReport) FormatText() string {
 	}
 
 	for _, c := range r.Checks {
-		tag := strings.ToUpper(string(c.Status))
-		fmt.Fprintf(&b, "  [%-4s] %-8s %s\n", tag, c.Name, c.Message)
+		tag := fmt.Sprintf("[%-4s]", strings.ToUpper(string(c.Status)))
+		if useColor {
+			tag = colorizeDoctorTag(c.Status, tag)
+		}
+		fmt.Fprintf(&b, "  %s %-8s %s\n", tag, c.Name, c.Message)
 		if c.Hint != "" {
 			fmt.Fprintf(&b, "         hint: %s\n", c.Hint)
 		}
@@ -92,6 +101,21 @@ func (r *DoctorReport) FormatText() string {
 	fmt.Fprintf(&b, "\nSummary: %d ok, %d warn, %d fail, %d skip\n",
 		r.Summary.OK, r.Summary.Warn, r.Summary.Fail, r.Summary.Skip)
 	return b.String()
+}
+
+func colorizeDoctorTag(status CheckStatus, tag string) string {
+	switch status {
+	case CheckOK:
+		return "\033[32m" + tag + "\033[0m"
+	case CheckWarn:
+		return "\033[33m" + tag + "\033[0m"
+	case CheckFail:
+		return "\033[31m" + tag + "\033[0m"
+	case CheckSkip:
+		return "\033[90m" + tag + "\033[0m"
+	default:
+		return tag
+	}
 }
 
 // DoctorDeps injects environment probes for deterministic, offline unit testing.

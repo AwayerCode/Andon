@@ -11,18 +11,23 @@ import (
 
 // NewInitCommand creates the `andon init` command.
 func NewInitCommand() *cobra.Command {
-	var opts workspace.OnboardOptions
+	var (
+		opts    workspace.OnboardOptions
+		jsonOut bool
+	)
 
 	cmd := &cobra.Command{
-		Use:   "init",
-		Short: "Initialize Andon onboarding assets in the current repo (andon.yaml / .agents/hooks.json / .agents/skills/andon-*)",
-		Args:  cobra.NoArgs,
+		Use:          "init",
+		Short:        "Initialize Andon onboarding assets in the current repo (andon.yaml / .agents/hooks.json / .agents/skills/andon-*)",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		Example:      "  andon init\n  andon init --with-board --target-branch main --json\n  andon init --dry-run",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			res, err := workspace.Onboard(cmd.Context(), opts)
 			if err != nil {
 				return fmt.Errorf("[andon-init] %w", err)
 			}
-			if opts.DryRun {
+			if opts.DryRun || jsonOut {
 				return writeJSON(cmd.OutOrStdout(), res)
 			}
 			printOnboardSummary(cmd.OutOrStdout(), res)
@@ -35,6 +40,7 @@ func NewInitCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&opts.NoSkills, "no-skills", false, "Skip installing project-level .agents/skills/andon-* skills")
 	cmd.Flags().BoolVar(&opts.Force, "force", false, "Force overwrite existing andon.yaml, conflicting andon-workflow-gate, or modified skills")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Preview planned writes and merges as JSON without writing to disk")
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output onboarding result as structured JSON")
 
 	return cmd
 }
