@@ -7,14 +7,14 @@ import (
 	"strings"
 )
 
-// Build-time metadata injected via -ldflags "-X github.com/AwayerCode/ReedHarness/internal/shared.<Var>=...".
+// Build-time metadata injected via -ldflags "-X github.com/AwayerCode/Andon/internal/shared.<Var>=...".
 var (
 	Version = "dev"
 	Commit  = "none"
 	Date    = "unknown"
 )
 
-// VersionInfo represents structured build metadata for `reed version`.
+// VersionInfo represents structured build metadata for `andon version`.
 type VersionInfo struct {
 	Version   string `json:"version"`
 	Commit    string `json:"commit"`
@@ -59,7 +59,7 @@ func BuildInfo() VersionInfo {
 
 // String renders VersionInfo in a concise single-line human-readable format.
 func (v VersionInfo) String() string {
-	return fmt.Sprintf("reed %s (commit: %s, date: %s, %s %s/%s)", v.Version, v.Commit, v.Date, v.GoVersion, v.OS, v.Arch)
+	return fmt.Sprintf("andon %s (commit: %s, date: %s, %s %s/%s)", v.Version, v.Commit, v.Date, v.GoVersion, v.OS, v.Arch)
 }
 
 // ParseSemVer parses a SemVer 2.0.0 string with an optional leading "v" prefix.
@@ -186,7 +186,7 @@ func CheckMinVersion(current, minRequired string) error {
 	}
 	minVer, err := ParseSemVer(minTrimmed)
 	if err != nil {
-		return fmt.Errorf("reed.yaml 的 minVersion 格式非法（需符合 SemVer 2.0.0，如 \"0.4.0\" 或 \"v0.4.0\"）: %w", err)
+		return fmt.Errorf("andon.yaml 的 minVersion 格式非法（需符合 SemVer 2.0.0，如 \"0.5.0\" 或 \"v0.5.0\"）: %w", err)
 	}
 
 	curTrimmed := strings.TrimSpace(current)
@@ -195,10 +195,10 @@ func CheckMinVersion(current, minRequired string) error {
 	}
 	curVer, err := ParseSemVer(curTrimmed)
 	if err != nil {
-		return fmt.Errorf("当前 reed 版本 (%s) 非法，无法校验 reed.yaml 要求的最低版本 (%s): %w", curTrimmed, minTrimmed, err)
+		return fmt.Errorf("当前 andon 版本 (%s) 非法，无法校验 andon.yaml 要求的最低版本 (%s): %w", curTrimmed, minTrimmed, err)
 	}
 	if CompareSemVer(curVer, minVer) < 0 {
-		return fmt.Errorf("当前 reed 版本 (%s) 低于 reed.yaml 要求的最低版本 (%s)，请升级 reed CLI 后重试", curTrimmed, minTrimmed)
+		return fmt.Errorf("当前 andon 版本 (%s) 低于 andon.yaml 要求的最低版本 (%s)，请升级 andon CLI 后重试", curTrimmed, minTrimmed)
 	}
 	return nil
 }

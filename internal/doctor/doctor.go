@@ -14,8 +14,8 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/AwayerCode/ReedHarness/internal/issue"
-	"github.com/AwayerCode/ReedHarness/internal/shared"
+	"github.com/AwayerCode/Andon/internal/issue"
+	"github.com/AwayerCode/Andon/internal/shared"
 )
 
 // Status represents the outcome of a single diagnostic check.
@@ -44,7 +44,7 @@ type Summary struct {
 	Skip int `json:"skip"`
 }
 
-// Report is the full read-only diagnostic report produced by `reed doctor`.
+// Report is the full read-only diagnostic report produced by `andon doctor`.
 type Report struct {
 	RepoRoot string      `json:"repoRoot,omitempty"`
 	Summary  Summary     `json:"summary"`
@@ -74,7 +74,7 @@ func (r *Report) Add(item CheckItem) {
 // FormatText renders a concise human-readable diagnostic report.
 func (r *Report) FormatText() string {
 	var b strings.Builder
-	b.WriteString("ReedHarness Doctor Report\n")
+	b.WriteString("Andon Doctor Report\n")
 	if r.RepoRoot != "" {
 		fmt.Fprintf(&b, "Repo: %s\n\n", r.RepoRoot)
 	} else {
@@ -153,7 +153,7 @@ func Run(ctx context.Context, deps Deps) *Report {
 	ghItem, ghOK := checkGH(ctx, deps, repoRoot)
 	report.Add(ghItem)
 
-	// 3. reed.yaml validity
+	// 3. andon.yaml validity
 	cfgItem, cfg := checkConfig(repoRoot)
 	report.Add(cfgItem)
 
@@ -216,17 +216,17 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 		return CheckItem{
 			Name:    "config",
 			Status:  StatusSkip,
-			Message: "当前目录不在 Git 仓库内，跳过 reed.yaml 检查",
+			Message: "当前目录不在 Git 仓库内，跳过 andon.yaml 检查",
 		}, nil
 	}
 
-	cfgPath := filepath.Join(repoRoot, "reed.yaml")
+	cfgPath := filepath.Join(repoRoot, "andon.yaml")
 	if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
 		return CheckItem{
 			Name:    "config",
 			Status:  StatusFail,
 			Message: fmt.Sprintf("缺少项目配置文件 %s", cfgPath),
-			Hint:    "请执行 reed init 生成最小可用 reed.yaml",
+			Hint:    "请执行 andon init 生成最小可用 andon.yaml",
 		}, nil
 	}
 
@@ -235,8 +235,8 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 		return CheckItem{
 			Name:    "config",
 			Status:  StatusFail,
-			Message: fmt.Sprintf("reed.yaml 校验失败: %v", err),
-			Hint:    "请根据错误提示修复 reed.yaml 配置",
+			Message: fmt.Sprintf("andon.yaml 校验失败: %v", err),
+			Hint:    "请根据错误提示修复 andon.yaml 配置",
 		}, nil
 	}
 
@@ -252,7 +252,7 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 	return CheckItem{
 		Name:    "config",
 		Status:  StatusOK,
-		Message: fmt.Sprintf("reed.yaml 合法（targetBranch=%s, minVersion=%s, board=%s）", cfg.PR.TargetBranch, minVer, boardDesc),
+		Message: fmt.Sprintf("andon.yaml 合法（targetBranch=%s, minVersion=%s, board=%s）", cfg.PR.TargetBranch, minVer, boardDesc),
 	}, cfg
 }
 
@@ -268,14 +268,14 @@ func checkBoard(ctx context.Context, repoRoot string, cfg *shared.Config, ghOK b
 		return CheckItem{
 			Name:    "board",
 			Status:  StatusSkip,
-			Message: "reed.yaml 未通过校验，跳过看板连通性检查",
+			Message: "andon.yaml 未通过校验，跳过看板连通性检查",
 		}
 	}
 	if !cfg.HasBoard() {
 		return CheckItem{
 			Name:    "board",
 			Status:  StatusSkip,
-			Message: "未配置 reed.yaml.board（零看板模式），跳过看板连通性检查",
+			Message: "未配置 andon.yaml.board（零看板模式），跳过看板连通性检查",
 		}
 	}
 	if !ghOK {
@@ -292,7 +292,7 @@ func checkBoard(ctx context.Context, repoRoot string, cfg *shared.Config, ghOK b
 			Name:    "board",
 			Status:  StatusFail,
 			Message: fmt.Sprintf("GitHub Project 看板不可达（%s#%d）: %v", cfg.Board.Owner, cfg.Board.ProjectNumber, err),
-			Hint:    "请检查 reed.yaml 中的 board.owner / board.projectNumber / board.statusField，或执行 gh auth refresh -s project 补充权限",
+			Hint:    "请检查 andon.yaml 中的 board.owner / board.projectNumber / board.statusField，或执行 gh auth refresh -s project 补充权限",
 		}
 	}
 
@@ -308,7 +308,7 @@ func checkBoard(ctx context.Context, repoRoot string, cfg *shared.Config, ghOK b
 			Name:    "board",
 			Status:  StatusFail,
 			Message: fmt.Sprintf("Project #%d 的字段 %q 缺少配置的状态选项: %s", cfg.Board.ProjectNumber, cfg.Board.StatusField, strings.Join(missingOpts, ", ")),
-			Hint:    "请核对 reed.yaml.board.statuses 与 GitHub Project 看板状态选项名称",
+			Hint:    "请核对 andon.yaml.board.statuses 与 GitHub Project 看板状态选项名称",
 		}
 	}
 
@@ -335,7 +335,7 @@ func checkHooks(repoRoot string) CheckItem {
 			Name:    "hooks",
 			Status:  StatusWarn,
 			Message: fmt.Sprintf("未找到 %s，PreToolUse 卡口尚未接入", hooksPath),
-			Hint:    "请执行 reed init 接入 .agents/hooks.json",
+			Hint:    "请执行 andon init 接入 .agents/hooks.json",
 		}
 	}
 	if err != nil {
@@ -357,13 +357,13 @@ func checkHooks(repoRoot string) CheckItem {
 		}
 	}
 
-	matchedCmd, groupName, ok := findReedPreToolUseHook(rootObj)
+	matchedCmd, groupName, ok := findAndonPreToolUseHook(rootObj)
 	if !ok {
 		return CheckItem{
 			Name:    "hooks",
 			Status:  StatusWarn,
-			Message: fmt.Sprintf("%s 语法合法，但未检测到调用 reed hook pre-tool-use 的 PreToolUse 卡口", hooksPath),
-			Hint:    "请执行 reed init 合并注入 reed-workflow-gate",
+			Message: fmt.Sprintf("%s 语法合法，但未检测到调用 andon hook pre-tool-use 的 PreToolUse 卡口", hooksPath),
+			Hint:    "请执行 andon init 合并注入 andon-workflow-gate",
 		}
 	}
 
@@ -398,14 +398,14 @@ func decodeJSONObject(raw []byte, source string) (map[string]any, error) {
 	return obj, nil
 }
 
-func findReedPreToolUseHook(root map[string]any) (command string, group string, found bool) {
+func findAndonPreToolUseHook(root map[string]any) (command string, group string, found bool) {
 	// Check top-level PreToolUse first if present.
 	if pre, ok := root["PreToolUse"]; ok {
 		if cmd, ok := scanPreToolUseEntries(pre); ok {
 			return cmd, "", true
 		}
 	}
-	// Deterministic key order across named hook groups (e.g. "reed-workflow-gate").
+	// Deterministic key order across named hook groups (e.g. "andon-workflow-gate").
 	keys := make([]string, 0, len(root))
 	for k := range root {
 		keys = append(keys, k)
@@ -463,15 +463,15 @@ func matchHookObject(obj map[string]any) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	if IsReedPreToolUseCommand(cmdStr) {
+	if IsAndonPreToolUseCommand(cmdStr) {
 		return strings.TrimSpace(cmdStr), true
 	}
 	return "", false
 }
 
-// IsReedPreToolUseCommand reports whether a hook command invokes `reed hook pre-tool-use`
-// (case-insensitive binary name, compatible with reed.exe and Unix/Windows paths).
-func IsReedPreToolUseCommand(raw string) bool {
+// IsAndonPreToolUseCommand reports whether a hook command invokes `andon hook pre-tool-use`
+// (case-insensitive binary name, compatible with andon.exe and Unix/Windows paths).
+func IsAndonPreToolUseCommand(raw string) bool {
 	tokens := splitHookCommand(raw)
 	// Skip optional leading KEY=VALUE env assignments or `env` wrapper.
 	i := 0
@@ -490,14 +490,14 @@ func IsReedPreToolUseCommand(raw string) bool {
 		return false
 	}
 	base := strings.ToLower(crossPlatformBase(tokens[i]))
-	if base != "reed" && base != "reed.exe" {
+	if base != "andon" && base != "andon.exe" {
 		return false
 	}
 	return strings.EqualFold(tokens[i+1], "hook") && strings.EqualFold(tokens[i+2], "pre-tool-use")
 }
 
 // splitHookCommand splits a command line on whitespace while respecting single/double quotes
-// and preserving backslashes so Windows paths like C:\tools\reed.exe remain intact.
+// and preserving backslashes so Windows paths like C:\tools\andon.exe remain intact.
 func splitHookCommand(s string) []string {
 	var tokens []string
 	var cur strings.Builder
@@ -564,11 +564,11 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 	var messages []string
 	var hints []string
 
-	envDir := strings.TrimSpace(deps.Getenv("REED_SKILL_DIR"))
+	envDir := strings.TrimSpace(deps.Getenv("ANDON_SKILL_DIR"))
 	if envDir != "" {
 		var envMissing []string
 		for _, role := range shared.ManagedSkillRoles {
-			name := "reed-" + role
+			name := "andon-" + role
 			p := filepath.Join(envDir, name, "SKILL.md")
 			if _, err := os.ReadFile(p); err != nil {
 				envMissing = append(envMissing, name)
@@ -576,10 +576,10 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 		}
 		if len(envMissing) > 0 {
 			status = StatusWarn
-			messages = append(messages, fmt.Sprintf("REED_SKILL_DIR=%s 缺失或不可读: %s", envDir, strings.Join(envMissing, ", ")))
-			hints = append(hints, "请补全 REED_SKILL_DIR 下的 5 个 reed-* Skill，或取消设置 REED_SKILL_DIR")
+			messages = append(messages, fmt.Sprintf("ANDON_SKILL_DIR=%s 缺失或不可读: %s", envDir, strings.Join(envMissing, ", ")))
+			hints = append(hints, "请补全 ANDON_SKILL_DIR 下的 5 个 andon-* Skill，或取消设置 ANDON_SKILL_DIR")
 		} else {
-			messages = append(messages, fmt.Sprintf("REED_SKILL_DIR=%s 完整（5/5）", envDir))
+			messages = append(messages, fmt.Sprintf("ANDON_SKILL_DIR=%s 完整（5/5）", envDir))
 		}
 	}
 
@@ -588,7 +588,7 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 		var missing, drifted, unreadable []string
 		presentCount := 0
 		for _, role := range shared.ManagedSkillRoles {
-			name := "reed-" + role
+			name := "andon-" + role
 			p := filepath.Join(repoRoot, ".agents", "skills", name, "SKILL.md")
 			raw, err := os.ReadFile(p)
 			if errors.Is(err, os.ErrNotExist) {
@@ -622,7 +622,7 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 		}
 
 		if len(missing) == 0 && len(drifted) == 0 && len(unreadable) == 0 {
-			messages = append(messages, fmt.Sprintf("项目级 .agents/skills/reed-* 完整（5/5）且与内嵌版本一致（source=%s）", effectiveSource))
+			messages = append(messages, fmt.Sprintf("项目级 .agents/skills/andon-* 完整（5/5）且与内嵌版本一致（source=%s）", effectiveSource))
 		} else {
 			status = StatusWarn
 			var issues []string
@@ -635,8 +635,8 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 			if len(unreadable) > 0 {
 				issues = append(issues, fmt.Sprintf("不可读: %s", strings.Join(unreadable, ", ")))
 			}
-			messages = append(messages, fmt.Sprintf("项目级 .agents/skills/reed-* 异常（source=%s；%s）", effectiveSource, strings.Join(issues, "；")))
-			hints = append(hints, "请执行 reed skill install --force 同步项目级 5 个 reed-* Skill")
+			messages = append(messages, fmt.Sprintf("项目级 .agents/skills/andon-* 异常（source=%s；%s）", effectiveSource, strings.Join(issues, "；")))
+			hints = append(hints, "请执行 andon skill install --force 同步项目级 5 个 andon-* Skill")
 		}
 	} else {
 		if envDir != "" {
@@ -647,15 +647,15 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 		}
 	}
 
-	// Read-only scan for legacy global ~/.agents/skills/reed* remnants.
+	// Read-only scan for legacy global ~/.agents/skills/andon* remnants.
 	if home, err := deps.HomeDir(); err == nil && strings.TrimSpace(home) != "" {
 		globalSkillsDir := filepath.Join(filepath.Clean(strings.TrimSpace(home)), ".agents", "skills")
 		sameAsProject := repoRoot != "" && filepath.Clean(filepath.Join(repoRoot, ".agents", "skills")) == globalSkillsDir
 
-		candidates := []string{"reed"}
+		candidates := []string{"andon"}
 		if !sameAsProject {
 			for _, role := range shared.ManagedSkillRoles {
-				candidates = append(candidates, "reed-"+role)
+				candidates = append(candidates, "andon-"+role)
 			}
 		}
 
@@ -669,7 +669,7 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 		if len(legacyFound) > 0 {
 			status = StatusWarn
 			messages = append(messages, fmt.Sprintf("检测到旧版全局 Skill 残留（%s）: %s", globalSkillsDir, strings.Join(legacyFound, ", ")))
-			hints = append(hints, fmt.Sprintf("建议手动清理 %s 下的旧版 reed* 目录，避免与项目级 Skill 冲突", globalSkillsDir))
+			hints = append(hints, fmt.Sprintf("建议手动清理 %s 下的旧版 andon* 目录，避免与项目级 Skill 冲突", globalSkillsDir))
 		}
 	}
 

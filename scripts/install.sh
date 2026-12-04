@@ -1,10 +1,10 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="${REED_REPO:-AwayerCode/ReedHarness}"
-VERSION_INPUT="${REED_VERSION:-}"
-DOWNLOAD_BASE="${REED_DOWNLOAD_BASE:-}"
-BINDIR="${BINDIR:-${HOME:-}/.local/bin}"
+REPO="${ANDON_REPO:-AwayerCode/Andon}"
+VERSION_INPUT="${ANDON_VERSION:-}"
+DOWNLOAD_BASE="${ANDON_DOWNLOAD_BASE:-}"
+BINDIR="${ANDON_BINDIR:-${BINDIR:-${HOME:-}/.local/bin}}"
 
 TMP_DIR=""
 STAGED_BIN=""
@@ -20,7 +20,7 @@ cleanup() {
 trap cleanup EXIT INT TERM HUP
 
 fail() {
-  printf 'reed installer error: %s\n' "$1" >&2
+  printf 'andon installer error: %s\n' "$1" >&2
   exit 1
 }
 
@@ -50,10 +50,10 @@ download_file() {
   url="$1"
   dest="$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL -H "User-Agent: reed-installer" -o "$dest" "$url" \
+    curl -fsSL -H "User-Agent: andon-installer" -o "$dest" "$url" \
       || fail "failed to download ${url}"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q --header="User-Agent: reed-installer" -O "$dest" "$url" \
+    wget -q --header="User-Agent: andon-installer" -O "$dest" "$url" \
       || fail "failed to download ${url}"
   else
     fail "neither curl nor wget is installed"
@@ -64,10 +64,10 @@ fetch_latest_version() {
   api_url="https://api.github.com/repos/${REPO}/releases/latest"
   api_json=""
   if command -v curl >/dev/null 2>&1; then
-    api_json="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: reed-installer" "$api_url")" \
+    api_json="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: andon-installer" "$api_url")" \
       || fail "failed to query latest release from ${api_url}"
   elif command -v wget >/dev/null 2>&1; then
-    api_json="$(wget -qO- --header="Accept: application/vnd.github+json" --header="User-Agent: reed-installer" "$api_url")" \
+    api_json="$(wget -qO- --header="Accept: application/vnd.github+json" --header="User-Agent: andon-installer" "$api_url")" \
       || fail "failed to query latest release from ${api_url}"
   else
     fail "neither curl nor wget is installed"
@@ -82,7 +82,7 @@ normalize_version() {
   ver="$1"
   case "$ver" in
     ""|*" "*|*"	"*|*"/"*|*"\\"*|*".."*)
-      fail "invalid REED_VERSION: ${ver}"
+      fail "invalid ANDON_VERSION: ${ver}"
       ;;
     v*)
       printf '%s' "$ver"
@@ -132,7 +132,7 @@ validate_sha256_hex() {
 }
 
 main() {
-  [ -n "$BINDIR" ] && [ "$BINDIR" != "/.local/bin" ] || fail "BINDIR is empty; set BINDIR or HOME"
+  [ -n "$BINDIR" ] && [ "$BINDIR" != "/.local/bin" ] || fail "BINDIR is empty; set ANDON_BINDIR, BINDIR, or HOME"
   need_cmd tar
   need_cmd awk
   need_cmd mktemp
@@ -153,16 +153,16 @@ main() {
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
   fi
 
-  ARCHIVE_NAME="reed_${VERSION}_${OS}_${ARCH}.tar.gz"
+  ARCHIVE_NAME="andon_${VERSION}_${OS}_${ARCH}.tar.gz"
   ARCHIVE_URL="${BASE_URL}/${ARCHIVE_NAME}"
   SUMS_URL="${BASE_URL}/SHA256SUMS"
 
-  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/reed-install.XXXXXX")"
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/andon-install.XXXXXX")"
   ARCHIVE_PATH="${TMP_DIR}/${ARCHIVE_NAME}"
   SUMS_PATH="${TMP_DIR}/SHA256SUMS"
   EXTRACT_DIR="${TMP_DIR}/extract"
 
-  printf 'Installing reed %s (%s/%s)...\n' "$VERSION" "$OS" "$ARCH"
+  printf 'Installing andon %s (%s/%s)...\n' "$VERSION" "$OS" "$ARCH"
   download_file "$ARCHIVE_URL" "$ARCHIVE_PATH"
   download_file "$SUMS_URL" "$SUMS_PATH"
 
@@ -174,23 +174,23 @@ main() {
   validate_sha256_hex "$ACTUAL_SHA" || fail "failed to compute SHA256 for ${ARCHIVE_NAME}"
 
   if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
-    fail "SHA256 checksum mismatch for ${ARCHIVE_NAME} (expected: ${EXPECTED_SHA}, actual: ${ACTUAL_SHA}); aborting without modifying ${BINDIR}/reed"
+    fail "SHA256 checksum mismatch for ${ARCHIVE_NAME} (expected: ${EXPECTED_SHA}, actual: ${ACTUAL_SHA}); aborting without modifying ${BINDIR}/andon"
   fi
   printf 'SHA256 checksum verified: %s\n' "$ACTUAL_SHA"
 
   mkdir -p "$EXTRACT_DIR"
   tar -xzf "$ARCHIVE_PATH" -C "$EXTRACT_DIR" || fail "failed to extract ${ARCHIVE_NAME}"
-  [ -f "${EXTRACT_DIR}/reed" ] || fail "archive ${ARCHIVE_NAME} does not contain expected reed binary"
+  [ -f "${EXTRACT_DIR}/andon" ] || fail "archive ${ARCHIVE_NAME} does not contain expected andon binary"
 
   mkdir -p "$BINDIR"
-  STAGED_BIN="$(mktemp "${BINDIR}/.reed.tmp.XXXXXX")"
-  cp "${EXTRACT_DIR}/reed" "$STAGED_BIN"
+  STAGED_BIN="$(mktemp "${BINDIR}/.andon.tmp.XXXXXX")"
+  cp "${EXTRACT_DIR}/andon" "$STAGED_BIN"
   chmod 0755 "$STAGED_BIN"
-  mv -f "$STAGED_BIN" "${BINDIR}/reed"
+  mv -f "$STAGED_BIN" "${BINDIR}/andon"
   STAGED_BIN=""
 
-  printf 'Installed reed to %s/reed\n' "$BINDIR"
-  "${BINDIR}/reed" version
+  printf 'Installed andon to %s/andon\n' "$BINDIR"
+  "${BINDIR}/andon" version
 
   case ":${PATH:-}:" in
     *":${BINDIR}:"*) ;;
@@ -201,10 +201,10 @@ main() {
   esac
 
   printf '\nNext steps in a target Git repository:\n'
-  printf '  reed init\n'
-  printf '  reed doctor\n'
+  printf '  andon init\n'
+  printf '  andon doctor\n'
   printf 'If upgrading an existing repository, refresh project-level skills with:\n'
-  printf '  reed skill install --force\n'
+  printf '  andon skill install --force\n'
 }
 
 main "$@"

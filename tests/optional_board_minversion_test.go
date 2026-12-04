@@ -10,11 +10,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/ReedHarness/internal/hook"
-	"github.com/AwayerCode/ReedHarness/internal/issue"
-	"github.com/AwayerCode/ReedHarness/internal/pr"
-	"github.com/AwayerCode/ReedHarness/internal/shared"
-	"github.com/AwayerCode/ReedHarness/internal/task"
+	"github.com/AwayerCode/Andon/internal/hook"
+	"github.com/AwayerCode/Andon/internal/issue"
+	"github.com/AwayerCode/Andon/internal/pr"
+	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/internal/task"
 )
 
 func TestSemVer_ParseCompareAndCheckMinVersion(t *testing.T) {
@@ -324,12 +324,12 @@ pr:
     deviations: none
     evidence: [ok]
 `
-	cfgPath := filepath.Join(repoRoot, "reed.yaml")
+	cfgPath := filepath.Join(repoRoot, "andon.yaml")
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	for _, role := range []string{"design", "implement", "ci", "review", "manage"} {
-		roleDir := filepath.Join(repoRoot, ".agents", "skills", "reed-"+role)
+		roleDir := filepath.Join(repoRoot, ".agents", "skills", "andon-"+role)
 		if err := os.MkdirAll(roleDir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -355,10 +355,10 @@ func TestBoardHelpers_DefensiveNilBoardGuard(t *testing.T) {
 	})
 	defer restore()
 
-	if _, err := issue.LoadProjectMeta(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "reed.yaml.board") {
+	if _, err := issue.LoadProjectMeta(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
 		t.Fatalf("LoadProjectMeta expected clear board error, got: %v", err)
 	}
-	if err := issue.AddAndSetStatus(context.Background(), cfg, "https://github.com/o/r/issues/1", "todo", nil); err == nil || !strings.Contains(err.Error(), "reed.yaml.board") {
+	if err := issue.AddAndSetStatus(context.Background(), cfg, "https://github.com/o/r/issues/1", "todo", nil); err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
 		t.Fatalf("AddAndSetStatus expected clear board error, got: %v", err)
 	}
 	if _, err := issue.LoadProjectMeta(context.Background(), nil); err == nil {
@@ -468,7 +468,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue create with explicit --status should not fail in boardless mode, got: %v", err)
 	}
-	if !strings.Contains(stderr, "未配置 reed.yaml.board") {
+	if !strings.Contains(stderr, "未配置 andon.yaml.board") {
 		t.Fatalf("expected gentle stderr warning for explicit --status, got: %q", stderr)
 	}
 	if !strings.Contains(stdout, "issues/101") {
@@ -506,7 +506,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 	cStatus := issue.NewCommand()
 	cStatus.SetArgs([]string{"status", "101", "done"})
 	err = cStatus.Execute()
-	if err == nil || !strings.Contains(err.Error(), "reed.yaml.board") {
+	if err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
 		t.Fatalf("issue status expected boardless error, got: %v", err)
 	}
 	if len(ghCalls) != ghCallsBeforeStatus {
@@ -663,7 +663,7 @@ func TestHook_LoadExemptLabels_BoardlessAndMinVersionFailOpen(t *testing.T) {
 
 	tmpDir := t.TempDir()
 
-	// 1. Boardless reed.yaml loads custom exemptLabels instead of falling back to defaults
+	// 1. Boardless andon.yaml loads custom exemptLabels instead of falling back to defaults
 	boardlessPath := filepath.Join(tmpDir, "boardless.yaml")
 	boardlessYAML := `minVersion: "0.4.0"
 issue:
@@ -683,7 +683,7 @@ pr:
 	}
 	got := hook.LoadExemptLabelsFromFile(boardlessPath)
 	if !reflect.DeepEqual(got.Issue, []string{"custom:issue-exempt"}) || !reflect.DeepEqual(got.PR, []string{"custom:pr-exempt"}) {
-		t.Fatalf("expected custom exemptLabels from boardless reed.yaml, got: %+v", got)
+		t.Fatalf("expected custom exemptLabels from boardless andon.yaml, got: %+v", got)
 	}
 
 	// 2. minVersion not satisfied -> fail-open fallback to DefaultExemptLabels

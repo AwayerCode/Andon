@@ -10,9 +10,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/ReedHarness/internal/issue"
-	"github.com/AwayerCode/ReedHarness/internal/pr"
-	"github.com/AwayerCode/ReedHarness/internal/shared"
+	"github.com/AwayerCode/Andon/internal/issue"
+	"github.com/AwayerCode/Andon/internal/pr"
+	"github.com/AwayerCode/Andon/internal/shared"
 )
 
 func NewCommand() *cobra.Command {
@@ -53,7 +53,7 @@ func newImplementCmd() *cobra.Command {
 			}
 			issueNum, err := shared.ParsePositiveInt(args[0], "issue#")
 			if err != nil {
-				return fmt.Errorf("[reed-task] %w", err)
+				return fmt.Errorf("[andon-task] %w", err)
 			}
 
 			type issueData struct {
@@ -91,10 +91,10 @@ func newImplementCmd() *cobra.Command {
 			}
 			wg.Wait()
 			if issErr != nil {
-				return fmt.Errorf("[reed-task] %w", issErr)
+				return fmt.Errorf("[andon-task] %w", issErr)
 			}
 			if strings.ToUpper(strings.TrimSpace(iss.State)) != "OPEN" {
-				return fmt.Errorf("[reed-task] Issue #%d 状态为 %q，仅允许生成 OPEN 状态的任务单", iss.Number, iss.State)
+				return fmt.Errorf("[andon-task] Issue #%d 状态为 %q，仅允许生成 OPEN 状态的任务单", iss.Number, iss.State)
 			}
 
 			labels := make([]string, 0, len(iss.Labels))
@@ -104,13 +104,13 @@ func newImplementCmd() *cobra.Command {
 			exempt := cfg.IsIssueExempt(labels)
 			if !exempt {
 				if _, err := shared.ValidateYAMLContract(iss.Body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
-					return fmt.Errorf("[reed-task] Issue #%d: %w", iss.Number, err)
+					return fmt.Errorf("[andon-task] Issue #%d: %w", iss.Number, err)
 				}
 			}
 
 			skillContent, err := shared.ReadRoleSkill(cfg.RepoRoot, "implement")
 			if err != nil {
-				return fmt.Errorf("[reed-task] %w", err)
+				return fmt.Errorf("[andon-task] %w", err)
 			}
 
 			prompt := strings.Join([]string{
@@ -119,7 +119,7 @@ func newImplementCmd() *cobra.Command {
 				fmt.Sprintf("- Target Issue: #%d (%s)", iss.Number, iss.URL),
 				fmt.Sprintf("- Issue Title: %s", iss.Title),
 				"- 执行任何操作前，请阅读仓库根目录 `AGENTS.md` 并严格按下方内联的权威 Issue 正文实施（仅在收到协调者更新通知时再执行 `gh issue view` 刷新，开局无需重复拉取）。",
-				"- 若当前处于新建的独立 git worktree 且尚未准备依赖目录，请先运行 `reed worktree setup` 加速依赖初始化。",
+				"- 若当前处于新建的独立 git worktree 且尚未准备依赖目录，请先运行 `andon worktree setup` 加速依赖初始化。",
 				"",
 				"## Authoritative Issue Snapshot",
 				"",
@@ -152,18 +152,18 @@ func newImplementCmd() *cobra.Command {
 			statusSynced := false
 			if hasBoard && !exempt {
 				if metaErr != nil {
-					fmt.Fprintf(os.Stderr, "[reed-task][warn] 看板元数据拉取失败（继续生成任务包）: %v\n", metaErr)
+					fmt.Fprintf(os.Stderr, "[andon-task][warn] 看板元数据拉取失败（继续生成任务包）: %v\n", metaErr)
 				} else if err := issue.AddAndSetStatus(ctx, cfg, iss.URL, "in-progress", meta); err != nil {
-					fmt.Fprintf(os.Stderr, "[reed-task][warn] Issue #%d 自动置 In Progress 失败（继续生成任务包）: %v\n", iss.Number, err)
+					fmt.Fprintf(os.Stderr, "[andon-task][warn] Issue #%d 自动置 In Progress 失败（继续生成任务包）: %v\n", iss.Number, err)
 				} else {
 					statusSynced = true
-					fmt.Fprintf(os.Stderr, "[reed-issue] Issue #%d 已同步至 Project #%d (%s)\n", iss.Number, cfg.Board.ProjectNumber, cfg.Board.Statuses["in-progress"])
+					fmt.Fprintf(os.Stderr, "[andon-issue] Issue #%d 已同步至 Project #%d (%s)\n", iss.Number, cfg.Board.ProjectNumber, cfg.Board.Statuses["in-progress"])
 				}
 			}
 
 			if outPath != "" {
 				if err := writePromptFile(outPath, prompt); err != nil {
-					return fmt.Errorf("[reed-task] %w", err)
+					return fmt.Errorf("[andon-task] %w", err)
 				}
 			}
 
@@ -185,7 +185,7 @@ func newImplementCmd() *cobra.Command {
 			}
 
 			if outPath != "" {
-				fmt.Fprintf(os.Stderr, "[reed-task] 已将 Issue #%d 开发任务包写入 %s (%d bytes)\n", iss.Number, outPath, len(prompt))
+				fmt.Fprintf(os.Stderr, "[andon-task] 已将 Issue #%d 开发任务包写入 %s (%d bytes)\n", iss.Number, outPath, len(prompt))
 				return nil
 			}
 
@@ -218,16 +218,16 @@ func newReviewCmd() *cobra.Command {
 			}
 			issueNum, err := shared.ParsePositiveInt(args[0], "issue#")
 			if err != nil {
-				return fmt.Errorf("[reed-task] %w", err)
+				return fmt.Errorf("[andon-task] %w", err)
 			}
 			prNum, err := shared.ParsePositiveInt(args[1], "pr#")
 			if err != nil {
-				return fmt.Errorf("[reed-task] %w", err)
+				return fmt.Errorf("[andon-task] %w", err)
 			}
 			if cmd.Flags().Changed("since") {
 				explicitSince, err = shared.ParseCommitSHA(explicitSince)
 				if err != nil {
-					return fmt.Errorf("[reed-task] %w", err)
+					return fmt.Errorf("[andon-task] %w", err)
 				}
 			}
 
@@ -236,7 +236,7 @@ func newReviewCmd() *cobra.Command {
 				workspaceMode = "readonly"
 			}
 			if workspaceMode != "readonly" && workspaceMode != "isolated" {
-				return fmt.Errorf("[reed-task] 参数 --workspace 仅支持 readonly | isolated，收到: %q", workspaceMode)
+				return fmt.Errorf("[andon-task] 参数 --workspace 仅支持 readonly | isolated，收到: %q", workspaceMode)
 			}
 
 			type issueData struct {
@@ -284,31 +284,31 @@ func newReviewCmd() *cobra.Command {
 			wg.Wait()
 
 			if issErr != nil {
-				return fmt.Errorf("[reed-task] %w", issErr)
+				return fmt.Errorf("[andon-task] %w", issErr)
 			}
 			if prErr != nil {
-				return fmt.Errorf("[reed-task] %w", prErr)
+				return fmt.Errorf("[andon-task] %w", prErr)
 			}
 			if strings.ToUpper(strings.TrimSpace(prInfo.State)) != "OPEN" {
-				return fmt.Errorf("[reed-task] PR #%d 状态为 %q，仅允许审查 OPEN 状态的 PR", prInfo.Number, prInfo.State)
+				return fmt.Errorf("[andon-task] PR #%d 状态为 %q，仅允许审查 OPEN 状态的 PR", prInfo.Number, prInfo.State)
 			}
 			if prInfo.IsDraft {
-				return fmt.Errorf("[reed-task] PR #%d 仍处于 Draft 状态，请转为 Ready for review 后再发起验收", prInfo.Number)
+				return fmt.Errorf("[andon-task] PR #%d 仍处于 Draft 状态，请转为 Ready for review 后再发起验收", prInfo.Number)
 			}
 			if prInfo.BaseRefName != cfg.PR.TargetBranch {
-				return fmt.Errorf("[reed-task] PR #%d 目标分支为 %q，不是配置分支 %q", prInfo.Number, prInfo.BaseRefName, cfg.PR.TargetBranch)
+				return fmt.Errorf("[andon-task] PR #%d 目标分支为 %q，不是配置分支 %q", prInfo.Number, prInfo.BaseRefName, cfg.PR.TargetBranch)
 			}
 
 			if _, err := shared.ValidateYAMLContract(iss.Body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
-				return fmt.Errorf("[reed-task] %w", err)
+				return fmt.Errorf("[andon-task] %w", err)
 			}
 			prFields, err := shared.ValidateYAMLContract(prInfo.Body, cfg.PR.RequiredKeys, "PR")
 			if err != nil {
-				return fmt.Errorf("[reed-task] %w", err)
+				return fmt.Errorf("[andon-task] %w", err)
 			}
 			linked, ok := shared.ExtractLinkedIssueNumber(prFields)
 			if !ok || linked != iss.Number {
-				return fmt.Errorf("[reed-task] PR #%d 顶部 YAML 的 issue 字段 (%v) 与参数 Issue #%d 不一致", prInfo.Number, prFields["issue"], iss.Number)
+				return fmt.Errorf("[andon-task] PR #%d 顶部 YAML 的 issue 字段 (%v) 与参数 Issue #%d 不一致", prInfo.Number, prFields["issue"], iss.Number)
 			}
 
 			timeline := pr.BuildReviewTimeline(prInfo.Reviews, prInfo.Comments)
@@ -332,7 +332,7 @@ func newReviewCmd() *cobra.Command {
 				if len(short) > 8 {
 					short = short[:8]
 				}
-				return fmt.Errorf("[reed-task] PR #%d 自上轮 REQUEST_CHANGES (%s) 以来尚未推送新提交，无需重复复审", prInfo.Number, short)
+				return fmt.Errorf("[andon-task] PR #%d 自上轮 REQUEST_CHANGES (%s) 以来尚未推送新提交，无需重复复审", prInfo.Number, short)
 			}
 
 			sinceSHA := explicitSince
@@ -388,7 +388,7 @@ func newReviewCmd() *cobra.Command {
 
 			reviewGuide, err := shared.ReadRoleSkill(cfg.RepoRoot, "review")
 			if err != nil {
-				return fmt.Errorf("[reed-task] %w", err)
+				return fmt.Errorf("[andon-task] %w", err)
 			}
 
 			promptLines := []string{
@@ -446,7 +446,7 @@ func newReviewCmd() *cobra.Command {
 
 			if outPath != "" {
 				if err := writePromptFile(outPath, prompt); err != nil {
-					return fmt.Errorf("[reed-task] %w", err)
+					return fmt.Errorf("[andon-task] %w", err)
 				}
 			}
 
@@ -471,7 +471,7 @@ func newReviewCmd() *cobra.Command {
 			}
 
 			if outPath != "" {
-				fmt.Fprintf(os.Stderr, "[reed-task] 已将 PR #%d (Issue #%d) 审查任务包写入 %s (%d bytes)\n", prInfo.Number, iss.Number, outPath, len(prompt))
+				fmt.Fprintf(os.Stderr, "[andon-task] 已将 PR #%d (Issue #%d) 审查任务包写入 %s (%d bytes)\n", prInfo.Number, iss.Number, outPath, len(prompt))
 				return nil
 			}
 

@@ -1,9 +1,10 @@
-# ReedHarness (reed) Windows installer
-# Usage: irm https://raw.githubusercontent.com/AwayerCode/ReedHarness/main/scripts/install.ps1 | iex
+# Andon (andon) Windows installer
+# Usage: irm https://raw.githubusercontent.com/AwayerCode/Andon/main/scripts/install.ps1 | iex
 # Optional environment variables:
-#   REED_VERSION        Target version (e.g. v0.4.0 or 0.4.0); defaults to latest GitHub Release
-#   REED_BINDIR         Install directory; defaults to $env:LOCALAPPDATA\Programs\reed\bin
-#   REED_DOWNLOAD_BASE  Override download base URL (for mirrors or offline testing)
+#   ANDON_VERSION        Target version (e.g. v0.5.0 or 0.5.0); defaults to latest GitHub Release
+#   ANDON_BINDIR         Install directory; defaults to $env:LOCALAPPDATA\Programs\andon\bin
+#   ANDON_REPO           GitHub repository (owner/name); defaults to AwayerCode/Andon
+#   ANDON_DOWNLOAD_BASE  Override download base URL (for mirrors or offline testing)
 
 & {
     $ErrorActionPreference = 'Stop'
@@ -15,7 +16,7 @@
         # Ignore on platforms where SecurityProtocol does not need explicit TLS 1.2 configuration
     }
 
-    function Get-ReedArch {
+    function Get-AndonArch {
         $rawArch = $null
         try {
             $rawArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
@@ -41,7 +42,7 @@
         }
     }
 
-    function Resolve-ReedVersion {
+    function Resolve-AndonVersion {
         param(
             [Parameter(Mandatory = $true)][string]$Repo,
             [string]$VersionInput
@@ -54,7 +55,7 @@
             $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
             $headers = @{
                 'Accept'     = 'application/vnd.github+json'
-                'User-Agent' = 'reed-installer'
+                'User-Agent' = 'andon-installer'
             }
             $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -UseBasicParsing
             if ($null -eq $release -or [string]::IsNullOrWhiteSpace([string]$release.tag_name)) {
@@ -64,7 +65,7 @@
         }
 
         if ($ver -match '[\s/\\]' -or $ver.Contains('..')) {
-            throw "Invalid REED_VERSION: $ver"
+            throw "Invalid ANDON_VERSION: $ver"
         }
         if (-not $ver.StartsWith('v')) {
             $ver = "v$ver"
@@ -87,7 +88,7 @@
             return
         }
 
-        $headers = @{ 'User-Agent' = 'reed-installer' }
+        $headers = @{ 'User-Agent' = 'andon-installer' }
         Invoke-WebRequest -Uri $Uri -OutFile $OutFile -Headers $headers -UseBasicParsing
     }
 
@@ -163,30 +164,30 @@
         }
     }
 
-    $repo = if (-not [string]::IsNullOrWhiteSpace($env:REED_REPO)) { $env:REED_REPO.Trim() } else { 'AwayerCode/ReedHarness' }
-    if (-not [string]::IsNullOrWhiteSpace($env:REED_BINDIR)) {
-        $binDir = $env:REED_BINDIR.Trim()
+    $repo = if (-not [string]::IsNullOrWhiteSpace($env:ANDON_REPO)) { $env:ANDON_REPO.Trim() } else { 'AwayerCode/Andon' }
+    if (-not [string]::IsNullOrWhiteSpace($env:ANDON_BINDIR)) {
+        $binDir = $env:ANDON_BINDIR.Trim()
     } else {
         if ([string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
-            throw 'LOCALAPPDATA is not set; specify REED_BINDIR to choose an install directory.'
+            throw 'LOCALAPPDATA is not set; specify ANDON_BINDIR to choose an install directory.'
         }
-        $binDir = Join-Path $env:LOCALAPPDATA 'Programs\reed\bin'
+        $binDir = Join-Path $env:LOCALAPPDATA 'Programs\andon\bin'
     }
 
-    $arch = Get-ReedArch
-    $version = Resolve-ReedVersion -Repo $repo -VersionInput $env:REED_VERSION
+    $arch = Get-AndonArch
+    $version = Resolve-AndonVersion -Repo $repo -VersionInput $env:ANDON_VERSION
 
-    if (-not [string]::IsNullOrWhiteSpace($env:REED_DOWNLOAD_BASE)) {
-        $baseUrl = $env:REED_DOWNLOAD_BASE.Trim().TrimEnd('/')
+    if (-not [string]::IsNullOrWhiteSpace($env:ANDON_DOWNLOAD_BASE)) {
+        $baseUrl = $env:ANDON_DOWNLOAD_BASE.Trim().TrimEnd('/')
     } else {
         $baseUrl = "https://github.com/$repo/releases/download/$version"
     }
 
-    $archiveName = "reed_${version}_windows_${arch}.zip"
+    $archiveName = "andon_${version}_windows_${arch}.zip"
     $archiveUrl = "$baseUrl/$archiveName"
     $sumsUrl = "$baseUrl/SHA256SUMS"
 
-    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("reed-install-" + [System.Guid]::NewGuid().ToString('N'))
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("andon-install-" + [System.Guid]::NewGuid().ToString('N'))
     $stagedBin = $null
 
     try {
@@ -195,26 +196,26 @@
         $sumsPath = Join-Path $tempDir 'SHA256SUMS'
         $extractDir = Join-Path $tempDir 'extract'
 
-        Write-Host "Installing reed $version (windows/$arch)..."
+        Write-Host "Installing andon $version (windows/$arch)..."
         Get-RemoteFile -Uri $archiveUrl -OutFile $archivePath
         Get-RemoteFile -Uri $sumsUrl -OutFile $sumsPath
 
         $expectedSha = Get-ExpectedSha256 -SumsPath $sumsPath -TargetName $archiveName
         $actualSha = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant()
         if ($actualSha -ne $expectedSha) {
-            throw "SHA256 checksum mismatch for $archiveName (expected: $expectedSha, actual: $actualSha); aborting without modifying existing reed.exe."
+            throw "SHA256 checksum mismatch for $archiveName (expected: $expectedSha, actual: $actualSha); aborting without modifying existing andon.exe."
         }
         Write-Host "SHA256 checksum verified: $actualSha"
 
         Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
-        $extractedBin = Join-Path $extractDir 'reed.exe'
+        $extractedBin = Join-Path $extractDir 'andon.exe'
         if (-not (Test-Path -LiteralPath $extractedBin -PathType Leaf)) {
-            throw "Archive $archiveName does not contain expected reed.exe binary."
+            throw "Archive $archiveName does not contain expected andon.exe binary."
         }
 
         New-Item -ItemType Directory -Path $binDir -Force | Out-Null
-        $targetBin = Join-Path $binDir 'reed.exe'
-        $stagedBin = Join-Path $binDir ('.reed.exe.tmp.' + [System.Guid]::NewGuid().ToString('N'))
+        $targetBin = Join-Path $binDir 'andon.exe'
+        $stagedBin = Join-Path $binDir ('.andon.exe.tmp.' + [System.Guid]::NewGuid().ToString('N'))
 
         Copy-Item -LiteralPath $extractedBin -Destination $stagedBin -Force
         Move-Item -LiteralPath $stagedBin -Destination $targetBin -Force
@@ -222,15 +223,15 @@
 
         Add-ToUserPath -Dir $binDir
 
-        Write-Host "Installed reed to $targetBin"
+        Write-Host "Installed andon to $targetBin"
         & $targetBin version
 
         Write-Host ''
         Write-Host 'Next steps in a target Git repository:'
-        Write-Host '  reed init'
-        Write-Host '  reed doctor'
+        Write-Host '  andon init'
+        Write-Host '  andon doctor'
         Write-Host 'If upgrading an existing repository, refresh project-level skills with:'
-        Write-Host '  reed skill install --force'
+        Write-Host '  andon skill install --force'
     } finally {
         if ($null -ne $stagedBin -and (Test-Path -LiteralPath $stagedBin)) {
             Remove-Item -LiteralPath $stagedBin -Force -ErrorAction SilentlyContinue

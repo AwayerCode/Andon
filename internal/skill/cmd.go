@@ -7,14 +7,14 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/ReedHarness/internal/shared"
+	"github.com/AwayerCode/Andon/internal/shared"
 )
 
-// NewCommand creates the `reed skill` command tree.
+// NewCommand creates the `andon skill` command tree.
 func NewCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "skill",
-		Short: "管理当前项目 .agents/skills/ 下的 5 个 reed-* 阶段 Skill",
+		Short: "管理当前项目 .agents/skills/ 下的 5 个 andon-* 阶段 Skill",
 	}
 	cmd.AddCommand(newInstallCmd(), newUninstallCmd())
 	return cmd
@@ -36,16 +36,16 @@ func newInstallCmd() *cobra.Command {
 	)
 	cmd := &cobra.Command{
 		Use:   "install",
-		Short: "将内嵌的 5 个 reed-* 阶段 Skill 释放到当前仓库 .agents/skills/",
+		Short: "将内嵌的 5 个 andon-* 阶段 Skill 释放到当前仓库 .agents/skills/",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			repoRoot, err := shared.RepoRoot()
 			if err != nil {
-				return fmt.Errorf("[reed-skill] %w", err)
+				return fmt.Errorf("[andon-skill] %w", err)
 			}
 			res, err := Install(repoRoot, force, dryRun)
 			if err != nil {
-				return fmt.Errorf("[reed-skill] %w", err)
+				return fmt.Errorf("[andon-skill] %w", err)
 			}
 			if dryRun {
 				return writeJSON(cmd.OutOrStdout(), res)
@@ -56,7 +56,7 @@ func newInstallCmd() *cobra.Command {
 			return nil
 		},
 	}
-	cmd.Flags().BoolVar(&force, "force", false, "强制覆盖已被人工修改的 reed-* Skill 文件")
+	cmd.Flags().BoolVar(&force, "force", false, "强制覆盖已被人工修改的 andon-* Skill 文件")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "以 JSON 预览安装计划且不写磁盘")
 	return cmd
 }
@@ -65,16 +65,16 @@ func newUninstallCmd() *cobra.Command {
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:   "uninstall",
-		Short: "仅移除当前仓库 .agents/skills/ 下白名单 5 个 reed-* 目录并保留无关 Skill",
+		Short: "仅移除当前仓库 .agents/skills/ 下白名单 5 个 andon-* 目录并保留无关 Skill",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			repoRoot, err := shared.RepoRoot()
 			if err != nil {
-				return fmt.Errorf("[reed-skill] %w", err)
+				return fmt.Errorf("[andon-skill] %w", err)
 			}
 			res, err := Uninstall(repoRoot, dryRun)
 			if err != nil {
-				return fmt.Errorf("[reed-skill] %w", err)
+				return fmt.Errorf("[andon-skill] %w", err)
 			}
 			if dryRun {
 				return writeJSON(cmd.OutOrStdout(), res)

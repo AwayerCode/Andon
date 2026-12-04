@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/ReedHarness/internal/hook"
+	"github.com/AwayerCode/Andon/internal/hook"
 )
 
 func makeRunCommandPayload(cmdLine string) hook.Payload {
@@ -50,7 +50,7 @@ func TestHookEvaluate_FastPathSkipsConfigLoad(t *testing.T) {
 		}},
 		{name: "git status", payload: makeRunCommandPayload("git status")},
 		{name: "npm test", payload: makeRunCommandPayload("npm test")},
-		{name: "reed issue create allowed without transcript check", payload: makeRunCommandPayload("reed issue create --title foo --body-file /tmp/a.md")},
+		{name: "andon issue create allowed without transcript check", payload: makeRunCommandPayload("andon issue create --title foo --body-file /tmp/a.md")},
 		{name: "unrelated gh read", payload: makeRunCommandPayload("gh issue view 290 --json title")},
 	}
 
@@ -80,50 +80,50 @@ func TestHookEvaluate_FourBlockedRulesAndSafeVariants(t *testing.T) {
 			name:           "deny gh issue create",
 			cmd:            "gh issue create --title 'test' --body-file /tmp/body.md",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue create",
+			wantReasonPart: "andon issue create",
 		},
 		{
 			name:           "deny absolute path gh issue create",
 			cmd:            "/opt/homebrew/bin/gh issue create -t foo",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue create",
+			wantReasonPart: "andon issue create",
 		},
 		// 2. gh issue edit with body flags
 		{
 			name:           "deny gh issue edit --body",
 			cmd:            "gh issue edit 290 --body 'updated'",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue update",
+			wantReasonPart: "andon issue update",
 		},
 		{
 			name:           "deny gh issue edit -b",
 			cmd:            "gh issue edit 290 -b 'updated'",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue update",
+			wantReasonPart: "andon issue update",
 		},
 		{
 			name:           "deny gh issue edit --body-file",
 			cmd:            "gh issue edit 290 --body-file /tmp/body.md",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue update",
+			wantReasonPart: "andon issue update",
 		},
 		{
 			name:           "deny gh issue edit -F",
 			cmd:            "gh issue edit 290 -F /tmp/body.md",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue update",
+			wantReasonPart: "andon issue update",
 		},
 		{
 			name:           "deny gh issue edit --body=",
 			cmd:            "gh issue edit 290 --body=hello",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue update",
+			wantReasonPart: "andon issue update",
 		},
 		{
 			name:           "deny gh issue edit --body-file=",
 			cmd:            "gh issue edit 290 --body-file=/tmp/body.md",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue update",
+			wantReasonPart: "andon issue update",
 		},
 		{
 			name:         "allow gh issue edit labels only",
@@ -135,14 +135,14 @@ func TestHookEvaluate_FourBlockedRulesAndSafeVariants(t *testing.T) {
 			name:           "deny gh pr create",
 			cmd:            "gh pr create --title 'feat' --body-file /tmp/pr.md",
 			wantDecision:   "deny",
-			wantReasonPart: "reed pr create",
+			wantReasonPart: "andon pr create",
 		},
 		// 4. gh pr merge
 		{
 			name:           "deny gh pr merge",
 			cmd:            "gh pr merge 300 --squash",
 			wantDecision:   "deny",
-			wantReasonPart: "reed pr close",
+			wantReasonPart: "andon pr close",
 		},
 		{
 			name:         "allow gh pr review",
@@ -331,7 +331,7 @@ func TestRunPreToolUse_FailOpenAndConfigLoading(t *testing.T) {
 	}
 
 	tmpDir := t.TempDir()
-	badCfgPath := filepath.Join(tmpDir, "bad-reed.yaml")
+	badCfgPath := filepath.Join(tmpDir, "bad-andon.yaml")
 	if err := os.WriteFile(badCfgPath, []byte("board: [not-valid\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +362,7 @@ func TestRunPreToolUse_FailOpenAndConfigLoading(t *testing.T) {
 		}
 	}
 
-	customCfgPath := filepath.Join(tmpDir, "custom-reed.yaml")
+	customCfgPath := filepath.Join(tmpDir, "custom-andon.yaml")
 	customYAML := `board:
   owner: A
   projectNumber: 1
@@ -396,9 +396,9 @@ pr:
 	if err != nil {
 		t.Fatal(err)
 	}
-	realLabels := hook.LoadExemptLabelsFromFile(filepath.Join(repoRoot, "examples", "reed.yaml"))
+	realLabels := hook.LoadExemptLabelsFromFile(filepath.Join(repoRoot, "examples", "andon.yaml"))
 	if len(realLabels.Issue) == 0 || len(realLabels.PR) == 0 {
-		t.Fatalf("expected non-empty exempt labels from examples/reed.yaml, got %+v", realLabels)
+		t.Fatalf("expected non-empty exempt labels from examples/andon.yaml, got %+v", realLabels)
 	}
 
 	nestedRepo := filepath.Join(tmpDir, "nested-repo")
@@ -406,7 +406,7 @@ pr:
 	if err := os.MkdirAll(nestedSubdir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(nestedRepo, "reed.yaml"), []byte(customYAML), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(nestedRepo, "andon.yaml"), []byte(customYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	upwardLabels := hook.LoadExemptLabelsFromWorkdir(nestedSubdir)
@@ -426,11 +426,11 @@ pr:
 	}
 	hook.RunPreToolUse(bytes.NewReader(upwardPayload), &upwardAllow, nil)
 	if d := decodeSingleLineDecision(t, upwardAllow.String()); d.Decision != "allow" {
-		t.Fatalf("expected nil-loader RunPreToolUse to load reed.yaml upward from payload.cwd, got %+v", d)
+		t.Fatalf("expected nil-loader RunPreToolUse to load andon.yaml upward from payload.cwd, got %+v", d)
 	}
 }
 
-func TestHookEvaluate_ReedPrCloseForceAskAndPriority(t *testing.T) {
+func TestHookEvaluate_AndonPrCloseForceAskAndPriority(t *testing.T) {
 	loadCount := 0
 	loader := func() hook.ExemptLabels {
 		loadCount++
@@ -445,172 +445,172 @@ func TestHookEvaluate_ReedPrCloseForceAskAndPriority(t *testing.T) {
 		expectLoad     bool
 	}{
 		{
-			name:           "direct reed pr close --force",
-			cmd:            "reed pr close 10 20 --force",
+			name:           "direct andon pr close --force",
+			cmd:            "andon pr close 10 20 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "relative path reed pr close --force",
-			cmd:            "./bin/reed pr close 10 20 --force",
+			name:           "relative path andon pr close --force",
+			cmd:            "./bin/andon pr close 10 20 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "absolute path reed pr close --force",
-			cmd:            "/Users/dev/.local/bin/reed pr close 10 20 --force",
+			name:           "absolute path andon pr close --force",
+			cmd:            "/Users/dev/.local/bin/andon pr close 10 20 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
 			name:           "flag before positional args",
-			cmd:            "reed pr close --force 10 20",
+			cmd:            "andon pr close --force 10 20",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
 			name:           "explicit --force=true",
-			cmd:            "reed pr close 10 20 --force=true",
+			cmd:            "andon pr close 10 20 --force=true",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
 			name:           "explicit --force=1",
-			cmd:            "reed pr close 10 20 --force=1",
+			cmd:            "andon pr close 10 20 --force=1",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
 			name:           "--force with --dry-run=false still asks",
-			cmd:            "reed pr close 10 20 --force --dry-run=false",
+			cmd:            "andon pr close 10 20 --force --dry-run=false",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
 			name:           "--dry-run overridden by --dry-run=false",
-			cmd:            "reed pr close 10 20 --force --dry-run --dry-run=false",
+			cmd:            "andon pr close 10 20 --force --dry-run --dry-run=false",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "leading env var with reed",
-			cmd:            "FOO=1 reed pr close 10 20 --force",
+			name:           "leading env var with andon",
+			cmd:            "FOO=1 andon pr close 10 20 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "subshell reed pr close --force",
-			cmd:            "(reed pr close 10 20 --force)",
+			name:           "subshell andon pr close --force",
+			cmd:            "(andon pr close 10 20 --force)",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "pipe reed pr close --force",
-			cmd:            "echo ok | reed pr close 10 20 --force",
+			name:           "pipe andon pr close --force",
+			cmd:            "echo ok | andon pr close 10 20 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "semicolon reed pr close --force",
-			cmd:            "cd /tmp; reed pr close 10 20 --force",
+			name:           "semicolon andon pr close --force",
+			cmd:            "cd /tmp; andon pr close 10 20 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "and-chain reed pr close --force",
-			cmd:            "git status && reed pr close 10 20 --force",
+			name:           "and-chain andon pr close --force",
+			cmd:            "git status && andon pr close 10 20 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "or-chain reed pr close --force",
-			cmd:            "false || reed pr close 10 20 --force",
+			name:           "or-chain andon pr close --force",
+			cmd:            "false || andon pr close 10 20 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "newline-separated reed pr close --force",
-			cmd:            "echo start\nreed pr close 10 20 --force",
+			name:           "newline-separated andon pr close --force",
+			cmd:            "echo start\nandon pr close 10 20 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:         "normal reed pr close allowed",
-			cmd:          "reed pr close 10 20",
+			name:         "normal andon pr close allowed",
+			cmd:          "andon pr close 10 20",
 			wantDecision: "allow",
 		},
 		{
-			name:         "reed pr close --force --dry-run allowed",
-			cmd:          "reed pr close 10 20 --force --dry-run",
+			name:         "andon pr close --force --dry-run allowed",
+			cmd:          "andon pr close 10 20 --force --dry-run",
 			wantDecision: "allow",
 		},
 		{
-			name:         "reed pr close --force --dry-run=true allowed",
-			cmd:          "reed pr close 10 20 --force --dry-run=true",
+			name:         "andon pr close --force --dry-run=true allowed",
+			cmd:          "andon pr close 10 20 --force --dry-run=true",
 			wantDecision: "allow",
 		},
 		{
-			name:         "reed pr close --force=false allowed",
-			cmd:          "reed pr close 10 20 --force=false",
+			name:         "andon pr close --force=false allowed",
+			cmd:          "andon pr close 10 20 --force=false",
 			wantDecision: "allow",
 		},
 		{
-			name:         "reed pr close --force --force=false allowed",
-			cmd:          "reed pr close 10 20 --force --force=false",
+			name:         "andon pr close --force --force=false allowed",
+			cmd:          "andon pr close 10 20 --force --force=false",
 			wantDecision: "allow",
 		},
 		{
-			name:         "reed pr close --force --help allowed",
-			cmd:          "reed pr close 10 20 --force --help",
+			name:         "andon pr close --force --help allowed",
+			cmd:          "andon pr close 10 20 --force --help",
 			wantDecision: "allow",
 		},
 		{
-			name:         "reed pr close --force -h allowed",
-			cmd:          "reed pr close 10 20 --force -h",
+			name:         "andon pr close --force -h allowed",
+			cmd:          "andon pr close 10 20 --force -h",
 			wantDecision: "allow",
 		},
 		{
-			name:         "reed help pr close --force allowed",
-			cmd:          "reed help pr close --force",
+			name:         "andon help pr close --force allowed",
+			cmd:          "andon help pr close --force",
 			wantDecision: "allow",
 		},
 		{
 			name:         "literal --force after double-dash allowed",
-			cmd:          "reed pr close 10 20 -- --force",
+			cmd:          "andon pr close 10 20 -- --force",
 			wantDecision: "allow",
 		},
 		{
-			name:         "other reed subcommand with --force allowed",
-			cmd:          "reed pr merge 20 --force",
+			name:         "other andon subcommand with --force allowed",
+			cmd:          "andon pr merge 20 --force",
 			wantDecision: "allow",
 		},
 		{
-			name:         "quoted string mentioning reed pr close --force allowed",
-			cmd:          `echo "reed pr close 10 20 --force"`,
+			name:         "quoted string mentioning andon pr close --force allowed",
+			cmd:          `echo "andon pr close 10 20 --force"`,
 			wantDecision: "allow",
 		},
 		{
 			name:           "deny beats force_ask when force_ask comes first (gh pr merge)",
-			cmd:            "reed pr close 10 20 --force && gh pr merge 20",
+			cmd:            "andon pr close 10 20 --force && gh pr merge 20",
 			wantDecision:   "deny",
 			wantReasonPart: "gh pr merge",
 		},
 		{
 			name:           "deny beats force_ask when deny comes first (gh pr merge)",
-			cmd:            "gh pr merge 20 && reed pr close 10 20 --force",
+			cmd:            "gh pr merge 20 && andon pr close 10 20 --force",
 			wantDecision:   "deny",
 			wantReasonPart: "gh pr merge",
 		},
 		{
 			name:           "deny beats force_ask with gh issue create after force_ask",
-			cmd:            "reed pr close 10 20 --force && gh issue create --title x",
+			cmd:            "andon pr close 10 20 --force && gh issue create --title x",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue create",
+			wantReasonPart: "andon issue create",
 			expectLoad:     true,
 		},
 		{
 			name:           "force_ask still returned when paired with exempt gh issue create",
-			cmd:            "reed pr close 10 20 --force && gh issue create --title x --label exempt:trivial",
+			cmd:            "andon pr close 10 20 --force && gh issue create --title x --label exempt:trivial",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 			expectLoad:     true,
@@ -638,7 +638,7 @@ func TestHookEvaluate_ReedPrCloseForceAskAndPriority(t *testing.T) {
 
 	var out bytes.Buffer
 	hook.RunPreToolUse(
-		strings.NewReader(`{"toolCall":{"name":"run_command","args":{"CommandLine":"reed pr close 10 20 --force"}}}`),
+		strings.NewReader(`{"toolCall":{"name":"run_command","args":{"CommandLine":"andon pr close 10 20 --force"}}}`),
 		&out,
 		hook.DefaultExemptLabels,
 	)

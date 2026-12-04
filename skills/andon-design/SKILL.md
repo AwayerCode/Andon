@@ -1,11 +1,11 @@
 ---
-name: reed-design
-description: 软件工程设计阶段通用流程：基于源码与真实数据实证，产出带极简 YAML 契约的四段式 Issue 作为唯一权威快照。
+name: andon-design
+description: AI-Native 工程 Pipeline 设计阶段通用流程：基于源码与真实数据实证，产出带极简 YAML 契约的四段式 Issue 作为唯一权威快照。
 ---
 
 # 任务设计（Design）
 
-专注把需求收敛为**实证充分、边界清晰、可独立验收**的权威 Issue，再交由 `reed-manage`（`reed` CLI）建单入板与派发。
+专注把需求收敛为**实证充分、边界清晰、可独立验收**的权威 Issue，再交由 `andon-manage`（`andon` CLI）建单入板与派发。
 
 ## 1. 前置实证
 1. 先核对项目核心目标与红线，确认任务边界与真实价值成立。
@@ -13,7 +13,7 @@ description: 软件工程设计阶段通用流程：基于源码与真实数据�
 3. **全仓调用方扫描**：改动任意数据字段、错误码、枚举、状态原因或鉴权 Guard 前，必须用 `git grep` 扫描全仓库所有读/写调用方与上下游鉴权策略，将受影响端点与接口契约快照一并纳入 `scope`，避免因漏改下游导致首轮打回。
 
 ## 2. 产出 Issue 契约
-每个可执行任务顶部必须包含极简 `yaml` 块（必填字段以项目根目录 `reed.yaml` 的 `issue.contract` 为唯一数据源），下方保留四段式正文：
+每个可执行任务顶部必须包含极简 `yaml` 块（必填字段以项目根目录 `andon.yaml` 的 `issue.contract` 为唯一数据源），下方保留四段式正文：
 
 ```yaml
 scope: [path/to/file_or_dir, tests/...]   # 允许改动边界（并行任务须互斥）
@@ -34,5 +34,5 @@ acceptance:
 > Issue 正文是唯一权威快照，必须对**完全失忆的陌生执行者**自洽。后续设计变更或权衡放宽必须直接回写正文，禁止靠评论区层层覆盖。
 
 ## 3. 交付给编排层
-1. 将正文写入文件后，交由 `reed-manage`（`reed issue create`）完成契约校验、建单与入板；后续设计变更通过 `reed issue update` 回写正文。
+1. 将正文写入文件后，交由 `andon-manage`（`andon issue create`）完成契约校验、建单与入板；后续设计变更通过 `andon issue update` 回写正文。
 2. 并行任务派发前，确认各任务 `scope` 完全互斥；长会话按阶段及时压缩或换新，防止记忆腐化。

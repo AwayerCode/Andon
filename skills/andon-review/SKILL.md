@@ -1,6 +1,6 @@
 ---
-name: reed-review
-description: 软件工程验收阶段通用流程：在全新干净上下文中脱离实现与设计惯性，对照 Issue 契约、最终 PR diff 与真实运行或对抗样本执行对抗审查，输出 Blocker/Suggestion 级 PR Review。
+name: andon-review
+description: AI-Native 工程 Pipeline 独立验收阶段通用流程：在全新干净上下文中脱离实现与设计惯性，对照 Issue 契约、最终 PR diff 与真实运行或对抗样本执行对抗审查，输出 Blocker/Suggestion 级 PR Review。
 ---
 
 # 任务验收（Review）
@@ -27,7 +27,7 @@ description: 软件工程验收阶段通用流程：在全新干净上下文中�
 
 ## 3. 输出 PR Review
 通过 `gh pr review`（保留对应 commit 记录，供下轮自动识别增量范围）在 PR 上发表结构化审查意见，严格分级：
-- **单人/同账号仓库防碰壁**：若当前 `gh` 登录账号与 PR 作者相同，GitHub 会拒绝 `--approve` / `--request-changes` 自审，请直接使用 `gh pr review <pr#> --comment --body-file <path>` 落盘（无需先试 `--approve`），`reed pr close` 原生解析 PR Review 正文中的结构化结论行。
+- **单人/同账号仓库防碰壁**：若当前 `gh` 登录账号与 PR 作者相同，GitHub 会拒绝 `--approve` / `--request-changes` 自审，请直接使用 `gh pr review <pr#> --comment --body-file <path>` 落盘（无需先试 `--approve`），`andon pr close` 原生解析 PR Review 正文中的结构化结论行。
 - **Blocker（阻断合并）**：违反 `invariants`、未满足 `acceptance`、真实缺陷/竞态、越出 `scope`、缺少关键实证。每条需给具体文件位置与复现或推理依据。
 - **Suggestion（非阻断建议）**：可选优化，不影响放行。
 - **结论**：显式写出结构化结论行（如 `## 验收结论：\`APPROVE\`` 或 `## 验收结论：\`REQUEST_CHANGES\``），并向协调者汇报结论与阻断项清单。

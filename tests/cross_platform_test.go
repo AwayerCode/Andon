@@ -6,9 +6,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/ReedHarness/internal/hook"
-	"github.com/AwayerCode/ReedHarness/internal/shared"
-	"github.com/AwayerCode/ReedHarness/internal/worktree"
+	"github.com/AwayerCode/Andon/internal/hook"
+	"github.com/AwayerCode/Andon/internal/shared"
+	"github.com/AwayerCode/Andon/internal/worktree"
 )
 
 func TestHookEvaluate_WindowsExtensionsAndCaseInsensitivity(t *testing.T) {
@@ -23,132 +23,132 @@ func TestHookEvaluate_WindowsExtensionsAndCaseInsensitivity(t *testing.T) {
 			name:           "deny gh.exe issue create",
 			cmd:            "gh.exe issue create --title x --body-file /tmp/a.md",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue create",
+			wantReasonPart: "andon issue create",
 		},
 		{
 			name:           "deny GH.EXE issue create",
 			cmd:            "GH.EXE issue create --title x",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue create",
+			wantReasonPart: "andon issue create",
 		},
 		{
 			name:           "deny gh.cmd pr create",
 			cmd:            "gh.cmd pr create --title x",
 			wantDecision:   "deny",
-			wantReasonPart: "reed pr create",
+			wantReasonPart: "andon pr create",
 		},
 		{
 			name:           "deny GH.BAT pr merge",
 			cmd:            "GH.BAT pr merge 42 --squash",
 			wantDecision:   "deny",
-			wantReasonPart: "reed pr close",
+			wantReasonPart: "andon pr close",
 		},
 		{
 			name:           "deny Gh.Exe issue edit --body",
 			cmd:            "Gh.Exe issue edit 20 --body 'hack'",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue update",
+			wantReasonPart: "andon issue update",
 		},
 		{
 			name:           "deny double-quoted Windows path with spaces",
 			cmd:            `"C:\Program Files\GitHub CLI\gh.exe" issue create --title x`,
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue create",
+			wantReasonPart: "andon issue create",
 		},
 		{
 			name:           "deny double-quoted Windows path with uppercase GH.EXE",
 			cmd:            `"C:\Program Files\GitHub CLI\GH.EXE" pr merge 99`,
 			wantDecision:   "deny",
-			wantReasonPart: "reed pr close",
+			wantReasonPart: "andon pr close",
 		},
 		{
 			name:           "deny escaped-backslash quoted Windows path",
 			cmd:            `"C:\\Program Files\\GitHub CLI\\gh.exe" pr create --title x`,
 			wantDecision:   "deny",
-			wantReasonPart: "reed pr create",
+			wantReasonPart: "andon pr create",
 		},
 		{
 			name:           "deny single-quoted Windows path with spaces",
 			cmd:            `'C:\Program Files\GitHub CLI\gh.exe' issue edit 1 -F body.md`,
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue update",
+			wantReasonPart: "andon issue update",
 		},
 		{
 			name:           "deny PowerShell call operator with quoted Windows path",
 			cmd:            `& "C:\Program Files\GitHub CLI\gh.exe" issue create --title x`,
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue create",
+			wantReasonPart: "andon issue create",
 		},
 		{
 			name:           "deny forward-slash Windows path with spaces",
 			cmd:            `"C:/Program Files/GitHub CLI/gh.exe" pr merge 10`,
 			wantDecision:   "deny",
-			wantReasonPart: "reed pr close",
+			wantReasonPart: "andon pr close",
 		},
 		{
 			name:           "deny unquoted Windows drive path",
 			cmd:            `C:\Tools\gh.exe pr merge 12`,
 			wantDecision:   "deny",
-			wantReasonPart: "reed pr close",
+			wantReasonPart: "andon pr close",
 		},
 		{
 			name:           "deny unquoted Windows relative dot path",
 			cmd:            `.\gh.exe issue create --title x`,
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue create",
+			wantReasonPart: "andon issue create",
 		},
 		{
 			name:           "deny unquoted Windows relative parent path",
 			cmd:            `..\bin\GH.CMD pr create --title x`,
 			wantDecision:   "deny",
-			wantReasonPart: "reed pr create",
+			wantReasonPart: "andon pr create",
 		},
 		{
 			name:           "deny unix path with uppercase GH.EXE",
 			cmd:            `/usr/bin/GH.EXE issue create --title x`,
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue create",
+			wantReasonPart: "andon issue create",
 		},
 		{
 			name:           "deny CRLF compound command with GH.EXE",
 			cmd:            "echo start\r\nC:\\Tools\\GH.EXE pr merge 1",
 			wantDecision:   "deny",
-			wantReasonPart: "reed pr close",
+			wantReasonPart: "andon pr close",
 		},
 		{
 			name:           "deny chained command with uppercase GH.EXE",
 			cmd:            "echo ok && GH.EXE issue create -t foo",
 			wantDecision:   "deny",
-			wantReasonPart: "reed issue create",
+			wantReasonPart: "andon issue create",
 		},
-		// reed.exe / REED.EXE coordinator force_ask
+		// andon.exe / ANDON.EXE coordinator force_ask
 		{
-			name:           "force_ask reed.exe pr close --force",
-			cmd:            "reed.exe pr close 20 21 --force",
+			name:           "force_ask andon.exe pr close --force",
+			cmd:            "andon.exe pr close 20 21 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "force_ask REED.EXE pr close --force",
-			cmd:            "REED.EXE pr close 20 21 --force",
+			name:           "force_ask ANDON.EXE pr close --force",
+			cmd:            "ANDON.EXE pr close 20 21 --force",
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "force_ask quoted Windows reed.exe pr close --force",
-			cmd:            `"C:\Program Files\Reed\reed.exe" pr close 20 21 --force`,
+			name:           "force_ask quoted Windows andon.exe pr close --force",
+			cmd:            `"C:\Program Files\Andon\andon.exe" pr close 20 21 --force`,
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "force_ask reed.cmd pr close --force",
-			cmd:            `C:\Tools\reed.cmd pr close 20 21 --force`,
+			name:           "force_ask andon.cmd pr close --force",
+			cmd:            `C:\Tools\andon.cmd pr close 20 21 --force`,
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
 		{
-			name:           "force_ask REED.BAT pr close --force",
-			cmd:            `.\bin\REED.BAT pr close 20 21 --force`,
+			name:           "force_ask ANDON.BAT pr close --force",
+			cmd:            `.\bin\ANDON.BAT pr close 20 21 --force`,
 			wantDecision:   "force_ask",
 			wantReasonPart: "--force",
 		},
@@ -193,7 +193,7 @@ func TestHookEvaluate_WindowsExtensionsAndCaseInsensitivity(t *testing.T) {
 	}
 }
 
-func TestHookEvaluate_WindowsRoleGuardsForGitAndReed(t *testing.T) {
+func TestHookEvaluate_WindowsRoleGuardsForGitAndAndon(t *testing.T) {
 	tmpDir := t.TempDir()
 	implTranscript := writeTranscriptJSONL(t, tmpDir, "impl.jsonl", []string{
 		userInputLine(t, "# Task: Implement Issue #20\n\n- Target Issue: #20"),
@@ -208,7 +208,7 @@ func TestHookEvaluate_WindowsRoleGuardsForGitAndReed(t *testing.T) {
 		cmd        string
 		want       string
 	}{
-		// Readonly review worker blocked on Windows git.exe / GIT.EXE / gh.exe / reed.exe
+		// Readonly review worker blocked on Windows git.exe / GIT.EXE / gh.exe / andon.exe
 		{
 			name:       "readonly denies git.exe checkout",
 			transcript: readonlyTranscript,
@@ -246,40 +246,40 @@ func TestHookEvaluate_WindowsRoleGuardsForGitAndReed(t *testing.T) {
 			want:       "deny",
 		},
 		{
-			name:       "readonly denies REED.EXE worktree setup",
+			name:       "readonly denies ANDON.EXE worktree setup",
 			transcript: readonlyTranscript,
-			cmd:        "REED.EXE worktree setup",
+			cmd:        "ANDON.EXE worktree setup",
 			want:       "deny",
 		},
 		{
-			name:       "readonly denies reed.exe pr create",
+			name:       "readonly denies andon.exe pr create",
 			transcript: readonlyTranscript,
-			cmd:        `C:\Tools\reed.exe pr create --title x --body-file a.md`,
+			cmd:        `C:\Tools\andon.exe pr create --title x --body-file a.md`,
 			want:       "deny",
 		},
-		// Implementer worker blocked on Windows reed.exe close / merge / task
+		// Implementer worker blocked on Windows andon.exe close / merge / task
 		{
-			name:       "implementer denies reed.exe pr close",
+			name:       "implementer denies andon.exe pr close",
 			transcript: implTranscript,
-			cmd:        "reed.exe pr close 20 21",
-			want:       "deny",
-		},
-		{
-			name:       "implementer denies REED.EXE pr close --force",
-			transcript: implTranscript,
-			cmd:        `"C:\Program Files\Reed\REED.EXE" pr close 20 21 --force`,
+			cmd:        "andon.exe pr close 20 21",
 			want:       "deny",
 		},
 		{
-			name:       "implementer denies reed.bat pr merge",
+			name:       "implementer denies ANDON.EXE pr close --force",
 			transcript: implTranscript,
-			cmd:        "reed.bat pr merge 21",
+			cmd:        `"C:\Program Files\Andon\ANDON.EXE" pr close 20 21 --force`,
 			want:       "deny",
 		},
 		{
-			name:       "implementer denies REED.CMD task implement",
+			name:       "implementer denies andon.bat pr merge",
 			transcript: implTranscript,
-			cmd:        "REED.CMD task implement 20",
+			cmd:        "andon.bat pr merge 21",
+			want:       "deny",
+		},
+		{
+			name:       "implementer denies ANDON.CMD task implement",
+			transcript: implTranscript,
+			cmd:        "ANDON.CMD task implement 20",
 			want:       "deny",
 		},
 		{

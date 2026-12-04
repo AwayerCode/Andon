@@ -55,9 +55,9 @@ type ExemptLabels struct {
 }
 
 var (
-	// DefaultIssueExemptLabels is used as fallback if reed.yaml cannot be read.
+	// DefaultIssueExemptLabels is used as fallback if andon.yaml cannot be read.
 	DefaultIssueExemptLabels = []string{"agent:meta", "exempt:trivial"}
-	// DefaultPRExemptLabels is used as fallback if reed.yaml cannot be read.
+	// DefaultPRExemptLabels is used as fallback if andon.yaml cannot be read.
 	DefaultPRExemptLabels = []string{"exempt:trivial"}
 
 	// Global value-taking flags that may appear before subcommands.
@@ -164,7 +164,7 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 	// Fast Path: skip splitting, tokenizing, transcript I/O, and config I/O for ordinary commands.
 	lowerCmd := strings.ToLower(commandLine)
 	if !strings.Contains(lowerCmd, "gh") &&
-		!strings.Contains(lowerCmd, "reed") &&
+		!strings.Contains(lowerCmd, "andon") &&
 		!strings.Contains(lowerCmd, "git") {
 		return Allow()
 	}
@@ -204,12 +204,12 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 
 		cmd := commandBaseName(tokens[0])
 
-		// 1. 分角色拦截 reed 越权操作，以及主协调者 reed pr close --force 人工确认（deny 优先于 force_ask）
-		if cmd == "reed" {
+		// 1. 分角色拦截 andon 越权操作，以及主协调者 andon pr close --force 人工确认（deny 优先于 force_ask）
+		if cmd == "andon" {
 			sub1, sub2 := extractTwoSubcommands(tokens, nil)
 			if sub1 == "pr" && sub2 == "close" {
 				if r := getRole(); r != RoleCoordinator {
-					return Deny("子 Worker（" + string(r) + "）禁止调用 reed pr close 自行合并收口，请交由主协调者执行。")
+					return Deny("子 Worker（" + string(r) + "）禁止调用 andon pr close 自行合并收口，请交由主协调者执行。")
 				}
 				if hasForceCloseFlag(tokens) {
 					if pendingForceAsk == nil {
@@ -221,25 +221,25 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			}
 			if sub1 == "pr" && sub2 == "merge" {
 				if r := getRole(); r != RoleCoordinator {
-					return Deny("子 Worker（" + string(r) + "）禁止调用 reed pr merge 自行合并 PR，请交由主协调者执行。")
+					return Deny("子 Worker（" + string(r) + "）禁止调用 andon pr merge 自行合并 PR，请交由主协调者执行。")
 				}
 				continue
 			}
 			if sub1 == "pr" && sub2 == "create" {
 				if r := getRole(); r == RoleReviewIsolated || r == RoleReviewReadonly {
-					return Deny("审查 Worker（" + string(r) + "）禁止调用 reed pr create 创建 PR。")
+					return Deny("审查 Worker（" + string(r) + "）禁止调用 andon pr create 创建 PR。")
 				}
 				continue
 			}
 			if sub1 == "task" && (sub2 == "implement" || sub2 == "review") {
 				if r := getRole(); r != RoleCoordinator {
-					return Deny("子 Worker（" + string(r) + "）禁止调用 reed task " + sub2 + " 递归生成子任务包，请交由主协调者执行。")
+					return Deny("子 Worker（" + string(r) + "）禁止调用 andon task " + sub2 + " 递归生成子任务包，请交由主协调者执行。")
 				}
 				continue
 			}
 			if sub1 == "worktree" && sub2 == "setup" {
 				if getRole() == RoleReviewReadonly {
-					return Deny("只读审查 Worker（readonly 模式）禁止调用 reed worktree setup 修改工作区目录。")
+					return Deny("只读审查 Worker（readonly 模式）禁止调用 andon worktree setup 修改工作区目录。")
 				}
 				continue
 			}
@@ -262,33 +262,33 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 		}
 		ghSub1, ghSub2 := extractTwoSubcommands(tokens, ghValueFlags)
 
-		// 3. 拦截裸调 gh issue create（豁免标签除外），强制走 reed issue create
+		// 3. 拦截裸调 gh issue create（豁免标签除外），强制走 andon issue create
 		if ghSub1 == "issue" && ghSub2 == "create" {
 			if hasExemptLabel(tokens, getExempt().Issue) {
 				continue
 			}
-			return Deny("禁止直接调用 gh issue create；请统一使用 `reed issue create --title <title> --body-file <path>`（自动校验契约并同步纳入看板）。")
+			return Deny("禁止直接调用 gh issue create；请统一使用 `andon issue create --title <title> --body-file <path>`（自动校验契约并同步纳入看板）。")
 		}
 
-		// 4. 拦截修改正文的裸调 gh issue edit，强制走 reed issue update
+		// 4. 拦截修改正文的裸调 gh issue edit，强制走 andon issue update
 		if ghSub1 == "issue" && ghSub2 == "edit" {
 			if hasBodyEditFlag(tokens) {
-				return Deny("禁止直接通过 gh issue edit 修改正文；请统一使用 `reed issue update <issue#> --body-file <path>`（自动校验契约）。")
+				return Deny("禁止直接通过 gh issue edit 修改正文；请统一使用 `andon issue update <issue#> --body-file <path>`（自动校验契约）。")
 			}
 			continue
 		}
 
-		// 5. 拦截裸调 gh pr create（豁免标签放行），强制走 reed pr create
+		// 5. 拦截裸调 gh pr create（豁免标签放行），强制走 andon pr create
 		if ghSub1 == "pr" && ghSub2 == "create" {
 			if hasExemptLabel(tokens, getExempt().PR) {
 				continue
 			}
-			return Deny("禁止直接调用 gh pr create；请统一使用 `reed pr create --title <title> --body-file <path>`（自动校验契约并指向目标分支）。")
+			return Deny("禁止直接调用 gh pr create；请统一使用 `andon pr create --title <title> --body-file <path>`（自动校验契约并指向目标分支）。")
 		}
 
-		// 6. 拦截裸调 gh pr merge，确保收口必经 reed pr close / merge
+		// 6. 拦截裸调 gh pr merge，确保收口必经 andon pr close / merge
 		if ghSub1 == "pr" && ghSub2 == "merge" {
-			return Deny("禁止直接调用 gh pr merge；任务收口请使用 `reed pr close <issue#> <pr#>`，无关联 Issue 的非任务合并请使用 `reed pr merge <pr#>`。")
+			return Deny("禁止直接调用 gh pr merge；任务收口请使用 `andon pr close <issue#> <pr#>`，无关联 Issue 的非任务合并请使用 `andon pr merge <pr#>`。")
 		}
 
 		// 7. 只读审查 Worker 禁止 gh pr checkout 切换分支污染工作区

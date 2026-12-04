@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/AwayerCode/ReedHarness/internal/shared"
+	"github.com/AwayerCode/Andon/internal/shared"
 )
 
 // ActionStatus describes the per-skill outcome for install or uninstall operations.
@@ -23,14 +23,14 @@ const (
 	StatusAbsent    ActionStatus = "absent"
 )
 
-// SkillItem records the planned or executed action for a single managed reed-* skill.
+// SkillItem records the planned or executed action for a single managed andon-* skill.
 type SkillItem struct {
 	Name   string       `json:"name"`
 	Path   string       `json:"path"`
 	Status ActionStatus `json:"status"`
 }
 
-// InstallResult summarizes a project-level `reed skill install` run or dry-run plan.
+// InstallResult summarizes a project-level `andon skill install` run or dry-run plan.
 type InstallResult struct {
 	DryRun    bool        `json:"dryRun"`
 	Force     bool        `json:"force"`
@@ -40,7 +40,7 @@ type InstallResult struct {
 	Conflicts []string    `json:"conflicts,omitempty"`
 }
 
-// UninstallResult summarizes a project-level `reed skill uninstall` run or dry-run plan.
+// UninstallResult summarizes a project-level `andon skill uninstall` run or dry-run plan.
 type UninstallResult struct {
 	DryRun    bool        `json:"dryRun"`
 	RepoRoot  string      `json:"repoRoot"`
@@ -48,7 +48,7 @@ type UninstallResult struct {
 	Items     []SkillItem `json:"items"`
 }
 
-// Install extracts the 5 whitelisted embedded reed-* skills into <repoRoot>/.agents/skills/.
+// Install extracts the 5 whitelisted embedded andon-* skills into <repoRoot>/.agents/skills/.
 // Existing SKILL.md files are compared after CRLF normalization:
 //   - Equivalent content is skipped idempotently (StatusUnchanged).
 //   - Modified content refuses overwrite unless force is true; all 5 skills are scanned
@@ -57,7 +57,7 @@ type UninstallResult struct {
 func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
 	if trimmedRoot == "" {
-		return nil, fmt.Errorf("无法定位 Git 仓库根目录：reed skill install 仅支持在目标项目仓库内执行")
+		return nil, fmt.Errorf("无法定位 Git 仓库根目录：andon skill install 仅支持在目标项目仓库内执行")
 	}
 	cleanRoot := filepath.Clean(trimmedRoot)
 	skillsDir := filepath.Join(cleanRoot, ".agents", "skills")
@@ -77,7 +77,7 @@ func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
 
 	plan := make([]plannedWrite, 0, len(shared.ManagedSkillRoles))
 	for _, role := range shared.ManagedSkillRoles {
-		name := "reed-" + role
+		name := "andon-" + role
 		targetFile := filepath.Join(skillsDir, name, "SKILL.md")
 
 		embedded, err := shared.ReadEmbeddedRoleSkill(role)
@@ -137,12 +137,12 @@ func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
 	return result, nil
 }
 
-// Uninstall removes only the 5 whitelisted reed-* directories under <repoRoot>/.agents/skills/,
+// Uninstall removes only the 5 whitelisted andon-* directories under <repoRoot>/.agents/skills/,
 // leaving sibling unrelated skills and the parent .agents/skills/ directory untouched.
 func Uninstall(repoRoot string, dryRun bool) (*UninstallResult, error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
 	if trimmedRoot == "" {
-		return nil, fmt.Errorf("无法定位 Git 仓库根目录：reed skill uninstall 仅支持在目标项目仓库内执行")
+		return nil, fmt.Errorf("无法定位 Git 仓库根目录：andon skill uninstall 仅支持在目标项目仓库内执行")
 	}
 	cleanRoot := filepath.Clean(trimmedRoot)
 	skillsDir := filepath.Join(cleanRoot, ".agents", "skills")
@@ -155,7 +155,7 @@ func Uninstall(repoRoot string, dryRun bool) (*UninstallResult, error) {
 	}
 
 	for _, role := range shared.ManagedSkillRoles {
-		name := "reed-" + role
+		name := "andon-" + role
 		targetDir := filepath.Join(skillsDir, name)
 
 		_, err := os.Lstat(targetDir)

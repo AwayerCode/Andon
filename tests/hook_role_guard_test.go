@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/ReedHarness/internal/hook"
+	"github.com/AwayerCode/Andon/internal/hook"
 )
 
 func writeTranscriptJSONL(t *testing.T, dir, filename string, lines []string) string {
@@ -192,7 +192,7 @@ func TestDetectRole_TranscriptPriorityAndFallbacks(t *testing.T) {
 		{"coordinator with later SYSTEM_MESSAGE stays coordinator", "/Users/dev/repo", coordWithLaterSysMsg, hook.RoleCoordinator},
 		{"non-zero step_index SYSTEM_MESSAGE stays coordinator", "/Users/dev/repo", nonZeroStepSysMsg, hook.RoleCoordinator},
 		{"cwd fallback issue-54-impl when transcript missing", "/Users/dev/repo/issue-54-impl", "", hook.RoleImplement},
-		{"cwd fallback nested subdir inside issue-54-impl", "/Users/dev/repo/issue-54-impl/reed/source", filepath.Join(tmpDir, "missing.jsonl"), hook.RoleImplement},
+		{"cwd fallback nested subdir inside issue-54-impl", "/Users/dev/repo/issue-54-impl/andon/source", filepath.Join(tmpDir, "missing.jsonl"), hook.RoleImplement},
 		{"cwd fallback issue-54-impl when transcript has no task header", "/Users/dev/repo/issue-54-impl", normalChatTranscript, hook.RoleImplement},
 		{"cwd fallback review worktree", "/Users/dev/repo/issue-54-pr-88-review", "", hook.RoleReviewIsolated},
 		{"cwd fallback incremental review worktree", "/Users/dev/repo/issue-54-pr-88-review-r2", "", hook.RoleReviewIsolated},
@@ -265,13 +265,13 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 
 	// 1. RoleImplement
 	implementCases := []checkCase{
-		{"deny reed pr close", "run_command", "reed pr close 54 88", "deny"},
-		{"deny reed pr close --force (deny beats force_ask)", "run_command", "reed pr close 54 88 --force", "deny"},
-		{"deny reed pr merge", "run_command", "reed pr merge 88", "deny"},
-		{"deny reed task implement", "run_command", "reed task implement 55", "deny"},
-		{"deny reed task review", "run_command", "reed task review 54 88", "deny"},
-		{"allow reed pr create", "run_command", "reed pr create --title feat --body-file /tmp/pr.md", "allow"},
-		{"allow reed worktree setup", "run_command", "reed worktree setup", "allow"},
+		{"deny andon pr close", "run_command", "andon pr close 54 88", "deny"},
+		{"deny andon pr close --force (deny beats force_ask)", "run_command", "andon pr close 54 88 --force", "deny"},
+		{"deny andon pr merge", "run_command", "andon pr merge 88", "deny"},
+		{"deny andon task implement", "run_command", "andon task implement 55", "deny"},
+		{"deny andon task review", "run_command", "andon task review 54 88", "deny"},
+		{"allow andon pr create", "run_command", "andon pr create --title feat --body-file /tmp/pr.md", "allow"},
+		{"allow andon worktree setup", "run_command", "andon worktree setup", "allow"},
 		{"allow edit_file", "edit_file", "", "allow"},
 		{"allow write_file", "write_file", "", "allow"},
 		{"allow git commit", "run_command", "git commit -m 'feat: implement'", "allow"},
@@ -294,13 +294,13 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 		{"deny git cherry-pick", "run_command", "git cherry-pick abc1234", "deny"},
 		{"deny git stash", "run_command", "git stash push", "deny"},
 		{"deny gh pr checkout", "run_command", "gh pr checkout 88", "deny"},
-		{"deny reed worktree setup", "run_command", "reed worktree setup", "deny"},
-		{"deny reed pr close", "run_command", "reed pr close 54 88", "deny"},
-		{"deny reed pr close --force", "run_command", "reed pr close 54 88 --force", "deny"},
-		{"deny reed pr merge", "run_command", "reed pr merge 88", "deny"},
-		{"deny reed pr create", "run_command", "reed pr create --title x --body-file /tmp/a.md", "deny"},
-		{"deny reed task implement", "run_command", "reed task implement 55", "deny"},
-		{"deny reed task review", "run_command", "reed task review 54 88", "deny"},
+		{"deny andon worktree setup", "run_command", "andon worktree setup", "deny"},
+		{"deny andon pr close", "run_command", "andon pr close 54 88", "deny"},
+		{"deny andon pr close --force", "run_command", "andon pr close 54 88 --force", "deny"},
+		{"deny andon pr merge", "run_command", "andon pr merge 88", "deny"},
+		{"deny andon pr create", "run_command", "andon pr create --title x --body-file /tmp/a.md", "deny"},
+		{"deny andon task implement", "run_command", "andon task implement 55", "deny"},
+		{"deny andon task review", "run_command", "andon task review 54 88", "deny"},
 		{"deny compound fetch then checkout", "run_command", "git fetch origin dev && git checkout dev", "deny"},
 		{"allow read_file", "read_file", "", "allow"},
 		{"allow git fetch", "run_command", "git fetch origin dev", "allow"},
@@ -315,12 +315,12 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 
 	// 3. RoleReviewIsolated (isolated transcript AND cwd fallback)
 	isolatedCases := []checkCase{
-		{"deny reed pr close", "run_command", "reed pr close 54 88", "deny"},
-		{"deny reed pr merge", "run_command", "reed pr merge 88", "deny"},
-		{"deny reed pr create", "run_command", "reed pr create --title x --body-file /tmp/a.md", "deny"},
-		{"deny reed task implement", "run_command", "reed task implement 55", "deny"},
-		{"deny reed task review", "run_command", "reed task review 54 88", "deny"},
-		{"allow reed worktree setup", "run_command", "reed worktree setup", "allow"},
+		{"deny andon pr close", "run_command", "andon pr close 54 88", "deny"},
+		{"deny andon pr merge", "run_command", "andon pr merge 88", "deny"},
+		{"deny andon pr create", "run_command", "andon pr create --title x --body-file /tmp/a.md", "deny"},
+		{"deny andon task implement", "run_command", "andon task implement 55", "deny"},
+		{"deny andon task review", "run_command", "andon task review 54 88", "deny"},
+		{"allow andon worktree setup", "run_command", "andon worktree setup", "allow"},
 		{"allow gh pr checkout", "run_command", "gh pr checkout 88", "allow"},
 		{"allow edit_file", "edit_file", "", "allow"},
 		{"allow write_file", "write_file", "", "allow"},
@@ -333,13 +333,13 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 	coordinatorCases := []checkCase{
 		{"allow edit_file", "edit_file", "", "allow"},
 		{"allow write_file", "write_file", "", "allow"},
-		{"allow reed task implement", "run_command", "reed task implement 54", "allow"},
-		{"allow reed task review", "run_command", "reed task review 54 88", "allow"},
-		{"allow reed worktree setup", "run_command", "reed worktree setup", "allow"},
-		{"allow reed pr close", "run_command", "reed pr close 54 88", "allow"},
-		{"allow reed pr merge", "run_command", "reed pr merge 88", "allow"},
+		{"allow andon task implement", "run_command", "andon task implement 54", "allow"},
+		{"allow andon task review", "run_command", "andon task review 54 88", "allow"},
+		{"allow andon worktree setup", "run_command", "andon worktree setup", "allow"},
+		{"allow andon pr close", "run_command", "andon pr close 54 88", "allow"},
+		{"allow andon pr merge", "run_command", "andon pr merge 88", "allow"},
 		{"allow git checkout", "run_command", "git checkout dev", "allow"},
-		{"force_ask reed pr close --force", "run_command", "reed pr close 54 88 --force", "force_ask"},
+		{"force_ask andon pr close --force", "run_command", "andon pr close 54 88 --force", "force_ask"},
 	}
 	runMatrix(t, "coordinator", "/Users/dev/repo", coordTranscript, coordinatorCases)
 }
@@ -400,7 +400,7 @@ func TestRunPreToolUse_CamelAndSnakeTranscriptPathAndHooksJSON(t *testing.T) {
 					Command string `json:"command"`
 				} `json:"hooks"`
 			} `json:"PreToolUse"`
-		} `json:"reed-workflow-gate"`
+		} `json:"andon-workflow-gate"`
 	}
 	if err := json.Unmarshal(rawHooks, &parsed); err != nil {
 		t.Fatalf("invalid .agents/hooks.json: %v", err)
@@ -408,7 +408,7 @@ func TestRunPreToolUse_CamelAndSnakeTranscriptPathAndHooksJSON(t *testing.T) {
 	if len(parsed.Gate.PreToolUse) == 0 || parsed.Gate.PreToolUse[0].Matcher != "run_command|edit_file|write_file" {
 		t.Fatalf("unexpected hooks.json matcher: %+v", parsed.Gate.PreToolUse)
 	}
-	if len(parsed.Gate.PreToolUse[0].Hooks) == 0 || parsed.Gate.PreToolUse[0].Hooks[0].Command != "reed hook pre-tool-use" {
+	if len(parsed.Gate.PreToolUse[0].Hooks) == 0 || parsed.Gate.PreToolUse[0].Hooks[0].Command != "andon hook pre-tool-use" {
 		t.Fatalf("unexpected hooks.json command: %+v", parsed.Gate.PreToolUse[0].Hooks)
 	}
 }
@@ -429,9 +429,9 @@ func TestHookRoleGuard_AdversarialReviewBlockers(t *testing.T) {
 		want string
 	}{
 		{"edit_file allowed", makeToolPayload("edit_file", map[string]any{"Path": "/Users/dev/repo/README.md"}, "/Users/dev/repo", coordQuotingReview), "allow"},
-		{"reed task implement allowed", makeRoleRunCmd("reed task implement 318", "/Users/dev/repo", coordQuotingReview), "allow"},
-		{"reed pr close allowed", makeRoleRunCmd("reed pr close 318 320", "/Users/dev/repo", coordQuotingReview), "allow"},
-		{"reed pr close --force still force_ask", makeRoleRunCmd("reed pr close 318 320 --force", "/Users/dev/repo", coordQuotingReview), "force_ask"},
+		{"andon task implement allowed", makeRoleRunCmd("andon task implement 318", "/Users/dev/repo", coordQuotingReview), "allow"},
+		{"andon pr close allowed", makeRoleRunCmd("andon pr close 318 320", "/Users/dev/repo", coordQuotingReview), "allow"},
+		{"andon pr close --force still force_ask", makeRoleRunCmd("andon pr close 318 320 --force", "/Users/dev/repo", coordQuotingReview), "force_ask"},
 	} {
 		t.Run("coord_quote_review/"+tc.name, func(t *testing.T) {
 			if d := hook.Evaluate(tc.p, hook.DefaultExemptLabels); d.Decision != tc.want {
