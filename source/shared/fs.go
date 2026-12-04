@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path"
 	"path/filepath"
@@ -27,6 +28,27 @@ func ResolveBodyFilePath(repoRoot, rawPath string) string {
 		}
 	}
 	return filepath.Join(repoRoot, rawPath)
+}
+
+// ReadBodyInput reads body content from stdin when bodyFile is "-",
+// or resolves and reads a file path via ResolveBodyFilePath.
+func ReadBodyInput(repoRoot, bodyFile string, stdin io.Reader) (body string, fromStdin bool, resolvedPath string, err error) {
+	if strings.TrimSpace(bodyFile) == "-" {
+		if stdin == nil {
+			stdin = os.Stdin
+		}
+		raw, readErr := io.ReadAll(stdin)
+		if readErr != nil {
+			return "", true, "-", fmt.Errorf("failed to read body from stdin: %w", readErr)
+		}
+		return string(raw), true, "-", nil
+	}
+	resolved := ResolveBodyFilePath(repoRoot, bodyFile)
+	raw, readErr := os.ReadFile(resolved)
+	if readErr != nil {
+		return "", false, resolved, fmt.Errorf("file specified by --body-file not found: %s", resolved)
+	}
+	return string(raw), false, resolved, nil
 }
 
 // NormalizeLF normalizes Windows CRLF (\r\n) line endings to LF (\n) for cross-platform content comparison.
