@@ -24,10 +24,10 @@ var lineSwitchSegments = []lineSwitchSpec{
 }
 
 var columnTitles = [numColumns]string{
-	"Todo",
-	"In progress",
-	"In review",
-	"Done",
+	"Issue",
+	"Implement",
+	"Review",
+	"Merged",
 }
 
 // Strict Andon observation visual system:
@@ -53,6 +53,7 @@ var (
 	styleSwitchPause = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalAmber).Padding(0, 1)
 	styleSwitchOff   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(lipgloss.Color("248")).Padding(0, 1)
 	styleBtnConfirm  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
+	styleBtnScanning = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalAmber).Padding(0, 1)
 	styleBtnDanger   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalRed).Padding(0, 1)
 	styleBtnCancel   = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237")).Padding(0, 1)
 	stylePrimaryText = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255"))
@@ -74,7 +75,7 @@ func (m *BoardModel) renderTopBarControls() string {
 	for _, seg := range lineSwitchSegments {
 		swParts = append(swParts, m.renderSwitchSegment(seg))
 	}
-	return strings.Join(swParts, " ") + "  " + m.renderClearButton()
+	return strings.Join(swParts, " ") + "  " + m.renderRefreshButton() + " " + m.renderClearButton()
 }
 
 func (m *BoardModel) topBarRightStartX(boardOuterW int) int {
@@ -125,6 +126,13 @@ func (m *BoardModel) renderSwitchSegment(seg lineSwitchSpec) string {
 	}
 }
 
+func (m *BoardModel) renderRefreshButton() string {
+	if m.scanning {
+		return styleBtnScanning.Render("REFRESH")
+	}
+	return styleSwitchDim.Render("REFRESH")
+}
+
 func (m *BoardModel) renderClearButton() string {
 	if m.clearModal != nil {
 		return styleBtnDanger.Render("CLEAR")
@@ -132,7 +140,7 @@ func (m *BoardModel) renderClearButton() string {
 	return styleSwitchDim.Render("CLEAR")
 }
 
-// View renders the 4-column Andon observation board (Todo | In progress | In review | Done).
+// View renders the 4-column Andon observation board (Issue | Implement | Review | Merged).
 func (m *BoardModel) View() string {
 	var b strings.Builder
 
@@ -140,7 +148,7 @@ func (m *BoardModel) View() string {
 	m.clampScrolls(cols)
 	l := m.computeLayout(cols)
 
-	// Single-line top bar (y = 0): <repo> (<branch>)  <version> on left, flush-right ON PAUSE OFF  CLEAR.
+	// Single-line top bar (y = 0): <repo> (<branch>)  <version> on left, flush-right ON PAUSE OFF  REFRESH CLEAR.
 	b.WriteString(m.renderTopBar(l.boardOuterW) + "\n")
 
 	renderedCols := make([]string, numColumns)

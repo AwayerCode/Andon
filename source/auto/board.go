@@ -75,10 +75,14 @@ func progressSignature(it BoardItem) string {
 
 type (
 	uiTickMsg      time.Time
-	refreshTickMsg time.Time
-	scanResultMsg  struct {
-		snap *Snapshot
-		err  error
+	refreshTickMsg struct {
+		gen uint64
+		at  time.Time
+	}
+	scanResultMsg struct {
+		snap   *Snapshot
+		err    error
+		manual bool
 	}
 	workerDoneMsg struct {
 		issueNumber int
@@ -99,10 +103,12 @@ type BoardModel struct {
 	modalIssue  int          // 0 means inspection modal is closed
 	modalCol    int
 	modalScroll int          // lines scrolled up from bottom of modal log view
-	branchModal *BranchCheck // non-nil when ON was blocked due to non-dev branch
-	clearModal  *ClearPlan   // non-nil when CLEAR confirmation dialog is open
-	scanning    bool
-	statusNote  string
+	branchModal         *BranchCheck // non-nil when ON was blocked due to non-dev branch
+	clearModal          *ClearPlan   // non-nil when CLEAR confirmation dialog is open
+	scanning            bool
+	pollGen             uint64
+	consecutiveScanErrs int
+	statusNote          string
 	lastErr     string
 	snapshot    *Snapshot
 	active      map[int]*activeWorker
@@ -181,11 +187,15 @@ func RunBoard(ctx context.Context, opts BoardOptions) error {
 
 // Init kicks off the initial GitHub scan and periodic UI/refresh tickers.
 func (m *BoardModel) Init() tea.Cmd {
-	return tea.Batch(
-		m.scanCmd(),
+	cmds := []tea.Cmd{
+		m.scanCmd(false),
 		uiTickCmd(time.Second),
-		refreshTickCmd(m.opts.Interval),
-	)
+	}
+	if m.lineState == LineOn {
+		m.pollGen++
+		cmds = append(cmds, refreshTickCmd(m.opts.Interval, m.pollGen))
+	}
+	return tea.Batch(cmds...)
 }
 
 func uiTickCmd(interval time.Duration) tea.Cmd {
@@ -194,21 +204,30 @@ func uiTickCmd(interval time.Duration) tea.Cmd {
 	})
 }
 
-func refreshTickCmd(interval time.Duration) tea.Cmd {
+func refreshTickCmd(interval time.Duration, gen uint64) tea.Cmd {
 	return tea.Tick(interval, func(t time.Time) tea.Msg {
-		return refreshTickMsg(t)
+		return refreshTickMsg{gen: gen, at: t}
 	})
 }
 
-func (m *BoardModel) scanCmd() tea.Cmd {
+func (m *BoardModel) scanCmd(manual bool) tea.Cmd {
 	cfg := m.opts.Config
 	maxRounds := m.opts.MaxRounds
 	scanFn := m.opts.ScanFn
 	ctx := m.ctx
 	return func() tea.Msg {
 		snap, err := scanFn(ctx, cfg, maxRounds)
-		return scanResultMsg{snap: snap, err: err}
+		return scanResultMsg{snap: snap, err: err, manual: manual}
 	}
+}
+
+func (m *BoardModel) triggerManualRefresh() tea.Cmd {
+	if m.scanning {
+		return nil
+	}
+	m.scanning = true
+	m.statusNote = "Refreshing GitHub..."
+	return m.scanCmd(true)
 }
 
 // Update handles Bubble Tea messages (ticks, scans, worker exits, mouse clicks, keys).
@@ -228,19 +247,26 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, uiTickCmd(interval)
 
 	case refreshTickMsg:
+		if m.lineState != LineOn || msg.gen != m.pollGen {
+			return m, nil
+		}
 		if m.scanning {
-			return m, refreshTickCmd(m.opts.Interval)
+			return m, refreshTickCmd(m.opts.Interval, m.pollGen)
 		}
 		m.scanning = true
-		return m, tea.Batch(m.scanCmd(), refreshTickCmd(m.opts.Interval))
+		return m, tea.Batch(m.scanCmd(false), refreshTickCmd(m.opts.Interval, m.pollGen))
 
 	case scanResultMsg:
 		m.scanning = false
 		if msg.err != nil {
-			m.lastErr = msg.err.Error()
-			m.statusNote = "Refresh failed: " + msg.err.Error()
+			m.consecutiveScanErrs++
+			if msg.manual || m.consecutiveScanErrs >= 2 {
+				m.lastErr = msg.err.Error()
+				m.statusNote = "Refresh failed: " + msg.err.Error()
+			}
 			return m, nil
 		}
+		m.consecutiveScanErrs = 0
 		m.lastErr = ""
 		m.snapshot = msg.snap
 		m.reconcileHistoryWithSnapshot(msg.snap)
@@ -285,7 +311,7 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.history[msg.issueNumber] = rec
 		m.scanning = true
-		return m, m.scanCmd()
+		return m, m.scanCmd(false)
 
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
@@ -337,6 +363,7 @@ func (m *BoardModel) setLineState(target LineState) tea.Cmd {
 
 	case LinePause:
 		m.lineState = LinePause
+		m.pollGen++
 		if len(m.active) > 0 {
 			m.statusNote = fmt.Sprintf("Line PAUSED — draining %d active task(s), no new dispatches", len(m.active))
 		} else {
@@ -346,6 +373,7 @@ func (m *BoardModel) setLineState(target LineState) tea.Cmd {
 
 	case LineOff:
 		m.lineState = LineOff
+		m.pollGen++
 		stopped := m.stopAllWorkers()
 		if stopped > 0 {
 			m.statusNote = fmt.Sprintf("Line OFF — stopped %d active task(s)", stopped)
@@ -362,9 +390,19 @@ func (m *BoardModel) activateLineOn() tea.Cmd {
 	if m.lineState == LineOff {
 		m.resetFailureLocks()
 	}
+	wasOn := m.lineState == LineOn
 	m.lineState = LineOn
 	m.statusNote = "Line ON — dispatching tasks"
-	return tea.Batch(m.autoDispatchCmds()...)
+	cmds := m.autoDispatchCmds()
+	if !wasOn {
+		m.pollGen++
+		cmds = append(cmds, refreshTickCmd(m.opts.Interval, m.pollGen))
+		if !m.scanning {
+			m.scanning = true
+			cmds = append(cmds, m.scanCmd(false))
+		}
+	}
+	return tea.Batch(cmds...)
 }
 
 func (m *BoardModel) confirmBranchSwitchAndStart() tea.Cmd {
@@ -415,6 +453,7 @@ func (m *BoardModel) confirmClear() tea.Cmd {
 	m.clearModal = nil
 
 	m.lineState = LineOff
+	m.pollGen++
 	stopped := m.stopAllWorkers()
 	repoRoot := ""
 	if m.opts.Config != nil {
@@ -428,6 +467,7 @@ func (m *BoardModel) confirmClear() tea.Cmd {
 	m.fixAttempts = make(map[int]int)
 	m.doneItems = nil
 	m.lastErr = ""
+	m.consecutiveScanErrs = 0
 
 	note := fmt.Sprintf("Cleared: stopped %d task(s), removed %d worktree(s), deleted %d branch(es)",
 		res.StoppedWorkers, res.RemovedWorktrees, res.RemovedBranches)
@@ -437,7 +477,7 @@ func (m *BoardModel) confirmClear() tea.Cmd {
 	m.statusNote = note
 	if !m.scanning {
 		m.scanning = true
-		return m.scanCmd()
+		return m.scanCmd(false)
 	}
 	return nil
 }

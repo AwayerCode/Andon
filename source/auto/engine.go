@@ -18,7 +18,7 @@ import (
 const (
 	BlockedLabel      = "andon:blocked"
 	DefaultMaxRounds  = 3
-	DefaultInterval   = 30 * time.Second
+	DefaultInterval   = 60 * time.Second
 	DefaultParallel   = 2
 )
 
