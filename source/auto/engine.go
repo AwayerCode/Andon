@@ -16,10 +16,12 @@ import (
 )
 
 const (
-	BlockedLabel      = "andon:blocked"
-	DefaultMaxRounds  = 3
-	DefaultInterval   = 60 * time.Second
-	DefaultParallel   = 2
+	BlockedLabel        = "andon:blocked"
+	DefaultMaxRounds    = 3
+	DefaultInterval     = 60 * time.Second
+	DefaultParallel     = 2
+	DefaultStageTimeout = 10 * time.Minute
+	DefaultCloseTimeout = 5 * time.Minute
 )
 
 // Stage describes the live derived engineering stage for an open Issue.

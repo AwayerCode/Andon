@@ -119,6 +119,46 @@ pr:
 			}
 		})
 	}
+
+	// Valid auto.stageTimeout cases
+	validStageTimeouts := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"15m", "auto:\n  stageTimeout: 15m\n", "15m"},
+		{"1m_trimmed", "auto:\n  stageTimeout: \" 1m \"\n", "1m"},
+	}
+	for _, tc := range validStageTimeouts {
+		t.Run("accept_stageTimeout_"+tc.name, func(t *testing.T) {
+			c, err := writeAndLoad("good-timeout-"+tc.name+".yaml", baseValid+tc.yaml)
+			if err != nil {
+				t.Fatalf("expected stageTimeout case %q to succeed, got: %v", tc.name, err)
+			}
+			if c.Auto.StageTimeout != tc.want {
+				t.Fatalf("expected StageTimeout %q, got %q", tc.want, c.Auto.StageTimeout)
+			}
+		})
+	}
+
+	// Invalid auto.stageTimeout cases
+	invalidStageTimeouts := []struct {
+		name string
+		yaml string
+	}{
+		{"unparseable", "auto:\n  stageTimeout: not-a-duration\n"},
+		{"whitespace_only", "auto:\n  stageTimeout: \"   \"\n"},
+		{"below_1m", "auto:\n  stageTimeout: 59s\n"},
+		{"zero", "auto:\n  stageTimeout: 0s\n"},
+		{"negative", "auto:\n  stageTimeout: -5m\n"},
+	}
+	for _, tc := range invalidStageTimeouts {
+		t.Run("reject_stageTimeout_"+tc.name, func(t *testing.T) {
+			if _, err := writeAndLoad("bad-timeout-"+tc.name+".yaml", baseValid+tc.yaml); err == nil {
+				t.Fatalf("expected stageTimeout case %q to fail validation", tc.name)
+			}
+		})
+	}
 }
 
 func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {

@@ -15,13 +15,14 @@ import (
 // NewAutoCommand creates the `andon auto` live TUI whiteboard command.
 func NewAutoCommand() *cobra.Command {
 	var (
-		agentCmd    string
-		parallel    int
-		interval    time.Duration
-		maxRounds   int
-		autoClose   bool
-		dryRun      bool
-		demo        bool
+		agentCmd     string
+		parallel     int
+		interval     time.Duration
+		maxRounds    int
+		stageTimeout time.Duration
+		autoClose    bool
+		dryRun       bool
+		demo         bool
 	)
 
 	cmd := &cobra.Command{
@@ -38,11 +39,15 @@ func NewAutoCommand() *cobra.Command {
 			if maxRounds <= 0 {
 				return fmt.Errorf("[andon-auto] --max-rounds must be >= 1, got %d", maxRounds)
 			}
+			if stageTimeout < time.Minute {
+				return fmt.Errorf("[andon-auto] --stage-timeout must be >= 1m, got %s", stageTimeout)
+			}
 
 			if demo {
 				opts := auto.NewDemoBoardOptions(parallel, autoClose)
 				opts.Interval = interval
 				opts.MaxRounds = maxRounds
+				opts.StageTimeout = stageTimeout
 				return auto.RunBoard(cmd.Context(), opts)
 			}
 
@@ -66,6 +71,11 @@ func NewAutoCommand() *cobra.Command {
 			}
 			if !cmd.Flags().Changed("max-rounds") && cfg.Auto.MaxRounds > 0 {
 				maxRounds = cfg.Auto.MaxRounds
+			}
+			if !cmd.Flags().Changed("stage-timeout") && cfg.Auto.StageTimeout != "" {
+				if d, parseErr := time.ParseDuration(cfg.Auto.StageTimeout); parseErr == nil && d >= time.Minute {
+					stageTimeout = d
+				}
 			}
 			if !cmd.Flags().Changed("close") {
 				autoClose = cfg.Auto.AutoCloseEnabled()
@@ -107,6 +117,7 @@ func NewAutoCommand() *cobra.Command {
 				Interval:      interval,
 				AutoClose:     autoClose,
 				MaxRounds:     maxRounds,
+				StageTimeout:  stageTimeout,
 				StartAuto:     false,
 			})
 		},
@@ -116,6 +127,7 @@ func NewAutoCommand() *cobra.Command {
 	cmd.Flags().IntVar(&parallel, "parallel", auto.DefaultParallel, "Maximum concurrent workers")
 	cmd.Flags().DurationVar(&interval, "interval", auto.DefaultInterval, "GitHub live refresh interval")
 	cmd.Flags().IntVar(&maxRounds, "max-rounds", auto.DefaultMaxRounds, "Maximum review rework rounds before marking an Issue blocked")
+	cmd.Flags().DurationVar(&stageTimeout, "stage-timeout", auto.DefaultStageTimeout, "Per-stage watchdog timeout circuit breaker (minimum 1m)")
 	cmd.Flags().BoolVar(&autoClose, "close", true, "Automatically run 'andon pr close' into the dev branch once APPROVE + CI green (pass --close=false to disable)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Scan live GitHub state and print the dispatch plan as JSON without opening the TUI")
 	cmd.Flags().BoolVar(&demo, "demo", false, "Launch the TUI whiteboard with offline simulated Issues/PRs and workers (zero GitHub/LLM calls)")

@@ -40,12 +40,13 @@ type AutoStagesConfig struct {
 }
 
 type AutoConfig struct {
-	Parallel  int              `yaml:"parallel"`
-	Interval  string           `yaml:"interval"`
-	MaxRounds int              `yaml:"maxRounds"`
-	Close     *bool            `yaml:"close,omitempty"`
-	Default   AgentRoleConfig  `yaml:"default"`
-	Stages    AutoStagesConfig `yaml:"stages"`
+	Parallel     int              `yaml:"parallel"`
+	Interval     string           `yaml:"interval"`
+	MaxRounds    int              `yaml:"maxRounds"`
+	StageTimeout string           `yaml:"stageTimeout,omitempty"`
+	Close        *bool            `yaml:"close,omitempty"`
+	Default      AgentRoleConfig  `yaml:"default"`
+	Stages       AutoStagesConfig `yaml:"stages"`
 }
 
 // AutoCloseEnabled returns whether automatic PR merge/closeout is enabled (defaults to true).
@@ -322,6 +323,14 @@ func validateConfig(cfg *Config) error {
 		if err != nil || d < 5*time.Second {
 			return fmt.Errorf("[andon-config] andon.yaml auto.interval must be a valid duration >= 5s, got %q", cfg.Auto.Interval)
 		}
+	}
+	if cfg.Auto.StageTimeout != "" {
+		trimmed := strings.TrimSpace(cfg.Auto.StageTimeout)
+		d, err := time.ParseDuration(trimmed)
+		if err != nil || d < time.Minute {
+			return fmt.Errorf("[andon-config] andon.yaml auto.stageTimeout must be a valid duration >= 1m, got %q", cfg.Auto.StageTimeout)
+		}
+		cfg.Auto.StageTimeout = trimmed
 	}
 	trimAgentRole := func(r *AgentRoleConfig) {
 		r.Agent = strings.TrimSpace(r.Agent)
