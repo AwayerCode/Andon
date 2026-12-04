@@ -171,6 +171,7 @@ func newCloseCmd() *cobra.Command {
 				StatusCheckRollup []StatusCheckRecord `json:"statusCheckRollup"`
 			}
 
+			hasBoard := cfg.HasBoard()
 			ctx := cmd.Context()
 			var (
 				issInfo issueInfo
@@ -181,7 +182,7 @@ func newCloseCmd() *cobra.Command {
 				metaErr error
 				fetchWg sync.WaitGroup
 			)
-			fetchWg.Add(3)
+			fetchWg.Add(2)
 			go func() {
 				defer fetchWg.Done()
 				issInfo, issErr = shared.RunJSON[issueInfo](ctx, cfg.RepoRoot, "gh",
@@ -193,10 +194,13 @@ func newCloseCmd() *cobra.Command {
 					"pr", "view", strconv.Itoa(prNum), "--json",
 					"number,url,body,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,reviews,comments,statusCheckRollup")
 			}()
-			go func() {
-				defer fetchWg.Done()
-				meta, metaErr = issue.LoadProjectMeta(ctx, cfg)
-			}()
+			if hasBoard {
+				fetchWg.Add(1)
+				go func() {
+					defer fetchWg.Done()
+					meta, metaErr = issue.LoadProjectMeta(ctx, cfg)
+				}()
+			}
 			fetchWg.Wait()
 
 			if issErr != nil {
@@ -206,7 +210,8 @@ func newCloseCmd() *cobra.Command {
 				return fmt.Errorf("[reed-pr] %w", prErr)
 			}
 			issueExempt := cfg.IsIssueExempt(extractLabelNames(issInfo.Labels))
-			if !issueExempt && metaErr != nil {
+			syncBoard := hasBoard && !issueExempt
+			if syncBoard && metaErr != nil {
 				return fmt.Errorf("[reed-pr] %w", metaErr)
 			}
 
@@ -240,9 +245,10 @@ func newCloseCmd() *cobra.Command {
 				}
 			}
 
-			doneName := cfg.Board.Statuses["done"]
+			var doneName string
 			var doneOptionID string
-			if !issueExempt {
+			if syncBoard {
+				doneName = cfg.Board.Statuses["done"]
 				var ok bool
 				doneOptionID, ok = meta.StatusOptions[doneName]
 				if !ok {
@@ -259,7 +265,7 @@ func newCloseCmd() *cobra.Command {
 			if issInfo.State != "CLOSED" {
 				planned = append(planned, []string{"gh", "issue", "close", strconv.Itoa(issInfo.Number), "--comment", fmt.Sprintf("Merged via PR #%d", prData.Number)})
 			}
-			if !issueExempt {
+			if syncBoard {
 				planned = append(planned,
 					[]string{"gh", "project", "item-add", strconv.Itoa(cfg.Board.ProjectNumber), "--owner", cfg.Board.Owner, "--url", issInfo.URL, "--format", "json"},
 					[]string{"gh", "project", "item-edit", "--project-id", meta.ProjectID, "--id", "<item-id>", "--field-id", meta.StatusFieldID, "--single-select-option-id", doneOptionID},
@@ -306,7 +312,7 @@ func newCloseCmd() *cobra.Command {
 						"--comment", fmt.Sprintf("Merged via PR #%d", prData.Number))
 				}()
 			}
-			if !issueExempt {
+			if syncBoard {
 				postWg.Add(1)
 				go func() {
 					defer postWg.Done()
@@ -343,7 +349,15 @@ func newCloseCmd() *cobra.Command {
 				}
 			}
 
-			if issueExempt {
+			if !hasBoard {
+				if issueExempt {
+					fmt.Printf("[reed-pr] 收口完成: PR #%d -> %s, 豁免 Issue #%d 已关闭（未配置看板，已跳过同步）。\n",
+						prData.Number, cfg.PR.TargetBranch, issInfo.Number)
+				} else {
+					fmt.Printf("[reed-pr] 收口完成: PR #%d -> %s, Issue #%d 已关闭（未配置看板，已跳过同步）。\n",
+						prData.Number, cfg.PR.TargetBranch, issInfo.Number)
+				}
+			} else if issueExempt {
 				fmt.Printf("[reed-pr] 收口完成: PR #%d -> %s, 豁免 Issue #%d 已关闭（不纳入 Project #%d）。\n",
 					prData.Number, cfg.PR.TargetBranch, issInfo.Number, cfg.Board.ProjectNumber)
 			} else {

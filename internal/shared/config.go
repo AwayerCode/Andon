@@ -37,11 +37,17 @@ type WorktreeConfig struct {
 }
 
 type Config struct {
-	RepoRoot string         `yaml:"-"`
-	Board    BoardConfig    `yaml:"board"`
-	Issue    IssueConfig    `yaml:"issue"`
-	PR       PRConfig       `yaml:"pr"`
-	Worktree WorktreeConfig `yaml:"worktree"`
+	RepoRoot   string         `yaml:"-"`
+	MinVersion string         `yaml:"minVersion,omitempty"`
+	Board      *BoardConfig   `yaml:"board,omitempty"`
+	Issue      IssueConfig    `yaml:"issue"`
+	PR         PRConfig       `yaml:"pr"`
+	Worktree   WorktreeConfig `yaml:"worktree"`
+}
+
+// HasBoard reports whether GitHub Project board synchronization is configured.
+func (c *Config) HasBoard() bool {
+	return c != nil && c.Board != nil
 }
 
 func (c *Config) IsIssueExempt(labels []string) bool {
@@ -87,6 +93,9 @@ func LoadConfigFromFile(repoRoot, configPath string) (*Config, error) {
 	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
 		return nil, fmt.Errorf("[reed-config] 解析 %s 失败: %w", configPath, err)
 	}
+	if cfg.Board != nil && isEmptyBoardMapping(raw) {
+		cfg.Board = nil
+	}
 	cfg.RepoRoot = repoRoot
 	if err := validateConfig(&cfg); err != nil {
 		return nil, err
@@ -94,24 +103,58 @@ func LoadConfigFromFile(repoRoot, configPath string) (*Config, error) {
 	return &cfg, nil
 }
 
+// isEmptyBoardMapping reports whether raw YAML sets top-level `board` to an explicit empty mapping `{}`.
+func isEmptyBoardMapping(raw []byte) bool {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		return false
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
+		return false
+	}
+	root := doc.Content[0]
+	if root.Kind != yaml.MappingNode {
+		return false
+	}
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		if root.Content[i].Value == "board" {
+			val := root.Content[i+1]
+			for val.Kind == yaml.AliasNode && val.Alias != nil {
+				val = val.Alias
+			}
+			return val.Kind == yaml.MappingNode && len(val.Content) == 0
+		}
+	}
+	return false
+}
+
 func validateConfig(cfg *Config) error {
-	cfg.Board.Owner = strings.TrimSpace(cfg.Board.Owner)
-	cfg.Board.StatusField = strings.TrimSpace(cfg.Board.StatusField)
-	if cfg.Board.Owner == "" {
-		return fmt.Errorf("[reed-config] reed.yaml 缺少 board.owner")
+	cfg.MinVersion = strings.TrimSpace(cfg.MinVersion)
+	if cfg.MinVersion != "" {
+		if err := CheckMinVersion(Version, cfg.MinVersion); err != nil {
+			return fmt.Errorf("[reed-config] %w", err)
+		}
 	}
-	if cfg.Board.ProjectNumber <= 0 {
-		return fmt.Errorf("[reed-config] reed.yaml 的 board.projectNumber 必须是正整数")
-	}
-	if cfg.Board.StatusField == "" {
-		return fmt.Errorf("[reed-config] reed.yaml 缺少 board.statusField")
-	}
-	for k, v := range cfg.Board.Statuses {
-		cfg.Board.Statuses[k] = strings.TrimSpace(v)
-	}
-	for _, k := range []string{"todo", "in-progress", "done"} {
-		if cfg.Board.Statuses[k] == "" {
-			return fmt.Errorf("[reed-config] reed.yaml 缺少 board.statuses.%s", k)
+
+	if cfg.Board != nil {
+		cfg.Board.Owner = strings.TrimSpace(cfg.Board.Owner)
+		cfg.Board.StatusField = strings.TrimSpace(cfg.Board.StatusField)
+		if cfg.Board.Owner == "" {
+			return fmt.Errorf("[reed-config] reed.yaml 缺少 board.owner")
+		}
+		if cfg.Board.ProjectNumber <= 0 {
+			return fmt.Errorf("[reed-config] reed.yaml 的 board.projectNumber 必须是正整数")
+		}
+		if cfg.Board.StatusField == "" {
+			return fmt.Errorf("[reed-config] reed.yaml 缺少 board.statusField")
+		}
+		for k, v := range cfg.Board.Statuses {
+			cfg.Board.Statuses[k] = strings.TrimSpace(v)
+		}
+		for _, k := range []string{"todo", "in-progress", "done"} {
+			if cfg.Board.Statuses[k] == "" {
+				return fmt.Errorf("[reed-config] reed.yaml 缺少 board.statuses.%s", k)
+			}
 		}
 	}
 

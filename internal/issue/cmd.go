@@ -90,10 +90,17 @@ func newCreateCmd() *cobra.Command {
 			if strings.TrimSpace(bodyFile) == "" {
 				return fmt.Errorf("[reed-issue] 缺少参数 --body-file <path>")
 			}
+			hasBoard := cfg.HasBoard()
 			statusKey = strings.TrimSpace(statusKey)
-			statusName, ok := cfg.Board.Statuses[statusKey]
-			if !ok {
-				return fmt.Errorf("[reed-issue] --status 仅支持: %s，收到: %q", sortedStatusKeys(cfg.Board.Statuses), statusKey)
+			var statusName string
+			if hasBoard {
+				var ok bool
+				statusName, ok = cfg.Board.Statuses[statusKey]
+				if !ok {
+					return fmt.Errorf("[reed-issue] --status 仅支持: %s，收到: %q", sortedStatusKeys(cfg.Board.Statuses), statusKey)
+				}
+			} else if cmd.Flags().Changed("status") {
+				fmt.Fprintf(os.Stderr, "[reed-issue][warn] 当前项目未配置 reed.yaml.board，已忽略 --status %q\n", statusKey)
 			}
 
 			bodyPath := shared.ResolveBodyFilePath(cfg.RepoRoot, bodyFile)
@@ -117,7 +124,7 @@ func newCreateCmd() *cobra.Command {
 
 			ctx := cmd.Context()
 			var meta *ProjectMeta
-			if !exempt {
+			if hasBoard && !exempt {
 				meta, err = LoadProjectMeta(ctx, cfg)
 				if err != nil {
 					return fmt.Errorf("[reed-issue] %w", err)
@@ -136,7 +143,7 @@ func newCreateCmd() *cobra.Command {
 					)
 				}
 				var statusOut any
-				if !exempt {
+				if hasBoard && !exempt {
 					statusOut = statusName
 				}
 				return shared.PrintJSON(map[string]any{
@@ -157,7 +164,15 @@ func newCreateCmd() *cobra.Command {
 				return fmt.Errorf("[reed-issue] Issue 创建返回中未找到 Issue URL: %s", out)
 			}
 			if exempt {
-				fmt.Printf("[reed-issue] 已创建豁免 Issue: %s（不纳入 Project #%d）\n", issueURL, cfg.Board.ProjectNumber)
+				if hasBoard {
+					fmt.Printf("[reed-issue] 已创建豁免 Issue: %s（不纳入 Project #%d）\n", issueURL, cfg.Board.ProjectNumber)
+				} else {
+					fmt.Printf("[reed-issue] 已创建豁免 Issue: %s（未配置看板，已跳过同步）\n", issueURL)
+				}
+				return nil
+			}
+			if !hasBoard {
+				fmt.Printf("[reed-issue] 已创建 Issue: %s（未配置看板，已跳过同步）\n", issueURL)
 				return nil
 			}
 			if err := AddAndSetStatus(ctx, cfg, issueURL, statusKey, meta); err != nil {
@@ -250,6 +265,9 @@ func newStatusCmd() *cobra.Command {
 			cfg, err := shared.LoadConfig()
 			if err != nil {
 				return err
+			}
+			if !cfg.HasBoard() {
+				return fmt.Errorf("[reed-issue] 当前项目未配置 reed.yaml.board，无法同步看板状态")
 			}
 			issueNum, err := shared.ParsePositiveInt(args[0], "issue#")
 			if err != nil {

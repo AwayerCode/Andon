@@ -17,6 +17,9 @@ type ProjectMeta struct {
 
 // LoadProjectMeta queries live GitHub Project metadata without writing any local cache file.
 func LoadProjectMeta(ctx context.Context, cfg *shared.Config) (*ProjectMeta, error) {
+	if !cfg.HasBoard() {
+		return nil, fmt.Errorf("当前项目未配置 reed.yaml.board，无法查询看板元数据")
+	}
 	type projectView struct {
 		ID string `json:"id"`
 	}
@@ -88,6 +91,9 @@ func LoadProjectMeta(ctx context.Context, cfg *shared.Config) (*ProjectMeta, err
 
 // AddAndSetStatus idempotently adds an issue URL to the configured Project and updates its status.
 func AddAndSetStatus(ctx context.Context, cfg *shared.Config, issueURL, statusKey string, preloadedMeta *ProjectMeta) error {
+	if !cfg.HasBoard() {
+		return fmt.Errorf("当前项目未配置 reed.yaml.board，无法同步看板状态")
+	}
 	statusName, ok := cfg.Board.Statuses[statusKey]
 	if !ok || statusName == "" {
 		return fmt.Errorf("不支持的状态键: %q", statusKey)

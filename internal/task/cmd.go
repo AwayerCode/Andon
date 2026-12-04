@@ -67,6 +67,7 @@ func newImplementCmd() *cobra.Command {
 				} `json:"labels"`
 			}
 
+			hasBoard := cfg.HasBoard()
 			ctx := cmd.Context()
 			var (
 				iss     issueData
@@ -81,7 +82,7 @@ func newImplementCmd() *cobra.Command {
 				iss, issErr = shared.RunJSON[issueData](ctx, cfg.RepoRoot, "gh",
 					"issue", "view", strconv.Itoa(issueNum), "--json", "number,title,body,url,state,labels")
 			}()
-			if !dryRun {
+			if !dryRun && hasBoard {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
@@ -138,7 +139,7 @@ func newImplementCmd() *cobra.Command {
 					"title":             iss.Title,
 					"url":               iss.URL,
 					"exempt":            exempt,
-					"statusSyncPlanned": !exempt,
+					"statusSyncPlanned": hasBoard && !exempt,
 					"promptBytes":       len(prompt),
 					"prompt":            prompt,
 				}
@@ -149,7 +150,7 @@ func newImplementCmd() *cobra.Command {
 			}
 
 			statusSynced := false
-			if !exempt {
+			if hasBoard && !exempt {
 				if metaErr != nil {
 					fmt.Fprintf(os.Stderr, "[reed-task][warn] 看板元数据拉取失败（继续生成任务包）: %v\n", metaErr)
 				} else if err := issue.AddAndSetStatus(ctx, cfg, iss.URL, "in-progress", meta); err != nil {
