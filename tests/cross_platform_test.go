@@ -349,6 +349,10 @@ pr:
 		{"bare drive colon", "C:"},
 		{"dot-slash prefixed drive", "./C:/foo"},
 		{"traversal collapsing to drive", "a/../D:/foo"},
+		{"nested drive segment", "foo/C:/bar"},
+		{"colon in path segment", "foo/bar:baz"},
+		{"dot-slash prefixed colon segment", "./foo:bar"},
+		{"collapsed colon segment", "a/b:c/../d"},
 		{"drive backslash", `C:\foo`},
 	}
 
