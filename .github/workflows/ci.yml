@@ -34,3 +34,13 @@ jobs:
 
       - name: Build
         run: go build ./cmd/reed
+
+      - name: Cross-Platform Build
+        run: |
+          set -euo pipefail
+          for target in darwin/amd64 darwin/arm64 linux/amd64 linux/arm64 windows/amd64 windows/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "Building ${os}/${arch}..."
+            CGO_ENABLED=0 GOOS="${os}" GOARCH="${arch}" go build -o /dev/null ./cmd/reed
+          done

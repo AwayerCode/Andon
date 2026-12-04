@@ -162,9 +162,10 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 	}
 
 	// Fast Path: skip splitting, tokenizing, transcript I/O, and config I/O for ordinary commands.
-	if !strings.Contains(commandLine, "gh") &&
-		!strings.Contains(commandLine, "reed") &&
-		!strings.Contains(commandLine, "git") {
+	lowerCmd := strings.ToLower(commandLine)
+	if !strings.Contains(lowerCmd, "gh") &&
+		!strings.Contains(lowerCmd, "reed") &&
+		!strings.Contains(lowerCmd, "git") {
 		return Allow()
 	}
 
@@ -308,9 +309,15 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 func commandBaseName(token string) string {
 	normalized := strings.ReplaceAll(token, "\\", "/")
 	if idx := strings.LastIndex(normalized, "/"); idx >= 0 {
-		return normalized[idx+1:]
+		normalized = normalized[idx+1:]
 	}
-	return normalized
+	lower := strings.ToLower(normalized)
+	for _, ext := range []string{".exe", ".cmd", ".bat"} {
+		if strings.HasSuffix(lower, ext) {
+			return strings.TrimSuffix(lower, ext)
+		}
+	}
+	return lower
 }
 
 func splitCommandSegments(commandLine string) []string {
@@ -370,12 +377,27 @@ func splitCommandSegments(commandLine string) []string {
 	return segments
 }
 
+func isWinPathPrefix(s string) bool {
+	if s == "." || s == ".." || strings.HasPrefix(s, "\\") {
+		return true
+	}
+	if len(s) == 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':' {
+		return true
+	}
+	return false
+}
+
+func isUnquotedEscapeTarget(r rune) bool {
+	return unicode.IsSpace(r) || r == '"' || r == '\'' || r == '\\'
+}
+
 func tokenizeSegment(segment string) []string {
 	runes := []rune(segment)
 	var tokens []string
 	var current strings.Builder
 	var quote rune
 	escape := false
+	winPath := false
 
 	for i := 0; i < len(runes); i++ {
 		ch := runes[i]
@@ -385,6 +407,24 @@ func tokenizeSegment(segment string) []string {
 			continue
 		}
 		if ch == '\\' && quote != '\'' {
+			if quote == '"' {
+				if i+1 < len(runes) {
+					next := runes[i+1]
+					if next == '"' || next == '\\' || next == '$' || next == '`' || next == '\n' {
+						escape = true
+						continue
+					}
+				}
+				current.WriteRune(ch)
+				continue
+			}
+			if !winPath && isWinPathPrefix(current.String()) {
+				winPath = true
+			}
+			if winPath && i+1 < len(runes) && !isUnquotedEscapeTarget(runes[i+1]) {
+				current.WriteRune(ch)
+				continue
+			}
 			escape = true
 			continue
 		}
@@ -404,6 +444,7 @@ func tokenizeSegment(segment string) []string {
 			if current.Len() > 0 {
 				tokens = append(tokens, current.String())
 				current.Reset()
+				winPath = false
 			}
 			continue
 		}
@@ -416,6 +457,10 @@ func tokenizeSegment(segment string) []string {
 	// 跳过开头的环境变量赋值，如 FOO=1 gh issue create ...
 	idx := 0
 	for idx < len(tokens) && envAssignRe.MatchString(tokens[idx]) {
+		idx++
+	}
+	// 跳过 PowerShell 调用运算符 &，如 & "C:\Program Files\GitHub CLI\gh.exe" ...
+	if idx < len(tokens) && tokens[idx] == "&" {
 		idx++
 	}
 	return tokens[idx:]

@@ -155,10 +155,13 @@ func validateCloneDirs(dirs []string) ([]string, error) {
 		if strings.Contains(trimmed, "\\") {
 			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 不允许包含反斜杠路径分隔符: %q", raw)
 		}
-		if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") {
+		if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") || hasWindowsDrivePrefix(trimmed) {
 			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 必须为相对路径: %q", raw)
 		}
 		c := filepath.ToSlash(filepath.Clean(trimmed))
+		if hasWindowsDrivePrefix(c) {
+			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 必须为相对路径: %q", raw)
+		}
 		if c == "." || c == ".." || strings.HasPrefix(c, "../") {
 			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 包含非法路径 %q（禁止 . 或 .. 越界）", raw)
 		}
@@ -179,6 +182,10 @@ func validateCloneDirs(dirs []string) ([]string, error) {
 		}
 	}
 	return cleaned, nil
+}
+
+func hasWindowsDrivePrefix(s string) bool {
+	return len(s) >= 2 && ((s[0] >= 'A' && s[0] <= 'Z') || (s[0] >= 'a' && s[0] <= 'z')) && s[1] == ':'
 }
 
 func trimNonEmpty(items []string) []string {

@@ -3,6 +3,7 @@ package shared
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strings"
 )
 
@@ -16,7 +17,7 @@ func RepoRoot() (string, error) {
 	if root == "" {
 		return "", fmt.Errorf("无法定位 Git 仓库根目录: git 返回空路径")
 	}
-	return root, nil
+	return filepath.Clean(filepath.FromSlash(root)), nil
 }
 
 func IsProtectedBranch(branch, targetBranch string) bool {
