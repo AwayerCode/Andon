@@ -52,6 +52,9 @@ var (
 	styleSwitchOn    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
 	styleSwitchPause = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalAmber).Padding(0, 1)
 	styleSwitchOff   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(lipgloss.Color("248")).Padding(0, 1)
+	styleBtnConfirm  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
+	styleBtnDanger   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalRed).Padding(0, 1)
+	styleBtnCancel   = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237")).Padding(0, 1)
 	stylePrimaryText = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255"))
 	styleCardTitle   = lipgloss.NewStyle().Foreground(lipgloss.Color("255"))
 	styleCardID      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("248"))
@@ -89,6 +92,13 @@ func (m *BoardModel) renderSwitchSegment(seg lineSwitchSpec) string {
 	}
 }
 
+func (m *BoardModel) renderClearButton() string {
+	if m.clearModal != nil {
+		return styleBtnDanger.Render("CLEAR")
+	}
+	return styleSwitchDim.Render("CLEAR")
+}
+
 // View renders the 4-column Andon observation board (Todo | In progress | In review | Done).
 func (m *BoardModel) View() string {
 	var b strings.Builder
@@ -97,7 +107,7 @@ func (m *BoardModel) View() string {
 	m.clampScrolls(cols)
 	l := m.computeLayout(cols)
 
-	// Single-line top bar (y = 0): repo title + [ON] [PAUSE] [OFF] switch + active slots.
+	// Single-line top bar (y = 0): repo title + [ON] [PAUSE] [OFF]  [CLEAR] + active slots.
 	var swParts []string
 	for _, seg := range lineSwitchSegments {
 		swParts = append(swParts, m.renderSwitchSegment(seg))
@@ -106,7 +116,7 @@ func (m *BoardModel) View() string {
 	if len(m.active) > 0 {
 		slots = stylePrimaryText.Render(fmt.Sprintf("%d/%d", len(m.active), m.opts.MaxParallel))
 	}
-	b.WriteString(m.headerPrefix(l.totalW) + strings.Join(swParts, " ") + "  " + slots + "\n")
+	b.WriteString(m.headerPrefix(l.totalW) + strings.Join(swParts, " ") + "  " + m.renderClearButton() + "  " + slots + "\n")
 
 	renderedCols := make([]string, numColumns)
 	for c := 0; c < numColumns; c++ {
@@ -126,7 +136,7 @@ func (m *BoardModel) View() string {
 	if m.lastErr != "" {
 		statusText = "ERROR: " + compactErrorText(m.lastErr)
 	}
-	hint := "click card to inspect · [1/2/3] ON/PAUSE/OFF · [r] refresh · [q] quit"
+	hint := "click card · [1/2/3] ON/PAUSE/OFF · [4/c] CLEAR · [r] refresh · [q] quit"
 	footerLine := statusText
 	if footerLine != "" {
 		footerLine += "  ·  " + hint
@@ -136,6 +146,14 @@ func (m *BoardModel) View() string {
 	b.WriteString(" " + styleMuted.Render(truncateText(footerLine, maxInt(20, l.totalW-2))))
 
 	baseView := b.String()
+	if m.branchModal != nil {
+		modal, modalBox, _, _ := m.buildBranchModal(l.totalW, l.totalH)
+		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
+	}
+	if m.clearModal != nil {
+		modal, modalBox, _, _ := m.buildClearModal(l.totalW, l.totalH)
+		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
+	}
 	if m.modalIssue != 0 {
 		modal, modalBox := m.buildLogModal(l.totalW, l.totalH)
 		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
@@ -242,6 +260,127 @@ func cardStatusBorderColor(colIdx int, it BoardItem, running bool, rec *finished
 	default:
 		return colorIdleBorder
 	}
+}
+
+func (m *BoardModel) buildBranchModal(totalW, totalH int) (string, rect, rect, rect) {
+	bc := m.branchModal
+	cur := bc.CurrentBranch
+	if cur == "" {
+		cur = "(detached HEAD)"
+	}
+	body := []string{
+		fmt.Sprintf("Current branch:      %s", cur),
+		fmt.Sprintf("Configured dev:      %s", bc.DevBranch),
+		"",
+	}
+	var confirmLabel string
+	if bc.Dirty {
+		body = append(body,
+			"Working tree has uncommitted changes.",
+			"Commit or stash changes before switching to "+bc.DevBranch+".",
+		)
+	} else {
+		body = append(body,
+			"Auto pipeline can only start on the configured dev branch.",
+			"Switch to "+bc.DevBranch+" now and start the line?",
+		)
+		confirmLabel = "Switch to " + bc.DevBranch + " & Start"
+	}
+	return m.buildConfirmModal(totalW, totalH, "Switch to Dev Branch Required", body, confirmLabel, "Cancel", false)
+}
+
+func (m *BoardModel) buildClearModal(totalW, totalH int) (string, rect, rect, rect) {
+	p := m.clearModal
+	body := []string{
+		fmt.Sprintf("Stop active tasks:         %d", p.ActiveWorkers),
+		fmt.Sprintf("Remove isolated worktrees: %d", len(p.Worktrees)),
+		fmt.Sprintf("Delete unused task branch: %d", len(p.Branches)),
+		fmt.Sprintf("Reset board state:         %d history, %d done", p.HistoryItems, p.DoneItems),
+	}
+	if len(p.Worktrees) > 0 {
+		body = append(body, "")
+		limit := minInt(4, len(p.Worktrees))
+		for i := 0; i < limit; i++ {
+			body = append(body, "  - "+p.Worktrees[i].Path)
+		}
+		if len(p.Worktrees) > limit {
+			body = append(body, fmt.Sprintf("  ... +%d more worktree(s)", len(p.Worktrees)-limit))
+		}
+	}
+	body = append(body, "", "Safe: remote GitHub Issues/PRs and main repo edits stay untouched.")
+	return m.buildConfirmModal(totalW, totalH, "Confirm Clear All Local State", body, "Confirm Clear", "Cancel", true)
+}
+
+func (m *BoardModel) buildConfirmModal(totalW, totalH int, heading string, bodyLines []string, confirmLabel, cancelLabel string, danger bool) (string, rect, rect, rect) {
+	outerW := totalW * 2 / 3
+	if outerW < 56 {
+		outerW = minInt(totalW-4, 56)
+	}
+	if outerW > 80 {
+		outerW = 80
+	}
+	if outerW > totalW-4 {
+		outerW = maxInt(30, totalW-4)
+	}
+	innerTextW := maxInt(20, outerW-4)
+
+	bodyRendered := make([]string, len(bodyLines))
+	for i, l := range bodyLines {
+		bodyRendered[i] = styleBodyText.Render(truncateText(l, innerTextW))
+	}
+
+	closeLabel := "[×]"
+	headText := truncateText(heading, maxInt(10, innerTextW-lipgloss.Width(closeLabel)-1))
+	headPad := maxInt(1, innerTextW-lipgloss.Width(headText)-lipgloss.Width(closeLabel))
+	titleRow := stylePrimaryText.Render(headText) + strings.Repeat(" ", headPad) + styleModalClose.Render(closeLabel)
+	divider := styleMuted.Render(strings.Repeat("─", innerTextW))
+
+	var actionRow string
+	var confirmW, cancelW int
+	cancelRendered := styleBtnCancel.Render(cancelLabel)
+	cancelW = lipgloss.Width(cancelRendered)
+	if confirmLabel != "" {
+		btnStyle := styleBtnConfirm
+		if danger {
+			btnStyle = styleBtnDanger
+		}
+		confirmRendered := btnStyle.Render(confirmLabel)
+		confirmW = lipgloss.Width(confirmRendered)
+		actionRow = confirmRendered + "  " + cancelRendered
+	} else {
+		actionRow = cancelRendered
+	}
+
+	content := strings.Join([]string{
+		titleRow,
+		divider,
+		strings.Join(bodyRendered, "\n"),
+		divider,
+		actionRow,
+	}, "\n")
+
+	modal := styleLogBox.Width(outerW - 2).Render(content)
+	modalLines := strings.Split(modal, "\n")
+	actualW := lipgloss.Width(modal)
+	actualH := len(modalLines)
+
+	x1 := maxInt(1, (totalW-actualW)/2)
+	y1 := maxInt(1, (totalH-actualH)/2)
+	modalBox := rect{x1: x1, y1: y1, x2: x1 + actualW - 1, y2: y1 + actualH - 1}
+
+	// Action buttons sit on the last content row inside the modal border: y = y1 + actualH - 2, starting at x1 + 2 (border + padding).
+	actionY := y1 + actualH - 2
+	btnStartX := x1 + 2
+	confirmBox := rect{x1: 0, y1: 0, x2: -1, y2: -1} // empty rect when disabled
+	var cancelBox rect
+	if confirmLabel != "" {
+		confirmBox = rect{x1: btnStartX, y1: actionY, x2: btnStartX + confirmW - 1, y2: actionY}
+		cancelStartX := btnStartX + confirmW + 2
+		cancelBox = rect{x1: cancelStartX, y1: actionY, x2: cancelStartX + cancelW - 1, y2: actionY}
+	} else {
+		cancelBox = rect{x1: btnStartX, y1: actionY, x2: btnStartX + cancelW - 1, y2: actionY}
+	}
+	return modal, modalBox, confirmBox, cancelBox
 }
 
 func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {

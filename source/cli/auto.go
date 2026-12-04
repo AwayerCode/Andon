@@ -67,8 +67,8 @@ func NewAutoCommand() *cobra.Command {
 			if !cmd.Flags().Changed("max-rounds") && cfg.Auto.MaxRounds > 0 {
 				maxRounds = cfg.Auto.MaxRounds
 			}
-			if !cmd.Flags().Changed("close") && cfg.Auto.Close {
-				autoClose = true
+			if !cmd.Flags().Changed("close") {
+				autoClose = cfg.Auto.AutoCloseEnabled()
 			}
 
 			agent, agentErr := auto.ResolveStageAgent(cfg, agentCmd, "", nil, nil)
@@ -116,7 +116,7 @@ func NewAutoCommand() *cobra.Command {
 	cmd.Flags().IntVar(&parallel, "parallel", auto.DefaultParallel, "Maximum concurrent workers")
 	cmd.Flags().DurationVar(&interval, "interval", auto.DefaultInterval, "GitHub live refresh interval")
 	cmd.Flags().IntVar(&maxRounds, "max-rounds", auto.DefaultMaxRounds, "Maximum review rework rounds before marking an Issue blocked")
-	cmd.Flags().BoolVar(&autoClose, "close", false, "Automatically run 'andon pr close' when a PR has APPROVE and green CI")
+	cmd.Flags().BoolVar(&autoClose, "close", true, "Automatically run 'andon pr close' into the dev branch once APPROVE + CI green (pass --close=false to disable)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Scan live GitHub state and print the dispatch plan as JSON without opening the TUI")
 	cmd.Flags().BoolVar(&demo, "demo", false, "Launch the TUI whiteboard with offline simulated Issues/PRs and workers (zero GitHub/LLM calls)")
 

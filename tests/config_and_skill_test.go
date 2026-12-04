@@ -374,6 +374,26 @@ auto:
 	if len(cfg.Issue.RequiredKeys) != 4 || len(cfg.PR.RequiredKeys) != 3 {
 		t.Fatalf("expected built-in default contract keys, got issue=%v pr=%v", cfg.Issue.RequiredKeys, cfg.PR.RequiredKeys)
 	}
+	if !cfg.Auto.AutoCloseEnabled() {
+		t.Fatalf("expected AutoCloseEnabled() to default to true when omitted")
+	}
+
+	// branches.dev and branches.prod must both be non-empty when branches section is used, and may be equal.
+	sameBranchPath := filepath.Join(mainDir, "same-branch.yaml")
+	if err := os.WriteFile(sameBranchPath, []byte("branches:\n  dev: main\n  prod: main\nauto:\n  close: false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sameCfg, err := shared.LoadConfigFromFile(mainDir, sameBranchPath)
+	if err != nil || sameCfg.Branches.Dev != "main" || sameCfg.Branches.Prod != "main" || sameCfg.Auto.AutoCloseEnabled() {
+		t.Fatalf("expected equal dev/prod branches and explicit close:false, cfg=%+v err=%v", sameCfg, err)
+	}
+	missingProdPath := filepath.Join(mainDir, "missing-prod.yaml")
+	if err := os.WriteFile(missingProdPath, []byte("branches:\n  dev: dev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shared.LoadConfigFromFile(mainDir, missingProdPath); err == nil {
+		t.Fatalf("expected error when branches.prod is empty")
+	}
 	implEff := cfg.Auto.EffectiveStageAgent("implement")
 	if implEff.Agent != "agy" || implEff.Model != "gemini-2.5-pro" || implEff.Effort != "high" {
 		t.Fatalf("expected implement stage to inherit default agent/model and override effort, got %+v", implEff)

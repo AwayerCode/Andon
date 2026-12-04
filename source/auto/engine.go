@@ -852,9 +852,21 @@ func BuildCoordinatorPrompt(cfg *shared.Config, item BoardItem, autoClose bool) 
 		return "", fmt.Errorf("[andon-auto] %w", err)
 	}
 
-	closeInstruction := "- Stop once the PR has a HEAD-bound structured `APPROVE` review and all CI checks are green; leave final merge/closeout (`andon pr close`) for human confirmation."
+	var stageInstruction string
+	switch item.Stage {
+	case StageImplement:
+		stageInstruction = fmt.Sprintf("- Execute ONLY the `implement` stage for Issue #%d: run `andon task implement %d`, dispatch an isolated implement sub-agent in an external worktree, verify tests/builds, and open a ready (non-draft) PR targeting `%s` via `andon pr create`. Stop and exit cleanly as soon as the PR is opened — the Andon board will schedule the independent `review` stage using its configured review model.", item.IssueNumber, item.IssueNumber, cfg.PR.TargetBranch)
+	case StageFix:
+		stageInstruction = fmt.Sprintf("- Execute ONLY the `fix` stage for Issue #%d / PR #%d: resolve all `REQUEST_CHANGES` blockers or failing CI checks in an isolated external worktree, verify tests/builds, and push new commit(s) to branch `%s`. Stop and exit cleanly once pushed — the Andon board will schedule incremental re-review.", item.IssueNumber, item.PRNumber, item.PRHeadRef)
+	case StageReview:
+		stageInstruction = fmt.Sprintf("- Execute ONLY the `review` stage for Issue #%d / PR #%d: run `andon task review %d %d` and dispatch an independent review sub-agent to post a HEAD-bound structured `APPROVE` or `REQUEST_CHANGES` verdict via `gh pr review`. Do not merge the PR yourself; stop and exit cleanly once the verdict is posted.", item.IssueNumber, item.PRNumber, item.IssueNumber, item.PRNumber)
+	default:
+		stageInstruction = "- Drive this Issue through the standard Andon pipeline using `andon task implement`, sub-agent isolation, `andon task review`, and `andon pr close`."
+	}
+
+	closeInstruction := "- Leave final merge/closeout (`andon pr close`) for human confirmation once the PR has a HEAD-bound structured `APPROVE` review and all CI checks are green."
 	if autoClose {
-		closeInstruction = "- Once the PR has a HEAD-bound structured `APPROVE` review and all CI checks are green, clean up any isolated worktree and run `andon pr close` to merge and close out."
+		closeInstruction = "- Final merge/closeout (`andon pr close`) will be executed automatically by the Andon board once the PR has a HEAD-bound structured `APPROVE` review and all CI checks are green."
 	}
 
 	lines := []string{
@@ -874,7 +886,8 @@ func BuildCoordinatorPrompt(cfg *shared.Config, item BoardItem, autoClose bool) 
 		lines = append(lines, fmt.Sprintf("- CI Checks Snapshot: %s", item.CISummary))
 	}
 	lines = append(lines,
-		"- Read `AGENTS.md` at the repository root and drive this Issue through the standard Andon pipeline using `andon task implement`, sub-agent isolation, `andon task review`, and `andon pr close` — identical to manual coordination.",
+		"- Read `AGENTS.md` at the repository root and follow the standard Andon pipeline.",
+		stageInstruction,
 		closeInstruction,
 		"- If a sub-agent reports a premise conflict or design blocker, stop and report clearly without forcing a merge.",
 		"",
@@ -898,6 +911,9 @@ func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item 
 	switch item.Stage {
 	case StageClose:
 		logs.Append(fmt.Sprintf("Closing Issue #%d / PR #%d...", item.IssueNumber, item.PRNumber))
+		if item.PRHeadRef != "" && cfg != nil && cfg.RepoRoot != "" {
+			RemoveWorktreeForBranch(ctx, cfg.RepoRoot, item.PRHeadRef)
+		}
 		lw := &logLineWriter{logs: logs}
 		err := github.ClosePR(ctx, github.ClosePROptions{
 			IssueRef: strconv.Itoa(item.IssueNumber),

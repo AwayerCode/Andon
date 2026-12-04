@@ -395,16 +395,16 @@ func TestAuto_CoordinatorPromptPreservesRoleAndManageSkill(t *testing.T) {
 	if !strings.Contains(promptManualClose, "# Role manage") {
 		t.Fatalf("expected andon-manage skill inlined in coordinator prompt")
 	}
-	if !strings.Contains(promptManualClose, "leave final merge/closeout") {
-		t.Fatalf("expected manual close stop instruction when autoClose=false")
+	if !strings.Contains(promptManualClose, "Leave final merge/closeout") || !strings.Contains(promptManualClose, "Execute ONLY the `implement` stage") {
+		t.Fatalf("expected per-stage manual close instruction when autoClose=false, got:\n%s", promptManualClose)
 	}
 
 	promptAutoClose, err := auto.BuildCoordinatorPrompt(cfg, item, true)
 	if err != nil {
 		t.Fatalf("BuildCoordinatorPrompt(true) failed: %v", err)
 	}
-	if !strings.Contains(promptAutoClose, "run `andon pr close` to merge and close out") {
-		t.Fatalf("expected auto close instruction when autoClose=true")
+	if !strings.Contains(promptAutoClose, "executed automatically by the Andon board") {
+		t.Fatalf("expected auto close board instruction when autoClose=true, got:\n%s", promptAutoClose)
 	}
 
 	// Verify hook role detection classifies the coordinator prompt as RoleCoordinator (not worker).
@@ -855,4 +855,107 @@ func TestAuto_SemanticAgentBuilderStageRoutingAndStreamFormatter(t *testing.T) {
 
 func stripANSIForTest(s string) string {
 	return ansi.Strip(s)
+}
+
+func TestAuto_BranchGateModalAndClearActionModal(t *testing.T) {
+	_, cfg := setupTestRepo(t)
+	cfg.Branches = shared.BranchesConfig{Dev: "dev", Prod: "main"}
+	cfg.PR.TargetBranch = "dev"
+
+	onBranch := "main"
+	isDirty := false
+	switchedTo := ""
+	execCleared := false
+	dispatched := 0
+
+	m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+		Config:      cfg,
+		Agent:       auto.AgentSpec{Name: "fake-agent"},
+		MaxParallel: 2,
+		AutoClose:   true,
+		ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			return &auto.Snapshot{
+				Items: []auto.BoardItem{
+					{IssueNumber: 50, IssueTitle: "Branch gate test", Stage: auto.StageImplement, Scope: []string{"source/a"}},
+				},
+			}, nil
+		},
+		ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+			dispatched++
+			return nil
+		},
+		CheckBranchFn: func(_ context.Context, _, devBranch string) auto.BranchCheck {
+			return auto.BranchCheck{
+				CurrentBranch: onBranch,
+				DevBranch:     devBranch,
+				OnDev:         onBranch == devBranch,
+				Dirty:         isDirty,
+			}
+		},
+		SwitchBranchFn: func(_ context.Context, _, devBranch string) error {
+			switchedTo = devBranch
+			onBranch = devBranch
+			return nil
+		},
+		PlanClearFn: func(_ context.Context, _ *shared.Config, _ map[string]bool) auto.ClearPlan {
+			return auto.ClearPlan{
+				Worktrees: []auto.IsolatedWorktree{{Path: "/tmp/andon-worktrees/issue-50-impl", Branch: "feat/issue-50"}},
+				Branches:  []string{"feat/issue-50"},
+			}
+		},
+		ExecClearFn: func(_ context.Context, _ string, plan auto.ClearPlan) auto.ClearResult {
+			execCleared = true
+			return auto.ClearResult{RemovedWorktrees: len(plan.Worktrees), RemovedBranches: len(plan.Branches)}
+		},
+	})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	if bm, ok := m.Init()().(tea.BatchMsg); ok {
+		_, _ = m.Update(bm[0]())
+	}
+
+	// 1. Pressing ON while on `main` (not `dev`) opens branch-switch modal and does NOT start dispatch.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	modalView := m.View()
+	if !strings.Contains(modalView, "Switch to Dev Branch Required") || !strings.Contains(modalView, "Switch to dev & Start") {
+		t.Fatalf("expected branch-switch confirmation modal, got:\n%s", modalView)
+	}
+	if dispatched != 0 {
+		t.Fatalf("expected 0 dispatches while blocked on main, got %d", dispatched)
+	}
+
+	// Cancel keeps line OFF.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if strings.Contains(m.View(), "Switch to Dev Branch Required") || !strings.Contains(m.View(), "stays OFF") {
+		t.Fatalf("expected Esc to cancel branch modal and stay OFF:\n%s", m.View())
+	}
+
+	// 2. Dirty working tree disables switching.
+	isDirty = true
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	if !strings.Contains(m.View(), "uncommitted changes") || strings.Contains(m.View(), "Switch to dev & Start") {
+		t.Fatalf("expected dirty-tree warning without switch button:\n%s", m.View())
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	if switchedTo != "" {
+		t.Fatalf("must not switch when working tree is dirty")
+	}
+
+	// 3. Clean tree: confirm switch -> switches to `dev` and starts ON!
+	isDirty = false
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if switchedTo != "dev" || !strings.Contains(m.View(), "Line ON") || !strings.Contains(m.View(), "1/2") {
+		t.Fatalf("expected confirming branch modal to switch to dev and start ON, switched=%q view:\n%s", switchedTo, m.View())
+	}
+
+	// 4. Press CLEAR ('4') -> opens confirmation modal listing worktree & active task -> confirm stops & clears.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}})
+	clearView := m.View()
+	if !strings.Contains(clearView, "Confirm Clear All Local State") || !strings.Contains(clearView, "/tmp/andon-worktrees/issue-50-impl") {
+		t.Fatalf("expected clear preview modal listing isolated worktree:\n%s", clearView)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	if !execCleared || !strings.Contains(m.View(), "Cleared: stopped 1 task(s), removed 1 worktree(s), deleted 1 branch(es)") || !strings.Contains(m.View(), "0/2") {
+		t.Fatalf("expected CLEAR confirmation to stop workers, remove worktrees/branches, and return to OFF:\n%s", m.View())
+	}
 }

@@ -223,6 +223,7 @@ func NewDemoBoardOptions(maxParallel int, autoClose bool) BoardOptions {
 	return BoardOptions{
 		Config: &shared.Config{
 			RepoRoot: "demo-repo",
+			Branches: shared.BranchesConfig{Dev: "dev", Prod: "main"},
 			PR:       shared.PRConfig{TargetBranch: "dev"},
 		},
 		Agent:       AgentSpec{Name: "demo-coordinator", Args: []string{"--simulated"}},
@@ -233,5 +234,14 @@ func NewDemoBoardOptions(maxParallel int, autoClose bool) BoardOptions {
 		StartAuto:   false,
 		ScanFn:      scanFn,
 		ExecFn:      execFn,
+		CheckBranchFn: func(_ context.Context, _, devBranch string) BranchCheck {
+			return BranchCheck{CurrentBranch: devBranch, DevBranch: devBranch, OnDev: true}
+		},
+		PlanClearFn: func(_ context.Context, _ *shared.Config, _ map[string]bool) ClearPlan {
+			return ClearPlan{}
+		},
+		ExecClearFn: func(_ context.Context, _ string, _ ClearPlan) ClearResult {
+			return ClearResult{}
+		},
 	}
 }

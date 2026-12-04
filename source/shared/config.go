@@ -43,9 +43,17 @@ type AutoConfig struct {
 	Parallel  int              `yaml:"parallel"`
 	Interval  string           `yaml:"interval"`
 	MaxRounds int              `yaml:"maxRounds"`
-	Close     bool             `yaml:"close"`
+	Close     *bool            `yaml:"close,omitempty"`
 	Default   AgentRoleConfig  `yaml:"default"`
 	Stages    AutoStagesConfig `yaml:"stages"`
+}
+
+// AutoCloseEnabled returns whether automatic PR merge/closeout is enabled (defaults to true).
+func (a AutoConfig) AutoCloseEnabled() bool {
+	if a.Close == nil {
+		return true
+	}
+	return *a.Close
 }
 
 // EffectiveStageAgent merges stage-specific overrides over auto.default.
@@ -245,18 +253,28 @@ func validateConfig(cfg *Config) error {
 		}
 	}
 
-	// Branches: prefer branches.dev, with full backwards compatibility for legacy pr.targetBranch.
+	// Branches: require non-empty branches.dev and branches.prod (allowed to be equal).
+	// Legacy configs that omit `branches` and only set `pr.targetBranch` default both dev and prod to pr.targetBranch.
 	cfg.Branches.Dev = strings.TrimSpace(cfg.Branches.Dev)
 	cfg.Branches.Prod = strings.TrimSpace(cfg.Branches.Prod)
 	cfg.PR.TargetBranch = strings.TrimSpace(cfg.PR.TargetBranch)
-	if cfg.PR.TargetBranch == "" {
-		cfg.PR.TargetBranch = cfg.Branches.Dev
-	}
-	if cfg.Branches.Dev == "" {
+	hasBranchesSection := cfg.Branches.Dev != "" || cfg.Branches.Prod != ""
+	if hasBranchesSection {
+		if cfg.Branches.Dev == "" {
+			return fmt.Errorf("[andon-config] andon.yaml branches.dev cannot be empty")
+		}
+		if cfg.Branches.Prod == "" {
+			return fmt.Errorf("[andon-config] andon.yaml branches.prod cannot be empty")
+		}
+		if cfg.PR.TargetBranch == "" {
+			cfg.PR.TargetBranch = cfg.Branches.Dev
+		}
+	} else {
+		if cfg.PR.TargetBranch == "" {
+			return fmt.Errorf("[andon-config] andon.yaml is missing branches.dev and branches.prod")
+		}
 		cfg.Branches.Dev = cfg.PR.TargetBranch
-	}
-	if cfg.PR.TargetBranch == "" {
-		return fmt.Errorf("[andon-config] andon.yaml is missing branches.dev (or pr.targetBranch)")
+		cfg.Branches.Prod = cfg.PR.TargetBranch
 	}
 
 	// Issue contract & exempt labels default to Andon's built-in standards when omitted.

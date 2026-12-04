@@ -1,0 +1,250 @@
+package auto
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/AwayerCode/Andon/source/shared"
+)
+
+// BranchCheck describes the repository's current branch vs configured branches.dev.
+type BranchCheck struct {
+	CurrentBranch string
+	DevBranch     string
+	OnDev         bool
+	Dirty         bool
+}
+
+// IsolatedWorktree describes a non-main git worktree managed by Andon/agent runs.
+type IsolatedWorktree struct {
+	Path   string
+	Branch string
+	Locked bool
+}
+
+// ClearPlan previews everything the CLEAR action will stop and remove.
+type ClearPlan struct {
+	ActiveWorkers int
+	Worktrees     []IsolatedWorktree
+	Branches      []string
+	HistoryItems  int
+	DoneItems     int
+}
+
+// ClearResult reports what the CLEAR action cleaned up.
+type ClearResult struct {
+	StoppedWorkers   int
+	RemovedWorktrees int
+	RemovedBranches  int
+	Warnings         []string
+}
+
+var (
+	andonWorktreeBaseRe = regexp.MustCompile(`^issue-[1-9]\d*-(?:impl|pr-[1-9]\d*-review(?:-r[1-9]\d*)?)$`)
+	andonBranchNameRe   = regexp.MustCompile(`^(?:(?:feat|fix|andon)/issue-[1-9]\d*|subagent-|worktree-agent-)`)
+)
+
+// InspectBranch checks whether repoRoot is currently checked out on devBranch and whether it has uncommitted changes.
+func InspectBranch(ctx context.Context, repoRoot, devBranch string) BranchCheck {
+	dev := strings.TrimSpace(devBranch)
+	if repoRoot == "" || dev == "" {
+		return BranchCheck{DevBranch: dev, OnDev: true}
+	}
+	if _, _, err := shared.RunCommand(ctx, repoRoot, "git", "rev-parse", "--git-dir"); err != nil {
+		// Non-git directory (e.g. demo or mock unit test without git repo): skip branch gate.
+		return BranchCheck{CurrentBranch: dev, DevBranch: dev, OnDev: true}
+	}
+	cur := shared.CurrentBranch(ctx, repoRoot)
+	statusOut, _, _ := shared.RunCommand(ctx, repoRoot, "git", "status", "--porcelain")
+	return BranchCheck{
+		CurrentBranch: cur,
+		DevBranch:     dev,
+		OnDev:         cur == dev,
+		Dirty:         strings.TrimSpace(statusOut) != "",
+	}
+}
+
+// SwitchToDevBranch safely switches repoRoot to devBranch (refusing if working tree is dirty).
+func SwitchToDevBranch(ctx context.Context, repoRoot, devBranch string) error {
+	dev := strings.TrimSpace(devBranch)
+	if repoRoot == "" || dev == "" {
+		return fmt.Errorf("dev branch is not configured")
+	}
+	statusOut, _, err := shared.RunCommand(ctx, repoRoot, "git", "status", "--porcelain")
+	if err == nil && strings.TrimSpace(statusOut) != "" {
+		return fmt.Errorf("working tree has uncommitted changes; commit or stash them before switching to %q", dev)
+	}
+
+	// 1. If local branch exists, switch directly.
+	if _, _, err := shared.RunCommand(ctx, repoRoot, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+dev); err == nil {
+		if _, _, swErr := shared.RunCommand(ctx, repoRoot, "git", "switch", dev); swErr != nil {
+			return fmt.Errorf("failed to switch to %q: %w", dev, swErr)
+		}
+		return nil
+	}
+
+	// 2. If origin/<dev> exists, create local tracking branch and switch.
+	if _, _, err := shared.RunCommand(ctx, repoRoot, "git", "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+dev); err == nil {
+		if _, _, swErr := shared.RunCommand(ctx, repoRoot, "git", "switch", "-c", dev, "origin/"+dev); swErr != nil {
+			return fmt.Errorf("failed to create and switch to %q from origin/%s: %w", dev, dev, swErr)
+		}
+		return nil
+	}
+
+	return fmt.Errorf("dev branch %q does not exist locally or on origin; create and push origin/%s first", dev, dev)
+}
+
+func listRepoWorktrees(ctx context.Context, repoRoot string) []IsolatedWorktree {
+	if repoRoot == "" {
+		return nil
+	}
+	out, _, err := shared.RunCommand(ctx, repoRoot, "git", "worktree", "list", "--porcelain")
+	if err != nil || strings.TrimSpace(out) == "" {
+		return nil
+	}
+	normRoot := canonicalPath(repoRoot)
+
+	var result []IsolatedWorktree
+	var curPath, curBranch string
+	var curLocked bool
+	flush := func() {
+		if curPath == "" {
+			return
+		}
+		if canonicalPath(curPath) == normRoot {
+			return
+		}
+		result = append(result, IsolatedWorktree{
+			Path:   curPath,
+			Branch: curBranch,
+			Locked: curLocked,
+		})
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		switch {
+		case line == "":
+			flush()
+			curPath, curBranch, curLocked = "", "", false
+		case strings.HasPrefix(line, "worktree "):
+			curPath = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+		case strings.HasPrefix(line, "branch "):
+			ref := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+			curBranch = strings.TrimPrefix(ref, "refs/heads/")
+		case line == "locked" || strings.HasPrefix(line, "locked "):
+			curLocked = true
+		}
+	}
+	flush()
+	return result
+}
+
+func isAndonManagedWorktree(wt IsolatedWorktree) bool {
+	slash := filepath.ToSlash(filepath.Clean(wt.Path))
+	if strings.Contains(slash, "/andon-worktrees/") ||
+		strings.Contains(slash, "/.gemini/antigravity-cli/worktrees/") ||
+		strings.Contains(slash, "/.claude/worktrees/") {
+		return true
+	}
+	if andonWorktreeBaseRe.MatchString(filepath.Base(wt.Path)) {
+		return true
+	}
+	return andonBranchNameRe.MatchString(wt.Branch)
+}
+
+// PlanClear inspects all Andon-managed isolated worktrees and unused local task branches
+// without modifying disk or git state.
+func PlanClear(ctx context.Context, cfg *shared.Config, openPRBranches map[string]bool) ClearPlan {
+	var plan ClearPlan
+	if cfg == nil || cfg.RepoRoot == "" {
+		return plan
+	}
+
+	allWTs := listRepoWorktrees(ctx, cfg.RepoRoot)
+	wtBranchesKept := make(map[string]bool)
+	for _, wt := range allWTs {
+		if isAndonManagedWorktree(wt) {
+			plan.Worktrees = append(plan.Worktrees, wt)
+		} else if wt.Branch != "" {
+			wtBranchesKept[wt.Branch] = true
+		}
+	}
+
+	out, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "branch", "--format=%(refname:short)")
+	if err == nil && strings.TrimSpace(out) != "" {
+		curBranch := shared.CurrentBranch(ctx, cfg.RepoRoot)
+		for _, rawLine := range strings.Split(out, "\n") {
+			b := strings.TrimSpace(rawLine)
+			if b == "" || b == curBranch || cfg.IsProtectedBranch(b) || wtBranchesKept[b] || openPRBranches[b] {
+				continue
+			}
+			if andonBranchNameRe.MatchString(b) {
+				plan.Branches = append(plan.Branches, b)
+			}
+		}
+	}
+	return plan
+}
+
+// ExecuteClear unlocks and removes the planned isolated worktrees, prunes git worktree metadata,
+// and deletes unused local task branches. Never touches main repo uncommitted edits or remote GitHub state.
+func ExecuteClear(ctx context.Context, repoRoot string, plan ClearPlan) ClearResult {
+	var res ClearResult
+	if repoRoot == "" {
+		return res
+	}
+	for _, wt := range plan.Worktrees {
+		if wt.Locked {
+			_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "unlock", wt.Path)
+		}
+		if _, _, err := shared.RunCommand(ctx, repoRoot, "git", "worktree", "remove", "--force", wt.Path); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("worktree %s: %v", wt.Path, err))
+		} else {
+			res.RemovedWorktrees++
+		}
+	}
+	if len(plan.Worktrees) > 0 {
+		_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "prune")
+	}
+	for _, b := range plan.Branches {
+		if _, _, err := shared.RunCommand(ctx, repoRoot, "git", "branch", "-D", b); err != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("branch %s: %v", b, err))
+		} else {
+			res.RemovedBranches++
+		}
+	}
+	return res
+}
+
+// RemoveWorktreeForBranch removes any Andon-managed isolated worktree checked out on branch
+// so `andon pr close` can delete the local branch cleanly.
+func RemoveWorktreeForBranch(ctx context.Context, repoRoot, branch string) {
+	if repoRoot == "" || strings.TrimSpace(branch) == "" {
+		return
+	}
+	removed := false
+	for _, wt := range listRepoWorktrees(ctx, repoRoot) {
+		if wt.Branch == branch && isAndonManagedWorktree(wt) {
+			if wt.Locked {
+				_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "unlock", wt.Path)
+			}
+			if _, _, err := shared.RunCommand(ctx, repoRoot, "git", "worktree", "remove", "--force", wt.Path); err == nil {
+				removed = true
+			}
+		}
+	}
+	if removed {
+		_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "prune")
+	}
+}
+
+func canonicalPath(p string) string {
+	clean := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		return resolved
+	}
+	return clean
+}

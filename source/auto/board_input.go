@@ -37,6 +37,7 @@ type boardLayout struct {
 	panelInnerH int
 	colBoxes    [numColumns]rect
 	switches    []switchHit
+	clearBtn    rect
 	cards       []cardHit
 }
 
@@ -103,7 +104,7 @@ func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 		panelInnerH: panelInnerH,
 	}
 
-	// Top bar ON / PAUSE / OFF clickable segments on y = 0.
+	// Top bar ON / PAUSE / OFF switch segments + CLEAR action button on y = 0.
 	curX := lipgloss.Width(m.headerPrefix(totalW))
 	for _, seg := range lineSwitchSegments {
 		w := lipgloss.Width(m.renderSwitchSegment(seg))
@@ -113,6 +114,9 @@ func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 		})
 		curX += w + 1
 	}
+	curX++ // extra visual separation before CLEAR action button
+	clearW := lipgloss.Width(m.renderClearButton())
+	l.clearBtn = rect{x1: curX, y1: 0, x2: curX + clearW - 1, y2: 0}
 
 	for c := 0; c < numColumns; c++ {
 		cx1 := c * (panelOuterW + gap)
@@ -152,14 +156,42 @@ func (m *BoardModel) columnAtX(l boardLayout, x int) int {
 }
 
 func (m *BoardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.branchModal != nil {
+		switch msg.String() {
+		case "q", "ctrl+c":
+			m.stopAllWorkers()
+			return m, tea.Quit
+		case "enter", "y":
+			return m, m.confirmBranchSwitchAndStart()
+		case "esc", "n":
+			m.branchModal = nil
+			m.statusNote = "Cancelled switching branch; line stays OFF"
+			return m, nil
+		}
+		return m, nil
+	}
+	if m.clearModal != nil {
+		switch msg.String() {
+		case "q", "ctrl+c":
+			m.stopAllWorkers()
+			return m, tea.Quit
+		case "enter", "y":
+			return m, m.confirmClear()
+		case "esc", "n":
+			m.clearModal = nil
+			m.statusNote = "Cancelled clear"
+			return m, nil
+		}
+		return m, nil
+	}
+
 	switch msg.String() {
 	case "q", "ctrl+c":
 		m.stopAllWorkers()
 		return m, tea.Quit
 
 	case "esc":
-		m.modalIssue = 0
-		m.modalScroll = 0
+		m.closeAllModals()
 		return m, nil
 
 	case "up", "k":
@@ -195,6 +227,10 @@ func (m *BoardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "3", "x":
 		return m, m.setLineState(LineOff)
 
+	case "4", "c":
+		m.openClearModal()
+		return m, nil
+
 	case "r":
 		if !m.scanning {
 			m.scanning = true
@@ -210,6 +246,44 @@ func (m *BoardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	cols := m.columnBuckets()
 	m.clampScrolls(cols)
 	l := m.computeLayout(cols)
+
+	// Handle interactive branch-switch or clear confirmation modals first.
+	if m.branchModal != nil {
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight {
+			m.branchModal = nil
+			return m, nil
+		}
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			_, modalBox, confirmBox, cancelBox := m.buildBranchModal(l.totalW, l.totalH)
+			closeBtn := rect{x1: modalBox.x2 - 4, y1: modalBox.y1 + 1, x2: modalBox.x2 - 1, y2: modalBox.y1 + 1}
+			switch {
+			case confirmBox.x2 >= confirmBox.x1 && confirmBox.contains(msg.X, msg.Y):
+				return m, m.confirmBranchSwitchAndStart()
+			case cancelBox.contains(msg.X, msg.Y) || closeBtn.contains(msg.X, msg.Y) || !modalBox.contains(msg.X, msg.Y):
+				m.branchModal = nil
+				m.statusNote = "Cancelled switching branch; line stays OFF"
+			}
+		}
+		return m, nil
+	}
+	if m.clearModal != nil {
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight {
+			m.clearModal = nil
+			return m, nil
+		}
+		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
+			_, modalBox, confirmBox, cancelBox := m.buildClearModal(l.totalW, l.totalH)
+			closeBtn := rect{x1: modalBox.x2 - 4, y1: modalBox.y1 + 1, x2: modalBox.x2 - 1, y2: modalBox.y1 + 1}
+			switch {
+			case confirmBox.contains(msg.X, msg.Y):
+				return m, m.confirmClear()
+			case cancelBox.contains(msg.X, msg.Y) || closeBtn.contains(msg.X, msg.Y) || !modalBox.contains(msg.X, msg.Y):
+				m.clearModal = nil
+				m.statusNote = "Cancelled clear"
+			}
+		}
+		return m, nil
+	}
 
 	// When inspection modal is open: wheel scrolls logs; click outside, click [×], or right-click closes.
 	if m.modalIssue != 0 {
@@ -256,11 +330,15 @@ func (m *BoardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// 1. Click top bar ON / PAUSE / OFF switch.
+	// 1. Click top bar ON / PAUSE / OFF switch or CLEAR button.
 	for _, sw := range l.switches {
 		if sw.box.contains(msg.X, msg.Y) {
 			return m, m.setLineState(sw.state)
 		}
+	}
+	if l.clearBtn.contains(msg.X, msg.Y) {
+		m.openClearModal()
+		return m, nil
 	}
 
 	// 2. Single-click any card to open its floating detail / live log modal.

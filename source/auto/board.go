@@ -31,9 +31,13 @@ type BoardOptions struct {
 	MaxRounds     int
 	StartAuto     bool
 
-	// Optional hooks for deterministic offline testing (default to Scan and ExecuteItem).
-	ScanFn func(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, error)
-	ExecFn func(ctx context.Context, cfg *shared.Config, agent AgentSpec, item BoardItem, autoClose bool, logs *LogBuffer) error
+	// Optional hooks for deterministic offline testing (default to live Scan, ExecuteItem, git helpers).
+	ScanFn         func(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, error)
+	ExecFn         func(ctx context.Context, cfg *shared.Config, agent AgentSpec, item BoardItem, autoClose bool, logs *LogBuffer) error
+	CheckBranchFn  func(ctx context.Context, repoRoot, devBranch string) BranchCheck
+	SwitchBranchFn func(ctx context.Context, repoRoot, devBranch string) error
+	PlanClearFn    func(ctx context.Context, cfg *shared.Config, openPRBranches map[string]bool) ClearPlan
+	ExecClearFn    func(ctx context.Context, repoRoot string, plan ClearPlan) ClearResult
 }
 
 // Column index constants matching the 4-column Kanban pipeline (Left -> Right).
@@ -90,9 +94,11 @@ type BoardModel struct {
 	width      int
 	height     int
 	colScroll   [numColumns]int
-	modalIssue  int // 0 means modal is closed
+	modalIssue  int          // 0 means inspection modal is closed
 	modalCol    int
-	modalScroll int // lines scrolled up from bottom of modal log view
+	modalScroll int          // lines scrolled up from bottom of modal log view
+	branchModal *BranchCheck // non-nil when ON was blocked due to non-dev branch
+	clearModal  *ClearPlan   // non-nil when CLEAR confirmation dialog is open
 	scanning    bool
 	statusNote  string
 	lastErr     string
@@ -123,6 +129,18 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 	}
 	if opts.ExecFn == nil {
 		opts.ExecFn = ExecuteItem
+	}
+	if opts.CheckBranchFn == nil {
+		opts.CheckBranchFn = InspectBranch
+	}
+	if opts.SwitchBranchFn == nil {
+		opts.SwitchBranchFn = SwitchToDevBranch
+	}
+	if opts.PlanClearFn == nil {
+		opts.PlanClearFn = PlanClear
+	}
+	if opts.ExecClearFn == nil {
+		opts.ExecClearFn = ExecuteClear
 	}
 
 	state := LineOff
@@ -269,20 +287,44 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *BoardModel) hasAnyModal() bool {
+	return m.modalIssue != 0 || m.branchModal != nil || m.clearModal != nil
+}
+
+func (m *BoardModel) closeAllModals() {
+	m.modalIssue = 0
+	m.modalScroll = 0
+	m.branchModal = nil
+	m.clearModal = nil
+}
+
+func (m *BoardModel) configuredDevBranch() string {
+	if m.opts.Config == nil {
+		return ""
+	}
+	if m.opts.Config.Branches.Dev != "" {
+		return m.opts.Config.Branches.Dev
+	}
+	return m.opts.Config.PR.TargetBranch
+}
+
 func (m *BoardModel) setLineState(target LineState) tea.Cmd {
 	switch target {
 	case LineOn:
 		if m.opts.Agent.Name == "" {
-			m.statusNote = "Cannot start line: no headless coordinator agent configured (pass --agent \"<cmd>\")"
+			m.statusNote = "Cannot start line: no headless coordinator agent configured (set auto.default.agent in andon.yaml or pass --agent)"
 			return nil
 		}
-		// Toggling OFF -> ON resets prior failure/circuit-breaker locks so operators can retry cleanly.
-		if m.lineState == LineOff {
-			m.resetFailureLocks()
+		if dev := m.configuredDevBranch(); dev != "" && m.opts.Config != nil && m.opts.Config.RepoRoot != "" {
+			bc := m.opts.CheckBranchFn(m.ctx, m.opts.Config.RepoRoot, dev)
+			if !bc.OnDev {
+				m.closeAllModals()
+				m.branchModal = &bc
+				m.statusNote = fmt.Sprintf("Blocked ON: currently on %q, switch to dev branch %q first", bc.CurrentBranch, bc.DevBranch)
+				return nil
+			}
 		}
-		m.lineState = LineOn
-		m.statusNote = "Line ON — dispatching tasks"
-		return tea.Batch(m.autoDispatchCmds()...)
+		return m.activateLineOn()
 
 	case LinePause:
 		m.lineState = LinePause
@@ -302,6 +344,90 @@ func (m *BoardModel) setLineState(target LineState) tea.Cmd {
 			m.statusNote = "Line OFF"
 		}
 		return nil
+	}
+	return nil
+}
+
+func (m *BoardModel) activateLineOn() tea.Cmd {
+	// Toggling OFF -> ON resets prior failure/circuit-breaker locks so operators can retry cleanly.
+	if m.lineState == LineOff {
+		m.resetFailureLocks()
+	}
+	m.lineState = LineOn
+	m.statusNote = "Line ON — dispatching tasks"
+	return tea.Batch(m.autoDispatchCmds()...)
+}
+
+func (m *BoardModel) confirmBranchSwitchAndStart() tea.Cmd {
+	if m.branchModal == nil {
+		return nil
+	}
+	bc := *m.branchModal
+	if bc.Dirty {
+		m.statusNote = fmt.Sprintf("Cannot switch to %q: working tree has uncommitted changes", bc.DevBranch)
+		m.branchModal = nil
+		return nil
+	}
+	repoRoot := ""
+	if m.opts.Config != nil {
+		repoRoot = m.opts.Config.RepoRoot
+	}
+	if err := m.opts.SwitchBranchFn(m.ctx, repoRoot, bc.DevBranch); err != nil {
+		m.statusNote = "Switch failed: " + err.Error()
+		m.branchModal = nil
+		return nil
+	}
+	m.branchModal = nil
+	return m.activateLineOn()
+}
+
+func (m *BoardModel) openClearModal() {
+	openPRBranches := make(map[string]bool)
+	if m.snapshot != nil {
+		for _, it := range m.snapshot.Items {
+			if it.PRHeadRef != "" {
+				openPRBranches[it.PRHeadRef] = true
+			}
+		}
+	}
+	plan := m.opts.PlanClearFn(m.ctx, m.opts.Config, openPRBranches)
+	plan.ActiveWorkers = len(m.active)
+	plan.HistoryItems = len(m.history)
+	plan.DoneItems = len(m.doneItems)
+	m.closeAllModals()
+	m.clearModal = &plan
+}
+
+func (m *BoardModel) confirmClear() tea.Cmd {
+	if m.clearModal == nil {
+		return nil
+	}
+	plan := *m.clearModal
+	m.clearModal = nil
+
+	m.lineState = LineOff
+	stopped := m.stopAllWorkers()
+	repoRoot := ""
+	if m.opts.Config != nil {
+		repoRoot = m.opts.Config.RepoRoot
+	}
+	res := m.opts.ExecClearFn(m.ctx, repoRoot, plan)
+	res.StoppedWorkers = stopped
+
+	m.history = make(map[int]*finishedRecord)
+	m.fixAttempts = make(map[int]int)
+	m.doneItems = nil
+	m.lastErr = ""
+
+	note := fmt.Sprintf("Cleared: stopped %d task(s), removed %d worktree(s), deleted %d branch(es)",
+		res.StoppedWorkers, res.RemovedWorktrees, res.RemovedBranches)
+	if len(res.Warnings) > 0 {
+		note += " · WARN: " + res.Warnings[0]
+	}
+	m.statusNote = note
+	if !m.scanning {
+		m.scanning = true
+		return m.scanCmd()
 	}
 	return nil
 }
