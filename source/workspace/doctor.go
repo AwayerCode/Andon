@@ -1,4 +1,4 @@
-package doctor
+package workspace
 
 import (
 	"bytes"
@@ -14,65 +14,65 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/AwayerCode/Andon/source/issue"
+	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
-// Status represents the outcome of a single diagnostic check.
-type Status string
+// CheckStatus represents the outcome of a single diagnostic check.
+type CheckStatus string
 
 const (
-	StatusOK   Status = "ok"
-	StatusWarn Status = "warn"
-	StatusFail Status = "fail"
-	StatusSkip Status = "skip"
+	CheckOK   CheckStatus = "ok"
+	CheckWarn CheckStatus = "warn"
+	CheckFail CheckStatus = "fail"
+	CheckSkip CheckStatus = "skip"
 )
 
 // CheckItem records the result of a single diagnostic check.
 type CheckItem struct {
-	Name    string `json:"name"`
-	Status  Status `json:"status"`
-	Message string `json:"message"`
-	Hint    string `json:"hint,omitempty"`
+	Name    string      `json:"name"`
+	Status  CheckStatus `json:"status"`
+	Message string      `json:"message"`
+	Hint    string      `json:"hint,omitempty"`
 }
 
-// Summary aggregates check counts by status.
-type Summary struct {
+// DoctorSummary aggregates check counts by status.
+type DoctorSummary struct {
 	OK   int `json:"ok"`
 	Warn int `json:"warn"`
 	Fail int `json:"fail"`
 	Skip int `json:"skip"`
 }
 
-// Report is the full read-only diagnostic report produced by `andon doctor`.
-type Report struct {
-	RepoRoot string      `json:"repoRoot,omitempty"`
-	Summary  Summary     `json:"summary"`
-	Checks   []CheckItem `json:"checks"`
+// DoctorReport is the full read-only diagnostic report produced by `andon doctor`.
+type DoctorReport struct {
+	RepoRoot string        `json:"repoRoot,omitempty"`
+	Summary  DoctorSummary `json:"summary"`
+	Checks   []CheckItem   `json:"checks"`
 }
 
 // HasFailures reports whether any blocking check failed.
-func (r *Report) HasFailures() bool {
+func (r *DoctorReport) HasFailures() bool {
 	return r != nil && r.Summary.Fail > 0
 }
 
 // Add appends a CheckItem and updates summary counts.
-func (r *Report) Add(item CheckItem) {
+func (r *DoctorReport) Add(item CheckItem) {
 	r.Checks = append(r.Checks, item)
 	switch item.Status {
-	case StatusOK:
+	case CheckOK:
 		r.Summary.OK++
-	case StatusWarn:
+	case CheckWarn:
 		r.Summary.Warn++
-	case StatusFail:
+	case CheckFail:
 		r.Summary.Fail++
-	case StatusSkip:
+	case CheckSkip:
 		r.Summary.Skip++
 	}
 }
 
 // FormatText renders a concise human-readable diagnostic report.
-func (r *Report) FormatText() string {
+func (r *DoctorReport) FormatText() string {
 	var b strings.Builder
 	b.WriteString("Andon Doctor Report\n")
 	if r.RepoRoot != "" {
@@ -94,17 +94,17 @@ func (r *Report) FormatText() string {
 	return b.String()
 }
 
-// Deps injects environment probes for deterministic, offline unit testing.
-type Deps struct {
+// DoctorDeps injects environment probes for deterministic, offline unit testing.
+type DoctorDeps struct {
 	LookPath func(file string) (string, error)
 	HomeDir  func() (string, error)
 	RepoRoot func() (string, error)
 	Getenv   func(key string) string
 }
 
-// DefaultDeps returns the production OS/Git dependency probes.
-func DefaultDeps() Deps {
-	return Deps{
+// DefaultDoctorDeps returns the production OS/Git dependency probes.
+func DefaultDoctorDeps() DoctorDeps {
+	return DoctorDeps{
 		LookPath: exec.LookPath,
 		HomeDir:  os.UserHomeDir,
 		RepoRoot: shared.RepoRoot,
@@ -112,8 +112,8 @@ func DefaultDeps() Deps {
 	}
 }
 
-func normalizeDeps(d Deps) Deps {
-	def := DefaultDeps()
+func normalizeDoctorDeps(d DoctorDeps) DoctorDeps {
+	def := DefaultDoctorDeps()
 	if d.LookPath == nil {
 		d.LookPath = def.LookPath
 	}
@@ -129,14 +129,14 @@ func normalizeDeps(d Deps) Deps {
 	return d
 }
 
-// Run executes all read-only diagnostic checks without modifying any files on disk.
-func Run(ctx context.Context, deps Deps) *Report {
+// Diagnose executes all read-only diagnostic checks without modifying any files on disk.
+func Diagnose(ctx context.Context, deps DoctorDeps) *DoctorReport {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	deps = normalizeDeps(deps)
+	deps = normalizeDoctorDeps(deps)
 
-	report := &Report{}
+	report := &DoctorReport{}
 
 	// 1. git availability
 	gitItem := checkGit(deps)
@@ -169,29 +169,29 @@ func Run(ctx context.Context, deps Deps) *Report {
 	return report
 }
 
-func checkGit(deps Deps) CheckItem {
+func checkGit(deps DoctorDeps) CheckItem {
 	gitPath, err := deps.LookPath("git")
 	if err != nil {
 		return CheckItem{
 			Name:    "git",
-			Status:  StatusFail,
+			Status:  CheckFail,
 			Message: fmt.Sprintf("git not found in PATH: %v", err),
 			Hint:    "Install git and ensure it is available in PATH",
 		}
 	}
 	return CheckItem{
 		Name:    "git",
-		Status:  StatusOK,
+		Status:  CheckOK,
 		Message: fmt.Sprintf("git available (%s)", gitPath),
 	}
 }
 
-func checkGH(ctx context.Context, deps Deps, repoRoot string) (CheckItem, bool) {
+func checkGH(ctx context.Context, deps DoctorDeps, repoRoot string) (CheckItem, bool) {
 	ghPath, err := deps.LookPath("gh")
 	if err != nil {
 		return CheckItem{
 			Name:    "gh",
-			Status:  StatusFail,
+			Status:  CheckFail,
 			Message: fmt.Sprintf("gh not found in PATH: %v", err),
 			Hint:    "Install GitHub CLI (gh) and run `gh auth login`",
 		}, false
@@ -199,14 +199,14 @@ func checkGH(ctx context.Context, deps Deps, repoRoot string) (CheckItem, bool) 
 	if _, _, err := shared.RunCommand(ctx, repoRoot, "gh", "auth", "status"); err != nil {
 		return CheckItem{
 			Name:    "gh",
-			Status:  StatusFail,
+			Status:  CheckFail,
 			Message: fmt.Sprintf("gh is installed (%s) but not authenticated: %v", ghPath, err),
 			Hint:    "Run `gh auth login` to authenticate GitHub CLI",
 		}, false
 	}
 	return CheckItem{
 		Name:    "gh",
-		Status:  StatusOK,
+		Status:  CheckOK,
 		Message: fmt.Sprintf("gh available and authenticated (%s)", ghPath),
 	}, true
 }
@@ -215,7 +215,7 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 	if repoRoot == "" {
 		return CheckItem{
 			Name:    "config",
-			Status:  StatusSkip,
+			Status:  CheckSkip,
 			Message: "Not inside a Git repository; skipping andon.yaml check",
 		}, nil
 	}
@@ -224,7 +224,7 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 	if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
 		return CheckItem{
 			Name:    "config",
-			Status:  StatusFail,
+			Status:  CheckFail,
 			Message: fmt.Sprintf("Missing project config file %s", cfgPath),
 			Hint:    "Run `andon init` to generate a minimal valid andon.yaml",
 		}, nil
@@ -234,7 +234,7 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 	if err != nil {
 		return CheckItem{
 			Name:    "config",
-			Status:  StatusFail,
+			Status:  CheckFail,
 			Message: fmt.Sprintf("andon.yaml validation failed: %v", err),
 			Hint:    "Fix andon.yaml based on the validation error",
 		}, nil
@@ -251,7 +251,7 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 
 	return CheckItem{
 		Name:    "config",
-		Status:  StatusOK,
+		Status:  CheckOK,
 		Message: fmt.Sprintf("andon.yaml is valid (targetBranch=%s, minVersion=%s, board=%s)", cfg.PR.TargetBranch, minVer, boardDesc),
 	}, cfg
 }
@@ -260,37 +260,37 @@ func checkBoard(ctx context.Context, repoRoot string, cfg *shared.Config, ghOK b
 	if repoRoot == "" {
 		return CheckItem{
 			Name:    "board",
-			Status:  StatusSkip,
+			Status:  CheckSkip,
 			Message: "Not inside a Git repository; skipping board connectivity check",
 		}
 	}
 	if cfg == nil {
 		return CheckItem{
 			Name:    "board",
-			Status:  StatusSkip,
+			Status:  CheckSkip,
 			Message: "andon.yaml failed validation; skipping board connectivity check",
 		}
 	}
 	if !cfg.HasBoard() {
 		return CheckItem{
 			Name:    "board",
-			Status:  StatusSkip,
+			Status:  CheckSkip,
 			Message: "andon.yaml.board is not configured (board-free mode); skipping board connectivity check",
 		}
 	}
 	if !ghOK {
 		return CheckItem{
 			Name:    "board",
-			Status:  StatusSkip,
+			Status:  CheckSkip,
 			Message: "gh is unavailable or unauthenticated; skipping board connectivity check",
 		}
 	}
 
-	meta, err := issue.LoadProjectMeta(ctx, cfg)
+	meta, err := github.LoadProjectMeta(ctx, cfg)
 	if err != nil {
 		return CheckItem{
 			Name:    "board",
-			Status:  StatusFail,
+			Status:  CheckFail,
 			Message: fmt.Sprintf("GitHub Project board unreachable (%s#%d): %v", cfg.Board.Owner, cfg.Board.ProjectNumber, err),
 			Hint:    "Check board.owner / board.projectNumber / board.statusField in andon.yaml, or run `gh auth refresh -s project`",
 		}
@@ -306,7 +306,7 @@ func checkBoard(ctx context.Context, repoRoot string, cfg *shared.Config, ghOK b
 	if len(missingOpts) > 0 {
 		return CheckItem{
 			Name:    "board",
-			Status:  StatusFail,
+			Status:  CheckFail,
 			Message: fmt.Sprintf("Project #%d field %q is missing configured status option(s): %s", cfg.Board.ProjectNumber, cfg.Board.StatusField, strings.Join(missingOpts, ", ")),
 			Hint:    "Verify andon.yaml.board.statuses matches the GitHub Project status option names",
 		}
@@ -314,7 +314,7 @@ func checkBoard(ctx context.Context, repoRoot string, cfg *shared.Config, ghOK b
 
 	return CheckItem{
 		Name:    "board",
-		Status:  StatusOK,
+		Status:  CheckOK,
 		Message: fmt.Sprintf("GitHub Project board reachable (%s#%d, field=%s, id=%s)", cfg.Board.Owner, cfg.Board.ProjectNumber, cfg.Board.StatusField, meta.ProjectID),
 	}
 }
@@ -323,7 +323,7 @@ func checkHooks(repoRoot string) CheckItem {
 	if repoRoot == "" {
 		return CheckItem{
 			Name:    "hooks",
-			Status:  StatusSkip,
+			Status:  CheckSkip,
 			Message: "Not inside a Git repository; skipping .agents/hooks.json check",
 		}
 	}
@@ -333,7 +333,7 @@ func checkHooks(repoRoot string) CheckItem {
 	if errors.Is(err, os.ErrNotExist) {
 		return CheckItem{
 			Name:    "hooks",
-			Status:  StatusWarn,
+			Status:  CheckWarn,
 			Message: fmt.Sprintf("%s not found; PreToolUse gate is not configured", hooksPath),
 			Hint:    "Run `andon init` to configure .agents/hooks.json",
 		}
@@ -341,7 +341,7 @@ func checkHooks(repoRoot string) CheckItem {
 	if err != nil {
 		return CheckItem{
 			Name:    "hooks",
-			Status:  StatusFail,
+			Status:  CheckFail,
 			Message: fmt.Sprintf("Failed to read %s: %v", hooksPath, err),
 			Hint:    "Check permissions and path for .agents/hooks.json",
 		}
@@ -351,7 +351,7 @@ func checkHooks(repoRoot string) CheckItem {
 	if err != nil {
 		return CheckItem{
 			Name:    "hooks",
-			Status:  StatusFail,
+			Status:  CheckFail,
 			Message: err.Error(),
 			Hint:    "Fix the JSON syntax in .agents/hooks.json and retry",
 		}
@@ -361,7 +361,7 @@ func checkHooks(repoRoot string) CheckItem {
 	if !ok {
 		return CheckItem{
 			Name:    "hooks",
-			Status:  StatusWarn,
+			Status:  CheckWarn,
 			Message: fmt.Sprintf("%s is valid JSON, but no PreToolUse hook invoking `andon hook pre-tool-use` was found", hooksPath),
 			Hint:    "Run `andon init` to merge andon-workflow-gate",
 		}
@@ -370,13 +370,13 @@ func checkHooks(repoRoot string) CheckItem {
 	if groupName != "" {
 		return CheckItem{
 			Name:    "hooks",
-			Status:  StatusOK,
+			Status:  CheckOK,
 			Message: fmt.Sprintf(".agents/hooks.json has PreToolUse gate wired (group=%s, command=%q)", groupName, matchedCmd),
 		}
 	}
 	return CheckItem{
 		Name:    "hooks",
-		Status:  StatusOK,
+		Status:  CheckOK,
 		Message: fmt.Sprintf(".agents/hooks.json has PreToolUse gate wired (command=%q)", matchedCmd),
 	}
 }
@@ -559,8 +559,8 @@ func crossPlatformBase(p string) string {
 	return trimmed[idx+1:]
 }
 
-func checkSkills(deps Deps, repoRoot string) CheckItem {
-	status := StatusOK
+func checkSkills(deps DoctorDeps, repoRoot string) CheckItem {
+	status := CheckOK
 	var messages []string
 	var hints []string
 
@@ -575,7 +575,7 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 			}
 		}
 		if len(envMissing) > 0 {
-			status = StatusWarn
+			status = CheckWarn
 			messages = append(messages, fmt.Sprintf("ANDON_SKILL_DIR=%s missing or unreadable: %s", envDir, strings.Join(envMissing, ", ")))
 			hints = append(hints, "Populate all 5 andon-* skills under ANDON_SKILL_DIR or unset ANDON_SKILL_DIR")
 		} else {
@@ -624,7 +624,7 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 		if len(missing) == 0 && len(drifted) == 0 && len(unreadable) == 0 {
 			messages = append(messages, fmt.Sprintf("Project .agents/skills/andon-* complete (5/5) and matches embedded version (source=%s)", effectiveSource))
 		} else {
-			status = StatusWarn
+			status = CheckWarn
 			var issues []string
 			if len(missing) > 0 {
 				issues = append(issues, fmt.Sprintf("missing: %s", strings.Join(missing, ", ")))
@@ -667,7 +667,7 @@ func checkSkills(deps Deps, repoRoot string) CheckItem {
 			}
 		}
 		if len(legacyFound) > 0 {
-			status = StatusWarn
+			status = CheckWarn
 			messages = append(messages, fmt.Sprintf("Detected legacy global skill residue (%s): %s", globalSkillsDir, strings.Join(legacyFound, ", ")))
 			hints = append(hints, fmt.Sprintf("Remove legacy andon* directories under %s to avoid conflicts with project-level skills", globalSkillsDir))
 		}

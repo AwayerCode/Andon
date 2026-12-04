@@ -1,4 +1,4 @@
-package skill
+package workspace
 
 import (
 	"bytes"
@@ -11,18 +11,6 @@ import (
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
-// ActionStatus describes the per-skill outcome for install or uninstall operations.
-type ActionStatus string
-
-const (
-	StatusCreated   ActionStatus = "created"
-	StatusUpdated   ActionStatus = "updated"
-	StatusUnchanged ActionStatus = "unchanged"
-	StatusConflict  ActionStatus = "conflict"
-	StatusRemoved   ActionStatus = "removed"
-	StatusAbsent    ActionStatus = "absent"
-)
-
 // SkillItem records the planned or executed action for a single managed andon-* skill.
 type SkillItem struct {
 	Name   string       `json:"name"`
@@ -30,8 +18,8 @@ type SkillItem struct {
 	Status ActionStatus `json:"status"`
 }
 
-// InstallResult summarizes a project-level `andon skill install` run or dry-run plan.
-type InstallResult struct {
+// SkillInstallResult summarizes a project-level `andon skill install` run or dry-run plan.
+type SkillInstallResult struct {
 	DryRun    bool        `json:"dryRun"`
 	Force     bool        `json:"force"`
 	RepoRoot  string      `json:"repoRoot"`
@@ -40,21 +28,21 @@ type InstallResult struct {
 	Conflicts []string    `json:"conflicts,omitempty"`
 }
 
-// UninstallResult summarizes a project-level `andon skill uninstall` run or dry-run plan.
-type UninstallResult struct {
+// SkillUninstallResult summarizes a project-level `andon skill uninstall` run or dry-run plan.
+type SkillUninstallResult struct {
 	DryRun    bool        `json:"dryRun"`
 	RepoRoot  string      `json:"repoRoot"`
 	SkillsDir string      `json:"skillsDir"`
 	Items     []SkillItem `json:"items"`
 }
 
-// Install extracts the 5 whitelisted embedded andon-* skills into <repoRoot>/.agents/skills/.
+// InstallSkills extracts the 5 whitelisted embedded andon-* skills into <repoRoot>/.agents/skills/.
 // Existing SKILL.md files are compared after CRLF normalization:
 //   - Equivalent content is skipped idempotently (StatusUnchanged).
 //   - Modified content refuses overwrite unless force is true; all 5 skills are scanned
 //     before any write so a conflict never leaves partial output on disk.
 //   - When dryRun is true, no files or directories are created or modified.
-func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
+func InstallSkills(repoRoot string, force, dryRun bool) (*SkillInstallResult, error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
 	if trimmedRoot == "" {
 		return nil, fmt.Errorf("failed to locate Git repository root: `andon skill install` must run inside a target repository")
@@ -67,7 +55,7 @@ func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
 		content []byte
 	}
 
-	result := &InstallResult{
+	result := &SkillInstallResult{
 		DryRun:    dryRun,
 		Force:     force,
 		RepoRoot:  cleanRoot,
@@ -137,9 +125,9 @@ func Install(repoRoot string, force, dryRun bool) (*InstallResult, error) {
 	return result, nil
 }
 
-// Uninstall removes only the 5 whitelisted andon-* directories under <repoRoot>/.agents/skills/,
+// UninstallSkills removes only the 5 whitelisted andon-* directories under <repoRoot>/.agents/skills/,
 // leaving sibling unrelated skills and the parent .agents/skills/ directory untouched.
-func Uninstall(repoRoot string, dryRun bool) (*UninstallResult, error) {
+func UninstallSkills(repoRoot string, dryRun bool) (*SkillUninstallResult, error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
 	if trimmedRoot == "" {
 		return nil, fmt.Errorf("failed to locate Git repository root: `andon skill uninstall` must run inside a target repository")
@@ -147,7 +135,7 @@ func Uninstall(repoRoot string, dryRun bool) (*UninstallResult, error) {
 	cleanRoot := filepath.Clean(trimmedRoot)
 	skillsDir := filepath.Join(cleanRoot, ".agents", "skills")
 
-	result := &UninstallResult{
+	result := &SkillUninstallResult{
 		DryRun:    dryRun,
 		RepoRoot:  cleanRoot,
 		SkillsDir: skillsDir,

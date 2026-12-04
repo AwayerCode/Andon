@@ -10,11 +10,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/AwayerCode/Andon/source/cli"
+	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/hook"
-	"github.com/AwayerCode/Andon/source/issue"
-	"github.com/AwayerCode/Andon/source/pr"
 	"github.com/AwayerCode/Andon/source/shared"
-	"github.com/AwayerCode/Andon/source/task"
 )
 
 func TestSemVer_ParseCompareAndCheckMinVersion(t *testing.T) {
@@ -355,16 +354,16 @@ func TestBoardHelpers_DefensiveNilBoardGuard(t *testing.T) {
 	})
 	defer restore()
 
-	if _, err := issue.LoadProjectMeta(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
+	if _, err := github.LoadProjectMeta(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
 		t.Fatalf("LoadProjectMeta expected clear board error, got: %v", err)
 	}
-	if err := issue.AddAndSetStatus(context.Background(), cfg, "https://github.com/o/r/issues/1", "todo", nil); err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
+	if err := github.AddAndSetStatus(context.Background(), cfg, "https://github.com/o/r/issues/1", "todo", nil); err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
 		t.Fatalf("AddAndSetStatus expected clear board error, got: %v", err)
 	}
-	if _, err := issue.LoadProjectMeta(context.Background(), nil); err == nil {
+	if _, err := github.LoadProjectMeta(context.Background(), nil); err == nil {
 		t.Fatal("LoadProjectMeta(nil) expected error")
 	}
-	if err := issue.AddAndSetStatus(context.Background(), nil, "https://github.com/o/r/issues/1", "todo", nil); err == nil {
+	if err := github.AddAndSetStatus(context.Background(), nil, "https://github.com/o/r/issues/1", "todo", nil); err == nil {
 		t.Fatal("AddAndSetStatus(nil) expected error")
 	}
 }
@@ -406,7 +405,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 	defer restore()
 
 	// 1. issue create still enforces YAML contract in boardless mode
-	cBad := issue.NewCommand()
+	cBad := cli.NewIssueCommand()
 	cBad.SetArgs([]string{"create", "--title", "Bad", "--body-file", badBodyPath})
 	if err := cBad.Execute(); err == nil || !strings.Contains(err.Error(), "contract block") {
 		t.Fatalf("expected invalid contract to fail in boardless mode, got: %v", err)
@@ -414,7 +413,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 
 	// 2. issue create --dry-run skips board, has status: null, no gh project commands
 	stdout, stderr, err := captureOutputs(t, func() error {
-		c := issue.NewCommand()
+		c := cli.NewIssueCommand()
 		c.SetArgs([]string{"create", "--title", "Boardless Dry", "--body-file", bodyPath, "--dry-run"})
 		return c.Execute()
 	})
@@ -445,7 +444,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 
 	// 3. issue create real run skips board sync and prints clear message
 	stdout, stderr, err = captureOutputs(t, func() error {
-		c := issue.NewCommand()
+		c := cli.NewIssueCommand()
 		c.SetArgs([]string{"create", "--title", "Boardless Real", "--body-file", bodyPath})
 		return c.Execute()
 	})
@@ -461,7 +460,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 
 	// 4. issue create with explicit --status warns gently on stderr without blocking
 	stdout, stderr, err = captureOutputs(t, func() error {
-		c := issue.NewCommand()
+		c := cli.NewIssueCommand()
 		c.SetArgs([]string{"create", "--title", "Boardless Explicit Status", "--body-file", bodyPath, "--status", "done"})
 		return c.Execute()
 	})
@@ -477,7 +476,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 
 	// 5. issue create with exempt label does not panic or reference Project #0
 	stdout, _, err = captureOutputs(t, func() error {
-		c := issue.NewCommand()
+		c := cli.NewIssueCommand()
 		c.SetArgs([]string{"create", "--title", "Boardless Exempt", "--body-file", badBodyPath, "--label", "exempt:trivial"})
 		return c.Execute()
 	})
@@ -490,7 +489,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 
 	// 6. issue update works cleanly in boardless mode
 	stdout, _, err = captureOutputs(t, func() error {
-		c := issue.NewCommand()
+		c := cli.NewIssueCommand()
 		c.SetArgs([]string{"update", "101", "--body-file", bodyPath})
 		return c.Execute()
 	})
@@ -503,7 +502,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 
 	// 7. issue status returns clear error without making any gh calls
 	ghCallsBeforeStatus := len(ghCalls)
-	cStatus := issue.NewCommand()
+	cStatus := cli.NewIssueCommand()
 	cStatus.SetArgs([]string{"status", "101", "done"})
 	err = cStatus.Execute()
 	if err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
@@ -544,7 +543,7 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 
 	// 1. pr close still enforces review approval gate in boardless mode
 	prReviewJSON = "[]"
-	cReject := pr.NewCommand()
+	cReject := cli.NewPRCommand()
 	cReject.SetArgs([]string{"close", "77", "88"})
 	if err := cReject.Execute(); err == nil || !strings.Contains(err.Error(), "review gate failed") {
 		t.Fatalf("expected boardless pr close to enforce review gate, got: %v", err)
@@ -553,7 +552,7 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 
 	// 2. pr close --dry-run skips LoadProjectMeta and contains no gh project commands
 	stdout, _, err := captureOutputs(t, func() error {
-		c := pr.NewCommand()
+		c := cli.NewPRCommand()
 		c.SetArgs([]string{"close", "77", "88", "--dry-run"})
 		return c.Execute()
 	})
@@ -578,7 +577,7 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 
 	// 2. pr close real run succeeds without board sync and prints adapted message
 	stdout, stderr, err := captureOutputs(t, func() error {
-		c := pr.NewCommand()
+		c := cli.NewPRCommand()
 		c.SetArgs([]string{"close", "77", "88"})
 		return c.Execute()
 	})
@@ -595,7 +594,7 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 	// 3. pr close with exempt issue in boardless mode also succeeds cleanly
 	issueLabelsJSON = `[{"name":"exempt:trivial"}]`
 	stdout, _, err = captureOutputs(t, func() error {
-		c := pr.NewCommand()
+		c := cli.NewPRCommand()
 		c.SetArgs([]string{"close", "77", "88"})
 		return c.Execute()
 	})
@@ -609,7 +608,7 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 
 	// 4. task implement --dry-run reports statusSyncPlanned=false
 	stdout, stderr, err = captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"implement", "77", "--dry-run"})
 		return c.Execute()
 	})
@@ -632,7 +631,7 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 
 	// 5. task implement --json reports statusSynced=false and prints zero warnings on stderr
 	stdout, stderr, err = captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"implement", "77", "--json"})
 		return c.Execute()
 	})

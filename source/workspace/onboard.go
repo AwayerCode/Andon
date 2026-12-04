@@ -1,4 +1,4 @@
-package initcmd
+package workspace
 
 import (
 	"bytes"
@@ -15,7 +15,6 @@ import (
 
 	andon "github.com/AwayerCode/Andon"
 	"github.com/AwayerCode/Andon/source/shared"
-	"github.com/AwayerCode/Andon/source/skill"
 )
 
 const (
@@ -24,20 +23,8 @@ const (
 	defaultBoardOwner   = "your-org-or-user"
 )
 
-// ActionStatus describes the planned or executed outcome for an onboarding asset.
-type ActionStatus string
-
-const (
-	StatusCreated   ActionStatus = "created"
-	StatusMerged    ActionStatus = "merged"
-	StatusUpdated   ActionStatus = "updated"
-	StatusSkipped   ActionStatus = "skipped"
-	StatusUnchanged ActionStatus = "unchanged"
-	StatusConflict  ActionStatus = "conflict"
-)
-
-// Options configures an `andon init` run.
-type Options struct {
+// OnboardOptions configures an `andon init` run.
+type OnboardOptions struct {
 	RepoRoot     string
 	TargetBranch string
 	WithBoard    bool
@@ -54,25 +41,25 @@ type FileAction struct {
 	Detail string       `json:"detail,omitempty"`
 }
 
-// Result summarizes an `andon init` run or `--dry-run` plan.
-type Result struct {
-	DryRun       bool                 `json:"dryRun"`
-	Force        bool                 `json:"force"`
-	WithBoard    bool                 `json:"withBoard"`
-	NoSkills     bool                 `json:"noSkills"`
-	RepoRoot     string               `json:"repoRoot"`
-	TargetBranch string               `json:"targetBranch"`
-	BoardOwner   string               `json:"boardOwner,omitempty"`
-	Config       FileAction           `json:"config"`
-	Hooks        FileAction           `json:"hooks"`
-	Skills       *skill.InstallResult `json:"skills,omitempty"`
-	Conflicts    []string             `json:"conflicts,omitempty"`
+// OnboardResult summarizes an `andon init` run or `--dry-run` plan.
+type OnboardResult struct {
+	DryRun       bool                `json:"dryRun"`
+	Force        bool                `json:"force"`
+	WithBoard    bool                `json:"withBoard"`
+	NoSkills     bool                `json:"noSkills"`
+	RepoRoot     string              `json:"repoRoot"`
+	TargetBranch string              `json:"targetBranch"`
+	BoardOwner   string              `json:"boardOwner,omitempty"`
+	Config       FileAction          `json:"config"`
+	Hooks        FileAction          `json:"hooks"`
+	Skills       *SkillInstallResult `json:"skills,omitempty"`
+	Conflicts    []string            `json:"conflicts,omitempty"`
 }
 
-// Run plans and (unless DryRun is true) executes project onboarding in a Git repository.
+// Onboard plans and (unless DryRun is true) executes project onboarding in a Git repository.
 // All conflict and JSON validity checks run before any file is written to disk so a failure
 // never leaves half-written onboarding artifacts.
-func Run(ctx context.Context, opts Options) (*Result, error) {
+func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -93,7 +80,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		boardOwner = detectBoardOwner(ctx, repoRoot)
 	}
 
-	res := &Result{
+	res := &OnboardResult{
 		DryRun:       opts.DryRun,
 		Force:        opts.Force,
 		WithBoard:    opts.WithBoard,
@@ -125,7 +112,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 
 	// 3. Pre-check 5 project-level skills via dry-run so conflicts abort before any write
 	if !opts.NoSkills {
-		skillPlan, err := skill.Install(repoRoot, opts.Force, true)
+		skillPlan, err := InstallSkills(repoRoot, opts.Force, true)
 		if err != nil {
 			return nil, err
 		}
@@ -162,7 +149,7 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	}
 
 	if !opts.NoSkills {
-		skillRes, err := skill.Install(repoRoot, opts.Force, false)
+		skillRes, err := InstallSkills(repoRoot, opts.Force, false)
 		if err != nil {
 			return nil, err
 		}
@@ -241,7 +228,7 @@ func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, erro
 	if err != nil {
 		return FileAction{}, nil, false, fmt.Errorf("failed to read embedded template examples/hooks.json: %w", err)
 	}
-	templateMap, err := decodeJSONObject(templateBytes, "examples/hooks.json")
+	templateMap, err := decodeOnboardJSONObject(templateBytes, "examples/hooks.json")
 	if err != nil {
 		return FileAction{}, nil, false, err
 	}
@@ -266,7 +253,7 @@ func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, erro
 		return FileAction{}, nil, false, fmt.Errorf("failed to read %s: %w", hooksPath, err)
 	}
 
-	existingMap, err := decodeJSONObject(existingBytes, hooksPath)
+	existingMap, err := decodeOnboardJSONObject(existingBytes, hooksPath)
 	if err != nil {
 		return FileAction{}, nil, false, fmt.Errorf("%w (original file left unmodified)", err)
 	}
@@ -320,7 +307,7 @@ func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, erro
 	}, out, false, nil
 }
 
-func decodeJSONObject(raw []byte, source string) (map[string]any, error) {
+func decodeOnboardJSONObject(raw []byte, source string) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var val any

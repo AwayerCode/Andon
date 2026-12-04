@@ -8,7 +8,7 @@ import (
 
 	"github.com/AwayerCode/Andon/source/hook"
 	"github.com/AwayerCode/Andon/source/shared"
-	"github.com/AwayerCode/Andon/source/worktree"
+	"github.com/AwayerCode/Andon/source/workspace"
 )
 
 func TestHookEvaluate_WindowsExtensionsAndCaseInsensitivity(t *testing.T) {
@@ -407,7 +407,7 @@ func TestWorktree_SamePathParseAndCowArgsCrossPlatform(t *testing.T) {
 
 	for _, tc := range sameCases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := worktree.SamePath(tc.goos, tc.a, tc.b); got != tc.want {
+			if got := workspace.SamePath(tc.goos, tc.a, tc.b); got != tc.want {
 				t.Fatalf("SamePath(%q, %q, %q) = %v, want %v", tc.goos, tc.a, tc.b, got, tc.want)
 			}
 		})
@@ -415,22 +415,22 @@ func TestWorktree_SamePathParseAndCowArgsCrossPlatform(t *testing.T) {
 
 	// Porcelain parser with Windows CRLF and forward-slash paths.
 	crlfPorcelain := "worktree C:/Users/Dev/Repo\r\nHEAD 1111111\r\nbranch refs/heads/main\r\n\r\nworktree C:/Users/Dev/Repo-wt\r\nHEAD 2222222\r\n"
-	gotMain := worktree.ParseMainWorktreeRoot(crlfPorcelain)
+	gotMain := workspace.ParseMainWorktreeRoot(crlfPorcelain)
 	if gotMain != "C:/Users/Dev/Repo" {
 		t.Fatalf("ParseMainWorktreeRoot(CRLF) = %q, want %q", gotMain, "C:/Users/Dev/Repo")
 	}
-	if !worktree.SamePath("windows", gotMain, `c:\users\dev\repo`) {
+	if !workspace.SamePath("windows", gotMain, `c:\users\dev\repo`) {
 		t.Fatalf("expected CRLF main root %q to match Windows repoRoot", gotMain)
 	}
 
 	// Windows CoW clone must return error so setup safely skips with warning.
-	if args, err := worktree.CowCloneArgs("windows", "src", "tmp"); err == nil || len(args) != 0 {
+	if args, err := workspace.CowCloneArgs("windows", "src", "tmp"); err == nil || len(args) != 0 {
 		t.Fatalf("expected error on windows CoW clone, got args=%v err=%v", args, err)
 	}
-	if args, err := worktree.CowCloneArgs("darwin", "src", "tmp"); err != nil || strings.Join(args, " ") != "-Rc src tmp" {
+	if args, err := workspace.CowCloneArgs("darwin", "src", "tmp"); err != nil || strings.Join(args, " ") != "-Rc src tmp" {
 		t.Fatalf("unexpected darwin CowCloneArgs: args=%v err=%v", args, err)
 	}
-	if args, err := worktree.CowCloneArgs("linux", "src", "tmp"); err != nil || strings.Join(args, " ") != "-a --reflink=always src tmp" {
+	if args, err := workspace.CowCloneArgs("linux", "src", "tmp"); err != nil || strings.Join(args, " ") != "-a --reflink=always src tmp" {
 		t.Fatalf("unexpected linux CowCloneArgs: args=%v err=%v", args, err)
 	}
 }

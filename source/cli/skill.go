@@ -1,35 +1,25 @@
-package skill
+package cli
 
 import (
-	"encoding/json"
 	"fmt"
-	"io"
 
 	"github.com/spf13/cobra"
 
 	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/workspace"
 )
 
-// NewCommand creates the `andon skill` command tree.
-func NewCommand() *cobra.Command {
+// NewSkillCommand creates the `andon skill` command tree.
+func NewSkillCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "skill",
 		Short: "Manage the 5 project-level andon-* stage skills under .agents/skills/",
 	}
-	cmd.AddCommand(newInstallCmd(), newUninstallCmd())
+	cmd.AddCommand(newSkillInstallCmd(), newSkillUninstallCmd())
 	return cmd
 }
 
-func writeJSON(w io.Writer, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(w, string(b))
-	return err
-}
-
-func newInstallCmd() *cobra.Command {
+func newSkillInstallCmd() *cobra.Command {
 	var (
 		force  bool
 		dryRun bool
@@ -43,7 +33,7 @@ func newInstallCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("[andon-skill] %w", err)
 			}
-			res, err := Install(repoRoot, force, dryRun)
+			res, err := workspace.InstallSkills(repoRoot, force, dryRun)
 			if err != nil {
 				return fmt.Errorf("[andon-skill] %w", err)
 			}
@@ -61,7 +51,7 @@ func newInstallCmd() *cobra.Command {
 	return cmd
 }
 
-func newUninstallCmd() *cobra.Command {
+func newSkillUninstallCmd() *cobra.Command {
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:   "uninstall",
@@ -72,7 +62,7 @@ func newUninstallCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("[andon-skill] %w", err)
 			}
-			res, err := Uninstall(repoRoot, dryRun)
+			res, err := workspace.UninstallSkills(repoRoot, dryRun)
 			if err != nil {
 				return fmt.Errorf("[andon-skill] %w", err)
 			}

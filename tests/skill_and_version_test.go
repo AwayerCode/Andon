@@ -12,8 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/AwayerCode/Andon/source/cli"
 	"github.com/AwayerCode/Andon/source/shared"
-	"github.com/AwayerCode/Andon/source/skill"
+	"github.com/AwayerCode/Andon/source/workspace"
 )
 
 func TestBuildInfo_DefaultsAndOverrides(t *testing.T) {
@@ -160,7 +161,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 	}
 
 	// Dry-run on fresh repo previews 5 created items without creating andon-* dirs
-	dryRes, err := skill.Install(repo, false, true)
+	dryRes, err := workspace.InstallSkills(repo, false, true)
 	if err != nil {
 		t.Fatalf("dry-run install failed: %v", err)
 	}
@@ -168,7 +169,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 		t.Fatalf("unexpected dry-run result: %+v", dryRes)
 	}
 	for _, item := range dryRes.Items {
-		if item.Status != skill.StatusCreated {
+		if item.Status != workspace.StatusCreated {
 			t.Fatalf("expected StatusCreated in dry-run, got %+v", item)
 		}
 		if _, err := os.Stat(item.Path); !errors.Is(err, os.ErrNotExist) {
@@ -177,7 +178,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 	}
 
 	// Real install creates all 5 andon-* skills matching embedded SkillsFS
-	res, err := skill.Install(repo, false, false)
+	res, err := workspace.InstallSkills(repo, false, false)
 	if err != nil {
 		t.Fatalf("install failed: %v", err)
 	}
@@ -185,7 +186,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 		t.Fatalf("expected 5 items, got %d", len(res.Items))
 	}
 	for i, role := range shared.ManagedSkillRoles {
-		if res.Items[i].Status != skill.StatusCreated {
+		if res.Items[i].Status != workspace.StatusCreated {
 			t.Fatalf("expected StatusCreated for %s, got %s", role, res.Items[i].Status)
 		}
 		gotBytes, err := os.ReadFile(res.Items[i].Path)
@@ -202,12 +203,12 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 	}
 
 	// 2. Idempotent second run skips all 5 as unchanged
-	res2, err := skill.Install(repo, false, false)
+	res2, err := workspace.InstallSkills(repo, false, false)
 	if err != nil {
 		t.Fatalf("idempotent reinstall failed: %v", err)
 	}
 	for _, item := range res2.Items {
-		if item.Status != skill.StatusUnchanged {
+		if item.Status != workspace.StatusUnchanged {
 			t.Fatalf("expected StatusUnchanged on second install, got %+v", item)
 		}
 	}
@@ -222,12 +223,12 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 	if err := os.WriteFile(designPath, crlfDesign, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	resCRLF, err := skill.Install(repo, false, false)
+	resCRLF, err := workspace.InstallSkills(repo, false, false)
 	if err != nil {
 		t.Fatalf("CRLF-normalized file must not trigger conflict, got error: %v", err)
 	}
 	for _, item := range resCRLF.Items {
-		if item.Status != skill.StatusUnchanged {
+		if item.Status != workspace.StatusUnchanged {
 			t.Fatalf("expected StatusUnchanged for CRLF-equivalent files, got %+v", item)
 		}
 	}
@@ -251,7 +252,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 	}
 
 	// Dry-run reports conflict without writing anything
-	conflictDry, err := skill.Install(partialRepo, false, true)
+	conflictDry, err := workspace.InstallSkills(partialRepo, false, true)
 	if err != nil {
 		t.Fatalf("dry-run with conflict should return preview without error, got: %v", err)
 	}
@@ -260,7 +261,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 	}
 
 	// Non-dry-run fails with --force hint and writes ZERO of the other 4 skills
-	_, err = skill.Install(partialRepo, false, false)
+	_, err = workspace.InstallSkills(partialRepo, false, false)
 	if err == nil {
 		t.Fatal("expected conflict error when target skill was manually modified without --force")
 	}
@@ -279,16 +280,16 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 	}
 
 	// 5. --force overwrites modified file and creates remaining skills
-	forceRes, err := skill.Install(partialRepo, true, false)
+	forceRes, err := workspace.InstallSkills(partialRepo, true, false)
 	if err != nil {
 		t.Fatalf("install --force failed: %v", err)
 	}
 	for _, item := range forceRes.Items {
 		if item.Name == "andon-review" {
-			if item.Status != skill.StatusUpdated {
+			if item.Status != workspace.StatusUpdated {
 				t.Fatalf("expected StatusUpdated for andon-review with --force, got %s", item.Status)
 			}
-		} else if item.Status != skill.StatusCreated {
+		} else if item.Status != workspace.StatusCreated {
 			t.Fatalf("expected StatusCreated for %s with --force, got %s", item.Name, item.Status)
 		}
 	}
@@ -315,7 +316,7 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 	repo := t.TempDir()
 
 	// Install all 5 managed skills
-	if _, err := skill.Install(repo, false, false); err != nil {
+	if _, err := workspace.InstallSkills(repo, false, false); err != nil {
 		t.Fatalf("setup install failed: %v", err)
 	}
 
@@ -343,13 +344,13 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 
 	// 1. CLI `andon skill uninstall --dry-run` outputs JSON and deletes nothing
 	var dryOut bytes.Buffer
-	cmdDry := skill.NewCommand()
+	cmdDry := cli.NewSkillCommand()
 	cmdDry.SetOut(&dryOut)
 	cmdDry.SetArgs([]string{"uninstall", "--dry-run"})
 	if err := cmdDry.Execute(); err != nil {
 		t.Fatalf("andon skill uninstall --dry-run failed: %v", err)
 	}
-	var dryUninstall skill.UninstallResult
+	var dryUninstall workspace.SkillUninstallResult
 	if err := json.Unmarshal(dryOut.Bytes(), &dryUninstall); err != nil {
 		t.Fatalf("failed decoding uninstall --dry-run JSON: %v\nraw=%s", err, dryOut.String())
 	}
@@ -357,7 +358,7 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 		t.Fatalf("unexpected uninstall --dry-run result: %+v", dryUninstall)
 	}
 	for _, item := range dryUninstall.Items {
-		if item.Status != skill.StatusRemoved {
+		if item.Status != workspace.StatusRemoved {
 			t.Fatalf("expected StatusRemoved in dry-run, got %+v", item)
 		}
 		if _, err := os.Stat(item.Path); err != nil {
@@ -367,7 +368,7 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 
 	// 2. CLI `andon skill uninstall` removes ONLY the 5 whitelisted andon-* directories
 	var realOut bytes.Buffer
-	cmdUninstall := skill.NewCommand()
+	cmdUninstall := cli.NewSkillCommand()
 	cmdUninstall.SetOut(&realOut)
 	cmdUninstall.SetArgs([]string{"uninstall"})
 	if err := cmdUninstall.Execute(); err != nil {
@@ -387,25 +388,25 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 	}
 
 	// 3. Re-running uninstall is idempotent (all StatusAbsent)
-	resAbsent, err := skill.Uninstall(repo, false)
+	resAbsent, err := workspace.UninstallSkills(repo, false)
 	if err != nil {
 		t.Fatalf("idempotent uninstall failed: %v", err)
 	}
 	for _, item := range resAbsent.Items {
-		if item.Status != skill.StatusAbsent {
+		if item.Status != workspace.StatusAbsent {
 			t.Fatalf("expected StatusAbsent after uninstall, got %+v", item)
 		}
 	}
 
 	// 4. CLI `andon skill install --dry-run` outputs valid JSON
 	var installDryOut bytes.Buffer
-	cmdInstallDry := skill.NewCommand()
+	cmdInstallDry := cli.NewSkillCommand()
 	cmdInstallDry.SetOut(&installDryOut)
 	cmdInstallDry.SetArgs([]string{"install", "--dry-run"})
 	if err := cmdInstallDry.Execute(); err != nil {
 		t.Fatalf("andon skill install --dry-run failed: %v", err)
 	}
-	var dryInstall skill.InstallResult
+	var dryInstall workspace.SkillInstallResult
 	if err := json.Unmarshal(installDryOut.Bytes(), &dryInstall); err != nil {
 		t.Fatalf("failed decoding install --dry-run JSON: %v\nraw=%s", err, installDryOut.String())
 	}

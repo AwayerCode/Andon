@@ -9,32 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/spf13/cobra"
-
 	"github.com/AwayerCode/Andon/source/shared"
 )
-
-// NewCommand creates the `andon hook` command tree.
-func NewCommand() *cobra.Command {
-	cmd := &cobra.Command{
-		Use:   "hook",
-		Short: "Editor and tool-call preflight guardrails (PreToolUse, etc.)",
-	}
-	cmd.AddCommand(newPreToolUseCmd())
-	return cmd
-}
-
-func newPreToolUseCmd() *cobra.Command {
-	return &cobra.Command{
-		Use:           "pre-tool-use",
-		Short:         "Run Antigravity PreToolUse bypass prevention gate (fail-open; prints single-line JSON to stdout)",
-		SilenceUsage:  true,
-		SilenceErrors: true,
-		Run: func(_ *cobra.Command, _ []string) {
-			RunPreToolUse(os.Stdin, os.Stdout, nil)
-		},
-	}
-}
 
 // RunPreToolUse reads a PreToolUse JSON payload from in, evaluates the gate rules,
 // and writes a single-line JSON Decision to out. All read/parse errors fail open

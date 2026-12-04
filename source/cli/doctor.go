@@ -1,14 +1,15 @@
-package doctor
+package cli
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/spf13/cobra"
+
+	"github.com/AwayerCode/Andon/source/workspace"
 )
 
-// NewCommand creates the `andon doctor` command.
-func NewCommand() *cobra.Command {
+// NewDoctorCommand creates the `andon doctor` command.
+func NewDoctorCommand() *cobra.Command {
 	var jsonOut bool
 
 	cmd := &cobra.Command{
@@ -17,13 +18,11 @@ func NewCommand() *cobra.Command {
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			report := Run(cmd.Context(), DefaultDeps())
+			report := workspace.Diagnose(cmd.Context(), workspace.DefaultDoctorDeps())
 			if jsonOut {
-				b, err := json.MarshalIndent(report, "", "  ")
-				if err != nil {
+				if err := writeJSON(cmd.OutOrStdout(), report); err != nil {
 					return fmt.Errorf("[andon-doctor] %w", err)
 				}
-				fmt.Fprintln(cmd.OutOrStdout(), string(b))
 			} else {
 				fmt.Fprint(cmd.OutOrStdout(), report.FormatText())
 			}

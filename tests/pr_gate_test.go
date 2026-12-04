@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/Andon/source/pr"
+	"github.com/AwayerCode/Andon/source/github"
 )
 
 func TestExtractStructuredVerdict(t *testing.T) {
@@ -30,7 +30,7 @@ func TestExtractStructuredVerdict(t *testing.T) {
 		{"## Verdict: `REQUEST_CHANGES`\nAfter fixes:\n## Verdict: `APPROVE`", "APPROVE"},
 	}
 	for _, tc := range cases {
-		if got := pr.ExtractStructuredVerdict(tc.body); got != tc.want {
+		if got := github.ExtractStructuredVerdict(tc.body); got != tc.want {
 			t.Fatalf("body %q: got %q, want %q", tc.body, got, tc.want)
 		}
 	}
@@ -38,12 +38,12 @@ func TestExtractStructuredVerdict(t *testing.T) {
 
 func TestEvaluateReviewApproval(t *testing.T) {
 	// Stale commit OID rejected even when GitHub reviewDecision is still APPROVED
-	ok, reason := pr.EvaluateReviewApproval("newhead1234", "APPROVED", []pr.ReviewRecord{
+	ok, reason := github.EvaluateReviewApproval("newhead1234", "APPROVED", []github.ReviewRecord{
 		{
 			State:       "APPROVED",
 			Body:        "LGTM",
 			SubmittedAt: "2026-11-29T10:00:00Z",
-			Commit:      &pr.ReviewCommit{OID: "oldhead5678"},
+			Commit:      &github.ReviewCommit{OID: "oldhead5678"},
 		},
 	}, nil)
 	if ok || !strings.Contains(reason, "stale commit") {
@@ -51,18 +51,18 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	}
 
 	// Older APPROVED overridden by newer COMMENTED REQUEST_CHANGES must be rejected even if reviewDecision is APPROVED
-	ok, reason = pr.EvaluateReviewApproval("newhead1234", "APPROVED", []pr.ReviewRecord{
+	ok, reason = github.EvaluateReviewApproval("newhead1234", "APPROVED", []github.ReviewRecord{
 		{
 			State:       "APPROVED",
 			Body:        "LGTM",
 			SubmittedAt: "2026-11-29T10:00:00Z",
-			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
+			Commit:      &github.ReviewCommit{OID: "newhead1234"},
 		},
 		{
 			State:       "COMMENTED",
 			Body:        "## Verdict: `REQUEST_CHANGES`",
 			SubmittedAt: "2026-11-29T10:05:00Z",
-			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
+			Commit:      &github.ReviewCommit{OID: "newhead1234"},
 		},
 	}, nil)
 	if ok || !strings.Contains(reason, "REQUEST_CHANGES") {
@@ -70,18 +70,18 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	}
 
 	// DISMISSED and PENDING reviews must be ignored
-	ok, _ = pr.EvaluateReviewApproval("newhead1234", "", []pr.ReviewRecord{
+	ok, _ = github.EvaluateReviewApproval("newhead1234", "", []github.ReviewRecord{
 		{
 			State:       "DISMISSED",
 			Body:        "## Verdict: `APPROVE`",
 			SubmittedAt: "2026-11-29T10:00:00Z",
-			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
+			Commit:      &github.ReviewCommit{OID: "newhead1234"},
 		},
 		{
 			State:       "PENDING",
 			Body:        "## Verdict: `APPROVE`",
 			SubmittedAt: "2026-11-29T10:05:00Z",
-			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
+			Commit:      &github.ReviewCommit{OID: "newhead1234"},
 		},
 	}, nil)
 	if ok {
@@ -89,7 +89,7 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	}
 
 	// Ordinary PR comment cannot grant APPROVE (lacks commit.oid binding)
-	ok, _ = pr.EvaluateReviewApproval("newhead1234", "", nil, []pr.ReviewRecord{
+	ok, _ = github.EvaluateReviewApproval("newhead1234", "", nil, []github.ReviewRecord{
 		{
 			Body:      "## Verdict: `APPROVE`",
 			CreatedAt: "2026-11-29T11:00:00Z",
@@ -100,14 +100,14 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	}
 
 	// Ordinary PR comment REQUEST_CHANGES after earlier APPROVE conservatively blocks merge
-	ok, reason = pr.EvaluateReviewApproval("newhead1234", "", []pr.ReviewRecord{
+	ok, reason = github.EvaluateReviewApproval("newhead1234", "", []github.ReviewRecord{
 		{
 			State:       "COMMENTED",
 			Body:        "## Verdict: `APPROVE`",
 			SubmittedAt: "2026-11-29T10:00:00Z",
-			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
+			Commit:      &github.ReviewCommit{OID: "newhead1234"},
 		},
-	}, []pr.ReviewRecord{
+	}, []github.ReviewRecord{
 		{
 			Body:      "## Verdict: `REQUEST_CHANGES`",
 			CreatedAt: "2026-11-29T10:10:00Z",
@@ -118,7 +118,7 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	}
 
 	// Review missing Commit.OID rejected when headRefOID is known
-	ok, reason = pr.EvaluateReviewApproval("newhead1234", "", []pr.ReviewRecord{
+	ok, reason = github.EvaluateReviewApproval("newhead1234", "", []github.ReviewRecord{
 		{
 			State:       "COMMENTED",
 			Body:        "## Verdict: `APPROVE`",
@@ -130,18 +130,18 @@ func TestEvaluateReviewApproval(t *testing.T) {
 	}
 
 	// Matching commit OID approved
-	ok, reason = pr.EvaluateReviewApproval("newhead1234", "", []pr.ReviewRecord{
+	ok, reason = github.EvaluateReviewApproval("newhead1234", "", []github.ReviewRecord{
 		{
 			State:       "COMMENTED",
 			Body:        "## Verdict: `REQUEST_CHANGES`",
 			SubmittedAt: "2026-11-29T10:00:00Z",
-			Commit:      &pr.ReviewCommit{OID: "oldhead5678"},
+			Commit:      &github.ReviewCommit{OID: "oldhead5678"},
 		},
 		{
 			State:       "COMMENTED",
 			Body:        "## Verdict: `APPROVE`",
 			SubmittedAt: "2026-11-29T11:00:00Z",
-			Commit:      &pr.ReviewCommit{OID: "newhead1234"},
+			Commit:      &github.ReviewCommit{OID: "newhead1234"},
 		},
 	}, nil)
 	if !ok {
@@ -150,7 +150,7 @@ func TestEvaluateReviewApproval(t *testing.T) {
 }
 
 func TestEvaluateCIChecks(t *testing.T) {
-	res := pr.EvaluateCIChecks([]pr.StatusCheckRecord{
+	res := github.EvaluateCIChecks([]github.StatusCheckRecord{
 		{Name: "Backend", Status: "COMPLETED", Conclusion: "SUCCESS"},
 		{Name: "Miniapp", Status: "IN_PROGRESS"},
 	})
@@ -158,7 +158,7 @@ func TestEvaluateCIChecks(t *testing.T) {
 		t.Fatalf("unexpected pending CI evaluation: %+v", res)
 	}
 
-	okRes := pr.EvaluateCIChecks([]pr.StatusCheckRecord{
+	okRes := github.EvaluateCIChecks([]github.StatusCheckRecord{
 		{Name: "Backend", Status: "COMPLETED", Conclusion: "SUCCESS"},
 		{TypeName: "StatusContext", Context: "deploy-check", State: "SUCCESS"},
 	})

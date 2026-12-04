@@ -12,11 +12,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/AwayerCode/Andon/source/issue"
-	"github.com/AwayerCode/Andon/source/pr"
+	"github.com/AwayerCode/Andon/source/cli"
 	"github.com/AwayerCode/Andon/source/shared"
-	"github.com/AwayerCode/Andon/source/task"
-	"github.com/AwayerCode/Andon/source/worktree"
 )
 
 func setupTestRepo(t *testing.T) (string, *shared.Config) {
@@ -125,7 +122,7 @@ func TestPRMerge_BlocksUnexemptTargetBranchAndAllowsExempt(t *testing.T) {
 		})
 		defer restore()
 
-		cmd := pr.NewCommand()
+		cmd := cli.NewPRCommand()
 		cmd.SetArgs([]string{"merge", "99", "--dry-run"})
 		return cmd.Execute()
 	}
@@ -173,7 +170,7 @@ func TestIssueCreate_BoardSyncFailureReportsCreatedURL(t *testing.T) {
 	})
 	defer restore()
 
-	cmd := issue.NewCommand()
+	cmd := cli.NewIssueCommand()
 	cmd.SetArgs([]string{"create", "--title", "Test Issue", "--body-file", bodyPath})
 	err := cmd.Execute()
 	if err == nil {
@@ -204,13 +201,13 @@ func TestIssueStatus_ConflictingArgsAndDryRunOptionCheck(t *testing.T) {
 	})
 	defer restore()
 
-	cmd := issue.NewCommand()
+	cmd := cli.NewIssueCommand()
 	cmd.SetArgs([]string{"status", "42", "done", "--status", "todo"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "conflicting") {
 		t.Fatalf("expected conflicting status error, got: %v", err)
 	}
 
-	cmd2 := issue.NewCommand()
+	cmd2 := cli.NewIssueCommand()
 	cmd2.SetArgs([]string{"status", "42", "done", "--dry-run"})
 	if err := cmd2.Execute(); err == nil || !strings.Contains(err.Error(), "missing option") {
 		t.Fatalf("expected dry-run missing option error, got: %v", err)
@@ -257,7 +254,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	defer restore()
 
 	// 1. Rejects CLOSED issue
-	cmd := task.NewCommand()
+	cmd := cli.NewTaskCommand()
 	cmd.SetArgs([]string{"implement", "55"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "CLOSED") {
 		t.Fatalf("expected CLOSED issue to be rejected, got: %v", err)
@@ -266,7 +263,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	// 2. Default mode: stdout is strictly pure prompt, board sync log goes to stderr
 	issueStateMock = "OPEN"
 	stdout, stderr, err := captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"implement", "55"})
 		return c.Execute()
 	})
@@ -289,7 +286,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	// 3. --out writes file and keeps stdout completely empty
 	outFile := filepath.Join(t.TempDir(), "nested", "impl-55.md")
 	stdout, stderr, err = captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"implement", "55", "--out", outFile})
 		return c.Execute()
 	})
@@ -310,7 +307,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	// 4. --json with --out returns metadata JSON on stdout without duplicating prompt
 	outFile2 := filepath.Join(t.TempDir(), "impl-55-json.md")
 	stdout, _, err = captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"implement", "55", "--json", "--out", outFile2})
 		return c.Execute()
 	})
@@ -339,7 +336,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 
 	// 4b. Pure --json (without --out) still inlines prompt on stdout
 	stdout, _, err = captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"implement", "55", "--json"})
 		return c.Execute()
 	})
@@ -363,7 +360,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	beforeSync := boardSyncCalls
 	dryOutFile := filepath.Join(t.TempDir(), "should-not-exist.md")
 	stdout, _, err = captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"implement", "55", "--dry-run", "--out", dryOutFile})
 		return c.Execute()
 	})
@@ -391,7 +388,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	// 6. Board sync failure warns on stderr without polluting stdout
 	failBoardSync = true
 	stdout, stderr, err = captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"implement", "55"})
 		return c.Execute()
 	})
@@ -432,14 +429,14 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	defer restore()
 
 	// 1. Guards: invalid --workspace, Draft, MERGED, wrong baseBranch
-	cmd := task.NewCommand()
+	cmd := cli.NewTaskCommand()
 	cmd.SetArgs([]string{"review", "55", "88", "--workspace", "reuse-impl"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "readonly | isolated") {
 		t.Fatalf("expected invalid --workspace error, got: %v", err)
 	}
 
 	prDraft = "true"
-	cmd = task.NewCommand()
+	cmd = cli.NewTaskCommand()
 	cmd.SetArgs([]string{"review", "55", "88"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "Draft") {
 		t.Fatalf("expected Draft PR rejection, got: %v", err)
@@ -447,7 +444,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	prDraft = "false"
 
 	prState = "MERGED"
-	cmd = task.NewCommand()
+	cmd = cli.NewTaskCommand()
 	cmd.SetArgs([]string{"review", "55", "88"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "MERGED") {
 		t.Fatalf("expected MERGED PR rejection, got: %v", err)
@@ -455,7 +452,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	prState = "OPEN"
 
 	prBase = "main"
-	cmd = task.NewCommand()
+	cmd = cli.NewTaskCommand()
 	cmd.SetArgs([]string{"review", "55", "88"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "targetBranch") {
 		t.Fatalf("expected wrong baseRefName rejection, got: %v", err)
@@ -464,7 +461,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 
 	// 2. Anti-spin guard: REQUEST_CHANGES on current headRefOid without --since
 	reviewsJSON = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\n- Blocker A","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"bbbbbbb2"}}]`
-	cmd = task.NewCommand()
+	cmd = cli.NewTaskCommand()
 	cmd.SetArgs([]string{"review", "55", "88"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "no new commits") {
 		t.Fatalf("expected anti-spin guard error, got: %v", err)
@@ -473,7 +470,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	// 3. Default full review uses --workspace readonly with strong read_file warning
 	reviewsJSON = "[]"
 	stdout, _, err := captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"review", "55", "88"})
 		return c.Execute()
 	})
@@ -493,7 +490,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	// 4. Auto incremental review after REQUEST_CHANGES on older commit inlines prior verbatim body
 	reviewsJSON = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\n- Blocker 1: fix nil check","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"aaaaaaa1"}}]`
 	stdout, _, err = captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"review", "55", "88", "--json"})
 		return c.Execute()
 	})
@@ -522,7 +519,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	// 5. --json with --out omits duplicate prompt from stdout JSON and writes full prompt to file
 	revOut := filepath.Join(t.TempDir(), "rev-88.md")
 	stdout, _, err = captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"review", "55", "88", "--json", "--out", revOut})
 		return c.Execute()
 	})
@@ -548,7 +545,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	// 6. Explicit --since + --workspace isolated + --dry-run + --out (must not write file)
 	dryOut := filepath.Join(t.TempDir(), "rev-dry.md")
 	stdout, _, err = captureOutputs(t, func() error {
-		c := task.NewCommand()
+		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"review", "55", "88", "--since", "1234567", "--workspace", "isolated", "--dry-run", "--out", dryOut})
 		return c.Execute()
 	})
@@ -628,7 +625,7 @@ worktree:
 	})
 
 	stdout, _, err := captureOutputs(t, func() error {
-		c := worktree.NewCommand()
+		c := cli.NewWorktreeCommand()
 		c.SetArgs([]string{"setup", "--dry-run"})
 		return c.Execute()
 	})
@@ -649,7 +646,7 @@ worktree:
 		t.Fatalf("expected symlinked main worktree to be skipped, got: %+v", mainDry)
 	}
 
-	c := worktree.NewCommand()
+	c := cli.NewWorktreeCommand()
 	c.SetArgs([]string{"setup"})
 	if err := c.Execute(); err != nil {
 		restore()
@@ -681,7 +678,7 @@ worktree:
 	})
 
 	stdout, _, err = captureOutputs(t, func() error {
-		cmd := worktree.NewCommand()
+		cmd := cli.NewWorktreeCommand()
 		cmd.SetArgs([]string{"setup", "--dry-run"})
 		return cmd.Execute()
 	})
@@ -704,7 +701,7 @@ worktree:
 
 	// 3. Failure during cp cleans up tmp directory and leaves no destination or symlink
 	_, stderr, err := captureOutputs(t, func() error {
-		cmd := worktree.NewCommand()
+		cmd := cli.NewWorktreeCommand()
 		cmd.SetArgs([]string{"setup"})
 		return cmd.Execute()
 	})
@@ -751,7 +748,7 @@ worktree:
 
 	if runtime.GOOS == "windows" {
 		_, stderr, err = captureOutputs(t, func() error {
-			cmd := worktree.NewCommand()
+			cmd := cli.NewWorktreeCommand()
 			cmd.SetArgs([]string{"setup"})
 			return cmd.Execute()
 		})
@@ -774,7 +771,7 @@ worktree:
 		return
 	}
 
-	cmd := worktree.NewCommand()
+	cmd := cli.NewWorktreeCommand()
 	cmd.SetArgs([]string{"setup"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("worktree setup success path failed: %v", err)

@@ -1,30 +1,31 @@
-package initcmd
+package cli
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
 
 	"github.com/spf13/cobra"
+
+	"github.com/AwayerCode/Andon/source/workspace"
 )
 
-// NewCommand creates the `andon init` command.
-func NewCommand() *cobra.Command {
-	var opts Options
+// NewInitCommand creates the `andon init` command.
+func NewInitCommand() *cobra.Command {
+	var opts workspace.OnboardOptions
 
 	cmd := &cobra.Command{
 		Use:   "init",
 		Short: "Initialize Andon onboarding assets in the current repo (andon.yaml / .agents/hooks.json / .agents/skills/andon-*)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			res, err := Run(cmd.Context(), opts)
+			res, err := workspace.Onboard(cmd.Context(), opts)
 			if err != nil {
 				return fmt.Errorf("[andon-init] %w", err)
 			}
 			if opts.DryRun {
 				return writeJSON(cmd.OutOrStdout(), res)
 			}
-			printSummary(cmd.OutOrStdout(), res)
+			printOnboardSummary(cmd.OutOrStdout(), res)
 			return nil
 		},
 	}
@@ -38,16 +39,7 @@ func NewCommand() *cobra.Command {
 	return cmd
 }
 
-func writeJSON(w io.Writer, v any) error {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	_, err = fmt.Fprintln(w, string(b))
-	return err
-}
-
-func printSummary(w io.Writer, res *Result) {
+func printOnboardSummary(w io.Writer, res *workspace.OnboardResult) {
 	fmt.Fprintf(w, "Andon project onboarding complete: %s (targetBranch: %s)\n", res.RepoRoot, res.TargetBranch)
 	printFileAction(w, res.Config)
 	printFileAction(w, res.Hooks)
@@ -56,11 +48,11 @@ func printSummary(w io.Writer, res *Result) {
 			fmt.Fprintf(w, "  %-9s %s (%s)\n", item.Status, item.Name, item.Path)
 		}
 	} else if res.NoSkills {
-		fmt.Fprintf(w, "  %-9s %s\n", StatusSkipped, ".agents/skills/andon-* (--no-skills)")
+		fmt.Fprintf(w, "  %-9s %s\n", workspace.StatusSkipped, ".agents/skills/andon-* (--no-skills)")
 	}
 }
 
-func printFileAction(w io.Writer, a FileAction) {
+func printFileAction(w io.Writer, a workspace.FileAction) {
 	if a.Detail != "" {
 		fmt.Fprintf(w, "  %-9s %s (%s) — %s\n", a.Status, a.Name, a.Path, a.Detail)
 		return

@@ -12,10 +12,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/AwayerCode/Andon/source/doctor"
-	"github.com/AwayerCode/Andon/source/initcmd"
+	"github.com/AwayerCode/Andon/source/cli"
 	"github.com/AwayerCode/Andon/source/shared"
-	"github.com/AwayerCode/Andon/source/skill"
+	"github.com/AwayerCode/Andon/source/workspace"
 )
 
 func mockGitAndGH(t *testing.T, repoRoot, originHead, currentBranch, repoOwner string) func() {
@@ -56,24 +55,24 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	defer restore()
 
 	// 1. Default `andon init`
-	res, err := initcmd.Run(context.Background(), initcmd.Options{})
+	res, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{})
 	if err != nil {
 		t.Fatalf("initcmd.Run failed: %v", err)
 	}
 	if res.TargetBranch != "develop" {
 		t.Fatalf("expected targetBranch=develop from origin/HEAD, got %q", res.TargetBranch)
 	}
-	if res.Config.Status != initcmd.StatusCreated {
+	if res.Config.Status != workspace.StatusCreated {
 		t.Fatalf("expected config StatusCreated, got %+v", res.Config)
 	}
-	if res.Hooks.Status != initcmd.StatusCreated {
+	if res.Hooks.Status != workspace.StatusCreated {
 		t.Fatalf("expected hooks StatusCreated, got %+v", res.Hooks)
 	}
 	if res.Skills == nil || len(res.Skills.Items) != 5 {
 		t.Fatalf("expected 5 installed skills, got %+v", res.Skills)
 	}
 	for _, item := range res.Skills.Items {
-		if item.Status != skill.StatusCreated {
+		if item.Status != workspace.StatusCreated {
 			t.Fatalf("expected skill StatusCreated, got %+v", item)
 		}
 	}
@@ -115,34 +114,34 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(customYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	res2, err := initcmd.Run(context.Background(), initcmd.Options{})
+	res2, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{})
 	if err != nil {
 		t.Fatalf("second initcmd.Run failed: %v", err)
 	}
-	if res2.Config.Status != initcmd.StatusSkipped {
+	if res2.Config.Status != workspace.StatusSkipped {
 		t.Fatalf("expected existing andon.yaml to be skipped, got %+v", res2.Config)
 	}
 	if string(mustReadFile(t, cfgPath)) != customYAML {
 		t.Fatal("existing andon.yaml must not be overwritten without --force")
 	}
-	if res2.Hooks.Status != initcmd.StatusUnchanged {
+	if res2.Hooks.Status != workspace.StatusUnchanged {
 		t.Fatalf("expected identical hooks.json to be unchanged, got %+v", res2.Hooks)
 	}
 	for _, item := range res2.Skills.Items {
-		if item.Status != skill.StatusUnchanged {
+		if item.Status != workspace.StatusUnchanged {
 			t.Fatalf("expected identical skill to be unchanged, got %+v", item)
 		}
 	}
 
 	// 3. --force overwrites existing andon.yaml
-	resForce, err := initcmd.Run(context.Background(), initcmd.Options{
+	resForce, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
 		TargetBranch: "release/v2",
 		Force:        true,
 	})
 	if err != nil {
 		t.Fatalf("initcmd.Run --force failed: %v", err)
 	}
-	if resForce.Config.Status != initcmd.StatusUpdated {
+	if resForce.Config.Status != workspace.StatusUpdated {
 		t.Fatalf("expected andon.yaml StatusUpdated on --force, got %+v", resForce.Config)
 	}
 	cfgAfter, err := shared.LoadConfigFromFile(repo, cfgPath)
@@ -160,7 +159,7 @@ func TestInit_BranchFallbackWithBoardAndNoSkills(t *testing.T) {
 	restore1 := mockGitAndGH(t, repo1, "", "trunk", "AcmeOrg")
 	defer restore1()
 
-	res1, err := initcmd.Run(context.Background(), initcmd.Options{
+	res1, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
 		WithBoard: true,
 		NoSkills:  true,
 	})
@@ -189,7 +188,7 @@ func TestInit_BranchFallbackWithBoardAndNoSkills(t *testing.T) {
 	restore2 := mockGitAndGH(t, repo2, "", "", "")
 	defer restore2()
 
-	res2, err := initcmd.Run(context.Background(), initcmd.Options{
+	res2, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
 		WithBoard: true,
 		NoSkills:  true,
 	})
@@ -239,11 +238,11 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resMerge, err := initcmd.Run(context.Background(), initcmd.Options{NoSkills: true})
+	resMerge, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{NoSkills: true})
 	if err != nil {
 		t.Fatalf("merge init failed: %v", err)
 	}
-	if resMerge.Hooks.Status != initcmd.StatusMerged {
+	if resMerge.Hooks.Status != workspace.StatusMerged {
 		t.Fatalf("expected hooks StatusMerged, got %+v", resMerge.Hooks)
 	}
 	mergedRaw := string(mustReadFile(t, hooksPath))
@@ -286,7 +285,7 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	_, err = initcmd.Run(context.Background(), initcmd.Options{})
+	_, err = workspace.Onboard(context.Background(), workspace.OnboardOptions{})
 	if err == nil || !strings.Contains(err.Error(), "--force") {
 		t.Fatalf("expected conflict error mentioning --force, got: %v", err)
 	}
@@ -302,11 +301,11 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 	}
 
 	// With --force: updates ONLY andon-workflow-gate and preserves other-hook
-	resForce, err := initcmd.Run(context.Background(), initcmd.Options{Force: true, NoSkills: true})
+	resForce, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{Force: true, NoSkills: true})
 	if err != nil {
 		t.Fatalf("init --force failed: %v", err)
 	}
-	if resForce.Hooks.Status != initcmd.StatusUpdated {
+	if resForce.Hooks.Status != workspace.StatusUpdated {
 		t.Fatalf("expected hooks StatusUpdated with --force, got %+v", resForce.Hooks)
 	}
 	var updatedObj map[string]any
@@ -332,7 +331,7 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 	if err := os.WriteFile(modSkill, []byte("CUSTOM_CI_SKILL"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := initcmd.Run(context.Background(), initcmd.Options{}); err == nil || !strings.Contains(err.Error(), "--force") {
+	if _, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{}); err == nil || !strings.Contains(err.Error(), "--force") {
 		t.Fatalf("expected skill conflict error mentioning --force, got: %v", err)
 	}
 	if _, statErr := os.Stat(filepath.Join(repoSkillConflict, "andon.yaml")); !errors.Is(statErr, os.ErrNotExist) {
@@ -364,7 +363,7 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if _, err := initcmd.Run(context.Background(), initcmd.Options{Force: true}); err == nil {
+			if _, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{Force: true}); err == nil {
 				t.Fatalf("expected error for broken hooks.json (%s)", tc.name)
 			}
 			if string(mustReadFile(t, p)) != tc.content {
@@ -383,18 +382,18 @@ func TestInit_DryRunCLIAndOutsideGitRepo(t *testing.T) {
 	defer restore()
 
 	var out bytes.Buffer
-	cmd := initcmd.NewCommand()
+	cmd := cli.NewInitCommand()
 	cmd.SetOut(&out)
 	cmd.SetArgs([]string{"--dry-run"})
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("andon init --dry-run failed: %v", err)
 	}
 
-	var plan initcmd.Result
+	var plan workspace.OnboardResult
 	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
 		t.Fatalf("failed decoding init --dry-run JSON: %v\nraw=%s", err, out.String())
 	}
-	if !plan.DryRun || plan.Config.Status != initcmd.StatusCreated || plan.Hooks.Status != initcmd.StatusCreated || plan.Skills == nil || len(plan.Skills.Items) != 5 {
+	if !plan.DryRun || plan.Config.Status != workspace.StatusCreated || plan.Hooks.Status != workspace.StatusCreated || plan.Skills == nil || len(plan.Skills.Items) != 5 {
 		t.Fatalf("unexpected init --dry-run plan: %+v", plan)
 	}
 
@@ -410,13 +409,13 @@ func TestInit_DryRunCLIAndOutsideGitRepo(t *testing.T) {
 	// Outside git repo fails cleanly
 	restoreOutside := mockGitAndGH(t, "", "", "", "")
 	defer restoreOutside()
-	cmdOut := initcmd.NewCommand()
+	cmdOut := cli.NewInitCommand()
 	if err := cmdOut.Execute(); err == nil || !strings.Contains(err.Error(), "Git repository") {
 		t.Fatalf("expected git repo error outside repo, got: %v", err)
 	}
 }
 
-func findCheck(t *testing.T, r *doctor.Report, name string) doctor.CheckItem {
+func findCheck(t *testing.T, r *workspace.DoctorReport, name string) workspace.CheckItem {
 	t.Helper()
 	for _, c := range r.Checks {
 		if c.Name == name {
@@ -424,7 +423,7 @@ func findCheck(t *testing.T, r *doctor.Report, name string) doctor.CheckItem {
 		}
 	}
 	t.Fatalf("check %q not found in report: %+v", name, r.Checks)
-	return doctor.CheckItem{}
+	return workspace.CheckItem{}
 }
 
 func makeHealthyRepo(t *testing.T, withBoard bool) string {
@@ -432,7 +431,7 @@ func makeHealthyRepo(t *testing.T, withBoard bool) string {
 	repo := t.TempDir()
 	restore := mockGitAndGH(t, repo, "refs/remotes/origin/main", "main", "TestOrg")
 	defer restore()
-	if _, err := initcmd.Run(context.Background(), initcmd.Options{WithBoard: withBoard}); err != nil {
+	if _, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{WithBoard: withBoard}); err != nil {
 		t.Fatalf("failed preparing repo via initcmd: %v", err)
 	}
 	return repo
@@ -451,17 +450,17 @@ func TestDoctor_HealthyBoardlessAndWithBoard(t *testing.T) {
 	})
 	defer restore1()
 
-	deps1 := doctor.Deps{
+	deps1 := workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 		HomeDir:  func() (string, error) { return home, nil },
 		RepoRoot: func() (string, error) { return repoBoardless, nil },
 		Getenv:   func(string) string { return "" },
 	}
-	rep1 := doctor.Run(context.Background(), deps1)
+	rep1 := workspace.Diagnose(context.Background(), deps1)
 	if rep1.HasFailures() || rep1.Summary.Warn != 0 || rep1.Summary.OK != 5 || rep1.Summary.Skip != 1 {
 		t.Fatalf("expected 5 ok, 1 skip, 0 warn, 0 fail; got summary=%+v checks=%+v", rep1.Summary, rep1.Checks)
 	}
-	if c := findCheck(t, rep1, "board"); c.Status != doctor.StatusSkip {
+	if c := findCheck(t, rep1, "board"); c.Status != workspace.CheckSkip {
 		t.Fatalf("expected board skip in boardless mode, got %+v", c)
 	}
 
@@ -482,17 +481,17 @@ func TestDoctor_HealthyBoardlessAndWithBoard(t *testing.T) {
 	})
 	defer restore2()
 
-	deps2 := doctor.Deps{
+	deps2 := workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 		HomeDir:  func() (string, error) { return home, nil },
 		RepoRoot: func() (string, error) { return repoBoard, nil },
 		Getenv:   func(string) string { return "" },
 	}
-	rep2 := doctor.Run(context.Background(), deps2)
+	rep2 := workspace.Diagnose(context.Background(), deps2)
 	if rep2.HasFailures() || rep2.Summary.Warn != 0 || rep2.Summary.OK != 6 {
 		t.Fatalf("expected all 6 ok with connected board; got summary=%+v checks=%+v", rep2.Summary, rep2.Checks)
 	}
-	if c := findCheck(t, rep2, "board"); c.Status != doctor.StatusOK {
+	if c := findCheck(t, rep2, "board"); c.Status != workspace.CheckOK {
 		t.Fatalf("expected board ok, got %+v", c)
 	}
 }
@@ -507,7 +506,7 @@ func TestDoctor_NonGitDirectorySkipsCleanly(t *testing.T) {
 	})
 	defer restore()
 
-	rep := doctor.Run(context.Background(), doctor.Deps{
+	rep := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 		HomeDir:  func() (string, error) { return home, nil },
 		RepoRoot: func() (string, error) { return "", errors.New("not a git repository") },
@@ -517,11 +516,11 @@ func TestDoctor_NonGitDirectorySkipsCleanly(t *testing.T) {
 		t.Fatalf("non-git directory should not fail or warn when git/gh ok: summary=%+v checks=%+v", rep.Summary, rep.Checks)
 	}
 	for _, name := range []string{"config", "board", "hooks"} {
-		if c := findCheck(t, rep, name); c.Status != doctor.StatusSkip {
+		if c := findCheck(t, rep, name); c.Status != workspace.CheckSkip {
 			t.Fatalf("expected %s to be skip outside git repo, got %+v", name, c)
 		}
 	}
-	if c := findCheck(t, rep, "skills"); c.Status != doctor.StatusOK || !strings.Contains(c.Message, "embedded") {
+	if c := findCheck(t, rep, "skills"); c.Status != workspace.CheckOK || !strings.Contains(c.Message, "embedded") {
 		t.Fatalf("expected skills ok with embedded fallback outside git repo, got %+v", c)
 	}
 }
@@ -530,7 +529,7 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 	home := t.TempDir()
 
 	// 1. Missing git and missing gh -> both fail
-	repMissingTools := doctor.Run(context.Background(), doctor.Deps{
+	repMissingTools := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "", errors.New("not found") },
 		HomeDir:  func() (string, error) { return home, nil },
 		RepoRoot: func() (string, error) { return "", errors.New("no git") },
@@ -539,10 +538,10 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 	if !repMissingTools.HasFailures() {
 		t.Fatal("expected failures when git and gh are missing")
 	}
-	if c := findCheck(t, repMissingTools, "git"); c.Status != doctor.StatusFail {
+	if c := findCheck(t, repMissingTools, "git"); c.Status != workspace.CheckFail {
 		t.Fatalf("expected git fail, got %+v", c)
 	}
-	if c := findCheck(t, repMissingTools, "gh"); c.Status != doctor.StatusFail || !strings.Contains(c.Hint, "gh auth login") {
+	if c := findCheck(t, repMissingTools, "gh"); c.Status != workspace.CheckFail || !strings.Contains(c.Hint, "gh auth login") {
 		t.Fatalf("expected gh fail with auth login hint, got %+v", c)
 	}
 
@@ -555,13 +554,13 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 	})
 	defer restoreUnauth()
 
-	repUnauth := doctor.Run(context.Background(), doctor.Deps{
+	repUnauth := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 		HomeDir:  func() (string, error) { return home, nil },
 		RepoRoot: func() (string, error) { return "", errors.New("no git") },
 		Getenv:   func(string) string { return "" },
 	})
-	if c := findCheck(t, repUnauth, "gh"); c.Status != doctor.StatusFail || !strings.Contains(c.Hint, "gh auth login") {
+	if c := findCheck(t, repUnauth, "gh"); c.Status != workspace.CheckFail || !strings.Contains(c.Hint, "gh auth login") {
 		t.Fatalf("expected gh fail when unauthenticated, got %+v", c)
 	}
 
@@ -578,13 +577,13 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 	})
 	defer restoreOKAuth()
 
-	repBadCfg := doctor.Run(context.Background(), doctor.Deps{
+	repBadCfg := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 		HomeDir:  func() (string, error) { return home, nil },
 		RepoRoot: func() (string, error) { return repoBadCfg, nil },
 		Getenv:   func(string) string { return "" },
 	})
-	if c := findCheck(t, repBadCfg, "config"); c.Status != doctor.StatusFail {
+	if c := findCheck(t, repBadCfg, "config"); c.Status != workspace.CheckFail {
 		t.Fatalf("expected config fail for invalid andon.yaml, got %+v", c)
 	}
 
@@ -599,13 +598,13 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 	})
 	defer restoreBoardFail()
 
-	repBoardFail := doctor.Run(context.Background(), doctor.Deps{
+	repBoardFail := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 		HomeDir:  func() (string, error) { return home, nil },
 		RepoRoot: func() (string, error) { return repoBoardFail, nil },
 		Getenv:   func(string) string { return "" },
 	})
-	if c := findCheck(t, repBoardFail, "board"); c.Status != doctor.StatusFail || !strings.Contains(c.Hint, "gh auth refresh -s project") {
+	if c := findCheck(t, repBoardFail, "board"); c.Status != workspace.CheckFail || !strings.Contains(c.Hint, "gh auth refresh -s project") {
 		t.Fatalf("expected board fail with refresh hint, got %+v", c)
 	}
 }
@@ -623,7 +622,7 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 		`ANDON_DEBUG=1 andon hook pre-tool-use`,
 	}
 	for _, cmd := range validCmds {
-		if !doctor.IsAndonPreToolUseCommand(cmd) {
+		if !workspace.IsAndonPreToolUseCommand(cmd) {
 			t.Fatalf("expected IsAndonPreToolUseCommand(%q) == true", cmd)
 		}
 	}
@@ -635,7 +634,7 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 		"andon hook post-tool-use",
 	}
 	for _, cmd := range invalidCmds {
-		if doctor.IsAndonPreToolUseCommand(cmd) {
+		if workspace.IsAndonPreToolUseCommand(cmd) {
 			t.Fatalf("expected IsAndonPreToolUseCommand(%q) == false", cmd)
 		}
 	}
@@ -670,13 +669,13 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoWinHook, ".agents", "hooks.json"), []byte(winHooksJSON), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	repWin := doctor.Run(context.Background(), doctor.Deps{
+	repWin := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return `C:\Tools\` + file + `.exe`, nil },
 		HomeDir:  func() (string, error) { return home, nil },
 		RepoRoot: func() (string, error) { return repoWinHook, nil },
 		Getenv:   func(string) string { return "" },
 	})
-	if c := findCheck(t, repWin, "hooks"); c.Status != doctor.StatusOK {
+	if c := findCheck(t, repWin, "hooks"); c.Status != workspace.CheckOK {
 		t.Fatalf("expected hooks ok for Windows andon.exe path, got %+v", c)
 	}
 
@@ -684,13 +683,13 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoWinHook, ".agents", "hooks.json"), []byte(`{invalid`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	repBroken := doctor.Run(context.Background(), doctor.Deps{
+	repBroken := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 		HomeDir:  func() (string, error) { return home, nil },
 		RepoRoot: func() (string, error) { return repoWinHook, nil },
 		Getenv:   func(string) string { return "" },
 	})
-	if c := findCheck(t, repBroken, "hooks"); c.Status != doctor.StatusFail {
+	if c := findCheck(t, repBroken, "hooks"); c.Status != workspace.CheckFail {
 		t.Fatalf("expected hooks fail for corrupt JSON, got %+v", c)
 	}
 
@@ -698,13 +697,13 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 	if err := os.Remove(filepath.Join(repoWinHook, ".agents", "hooks.json")); err != nil {
 		t.Fatal(err)
 	}
-	repMissing := doctor.Run(context.Background(), doctor.Deps{
+	repMissing := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 		HomeDir:  func() (string, error) { return home, nil },
 		RepoRoot: func() (string, error) { return repoWinHook, nil },
 		Getenv:   func(string) string { return "" },
 	})
-	if c := findCheck(t, repMissing, "hooks"); c.Status != doctor.StatusWarn || !strings.Contains(c.Hint, "andon init") {
+	if c := findCheck(t, repMissing, "hooks"); c.Status != workspace.CheckWarn || !strings.Contains(c.Hint, "andon init") {
 		t.Fatalf("expected hooks warn with andon init hint when missing, got %+v", c)
 	}
 	if repMissing.HasFailures() {
@@ -724,8 +723,8 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 	})
 	defer restore()
 
-	baseDeps := func(envDir string) doctor.Deps {
-		return doctor.Deps{
+	baseDeps := func(envDir string) workspace.DoctorDeps {
+		return workspace.DoctorDeps{
 			LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 			HomeDir:  func() (string, error) { return home, nil },
 			RepoRoot: func() (string, error) { return repo, nil },
@@ -748,8 +747,8 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 	if err := os.WriteFile(designPath, crlfBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	repCRLF := doctor.Run(context.Background(), baseDeps(""))
-	if c := findCheck(t, repCRLF, "skills"); c.Status != doctor.StatusOK {
+	repCRLF := workspace.Diagnose(context.Background(), baseDeps(""))
+	if c := findCheck(t, repCRLF, "skills"); c.Status != workspace.CheckOK {
 		t.Fatalf("CRLF-equivalent project skill must not warn as drift, got %+v", c)
 	}
 
@@ -757,11 +756,11 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 	if err := os.WriteFile(designPath, []byte("DRIFTED CONTENT"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	repDrift := doctor.Run(context.Background(), baseDeps(""))
+	repDrift := workspace.Diagnose(context.Background(), baseDeps(""))
 	if repDrift.HasFailures() {
 		t.Fatalf("skill drift must warn without failing: %+v", repDrift.Summary)
 	}
-	if c := findCheck(t, repDrift, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "andon-design") || !strings.Contains(c.Hint, "andon skill install --force") {
+	if c := findCheck(t, repDrift, "skills"); c.Status != workspace.CheckWarn || !strings.Contains(c.Message, "andon-design") || !strings.Contains(c.Hint, "andon skill install --force") {
 		t.Fatalf("expected skills drift warn with install --force hint, got %+v", c)
 	}
 
@@ -781,11 +780,11 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 		}
 	}
 
-	repLegacy := doctor.Run(context.Background(), baseDeps(""))
+	repLegacy := workspace.Diagnose(context.Background(), baseDeps(""))
 	if repLegacy.HasFailures() {
 		t.Fatalf("legacy global skills must only warn, not fail: %+v", repLegacy.Summary)
 	}
-	if c := findCheck(t, repLegacy, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "andon-manage") || !strings.Contains(c.Message, "legacy global") {
+	if c := findCheck(t, repLegacy, "skills"); c.Status != workspace.CheckWarn || !strings.Contains(c.Message, "andon-manage") || !strings.Contains(c.Message, "legacy global") {
 		t.Fatalf("expected legacy global skills warn, got %+v", c)
 	}
 	// Verify doctor is strictly read-only and did NOT delete legacy global skills
@@ -797,8 +796,8 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 
 	// 3. ANDON_SKILL_DIR incomplete -> warn; complete -> source=env
 	envSkillsDir := t.TempDir()
-	repEnvMissing := doctor.Run(context.Background(), baseDeps(envSkillsDir))
-	if c := findCheck(t, repEnvMissing, "skills"); c.Status != doctor.StatusWarn || !strings.Contains(c.Message, "ANDON_SKILL_DIR") {
+	repEnvMissing := workspace.Diagnose(context.Background(), baseDeps(envSkillsDir))
+	if c := findCheck(t, repEnvMissing, "skills"); c.Status != workspace.CheckWarn || !strings.Contains(c.Message, "ANDON_SKILL_DIR") {
 		t.Fatalf("expected warn for incomplete ANDON_SKILL_DIR, got %+v", c)
 	}
 	for _, role := range shared.ManagedSkillRoles {
@@ -814,8 +813,8 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 	if err := os.RemoveAll(legacyRoot); err != nil {
 		t.Fatal(err)
 	}
-	repEnvOK := doctor.Run(context.Background(), baseDeps(envSkillsDir))
-	if c := findCheck(t, repEnvOK, "skills"); c.Status != doctor.StatusOK || !strings.Contains(c.Message, "source=env") {
+	repEnvOK := workspace.Diagnose(context.Background(), baseDeps(envSkillsDir))
+	if c := findCheck(t, repEnvOK, "skills"); c.Status != workspace.CheckOK || !strings.Contains(c.Message, "source=env") {
 		t.Fatalf("expected skills ok with source=env, got %+v", c)
 	}
 }
@@ -859,13 +858,13 @@ func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
 
 	// 1. Healthy JSON output -> nil error (exit 0)
 	var outOK bytes.Buffer
-	cmdOK := doctor.NewCommand()
+	cmdOK := cli.NewDoctorCommand()
 	cmdOK.SetOut(&outOK)
 	cmdOK.SetArgs([]string{"--json"})
 	if err := cmdOK.Execute(); err != nil {
 		t.Fatalf("expected andon doctor --json to succeed, got: %v\nstdout=%s", err, outOK.String())
 	}
-	var parsedOK doctor.Report
+	var parsedOK workspace.DoctorReport
 	if err := json.Unmarshal(outOK.Bytes(), &parsedOK); err != nil {
 		t.Fatalf("invalid JSON from andon doctor --json: %v\nraw=%s", err, outOK.String())
 	}
@@ -878,14 +877,14 @@ func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
 		t.Fatal(err)
 	}
 	var outFail bytes.Buffer
-	cmdFail := doctor.NewCommand()
+	cmdFail := cli.NewDoctorCommand()
 	cmdFail.SetOut(&outFail)
 	cmdFail.SetArgs([]string{"--json"})
 	err := cmdFail.Execute()
 	if err == nil {
 		t.Fatalf("expected andon doctor --json to return error on blocking failure, stdout=%s", outFail.String())
 	}
-	var parsedFail doctor.Report
+	var parsedFail workspace.DoctorReport
 	if decErr := json.Unmarshal(outFail.Bytes(), &parsedFail); decErr != nil {
 		t.Fatalf("expected valid JSON output even on failure: %v\nraw=%s", decErr, outFail.String())
 	}
