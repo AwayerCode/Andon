@@ -384,21 +384,23 @@ func PlanDispatch(items []BoardItem, activeIssues map[int]bool, activeWriteScope
 	return batch
 }
 
-// AgentSpec describes the local headless Agent CLI command used to execute implement/review packets.
+// AgentSpec describes the local headless Agent CLI command used to execute coordinator prompts.
 type AgentSpec struct {
-	Name string
-	Args []string
+	Name       string
+	Args       []string
+	PromptFlag string // optional flag taking prompt as its value (e.g. "-p" for agy); empty passes prompt via stdin
 }
 
-// Display returns a concise human-readable command label for the TUI header.
+// Display returns a concise human-readable command label for the TUI header and dry-run output.
 func (a AgentSpec) Display() string {
 	if a.Name == "" {
 		return "(none)"
 	}
-	if len(a.Args) == 0 {
-		return a.Name
+	parts := append([]string{a.Name}, a.Args...)
+	if a.PromptFlag != "" {
+		parts = append(parts, a.PromptFlag, "<prompt>")
 	}
-	return a.Name + " " + strings.Join(a.Args, " ")
+	return strings.Join(parts, " ")
 }
 
 // BuildAgentSpec turns a semantic {agent, model, effort} config into the concrete headless
@@ -423,14 +425,15 @@ func BuildAgentSpec(roleCfg shared.AgentRoleConfig) (AgentSpec, error) {
 	name := parts[0]
 	switch strings.ToLower(name) {
 	case "agy":
-		args := []string{"-p", "--dangerously-skip-permissions", "--output-format", "stream-json"}
+		// agy requires `-p <prompt>` as a value flag after other flags (not a boolean stdin flag).
+		args := []string{"--dangerously-skip-permissions", "--output-format", "stream-json"}
 		if model != "" {
 			args = append(args, "--model", model)
 		}
 		if effort != "" {
 			args = append(args, "--effort", effort)
 		}
-		return AgentSpec{Name: name, Args: args}, nil
+		return AgentSpec{Name: name, Args: args, PromptFlag: "-p"}, nil
 
 	case "claude":
 		args := []string{"-p", "--dangerously-skip-permissions", "--verbose", "--output-format", "stream-json"}
@@ -641,6 +644,11 @@ func FormatStreamLogLine(raw string) []string {
 		return []string{raw}
 	}
 
+	// Antigravity (`agy --output-format stream-json`) uses top-level `"event": "init" | "step_update" | "result"`.
+	if agyEvent, ok := obj["event"].(string); ok && agyEvent != "" {
+		return extractAgyStreamLines(agyEvent, obj)
+	}
+
 	evType, _ := obj["type"].(string)
 	switch evType {
 	case "assistant":
@@ -673,6 +681,59 @@ func FormatStreamLogLine(raw string) []string {
 		if text := firstNonEmptyString(obj, "text", "delta", "message"); text != "" {
 			return []string{clipLogSnippet(text, 140)}
 		}
+		return nil
+	}
+}
+
+func extractAgyStreamLines(ev string, obj map[string]any) []string {
+	switch ev {
+	case "init":
+		if initObj, ok := obj["init"].(map[string]any); ok {
+			if model := firstNonEmptyString(initObj, "model"); model != "" {
+				return []string{"[session] model=" + model}
+			}
+		}
+		return nil
+	case "step_update":
+		su, ok := obj["step_update"].(map[string]any)
+		if !ok {
+			return nil
+		}
+		stepType := firstNonEmptyString(su, "step_type")
+		state := firstNonEmptyString(su, "state")
+		if stepType == "user_input" {
+			return nil
+		}
+		if delta := firstNonEmptyString(su, "text_delta"); delta != "" {
+			return []string{"[agent] " + clipLogSnippet(delta, 140)}
+		}
+		if toolName := firstNonEmptyString(su, "tool_name", "name"); toolName != "" {
+			if state == "" || state == "ACTIVE" || state == "RUNNING" {
+				summary := firstNonEmptyString(su, "command", "CommandLine", "path", "Path", "summary")
+				if summary != "" {
+					return []string{fmt.Sprintf("[tool] %s: %s", toolName, clipLogSnippet(summary, 110))}
+				}
+				return []string{"[tool] " + toolName}
+			}
+			return nil
+		}
+		if stepType != "" && stepType != "agent_response" && (state == "ACTIVE" || state == "DONE") {
+			return []string{fmt.Sprintf("[step] %s (%s)", stepType, strings.ToLower(state))}
+		}
+		return nil
+	case "result":
+		if resObj, ok := obj["result"].(map[string]any); ok {
+			status := firstNonEmptyString(resObj, "status")
+			resp := firstNonEmptyString(resObj, "response", "error")
+			if resp != "" {
+				return []string{fmt.Sprintf("[done] %s: %s", status, clipLogSnippet(resp, 120))}
+			}
+			if status != "" {
+				return []string{"[done] " + status}
+			}
+		}
+		return nil
+	default:
 		return nil
 	}
 }
@@ -730,6 +791,11 @@ func extractCodexItemLines(obj map[string]any) []string {
 	if !ok {
 		return nil
 	}
+	// Antigravity (`agy --output-format stream-json`) uses top-level `"event": "init" | "step_update" | "result"`.
+	if agyEvent, ok := obj["event"].(string); ok && agyEvent != "" {
+		return extractAgyStreamLines(agyEvent, obj)
+	}
+
 	evType, _ := obj["type"].(string)
 	iType, _ := item["type"].(string)
 	switch iType {
@@ -867,9 +933,15 @@ func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item 
 
 func runAgentProcess(ctx context.Context, dir string, agent AgentSpec, prompt string, logs *LogBuffer) error {
 	logs.Append(fmt.Sprintf("Spawning coordinator (%s) in %s", agent.Display(), dir))
-	cmd := exec.CommandContext(ctx, agent.Name, agent.Args...)
+	cmdArgs := append([]string(nil), agent.Args...)
+	if agent.PromptFlag != "" {
+		cmdArgs = append(cmdArgs, agent.PromptFlag, prompt)
+	}
+	cmd := exec.CommandContext(ctx, agent.Name, cmdArgs...)
 	cmd.Dir = dir
-	cmd.Stdin = strings.NewReader(prompt)
+	if agent.PromptFlag == "" {
+		cmd.Stdin = strings.NewReader(prompt)
+	}
 	configureAgentCmd(cmd)
 
 	lw := &logLineWriter{logs: logs, parseStream: true}

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/AwayerCode/Andon/source/auto"
@@ -300,7 +302,7 @@ func TestAuto_BoardModelInteractiveTransitions(t *testing.T) {
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	// Trigger a clean refresh when not scanning by testing direct key transitions after initial render.
 	viewBefore := m.View()
-	if !strings.Contains(viewBefore, "Andon ·") || !strings.Contains(viewBefore, "ON") || !strings.Contains(viewBefore, "PAUSE") || !strings.Contains(viewBefore, "OFF") {
+	if !strings.Contains(viewBefore, "Andon") || !strings.Contains(viewBefore, "ON") || !strings.Contains(viewBefore, "PAUSE") || !strings.Contains(viewBefore, "OFF") {
 		t.Fatalf("unexpected initial board view:\n%s", viewBefore)
 	}
 	for _, colTitle := range []string{"Todo", "In progress", "In review", "Done"} {
@@ -443,22 +445,25 @@ func TestAuto_BoardLineSwitchAndSingleClickModal(t *testing.T) {
 		t.Fatalf("expected wrapped multi-line card title to be readable on 88-col board:\n%s", rendered)
 	}
 
-	// Top bar prefix: " Andon · demo-repo (dev)  " = width 27.
-	// Segments: " ON " (27..30), gap (31), " PAUSE " (32..38), gap (39), " OFF " (40..44).
+	// Locate ON / PAUSE / OFF button X coordinates dynamically on line 0 (display-width safe).
+	plainLine0 := stripANSIForTest(lines[0])
+	onX := lipgloss.Width(plainLine0[:strings.Index(plainLine0, " ON ")]) + 1
+	pauseX := lipgloss.Width(plainLine0[:strings.Index(plainLine0, " PAUSE ")]) + 1
+	offX := lipgloss.Width(plainLine0[:strings.Index(plainLine0, " OFF ")]) + 1
 	// 1. Click ON -> dispatches 2 tasks (2/2).
-	_, _ = m.Update(tea.MouseMsg{X: 28, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	_, _ = m.Update(tea.MouseMsg{X: onX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	if !strings.Contains(m.View(), "Line ON") || !strings.Contains(m.View(), "2/2") {
 		t.Fatalf("expected clicking ON to dispatch 2 tasks:\n%s", m.View())
 	}
 
 	// 2. Click PAUSE -> keeps active 2/2 draining without killing them.
-	_, _ = m.Update(tea.MouseMsg{X: 35, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	_, _ = m.Update(tea.MouseMsg{X: pauseX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	if !strings.Contains(m.View(), "Line PAUSED") || !strings.Contains(m.View(), "2/2") {
 		t.Fatalf("expected clicking PAUSE to keep 2 active tasks draining:\n%s", m.View())
 	}
 
 	// 3. Click OFF -> immediately cancels all active tasks (0/2).
-	_, _ = m.Update(tea.MouseMsg{X: 42, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	_, _ = m.Update(tea.MouseMsg{X: offX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	if !strings.Contains(m.View(), "Line OFF") || !strings.Contains(m.View(), "0/2") {
 		t.Fatalf("expected clicking OFF to stop all active tasks (0/2):\n%s", m.View())
 	}
@@ -805,8 +810,8 @@ func TestAuto_SemanticAgentBuilderStageRoutingAndStreamFormatter(t *testing.T) {
 		},
 	}
 	implSpec, err := auto.ResolveStageAgent(cfg, "", auto.StageImplement, noEnv, allFound)
-	if err != nil || implSpec.Display() != "agy -p --dangerously-skip-permissions --output-format stream-json --model gemini-2.5-pro --effort high" {
-		t.Fatalf("unexpected implement spec: %q err=%v", implSpec.Display(), err)
+	if err != nil || implSpec.PromptFlag != "-p" || implSpec.Display() != "agy --dangerously-skip-permissions --output-format stream-json --model gemini-2.5-pro --effort high -p <prompt>" {
+		t.Fatalf("unexpected implement spec: %q flag=%q err=%v", implSpec.Display(), implSpec.PromptFlag, err)
 	}
 	revSpec, err := auto.ResolveStageAgent(cfg, "", auto.StageReview, noEnv, allFound)
 	if err != nil || revSpec.Display() != "codex exec --dangerously-bypass-approvals-and-sandbox --json --model o3 -c model_reasoning_effort=high -" {
@@ -817,7 +822,19 @@ func TestAuto_SemanticAgentBuilderStageRoutingAndStreamFormatter(t *testing.T) {
 		t.Fatalf("unexpected fix spec: %q err=%v", fixSpec.Display(), err)
 	}
 
-	// 3. Stream JSONL formatter extracts clean live lines and suppresses noisy init/user dumps.
+	// 3. Stream JSONL formatter extracts clean live lines for agy, claude, and codex, and suppresses noisy init dumps.
+	agyInit := auto.FormatStreamLogLine(`{"event":"init","init":{"model":"gemini-4-hydrogen-medium"}}`)
+	if len(agyInit) != 1 || agyInit[0] != "[session] model=gemini-4-hydrogen-medium" {
+		t.Fatalf("unexpected agy init parse: %#v", agyInit)
+	}
+	agyDelta := auto.FormatStreamLogLine(`{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Implementing Issue #33"}}`)
+	if len(agyDelta) != 1 || agyDelta[0] != "[agent] Implementing Issue #33" {
+		t.Fatalf("unexpected agy step_update parse: %#v", agyDelta)
+	}
+	agyDone := auto.FormatStreamLogLine(`{"event":"result","result":{"status":"SUCCESS","response":"Done"}}`)
+	if len(agyDone) != 1 || agyDone[0] != "[done] SUCCESS: Done" {
+		t.Fatalf("unexpected agy result parse: %#v", agyDone)
+	}
 	claudeToolLine := `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"andon task implement 33"}},{"type":"text","text":"Starting Issue #33"}]}}`
 	gotClaude := auto.FormatStreamLogLine(claudeToolLine)
 	if len(gotClaude) != 2 || !strings.Contains(gotClaude[0], "[tool] Bash: andon task implement 33") || !strings.Contains(gotClaude[1], "[agent] Starting Issue #33") {
@@ -834,4 +851,8 @@ func TestAuto_SemanticAgentBuilderStageRoutingAndStreamFormatter(t *testing.T) {
 	if plain := auto.FormatStreamLogLine("plain non-json stderr line"); len(plain) != 1 || plain[0] != "plain non-json stderr line" {
 		t.Fatalf("expected plain line passthrough, got %#v", plain)
 	}
+}
+
+func stripANSIForTest(s string) string {
+	return ansi.Strip(s)
 }

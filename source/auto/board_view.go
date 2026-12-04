@@ -8,6 +8,8 @@ import (
 
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
+
+	"github.com/AwayerCode/Andon/source/shared"
 )
 
 type lineSwitchSpec struct {
@@ -68,7 +70,7 @@ func (m *BoardModel) headerPrefix(totalW int) string {
 		}
 		targetBranch = m.opts.Config.PR.TargetBranch
 	}
-	title := fmt.Sprintf("Andon · %s (%s)", repoName, targetBranch)
+	title := fmt.Sprintf("Andon %s · %s (%s)", shared.BuildInfo().Version, repoName, targetBranch)
 	maxTitle := maxInt(16, totalW/2)
 	return " " + styleHeaderTitle.Render(truncateText(title, maxTitle)) + "  "
 }
@@ -122,7 +124,7 @@ func (m *BoardModel) View() string {
 	// Single-line monochrome status + minimal key hints.
 	statusText := m.statusNote
 	if m.lastErr != "" {
-		statusText = "ERROR: " + m.lastErr
+		statusText = "ERROR: " + compactErrorText(m.lastErr)
 	}
 	hint := "click card to inspect · [1/2/3] ON/PAUSE/OFF · [r] refresh · [q] quit"
 	footerLine := statusText
@@ -449,6 +451,17 @@ func wrapText(s string, maxCols, maxLines int) []string {
 		rem = strings.TrimLeft(rem[splitIdx:], " ")
 	}
 	return lines
+}
+
+func compactErrorText(raw string) string {
+	s := strings.TrimSpace(raw)
+	if idx := strings.LastIndex(s, " failed: "); idx >= 0 {
+		tail := strings.TrimSpace(s[idx+len(" failed: "):])
+		if tail != "" {
+			return tail
+		}
+	}
+	return s
 }
 
 func truncateText(s string, maxCols int) string {

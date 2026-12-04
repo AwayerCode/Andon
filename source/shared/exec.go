@@ -149,6 +149,7 @@ func isTransientNetworkError(err error) bool {
 		"i/o timeout",
 		"connection reset by peer",
 		"unexpected eof",
+		": eof",
 		"http 502",
 		"http 503",
 		"http 504",
