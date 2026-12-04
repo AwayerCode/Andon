@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -12,6 +14,7 @@ import (
 
 	"github.com/AwayerCode/Andon/source/auto"
 	"github.com/AwayerCode/Andon/source/cli"
+	"github.com/AwayerCode/Andon/source/hook"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -275,7 +278,7 @@ func TestAuto_BoardModelInteractiveTransitions(t *testing.T) {
 		ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
 			return snap, nil
 		},
-		ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, logs *auto.LogBuffer) error {
+		ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
 			dispatched++
 			logs.Append("running " + item.IssueTitle)
 			return nil
@@ -294,9 +297,18 @@ func TestAuto_BoardModelInteractiveTransitions(t *testing.T) {
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	// Trigger a clean refresh when not scanning by testing direct key transitions after initial render.
 	viewBefore := m.View()
-	if !strings.Contains(viewBefore, "Andon Live Board") || !strings.Contains(viewBefore, "AUTO: OFF") {
+	if !strings.Contains(viewBefore, "Andon Board") || !strings.Contains(viewBefore, "AUTO: OFF") {
 		t.Fatalf("unexpected initial board view:\n%s", viewBefore)
 	}
+	for _, colTitle := range []string{"Todo", "In progress", "In review", "Done"} {
+		if !strings.Contains(viewBefore, colTitle) {
+			t.Fatalf("expected 4-column Kanban header %q in view:\n%s", colTitle, viewBefore)
+		}
+	}
+
+	// Navigate columns left/right with 'l' / 'h'.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'l'}})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
 
 	// Toggle auto ON with 'a'.
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
@@ -342,7 +354,7 @@ func TestAuto_DemoBoardOptionsOffline(t *testing.T) {
 		t.Fatalf("expected demo #14 to start in StageImplement, got %q", implItem.Stage)
 	}
 	logs := &auto.LogBuffer{}
-	if err := opts.ExecFn(context.Background(), opts.Config, opts.Agent, implItem, logs); err != nil {
+	if err := opts.ExecFn(context.Background(), opts.Config, opts.Agent, implItem, false, logs); err != nil {
 		t.Fatalf("demo ExecFn failed: %v", err)
 	}
 	if len(logs.Lines()) == 0 {
@@ -356,5 +368,53 @@ func TestAuto_DemoBoardOptionsOffline(t *testing.T) {
 		if it.IssueNumber == 14 && it.Stage != auto.StageReview {
 			t.Fatalf("expected demo #14 to advance to StageReview after implement, got %q", it.Stage)
 		}
+	}
+}
+
+func TestAuto_CoordinatorPromptPreservesRoleAndManageSkill(t *testing.T) {
+	_, cfg := setupTestRepo(t)
+	item := auto.BoardItem{
+		IssueNumber: 42,
+		IssueTitle:  "Test coordinator dispatch",
+		IssueURL:    "https://github.com/o/r/issues/42",
+		Scope:       []string{"source/auto"},
+		Stage:       auto.StageImplement,
+		Detail:      "ready to implement",
+	}
+
+	promptManualClose, err := auto.BuildCoordinatorPrompt(cfg, item, false)
+	if err != nil {
+		t.Fatalf("BuildCoordinatorPrompt(false) failed: %v", err)
+	}
+	if !strings.HasPrefix(promptManualClose, "# Coordinate Issue #42\n") {
+		t.Fatalf("expected coordinator header, got:\n%s", promptManualClose)
+	}
+	if !strings.Contains(promptManualClose, "# Role manage") {
+		t.Fatalf("expected andon-manage skill inlined in coordinator prompt")
+	}
+	if !strings.Contains(promptManualClose, "leave final merge/closeout") {
+		t.Fatalf("expected manual close stop instruction when autoClose=false")
+	}
+
+	promptAutoClose, err := auto.BuildCoordinatorPrompt(cfg, item, true)
+	if err != nil {
+		t.Fatalf("BuildCoordinatorPrompt(true) failed: %v", err)
+	}
+	if !strings.Contains(promptAutoClose, "run `andon pr close` to merge and close out") {
+		t.Fatalf("expected auto close instruction when autoClose=true")
+	}
+
+	// Verify hook role detection classifies the coordinator prompt as RoleCoordinator (not worker).
+	transcriptPath := filepath.Join(t.TempDir(), "transcript.jsonl")
+	line, _ := json.Marshal(map[string]any{
+		"step_index": 0,
+		"type":       "USER_INPUT",
+		"content":    "<USER_REQUEST>\n" + promptManualClose + "\n</USER_REQUEST>",
+	})
+	if err := os.WriteFile(transcriptPath, append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if role := hook.DetectRole(hook.Payload{Cwd: cfg.RepoRoot, TranscriptPath: transcriptPath}); role != hook.RoleCoordinator {
+		t.Fatalf("expected RoleCoordinator for BuildCoordinatorPrompt, got %q", role)
 	}
 }

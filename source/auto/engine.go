@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -16,8 +15,6 @@ import (
 
 	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
-	"github.com/AwayerCode/Andon/source/task"
-	"github.com/AwayerCode/Andon/source/workspace"
 )
 
 const (
@@ -501,25 +498,54 @@ func (l *LogBuffer) LastLine() string {
 	return ""
 }
 
-func worktreeDirFor(repoRoot string, issueNum int, stage Stage) string {
-	parent := filepath.Dir(repoRoot)
-	base := filepath.Base(repoRoot)
-	return filepath.Join(parent, base+"-andon-wt", fmt.Sprintf("issue-%d-%s", issueNum, stage))
+// BuildCoordinatorPrompt constructs the prompt handed to the Coordinator Agent
+// so it executes the exact same `andon-manage` workflow as in manual mode.
+// Its header (`# Coordinate Issue #<N>`) keeps PreToolUse role detection at `coordinator`.
+func BuildCoordinatorPrompt(cfg *shared.Config, item BoardItem, autoClose bool) (string, error) {
+	manageSkill, err := shared.ReadRoleSkill(cfg.RepoRoot, "manage")
+	if err != nil {
+		return "", fmt.Errorf("[andon-auto] %w", err)
+	}
+
+	closeInstruction := "- Stop once the PR has a HEAD-bound structured `APPROVE` review and all CI checks are green; leave final merge/closeout (`andon pr close`) for human confirmation."
+	if autoClose {
+		closeInstruction = "- Once the PR has a HEAD-bound structured `APPROVE` review and all CI checks are green, clean up any isolated worktree and run `andon pr close` to merge and close out."
+	}
+
+	lines := []string{
+		fmt.Sprintf("# Coordinate Issue #%d", item.IssueNumber),
+		"",
+		fmt.Sprintf("- Target Issue: #%d (%s)", item.IssueNumber, item.IssueURL),
+		fmt.Sprintf("- Issue Title: %s", item.IssueTitle),
+		fmt.Sprintf("- Observed Stage: %s (%s)", item.Stage, item.Detail),
+	}
+	if len(item.Scope) > 0 {
+		lines = append(lines, fmt.Sprintf("- Issue Scope: %s", strings.Join(item.Scope, ", ")))
+	}
+	if item.PRNumber > 0 {
+		lines = append(lines, fmt.Sprintf("- Linked PR: #%d (%s, branch: %s, HEAD: %s)", item.PRNumber, item.PRURL, item.PRHeadRef, item.PRHeadOID))
+	}
+	if item.CISummary != "" {
+		lines = append(lines, fmt.Sprintf("- CI Checks Snapshot: %s", item.CISummary))
+	}
+	lines = append(lines,
+		"- Read `AGENTS.md` at the repository root and drive this Issue through the standard Andon pipeline using `andon task implement`, sub-agent isolation, `andon task review`, and `andon pr close` — identical to manual coordination.",
+		closeInstruction,
+		"- If a sub-agent reports a premise conflict or design blocker, stop and report clearly without forcing a merge.",
+		"",
+		"---",
+		"",
+		manageSkill,
+		"",
+	)
+	return strings.Join(lines, "\n"), nil
 }
 
-func removeWorktreeIfExists(ctx context.Context, repoRoot, wtPath string) {
-	if wtPath == "" {
-		return
-	}
-	if _, err := os.Stat(wtPath); err != nil {
-		return
-	}
-	_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "remove", "--force", wtPath)
-	_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "prune")
-}
-
-// ExecuteItem runs one full stage transition (close / review / fix / implement) for an item.
-func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item BoardItem, logs *LogBuffer) error {
+// ExecuteItem dispatches one board item:
+//   - StageClose runs `github.ClosePR` directly (deterministic, zero LLM cost).
+//   - StageImplement / StageReview / StageFix launches the Coordinator Agent (`andon-manage`)
+//     in the repository root so execution topology is 100% identical to manual mode.
+func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item BoardItem, autoClose bool, logs *LogBuffer) error {
 	if logs == nil {
 		logs = &LogBuffer{}
 	}
@@ -527,8 +553,6 @@ func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item 
 	switch item.Stage {
 	case StageClose:
 		logs.Append(fmt.Sprintf("Closing Issue #%d / PR #%d...", item.IssueNumber, item.PRNumber))
-		removeWorktreeIfExists(ctx, cfg.RepoRoot, worktreeDirFor(cfg.RepoRoot, item.IssueNumber, StageImplement))
-		removeWorktreeIfExists(ctx, cfg.RepoRoot, worktreeDirFor(cfg.RepoRoot, item.IssueNumber, StageFix))
 		err := github.ClosePR(ctx, github.ClosePROptions{
 			IssueRef: strconv.Itoa(item.IssueNumber),
 			PRRef:    strconv.Itoa(item.PRNumber),
@@ -540,88 +564,25 @@ func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item 
 		logs.Append(fmt.Sprintf("Closed Issue #%d / PR #%d successfully.", item.IssueNumber, item.PRNumber))
 		return nil
 
-	case StageReview:
+	case StageImplement, StageReview, StageFix:
 		if agent.Name == "" {
-			return fmt.Errorf("no headless agent configured for review")
+			return fmt.Errorf("no headless coordinator agent configured (pass --agent \"<cmd>\")")
 		}
-		logs.Append(fmt.Sprintf("Building review packet for Issue #%d / PR #%d...", item.IssueNumber, item.PRNumber))
-		prompt, err := task.BuildReviewPrompt(ctx, cfg, item.IssueNumber, item.PRNumber, "readonly")
+		logs.Append(fmt.Sprintf("Preparing coordinator directive for Issue #%d (stage: %s)...", item.IssueNumber, item.Stage))
+		prompt, err := BuildCoordinatorPrompt(cfg, item, autoClose)
 		if err != nil {
 			logs.Append("ERROR: " + err.Error())
 			return err
 		}
 		return runAgentProcess(ctx, cfg.RepoRoot, agent, prompt, logs)
 
-	case StageImplement:
-		if agent.Name == "" {
-			return fmt.Errorf("no headless agent configured for implement")
-		}
-		wtPath := worktreeDirFor(cfg.RepoRoot, item.IssueNumber, StageImplement)
-		if err := prepareWorktree(ctx, cfg, wtPath, fmt.Sprintf("andon/issue-%d", item.IssueNumber), cfg.PR.TargetBranch, logs); err != nil {
-			return err
-		}
-		logs.Append(fmt.Sprintf("Building implement packet for Issue #%d...", item.IssueNumber))
-		prompt, err := task.BuildImplementPrompt(ctx, cfg, item.IssueNumber, true)
-		if err != nil {
-			logs.Append("ERROR: " + err.Error())
-			return err
-		}
-		if err := runAgentProcess(ctx, wtPath, agent, prompt, logs); err != nil {
-			return err
-		}
-		removeWorktreeIfExists(ctx, cfg.RepoRoot, wtPath)
-		return nil
-
-	case StageFix:
-		if agent.Name == "" {
-			return fmt.Errorf("no headless agent configured for fix")
-		}
-		wtPath := worktreeDirFor(cfg.RepoRoot, item.IssueNumber, StageFix)
-		if err := prepareWorktree(ctx, cfg, wtPath, item.PRHeadRef, item.PRHeadRef, logs); err != nil {
-			return err
-		}
-		logs.Append(fmt.Sprintf("Building fix packet for Issue #%d / PR #%d...", item.IssueNumber, item.PRNumber))
-		prompt, err := task.BuildFixPrompt(ctx, cfg, item.IssueNumber, item.PRNumber)
-		if err != nil {
-			logs.Append("ERROR: " + err.Error())
-			return err
-		}
-		if err := runAgentProcess(ctx, wtPath, agent, prompt, logs); err != nil {
-			return err
-		}
-		removeWorktreeIfExists(ctx, cfg.RepoRoot, wtPath)
-		return nil
-
 	default:
 		return fmt.Errorf("issue #%d in stage %q cannot be dispatched", item.IssueNumber, item.Stage)
 	}
 }
 
-func prepareWorktree(ctx context.Context, cfg *shared.Config, wtPath, branchName, remoteRef string, logs *LogBuffer) error {
-	logs.Append(fmt.Sprintf("Fetching origin/%s...", remoteRef))
-	if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "fetch", "origin", remoteRef); err != nil {
-		logs.Append("ERROR: " + err.Error())
-		return fmt.Errorf("git fetch origin %s failed: %w", remoteRef, err)
-	}
-	removeWorktreeIfExists(ctx, cfg.RepoRoot, wtPath)
-	if err := os.MkdirAll(filepath.Dir(wtPath), 0o755); err != nil {
-		return fmt.Errorf("failed creating worktree parent dir: %w", err)
-	}
-	logs.Append(fmt.Sprintf("Creating worktree %s (branch %s)...", wtPath, branchName))
-	if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "worktree", "add", "-B", branchName, wtPath, "origin/"+remoteRef); err != nil {
-		logs.Append("ERROR: " + err.Error())
-		return fmt.Errorf("git worktree add failed: %w", err)
-	}
-	// Run CoW setup inside the child worktree if cloneDirs are configured.
-	if len(cfg.Worktree.CloneDirs) > 0 {
-		logs.Append("Running CoW dependency setup...")
-		_ = workspace.SetupWorktreeDir(ctx, cfg, wtPath, false)
-	}
-	return nil
-}
-
 func runAgentProcess(ctx context.Context, dir string, agent AgentSpec, prompt string, logs *LogBuffer) error {
-	logs.Append(fmt.Sprintf("Spawning %s in %s", agent.Display(), dir))
+	logs.Append(fmt.Sprintf("Spawning coordinator (%s) in %s", agent.Display(), dir))
 	cmd := exec.CommandContext(ctx, agent.Name, agent.Args...)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(prompt)
@@ -657,6 +618,6 @@ func runAgentProcess(ctx context.Context, dir string, agent AgentSpec, prompt st
 		logs.Append("EXIT ERROR: " + err.Error())
 		return err
 	}
-	logs.Append("Runner exited cleanly (code 0).")
+	logs.Append("Coordinator exited cleanly (code 0).")
 	return nil
 }

@@ -172,12 +172,12 @@ func NewDemoBoardOptions(maxParallel int, autoClose bool) BoardOptions {
 		}, nil
 	}
 
-	execFn := func(ctx context.Context, _ *shared.Config, _ AgentSpec, item BoardItem, logs *LogBuffer) error {
+	execFn := func(ctx context.Context, _ *shared.Config, _ AgentSpec, item BoardItem, _ bool, logs *LogBuffer) error {
 		steps := []string{
-			fmt.Sprintf("[demo] Starting %s for Issue #%d (%s)", item.Stage, item.IssueNumber, item.IssueTitle),
-			fmt.Sprintf("[demo] Preparing isolated context (scope: %v)", item.Scope),
-			fmt.Sprintf("[demo] Executing deterministic checks for stage %q...", item.Stage),
-			fmt.Sprintf("[demo] Completed %s for Issue #%d.", item.Stage, item.IssueNumber),
+			fmt.Sprintf("[demo] Dispatching coordinator (andon-manage) for Issue #%d (%s)", item.IssueNumber, item.IssueTitle),
+			fmt.Sprintf("[demo] Coordinator handling stage %q (scope: %v)...", item.Stage, item.Scope),
+			fmt.Sprintf("[demo] Sub-agent verification passed for Issue #%d.", item.IssueNumber),
+			fmt.Sprintf("[demo] Coordinator finished %s for Issue #%d.", item.Stage, item.IssueNumber),
 		}
 		for _, line := range steps {
 			logs.Append(line)
@@ -225,7 +225,7 @@ func NewDemoBoardOptions(maxParallel int, autoClose bool) BoardOptions {
 			RepoRoot: "demo-repo",
 			PR:       shared.PRConfig{TargetBranch: "dev"},
 		},
-		Agent:       AgentSpec{Name: "demo-runner", Args: []string{"--simulated"}},
+		Agent:       AgentSpec{Name: "demo-coordinator", Args: []string{"--simulated"}},
 		MaxParallel: maxParallel,
 		Interval:    10 * time.Second,
 		AutoClose:   autoClose,
