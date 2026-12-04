@@ -51,6 +51,7 @@ const (
 
 type activeWorker struct {
 	Item           BoardItem
+	Agent          AgentSpec
 	StartSignature string
 	StartedAt      time.Time
 	Logs           *LogBuffer
@@ -60,6 +61,7 @@ type activeWorker struct {
 type finishedRecord struct {
 	Item           BoardItem
 	Stage          Stage
+	Agent          AgentSpec
 	StartSignature string
 	CheckPending   bool
 	FinishedAt     time.Time
@@ -105,6 +107,7 @@ type BoardModel struct {
 	snapshot    *Snapshot
 	active      map[int]*activeWorker
 	history     map[int]*finishedRecord
+	logsByIssue map[int]*LogBuffer
 	fixAttempts map[int]int
 	doneItems   []BoardItem
 	now         time.Time
@@ -162,6 +165,7 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 		statusNote: note,
 		active:      make(map[int]*activeWorker),
 		history:     make(map[int]*finishedRecord),
+		logsByIssue: make(map[int]*LogBuffer),
 		fixAttempts: make(map[int]int),
 		now:         time.Now(),
 	}
@@ -179,13 +183,13 @@ func RunBoard(ctx context.Context, opts BoardOptions) error {
 func (m *BoardModel) Init() tea.Cmd {
 	return tea.Batch(
 		m.scanCmd(),
-		uiTickCmd(),
+		uiTickCmd(time.Second),
 		refreshTickCmd(m.opts.Interval),
 	)
 }
 
-func uiTickCmd() tea.Cmd {
-	return tea.Tick(time.Second, func(t time.Time) tea.Msg {
+func uiTickCmd(interval time.Duration) tea.Cmd {
+	return tea.Tick(interval, func(t time.Time) tea.Msg {
 		return uiTickMsg(t)
 	})
 }
@@ -217,7 +221,11 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case uiTickMsg:
 		m.now = time.Time(msg)
-		return m, uiTickCmd()
+		interval := time.Second
+		if m.modalIssue != 0 {
+			interval = 500 * time.Millisecond
+		}
+		return m, uiTickCmd(interval)
 
 	case refreshTickMsg:
 		if m.scanning {
@@ -257,6 +265,7 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		rec := &finishedRecord{
 			Item:           w.Item,
 			Stage:          msg.stage,
+			Agent:          w.Agent,
 			StartSignature: w.StartSignature,
 			FinishedAt:     time.Now(),
 			Logs:           w.Logs,
@@ -415,6 +424,7 @@ func (m *BoardModel) confirmClear() tea.Cmd {
 	res.StoppedWorkers = stopped
 
 	m.history = make(map[int]*finishedRecord)
+	m.logsByIssue = make(map[int]*LogBuffer)
 	m.fixAttempts = make(map[int]int)
 	m.doneItems = nil
 	m.lastErr = ""
@@ -440,17 +450,6 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 		return nil
 	}
 
-	wctx, cancel := context.WithCancel(m.ctx)
-	logs := &LogBuffer{}
-	m.active[item.IssueNumber] = &activeWorker{
-		Item:           item,
-		StartSignature: progressSignature(item),
-		StartedAt:      time.Now(),
-		Logs:           logs,
-		Cancel:         cancel,
-	}
-	delete(m.history, item.IssueNumber)
-
 	cfg := m.opts.Config
 	agent := m.opts.Agent
 	if cfg != nil && m.opts.ExplicitAgent == "" && item.Stage != StageClose {
@@ -458,6 +457,35 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 			agent = stageAgent
 		}
 	}
+
+	wctx, cancel := context.WithCancel(m.ctx)
+	if m.logsByIssue == nil {
+		m.logsByIssue = make(map[int]*LogBuffer)
+	}
+	logs, ok := m.logsByIssue[item.IssueNumber]
+	if !ok || logs == nil {
+		logs = &LogBuffer{}
+		m.logsByIssue[item.IssueNumber] = logs
+	}
+	// Clear prior-stage sub-agent references so the modal never tails a completed
+	// sub-agent from an earlier stage while the new stage is starting or deterministic.
+	logs.ClearSubagents()
+	agentLabel := agent.ShortLabel()
+	if item.Stage == StageClose {
+		agentLabel = "deterministic"
+	}
+	logs.Append(fmt.Sprintf("─── [%s] %s ───", item.Stage, agentLabel))
+
+	m.active[item.IssueNumber] = &activeWorker{
+		Item:           item,
+		Agent:          agent,
+		StartSignature: progressSignature(item),
+		StartedAt:      time.Now(),
+		Logs:           logs,
+		Cancel:         cancel,
+	}
+	delete(m.history, item.IssueNumber)
+
 	autoClose := m.opts.AutoClose
 	execFn := m.opts.ExecFn
 	return func() tea.Msg {
@@ -483,6 +511,7 @@ func (m *BoardModel) stopAllWorkers() int {
 		m.history[num] = &finishedRecord{
 			Item:       w.Item,
 			Stage:      w.Item.Stage,
+			Agent:      w.Agent,
 			FinishedAt: time.Now(),
 			Logs:       w.Logs,
 		}

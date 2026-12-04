@@ -606,6 +606,7 @@ func TestAuto_CircuitBreakerRecoveryFixConflictAndModalScroll(t *testing.T) {
 	// 2. No-progress circuit breaker stops infinite re-dispatch; remote state change or OFF->ON clears lock.
 	currentHead := "aaa1111"
 	execCount := 0
+	var reviewSawStaleSubagent bool
 	m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
 		Config:      cfg,
 		Agent:       auto.AgentSpec{Name: "fake-agent"},
@@ -675,6 +676,9 @@ func TestAuto_CircuitBreakerRecoveryFixConflictAndModalScroll(t *testing.T) {
 	currentHead = "bbb2222"
 	_, refreshCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	runCmdMessages(t, m, refreshCmd)
+	if reviewSawStaleSubagent {
+		t.Fatalf("expected prior-stage subagent to be cleared on review stage launch")
+	}
 	if execCount != 2 {
 		t.Fatalf("expected remote HEAD change to clear lock and dispatch once more (total 2), got %d", execCount)
 	}
@@ -957,5 +961,227 @@ func TestAuto_BranchGateModalAndClearActionModal(t *testing.T) {
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
 	if !execCleared || !strings.Contains(m.View(), "Cleared: stopped 1 task(s), removed 1 worktree(s), deleted 1 branch(es)") || !strings.Contains(m.View(), "0/2") {
 		t.Fatalf("expected CLEAR confirmation to stop workers, remove worktrees/branches, and return to OFF:\n%s", m.View())
+	}
+}
+
+func TestAuto_LiveConsoleStreamParsingSubagentAndLogCapacity(t *testing.T) {
+	// 1. Agy tool_info.parameters, tool_info.output + duration_seconds, and result usage/duration formatting.
+	cmdStart := auto.FormatStreamLogLine(`{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"go test ./tests/..."}}}}`)
+	if len(cmdStart) != 1 || cmdStart[0] != "$ go test ./tests/..." {
+		t.Fatalf("unexpected run_command start parse: %#v", cmdStart)
+	}
+	editStart := auto.FormatStreamLogLine(`{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"edit_file","tool_info":{"parameters":{"Path":"/repo/source/auto/stream.go"}}}}`)
+	if len(editStart) != 1 || editStart[0] != "edit …/source/auto/stream.go" {
+		t.Fatalf("unexpected edit_file parse: %#v", editStart)
+	}
+	readStart := auto.FormatStreamLogLine(`{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"read_file","tool_info":{"parameters":{"Path":"/repo/source/auto/board.go"}}}}`)
+	if len(readStart) != 1 || readStart[0] != "read …/source/auto/board.go" {
+		t.Fatalf("unexpected read_file parse: %#v", readStart)
+	}
+	searchStart := auto.FormatStreamLogLine(`{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"grep_search","tool_info":{"parameters":{"Query":"LogBuffer"}}}}`)
+	if len(searchStart) != 1 || searchStart[0] != `search "LogBuffer"` {
+		t.Fatalf("unexpected grep_search parse: %#v", searchStart)
+	}
+	subStart := auto.FormatStreamLogLine(`{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"invoke_subagent","tool_info":{"parameters":{"Role":"Codebase Researcher"}}}}`)
+	if len(subStart) != 1 || subStart[0] != "[subagent] spawning Codebase Researcher..." {
+		t.Fatalf("unexpected invoke_subagent parse: %#v", subStart)
+	}
+
+	cmdDone := auto.FormatStreamLogLine(`{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"run_command","duration_seconds":0.33,"tool_info":{"output":"line1\nline2\nline3\nline4\n"}}}`)
+	if len(cmdDone) != 4 || cmdDone[0] != "| line2" || cmdDone[1] != "| line3" || cmdDone[2] != "| line4" || cmdDone[3] != "[ok] run_command (0.33s)" {
+		t.Fatalf("unexpected run_command done parse: %#v", cmdDone)
+	}
+
+	resMeta := auto.FormatStreamLogLine(`{"event":"result","result":{"status":"SUCCESS","response":"All tests green","duration_seconds":6.5,"usage":{"total_tokens":15847}}}`)
+	if len(resMeta) != 1 || resMeta[0] != "[done] SUCCESS (6.5s · 15.8k tok): All tests green" {
+		t.Fatalf("unexpected result with meta parse: %#v", resMeta)
+	}
+
+	// Codex completed command with output & non-zero exit code.
+	codexDone := auto.FormatStreamLogLine(`{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"FAIL\npanic: boom\n","exit_code":1}}`)
+	if len(codexDone) != 3 || codexDone[0] != "| FAIL" || codexDone[1] != "| panic: boom" || codexDone[2] != "[error] exit code 1" {
+		t.Fatalf("unexpected codex item.completed parse: %#v", codexDone)
+	}
+
+	// 2. LogBuffer ring capacity is 1000 lines.
+	lb := &auto.LogBuffer{}
+	for i := 1; i <= 1050; i++ {
+		lb.Append(fmt.Sprintf("line-%04d", i))
+	}
+	gotLines := lb.Lines()
+	if len(gotLines) != 1000 || gotLines[0] != "line-0051" || gotLines[999] != "line-1050" {
+		t.Fatalf("expected 1000-line ring buffer [line-0051..line-1050], got len=%d first=%q last=%q", len(gotLines), gotLines[0], gotLines[len(gotLines)-1])
+	}
+
+	// 3. End-to-end ExecuteItem stream-json processing: text_delta accumulation + subagent UUID tracking + timestamps.
+	repoRoot, cfg := setupTestRepo(t)
+	if err := os.MkdirAll(filepath.Join(repoRoot, "skills", "andon-manage"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoRoot, "skills", "andon-manage", "SKILL.md"), []byte("# manage"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	streamScript := strings.Join([]string{
+		`printf '%s\n' '{"event":"init","init":{"model":"gemini-4-hydrogen-medium"}}'`,
+		`printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Hello "}}'`,
+		`printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"world!"}}'`,
+		`printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"DONE"}}'`,
+		`printf '%s\n' '{"event":"step_update","step_update":{"state":"ACTIVE","step_type":"tool","tool_name":"invoke_subagent","tool_info":{"parameters":{"Role":"Impl Worker"}}}}'`,
+		`printf '%s\n' '{"event":"step_update","step_update":{"state":"DONE","step_type":"tool","tool_name":"invoke_subagent","tool_info":{"output":"{\"conversationId\":\"11111111-2222-3333-4444-555555555555\"}"}}}'`,
+	}, "; ")
+
+	execLogs := &auto.LogBuffer{}
+	err := auto.ExecuteItem(context.Background(), cfg, auto.AgentSpec{
+		Name:       "sh",
+		Args:       []string{"-c", streamScript},
+		PromptFlag: "-s",
+	}, auto.BoardItem{
+		IssueNumber: 39,
+		IssueTitle:  "Live console",
+		Stage:       auto.StageImplement,
+	}, false, execLogs)
+	if err != nil {
+		t.Fatalf("ExecuteItem failed: %v", err)
+	}
+	joinedExec := strings.Join(execLogs.Lines(), "\n")
+	if !strings.Contains(joinedExec, "[agent] Hello world!") {
+		t.Fatalf("expected text_delta fragments to accumulate into '[agent] Hello world!', got:\n%s", joinedExec)
+	}
+	if strings.Contains(joinedExec, "[agent] Hello \n") {
+		t.Fatalf("expected no single-fragment agent lines, got:\n%s", joinedExec)
+	}
+	sub, ok := execLogs.LatestSubagent()
+	if !ok || sub.ConversationID != "11111111-2222-3333-4444-555555555555" || sub.Role != "Impl Worker" {
+		t.Fatalf("expected tracked subagent (11111111-..., Impl Worker), got ok=%v sub=%+v", ok, sub)
+	}
+
+	// 4. ReadSubagentTranscriptTail extracts PLANNER_RESPONSE tool calls safely.
+	brainRoot := t.TempDir()
+	convID := "11111111-2222-3333-4444-555555555555"
+	logDir := filepath.Join(brainRoot, convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	transcriptContent := strings.Join([]string{
+		`{"type":"SYSTEM_MESSAGE","content":"ignored"}`,
+		`{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"\"/repo/source/auto/stream.go\""}},{"name":"run_command","args":{"CommandLine":"\"make test\""}},{"name":"edit_file","args":{"Path":"\"/repo/source/auto/board.go\""}}]}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(logDir, "transcript.jsonl"), []byte(transcriptContent), 0644); err != nil {
+		t.Fatal(err)
+	}
+	tail := auto.ReadSubagentTranscriptTail(brainRoot, convID, 2)
+	if len(tail) != 2 || tail[0] != "↳ $ make test" || tail[1] != "↳ edit …/source/auto/board.go" {
+		t.Fatalf("unexpected subagent transcript tail: %#v", tail)
+	}
+	if missing := auto.ReadSubagentTranscriptTail(brainRoot, "nonexistent", 5); len(missing) != 0 {
+		t.Fatalf("expected nil for missing transcript, got %#v", missing)
+	}
+	if traversal := auto.ReadSubagentTranscriptTail(brainRoot, "../"+convID, 5); len(traversal) != 0 {
+		t.Fatalf("expected nil for path-traversal convID, got %#v", traversal)
+	}
+	failedSub := auto.FormatStreamLogLine(`{"event":"step_update","step_update":{"state":"ERROR","step_type":"tool","tool_name":"invoke_subagent","tool_info":{"output":"spawn failed for 11111111-2222-3333-4444-555555555555"}}}`)
+	if strings.Contains(strings.Join(failedSub, "\n"), "[subagent] active") {
+		t.Fatalf("expected failed invoke_subagent not to format as active, got %#v", failedSub)
+	}
+}
+
+func TestAuto_MultiStageLogPersistenceAndClearReset(t *testing.T) {
+	_, cfg := setupTestRepo(t)
+	cfg.Branches = shared.BranchesConfig{Dev: "dev", Prod: "main"}
+	cfg.PR.TargetBranch = "dev"
+
+	currentStage := auto.StageImplement
+	currentPR := 0
+	currentHead := ""
+
+	var reviewSawStaleSubagent bool
+	m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+		Config: cfg,
+		Agent: auto.AgentSpec{
+			Name: "agy",
+			Args: []string{"-y", "--model", "gemini-4-hydrogen-medium"},
+		},
+		CheckBranchFn: func(_ context.Context, _, dev string) auto.BranchCheck {
+			return auto.BranchCheck{CurrentBranch: dev, DevBranch: dev, OnDev: true}
+		},
+		PlanClearFn: func(_ context.Context, _ *shared.Config, _ map[string]bool) auto.ClearPlan {
+			return auto.ClearPlan{}
+		},
+		ExecClearFn: func(_ context.Context, _ string, _ auto.ClearPlan) auto.ClearResult {
+			return auto.ClearResult{}
+		},
+		ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			if currentStage == "" {
+				return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+			}
+			return &auto.Snapshot{
+				RefreshedAt: time.Now(),
+				Items: []auto.BoardItem{
+					{
+						IssueNumber: 77,
+						IssueTitle:  "Multi-stage console persistence",
+						IssueURL:    "https://github.com/TestOwner/Repo/issues/77",
+						Stage:       currentStage,
+						PRNumber:    currentPR,
+						PRHeadOID:   currentHead,
+						Scope:       []string{"source/auto"},
+					},
+				},
+			}, nil
+		},
+		ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+			if item.Stage == auto.StageImplement {
+				logs.AddSubagent("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Impl Worker")
+			}
+			if item.Stage == auto.StageReview {
+				if _, hasSub := logs.LatestSubagent(); hasSub {
+					reviewSawStaleSubagent = true
+				}
+			}
+			logs.Append(fmt.Sprintf("executed-%s-output", item.Stage))
+			return nil
+		},
+	})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 32})
+	if bm, ok := m.Init()().(tea.BatchMsg); ok {
+		_, _ = m.Update(bm[0]())
+	}
+
+	// Stage 1: implement
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	runCmdMessages(t, m, cmd)
+
+	// Stage 2: review
+	currentStage = auto.StageReview
+	currentPR = 99
+	currentHead = "abc1234"
+	_, refreshCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	runCmdMessages(t, m, refreshCmd)
+	if reviewSawStaleSubagent {
+		t.Fatalf("expected prior-stage subagent to be cleared on review stage launch")
+	}
+
+	// Open modal for #77 (in review, col 2 -> x=68, y=5) and verify both implement & review dividers/logs are present!
+	_, _ = m.Update(tea.MouseMsg{X: 68, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	modalView := stripANSIForTest(m.View())
+	if !strings.Contains(modalView, "─── [implement]") || !strings.Contains(modalView, "executed-implement-output") ||
+		!strings.Contains(modalView, "─── [review]") || !strings.Contains(modalView, "executed-review-output") {
+		t.Fatalf("expected multi-stage logs & dividers preserved in modal, got:\n%s", modalView)
+	}
+
+	// Close modal, trigger CLEAR ('4' -> 'y'), and verify logs are wiped when reopening card #77.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'4'}})
+	_, clearCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	if clearCmd != nil {
+		_, _ = m.Update(clearCmd())
+	}
+	_, _ = m.Update(tea.MouseMsg{X: 68, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	clearedModal := stripANSIForTest(m.View())
+	if strings.Contains(clearedModal, "executed-implement-output") || strings.Contains(clearedModal, "executed-review-output") {
+		t.Fatalf("expected CLEAR to wipe per-issue logs, got:\n%s", clearedModal)
+	}
+	if !strings.Contains(clearedModal, "No console output yet") {
+		t.Fatalf("expected idle metadata prompt after CLEAR, got:\n%s", clearedModal)
 	}
 }
