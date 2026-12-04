@@ -401,11 +401,14 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 		var logs *LogBuffer
 		w, running := m.active[item.IssueNumber]
 		rec, hasHistory := m.history[item.IssueNumber]
+		shownStage := item.Stage
 
 		if running {
 			logs = w.Logs
+			shownStage = w.Item.Stage
 			metaParts = append(metaParts, "LIVE "+string(w.Item.Stage))
 		} else if hasHistory {
+			shownStage = rec.Stage
 			if rec.Err != "" {
 				metaParts = append(metaParts, "FAILED "+string(rec.Stage))
 			} else {
@@ -439,7 +442,7 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 		} else if hasHistory && rec.Agent.Name != "" {
 			agentLabel = rec.Agent.ShortLabel()
 		}
-		if item.Stage == StageClose {
+		if shownStage == StageClose {
 			agentLabel = "deterministic"
 		}
 		if agentLabel != "" && agentLabel != "(none)" {

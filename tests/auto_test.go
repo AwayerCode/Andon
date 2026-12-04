@@ -606,6 +606,7 @@ func TestAuto_CircuitBreakerRecoveryFixConflictAndModalScroll(t *testing.T) {
 	// 2. No-progress circuit breaker stops infinite re-dispatch; remote state change or OFF->ON clears lock.
 	currentHead := "aaa1111"
 	execCount := 0
+	var reviewSawStaleSubagent bool
 	m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
 		Config:      cfg,
 		Agent:       auto.AgentSpec{Name: "fake-agent"},
@@ -675,6 +676,9 @@ func TestAuto_CircuitBreakerRecoveryFixConflictAndModalScroll(t *testing.T) {
 	currentHead = "bbb2222"
 	_, refreshCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	runCmdMessages(t, m, refreshCmd)
+	if reviewSawStaleSubagent {
+		t.Fatalf("expected prior-stage subagent to be cleared on review stage launch")
+	}
 	if execCount != 2 {
 		t.Fatalf("expected remote HEAD change to clear lock and dispatch once more (total 2), got %d", execCount)
 	}
@@ -1072,6 +1076,13 @@ func TestAuto_LiveConsoleStreamParsingSubagentAndLogCapacity(t *testing.T) {
 	if missing := auto.ReadSubagentTranscriptTail(brainRoot, "nonexistent", 5); len(missing) != 0 {
 		t.Fatalf("expected nil for missing transcript, got %#v", missing)
 	}
+	if traversal := auto.ReadSubagentTranscriptTail(brainRoot, "../"+convID, 5); len(traversal) != 0 {
+		t.Fatalf("expected nil for path-traversal convID, got %#v", traversal)
+	}
+	failedSub := auto.FormatStreamLogLine(`{"event":"step_update","step_update":{"state":"ERROR","step_type":"tool","tool_name":"invoke_subagent","tool_info":{"output":"spawn failed for 11111111-2222-3333-4444-555555555555"}}}`)
+	if strings.Contains(strings.Join(failedSub, "\n"), "[subagent] active") {
+		t.Fatalf("expected failed invoke_subagent not to format as active, got %#v", failedSub)
+	}
 }
 
 func TestAuto_MultiStageLogPersistenceAndClearReset(t *testing.T) {
@@ -1083,6 +1094,7 @@ func TestAuto_MultiStageLogPersistenceAndClearReset(t *testing.T) {
 	currentPR := 0
 	currentHead := ""
 
+	var reviewSawStaleSubagent bool
 	m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
 		Config: cfg,
 		Agent: auto.AgentSpec{
@@ -1118,6 +1130,14 @@ func TestAuto_MultiStageLogPersistenceAndClearReset(t *testing.T) {
 			}, nil
 		},
 		ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+			if item.Stage == auto.StageImplement {
+				logs.AddSubagent("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", "Impl Worker")
+			}
+			if item.Stage == auto.StageReview {
+				if _, hasSub := logs.LatestSubagent(); hasSub {
+					reviewSawStaleSubagent = true
+				}
+			}
 			logs.Append(fmt.Sprintf("executed-%s-output", item.Stage))
 			return nil
 		},
@@ -1137,6 +1157,9 @@ func TestAuto_MultiStageLogPersistenceAndClearReset(t *testing.T) {
 	currentHead = "abc1234"
 	_, refreshCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	runCmdMessages(t, m, refreshCmd)
+	if reviewSawStaleSubagent {
+		t.Fatalf("expected prior-stage subagent to be cleared on review stage launch")
+	}
 
 	// Open modal for #77 (in review, col 2 -> x=68, y=5) and verify both implement & review dividers/logs are present!
 	_, _ = m.Update(tea.MouseMsg{X: 68, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})

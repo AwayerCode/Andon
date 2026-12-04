@@ -92,6 +92,13 @@ func (l *LogBuffer) Subagents() []SubagentRef {
 	return out
 }
 
+// ClearSubagents resets tracked sub-agent references when transitioning to a new stage.
+func (l *LogBuffer) ClearSubagents() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.subagents = nil
+}
+
 type logLineWriter struct {
 	mu          sync.Mutex
 	buf         []byte
@@ -188,6 +195,10 @@ func (w *logLineWriter) emitLine(raw string) {
 func (w *logLineWriter) trackAgySubagent(su map[string]any) {
 	toolName := firstNonEmptyString(su, "tool_name", "name")
 	if toolName != "invoke_subagent" {
+		return
+	}
+	state, _ := su["state"].(string)
+	if state == "ERROR" || state == "FAILED" {
 		return
 	}
 	toolInfo, _ := su["tool_info"].(map[string]any)
@@ -389,7 +400,7 @@ func formatAgyToolDone(toolName, state string, su, toolInfo map[string]any) []st
 	durSuffix := formatDurationSuffix(su)
 	output := firstNonEmptyString(toolInfo, "output", "stderr", "error")
 
-	if toolName == "invoke_subagent" {
+	if toolName == "invoke_subagent" && !isErr {
 		if convID := uuidPattern.FindString(output); convID != "" {
 			return []string{fmt.Sprintf("[subagent] active (%s)%s", convID[:8], durSuffix)}
 		}
@@ -546,10 +557,6 @@ func extractCodexItemLines(obj map[string]any) []string {
 	if !ok {
 		return nil
 	}
-	// Antigravity (`agy --output-format stream-json`) uses top-level `"event": "init" | "step_update" | "result"`.
-	if agyEvent, ok := obj["event"].(string); ok && agyEvent != "" {
-		return extractAgyStreamLines(agyEvent, obj)
-	}
 
 	evType, _ := obj["type"].(string)
 	iType, _ := item["type"].(string)
@@ -624,7 +631,7 @@ func clipLogSnippet(s string, maxChars int) string {
 // When brainRoot is empty, it defaults to ~/.gemini/antigravity-cli/brain.
 func ReadSubagentTranscriptTail(brainRoot, convID string, maxLines int) []string {
 	convID = strings.TrimSpace(convID)
-	if convID == "" || maxLines <= 0 {
+	if convID == "" || maxLines <= 0 || filepath.Base(convID) != convID {
 		return nil
 	}
 	if brainRoot == "" {

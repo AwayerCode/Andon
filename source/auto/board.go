@@ -467,6 +467,9 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 		logs = &LogBuffer{}
 		m.logsByIssue[item.IssueNumber] = logs
 	}
+	// Clear prior-stage sub-agent references so the modal never tails a completed
+	// sub-agent from an earlier stage while the new stage is starting or deterministic.
+	logs.ClearSubagents()
 	agentLabel := agent.ShortLabel()
 	if item.Stage == StageClose {
 		agentLabel = "deterministic"
