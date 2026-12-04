@@ -14,8 +14,8 @@ description: 软件工程任务编排、Issue/PR 生命周期与子 Agent 协同
 4. 看板是状态的唯一真相源，不在 Issue 正文或 YAML 契约中重复维护状态字段。
 
 ## 2. 无头任务包与 worktree 加速（`reed task` / `reed worktree`）
-1. **开发任务打包**：并行派发前确认各任务 `scope` 完全互斥；调用 `reed task implement <issue#> [--out <path>] [--json] [--dry-run]` 校验 Issue `OPEN` 与 YAML 契约、同步看板为进行中（日志/告警全部走 `stderr`，`stdout` 保持纯净），并输出含标准 `# Task: Implement Issue #<N>` 头部、权威正文与 `implement/SKILL.md` 的任务包。
-2. **首次验收与自动增量复审打包**：调用 `reed task review <issue#> <pr#> [--since <sha>] [--workspace readonly|isolated] [--out <path>] [--json] [--dry-run]` 并行校验 Issue/PR 契约与配对、拦截无新提交空转、自动识别全量/增量复审并内联客观快照（Issue/PR/CI 及未闭环的上轮 `REQUEST_CHANGES` 原文）与 `review/SKILL.md`，**物理禁止夹带主观定性总结**；默认 `--workspace readonly`，需在隔离 worktree 内执行对抗样本时显式传 `--workspace isolated`。
+1. **开发任务打包**：并行派发前确认各任务 `scope` 完全互斥；调用 `reed task implement <issue#> [--out <path>] [--json] [--dry-run]` 校验 Issue `OPEN` 与 YAML 契约、同步看板为进行中（日志/告警全部走 `stderr`，`stdout` 保持纯净），并输出含标准 `# Task: Implement Issue #<N>` 头部、权威正文与 `reed-implement/SKILL.md` 的任务包。
+2. **首次验收与自动增量复审打包**：调用 `reed task review <issue#> <pr#> [--since <sha>] [--workspace readonly|isolated] [--out <path>] [--json] [--dry-run]` 并行校验 Issue/PR 契约与配对、拦截无新提交空转、自动识别全量/增量复审并内联客观快照（Issue/PR/CI 及未闭环的上轮 `REQUEST_CHANGES` 原文）与 `reed-review/SKILL.md`，**物理禁止夹带主观定性总结**；默认 `--workspace readonly`，需在隔离 worktree 内执行对抗样本时显式传 `--workspace isolated`。
 3. **首条 Prompt 原文注入（强制）**：由当前宿主拉起子 Agent 时，**必须将 `reed task` 生成的任务包原文直接作为子 Agent 的首条 Prompt 注入**（严禁仅传 `--out` 文件路径让子 Agent 自行读取，否则 PreToolUse 卡口的角色识别 `DetectRole` 会失效并退化为 `coordinator`）。若宿主终端会合并 stdout/stderr 或截断超长输出，推荐先用 `--out <path>`（或 `--out <path> --json`，此时 stdout JSON 仅返回 `outPath` 与元数据，不再重复内联整段 `prompt`）落盘，再读取文件内容原样注入。
 4. **worktree 依赖加速**：在新建的隔离 git worktree 中执行 `reed worktree setup [--dry-run]`，按 `reed.yaml` 的 `worktree.cloneDirs` 并行执行原子 CoW 克隆（主仓幂等跳过）；多 Agent 进程调度与 worktree 创建/删除生命周期由当前宿主（或 `git worktree`）负责。
 

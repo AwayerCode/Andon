@@ -20,7 +20,7 @@ import (
 func newGuideCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "guide <design|implement|ci|review|manage>",
-		Short: "输出阶段子 Skill 规范（优先 REED_SKILL_DIR，其次项目级，最后回退全局 ~/.agents/skills/reed）",
+		Short: "输出阶段 Skill 规范（优先 REED_SKILL_DIR，其次项目级 .agents/skills/reed-<role>，最后过渡回退全局 ~/.agents/skills/reed-<role>）",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(_ *cobra.Command, args []string) error {
 			root, err := shared.RepoRoot()

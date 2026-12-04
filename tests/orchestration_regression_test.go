@@ -57,7 +57,7 @@ worktree:
 		t.Fatal(err)
 	}
 	for _, role := range []string{"design", "implement", "ci", "review", "manage"} {
-		roleDir := filepath.Join(repoRoot, ".agents", "skills", "reed", role)
+		roleDir := filepath.Join(repoRoot, ".agents", "skills", "reed-"+role)
 		if err := os.MkdirAll(roleDir, 0o755); err != nil {
 			t.Fatal(err)
 		}

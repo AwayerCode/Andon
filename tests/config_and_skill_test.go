@@ -3,10 +3,14 @@ package tests
 import (
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/AwayerCode/ReedHarness/internal/shared"
 )
@@ -119,7 +123,7 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 	fakeEnvDir := filepath.Join(tmpDir, "env-skills")
 
 	writeSkill := func(base, role, content string) {
-		p := filepath.Join(base, role, "SKILL.md")
+		p := filepath.Join(base, "reed-"+role, "SKILL.md")
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -128,22 +132,30 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 		}
 	}
 
-	writeSkill(filepath.Join(fakeHome, ".agents", "skills", "reed"), "implement", "GLOBAL_IMPLEMENT_SKILL")
-	writeSkill(filepath.Join(fakeHome, ".agents", "skills", "reed"), "review", "GLOBAL_REVIEW_SKILL")
-	writeSkill(filepath.Join(fakeRepo, ".agents", "skills", "reed"), "implement", "PROJECT_IMPLEMENT_SKILL")
+	writeSkill(filepath.Join(fakeHome, ".agents", "skills"), "implement", "GLOBAL_IMPLEMENT_SKILL")
+	writeSkill(filepath.Join(fakeHome, ".agents", "skills"), "review", "GLOBAL_REVIEW_SKILL")
+	writeSkill(filepath.Join(fakeRepo, ".agents", "skills"), "implement", "PROJECT_IMPLEMENT_SKILL")
 	writeSkill(fakeEnvDir, "implement", "ENV_IMPLEMENT_SKILL")
+	// Legacy nested path under REED_SKILL_DIR must not be resolved anymore
+	legacyEnvReview := filepath.Join(fakeEnvDir, "review", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(legacyEnvReview), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacyEnvReview, []byte("LEGACY_ENV_REVIEW_SKILL"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	t.Setenv("HOME", fakeHome)
 
-	// 1. REED_SKILL_DIR takes strict priority when set
+	// 1. REED_SKILL_DIR takes strict priority when set (<REED_SKILL_DIR>/reed-<role>/SKILL.md)
 	t.Setenv("REED_SKILL_DIR", fakeEnvDir)
 	got, err := shared.ReadRoleSkill(fakeRepo, "implement")
 	if err != nil || got != "ENV_IMPLEMENT_SKILL" {
 		t.Fatalf("expected REED_SKILL_DIR skill, got %q err=%v", got, err)
 	}
-	// Missing role under REED_SKILL_DIR must fail strictly without falling back to project/global
+	// Missing reed-<role> under REED_SKILL_DIR must fail strictly without falling back to legacy path or project/global
 	if _, err := shared.ReadRoleSkill(fakeRepo, "review"); err == nil {
-		t.Fatal("expected strict error when REED_SKILL_DIR is set and role file is missing")
+		t.Fatal("expected strict error when REED_SKILL_DIR is set and reed-review/SKILL.md is missing")
 	}
 
 	// 2. Unset REED_SKILL_DIR -> project skill overrides global skill
@@ -166,7 +178,7 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 	}
 
 	// 5. Non-NotExist error on project skill (e.g. SKILL.md is a directory) must NOT fall back silently
-	badProjectSkillDir := filepath.Join(fakeRepo, ".agents", "skills", "reed", "review", "SKILL.md")
+	badProjectSkillDir := filepath.Join(fakeRepo, ".agents", "skills", "reed-review", "SKILL.md")
 	if err := os.MkdirAll(badProjectSkillDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -179,16 +191,57 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 		t.Fatal("expected error for unknown role")
 	}
 
-	// 7. Shipped repository skills under skills/reed are readable via REED_SKILL_DIR
+	// 7. Shipped repository skills/ contains exactly the 5 reed-* directories,
+	//    each readable via REED_SKILL_DIR with frontmatter name matching directory name
 	realRepoRoot, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("REED_SKILL_DIR", filepath.Join(realRepoRoot, "skills", "reed"))
+	skillsRoot := filepath.Join(realRepoRoot, "skills")
+	entries, err := os.ReadDir(skillsRoot)
+	if err != nil {
+		t.Fatalf("failed reading skills directory: %v", err)
+	}
+	var gotDirs []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			t.Fatalf("unexpected non-directory entry in skills/: %s", entry.Name())
+		}
+		gotDirs = append(gotDirs, entry.Name())
+	}
+	sort.Strings(gotDirs)
+	wantDirs := []string{"reed-ci", "reed-design", "reed-implement", "reed-manage", "reed-review"}
+	if !reflect.DeepEqual(gotDirs, wantDirs) {
+		t.Fatalf("skills/ top-level directories mismatch: got %v, want %v", gotDirs, wantDirs)
+	}
+
+	t.Setenv("REED_SKILL_DIR", skillsRoot)
 	for _, role := range []string{"design", "implement", "ci", "review", "manage"} {
 		text, err := shared.ReadRoleSkill(realRepoRoot, role)
 		if err != nil || len(text) < 50 {
-			t.Fatalf("expected sub-skill for %s, got err=%v len=%d", role, err, len(text))
+			t.Fatalf("expected skill for %s, got err=%v len=%d", role, err, len(text))
+		}
+		if !strings.HasPrefix(text, "---\n") {
+			t.Fatalf("skill %s missing YAML frontmatter start", role)
+		}
+		rest := strings.TrimPrefix(text, "---\n")
+		fmRaw, _, ok := strings.Cut(rest, "\n---\n")
+		if !ok {
+			t.Fatalf("skill %s missing YAML frontmatter closing delimiter", role)
+		}
+		var fm struct {
+			Name        string `yaml:"name"`
+			Description string `yaml:"description"`
+		}
+		if err := yaml.Unmarshal([]byte(fmRaw), &fm); err != nil {
+			t.Fatalf("skill %s invalid YAML frontmatter: %v", role, err)
+		}
+		wantName := "reed-" + role
+		if fm.Name != wantName {
+			t.Fatalf("skill %s frontmatter name mismatch: got %q, want %q", role, fm.Name, wantName)
+		}
+		if strings.TrimSpace(fm.Description) == "" {
+			t.Fatalf("skill %s frontmatter description must be non-empty", role)
 		}
 	}
 }
