@@ -10,7 +10,9 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/AwayerCode/ReedHarness/internal/doctor"
 	"github.com/AwayerCode/ReedHarness/internal/hook"
+	"github.com/AwayerCode/ReedHarness/internal/initcmd"
 	"github.com/AwayerCode/ReedHarness/internal/issue"
 	"github.com/AwayerCode/ReedHarness/internal/pr"
 	"github.com/AwayerCode/ReedHarness/internal/shared"
@@ -69,12 +71,14 @@ func main() {
 
 	root := &cobra.Command{
 		Use:           "reed",
-		Short:         "软件工程与业务治理 CLI（Issue / PR / Task / Worktree / Skill / Guide / Hook / Version）",
+		Short:         "软件工程与业务治理 CLI（Init / Doctor / Issue / PR / Task / Worktree / Skill / Guide / Hook / Version）",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
 
 	root.AddCommand(
+		initcmd.NewCommand(),
+		doctor.NewCommand(),
 		issue.NewCommand(),
 		pr.NewCommand(),
 		task.NewCommand(),
