@@ -1,0 +1,39 @@
+# Reed 工程治理统一配置示例（放到目标项目根目录并命名为 reed.yaml）
+board:
+  owner: your-org-or-user
+  projectNumber: 1
+  statusField: Status
+  statuses:
+    todo: Todo
+    in-progress: In Progress
+    done: Done
+
+issue:
+  exemptLabels:
+    - agent:meta
+    - exempt:trivial
+  contract:
+    scope:
+      - path/to/file_or_dir
+      - tests/...
+    invariants:
+      - "不可倒退的红线"
+    non_goals:
+      - "本期明确不处理的范围"
+    acceptance:
+      - "可复现、可验证的行为或边界条件"
+
+pr:
+  targetBranch: dev
+  exemptLabels:
+    - exempt:trivial
+  contract:
+    issue: "#123"
+    deviations: none
+    evidence:
+      - "执行的检查/测试命令与真实结果，或源码/真机核实依据"
+
+worktree:
+  cloneDirs:
+    - backend/node_modules
+    - web/node_modules

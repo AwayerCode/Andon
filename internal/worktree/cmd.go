@@ -1,0 +1,181 @@
+package worktree
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/AwayerCode/ReedHarness/internal/shared"
+)
+
+func NewCommand() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "worktree",
+		Short: "Git worktree 辅助工具（CoW 依赖加速初始化）",
+	}
+	cmd.AddCommand(newSetupCmd())
+	return cmd
+}
+
+func canonicalPath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	if trimmed == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(trimmed); err == nil {
+		return filepath.Clean(resolved)
+	}
+	return filepath.Clean(trimmed)
+}
+
+func parseMainWorktreeRoot(porcelain string) string {
+	for _, line := range strings.Split(porcelain, "\n") {
+		if strings.HasPrefix(line, "worktree ") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+		}
+	}
+	return ""
+}
+
+func randomHex(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "000000"
+	}
+	return hex.EncodeToString(b)
+}
+
+func cowCloneArgs(goos, src, tmp string) ([]string, error) {
+	switch goos {
+	case "darwin":
+		return []string{"-Rc", src, tmp}, nil
+	case "linux":
+		return []string{"-a", "--reflink=always", src, tmp}, nil
+	default:
+		return nil, fmt.Errorf("当前系统 %s 不支持原子 CoW 克隆", goos)
+	}
+}
+
+func newSetupCmd() *cobra.Command {
+	var dryRun bool
+	cmd := &cobra.Command{
+		Use:   "setup",
+		Short: "在子 worktree 中按 reed.yaml.worktree.cloneDirs 并行执行原子 CoW 克隆（主仓幂等跳过）",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cfg, err := shared.LoadConfig()
+			if err != nil {
+				return err
+			}
+
+			ctx := cmd.Context()
+			porcelain, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "worktree", "list", "--porcelain")
+			if err != nil {
+				return fmt.Errorf("[reed-worktree] %w", err)
+			}
+
+			mainRoot := canonicalPath(parseMainWorktreeRoot(porcelain))
+			repoRoot := canonicalPath(cfg.RepoRoot)
+			skippedMain := mainRoot == "" || mainRoot == repoRoot
+
+			if skippedMain {
+				if dryRun {
+					return shared.PrintJSON(map[string]any{
+						"dryRun":      true,
+						"mainRoot":    mainRoot,
+						"repoRoot":    repoRoot,
+						"skippedMain": true,
+						"planned":     []string{},
+					})
+				}
+				return nil
+			}
+
+			planned := make([]string, 0, len(cfg.Worktree.CloneDirs))
+			for _, rel := range cfg.Worktree.CloneDirs {
+				relOS := filepath.FromSlash(rel)
+				src := filepath.Join(mainRoot, relOS)
+				dst := filepath.Join(repoRoot, relOS)
+				dstParent := filepath.Dir(dst)
+
+				if _, err := os.Stat(src); err != nil {
+					continue
+				}
+				parentInfo, err := os.Stat(dstParent)
+				if err != nil || !parentInfo.IsDir() {
+					continue
+				}
+				if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
+					continue
+				}
+				planned = append(planned, rel)
+			}
+
+			if dryRun {
+				return shared.PrintJSON(map[string]any{
+					"dryRun":      true,
+					"mainRoot":    mainRoot,
+					"repoRoot":    repoRoot,
+					"skippedMain": false,
+					"planned":     planned,
+				})
+			}
+
+			if len(planned) == 0 {
+				return nil
+			}
+
+			type cloneResult struct {
+				rel     string
+				warning string
+			}
+			results := shared.RunWithConcurrency(planned, len(planned), func(rel string) cloneResult {
+				relOS := filepath.FromSlash(rel)
+				src := filepath.Join(mainRoot, relOS)
+				dst := filepath.Join(repoRoot, relOS)
+				dstParent := filepath.Dir(dst)
+				tmp := filepath.Join(dstParent, fmt.Sprintf(".%s.reed-tmp.%d.%s", filepath.Base(dst), os.Getpid(), randomHex(6)))
+
+				_ = os.RemoveAll(tmp)
+				cpArgs, err := cowCloneArgs(runtime.GOOS, src, tmp)
+				if err != nil {
+					return cloneResult{
+						rel:     rel,
+						warning: fmt.Sprintf("CoW 克隆 %s 失败，已跳过（不降级全量拷贝、不建软链以保护工作区隔离）: %v", rel, err),
+					}
+				}
+				if _, _, err := shared.RunCommand(ctx, repoRoot, "cp", cpArgs...); err != nil {
+					_ = os.RemoveAll(tmp)
+					return cloneResult{
+						rel:     rel,
+						warning: fmt.Sprintf("CoW 克隆 %s 失败，已跳过（不降级全量拷贝、不建软链以保护工作区隔离）: %v", rel, err),
+					}
+				}
+				if err := os.Rename(tmp, dst); err != nil {
+					_ = os.RemoveAll(tmp)
+					return cloneResult{
+						rel:     rel,
+						warning: fmt.Sprintf("CoW 克隆 %s 后原子重命名失败，已清理临时目录: %v", rel, err),
+					}
+				}
+				return cloneResult{rel: rel}
+			})
+
+			for _, r := range results {
+				if r.warning != "" {
+					fmt.Fprintf(os.Stderr, "[reed-worktree][warn] %s\n", r.warning)
+				}
+			}
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "仅预览将执行的 CoW 克隆计划")
+	return cmd
+}

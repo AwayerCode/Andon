@@ -1,0 +1,220 @@
+package tests
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/AwayerCode/ReedHarness/internal/shared"
+)
+
+func TestLoadRepoConfigAndValidation(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(repoRoot, "examples", "reed.yaml")
+	cfg, err := shared.LoadConfigFromFile(repoRoot, cfgPath)
+	if err != nil {
+		t.Fatalf("failed loading examples/reed.yaml: %v", err)
+	}
+	if cfg.Board.ProjectNumber <= 0 || cfg.PR.TargetBranch == "" {
+		t.Fatalf("unexpected config values: %+v", cfg)
+	}
+	if len(cfg.Worktree.CloneDirs) != 2 {
+		t.Fatalf("expected 2 cloneDirs in examples/reed.yaml, got: %+v", cfg.Worktree.CloneDirs)
+	}
+
+	tmpDir := t.TempDir()
+	writeAndLoad := func(name, content string) (*shared.Config, error) {
+		p := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return shared.LoadConfigFromFile(tmpDir, p)
+	}
+
+	const baseValid = `board:
+  owner: " A "
+  projectNumber: 1
+  statusField: " Status "
+  statuses: { todo: " Todo ", in-progress: " In Progress ", done: " Done " }
+issue:
+  contract: { scope: [a] }
+pr:
+  targetBranch: dev
+  contract: { issue: "#1" }
+`
+
+	// Valid config without worktree section and with trimmed board statuses
+	trimmedCfg, err := writeAndLoad("trimmed.yaml", baseValid)
+	if err != nil {
+		t.Fatalf("unexpected error loading valid trimmed yaml: %v", err)
+	}
+	if trimmedCfg.Board.Statuses["todo"] != "Todo" || trimmedCfg.Board.Statuses["in-progress"] != "In Progress" {
+		t.Fatalf("expected trimmed status values, got: %+v", trimmedCfg.Board.Statuses)
+	}
+	if len(trimmedCfg.Worktree.CloneDirs) != 0 {
+		t.Fatalf("expected empty cloneDirs when worktree omitted, got: %+v", trimmedCfg.Worktree.CloneDirs)
+	}
+
+	// Legacy agent section must fail fast (KnownFields(true))
+	if _, err := writeAndLoad("legacy-agent.yaml", baseValid+`agent:
+  environment: local
+  baseBranch: dev
+`); err == nil {
+		t.Fatal("expected legacy agent section to fail validation")
+	}
+
+	// Unknown top-level key must fail fast
+	if _, err := writeAndLoad("unknown-key.yaml", baseValid+"extraField: 123\n"); err == nil {
+		t.Fatal("expected unknown top-level field to fail validation")
+	}
+
+	// Valid worktree.cloneDirs
+	wtCfg, err := writeAndLoad("valid-wt.yaml", baseValid+`worktree:
+  cloneDirs:
+    - backend/node_modules
+    - ./admin/node_modules
+`)
+	if err != nil {
+		t.Fatalf("expected valid cloneDirs to succeed, got: %v", err)
+	}
+	if len(wtCfg.Worktree.CloneDirs) != 2 || wtCfg.Worktree.CloneDirs[1] != "admin/node_modules" {
+		t.Fatalf("expected cleaned cloneDirs, got: %+v", wtCfg.Worktree.CloneDirs)
+	}
+
+	// Invalid worktree.cloneDirs cases
+	invalidCloneDirs := []struct {
+		name string
+		yaml string
+	}{
+		{"empty item", "worktree:\n  cloneDirs: [\"\"]\n"},
+		{"whitespace item", "worktree:\n  cloneDirs: [\"   \"]\n"},
+		{"dot", "worktree:\n  cloneDirs: [\".\"]\n"},
+		{"absolute path", "worktree:\n  cloneDirs: [\"/tmp/node_modules\"]\n"},
+		{"parent traversal", "worktree:\n  cloneDirs: [\"../outside\"]\n"},
+		{"nested traversal", "worktree:\n  cloneDirs: [\"backend/../../outside\"]\n"},
+		{"backslash separator", "worktree:\n  cloneDirs: [\"backend\\\\node_modules\"]\n"},
+		{"duplicate after clean", "worktree:\n  cloneDirs: [\"backend/node_modules\", \"./backend/node_modules\"]\n"},
+		{"parent-child nested", "worktree:\n  cloneDirs: [\"backend\", \"backend/node_modules\"]\n"},
+		{"child-parent nested", "worktree:\n  cloneDirs: [\"backend/node_modules\", \"backend\"]\n"},
+	}
+	for _, tc := range invalidCloneDirs {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if _, err := writeAndLoad("bad-"+strings.ReplaceAll(tc.name, " ", "_")+".yaml", baseValid+tc.yaml); err == nil {
+				t.Fatalf("expected cloneDirs case %q to fail validation", tc.name)
+			}
+		})
+	}
+}
+
+func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
+	tmpDir := t.TempDir()
+	fakeHome := filepath.Join(tmpDir, "home")
+	fakeRepo := filepath.Join(tmpDir, "repo")
+	fakeEnvDir := filepath.Join(tmpDir, "env-skills")
+
+	writeSkill := func(base, role, content string) {
+		p := filepath.Join(base, role, "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeSkill(filepath.Join(fakeHome, ".agents", "skills", "reed"), "implement", "GLOBAL_IMPLEMENT_SKILL")
+	writeSkill(filepath.Join(fakeHome, ".agents", "skills", "reed"), "review", "GLOBAL_REVIEW_SKILL")
+	writeSkill(filepath.Join(fakeRepo, ".agents", "skills", "reed"), "implement", "PROJECT_IMPLEMENT_SKILL")
+	writeSkill(fakeEnvDir, "implement", "ENV_IMPLEMENT_SKILL")
+
+	t.Setenv("HOME", fakeHome)
+
+	// 1. REED_SKILL_DIR takes strict priority when set
+	t.Setenv("REED_SKILL_DIR", fakeEnvDir)
+	got, err := shared.ReadRoleSkill(fakeRepo, "implement")
+	if err != nil || got != "ENV_IMPLEMENT_SKILL" {
+		t.Fatalf("expected REED_SKILL_DIR skill, got %q err=%v", got, err)
+	}
+	// Missing role under REED_SKILL_DIR must fail strictly without falling back to project/global
+	if _, err := shared.ReadRoleSkill(fakeRepo, "review"); err == nil {
+		t.Fatal("expected strict error when REED_SKILL_DIR is set and role file is missing")
+	}
+
+	// 2. Unset REED_SKILL_DIR -> project skill overrides global skill
+	t.Setenv("REED_SKILL_DIR", "")
+	got, err = shared.ReadRoleSkill(fakeRepo, "implement")
+	if err != nil || got != "PROJECT_IMPLEMENT_SKILL" {
+		t.Fatalf("expected project skill, got %q err=%v", got, err)
+	}
+
+	// 3. Project skill NotExist -> falls back to global skill
+	got, err = shared.ReadRoleSkill(fakeRepo, "review")
+	if err != nil || got != "GLOBAL_REVIEW_SKILL" {
+		t.Fatalf("expected global fallback when project skill missing, got %q err=%v", got, err)
+	}
+
+	// 4. Empty repoRoot (outside git repo) -> falls back to global skill
+	got, err = shared.ReadRoleSkill("", "implement")
+	if err != nil || got != "GLOBAL_IMPLEMENT_SKILL" {
+		t.Fatalf("expected global fallback when repoRoot is empty, got %q err=%v", got, err)
+	}
+
+	// 5. Non-NotExist error on project skill (e.g. SKILL.md is a directory) must NOT fall back silently
+	badProjectSkillDir := filepath.Join(fakeRepo, ".agents", "skills", "reed", "review", "SKILL.md")
+	if err := os.MkdirAll(badProjectSkillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shared.ReadRoleSkill(fakeRepo, "review"); err == nil {
+		t.Fatal("expected non-NotExist read error on project skill not to fall back silently")
+	}
+
+	// 6. Unknown role fails
+	if _, err := shared.ReadRoleSkill(fakeRepo, "unknown"); err == nil {
+		t.Fatal("expected error for unknown role")
+	}
+
+	// 7. Shipped repository skills under skills/reed are readable via REED_SKILL_DIR
+	realRepoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REED_SKILL_DIR", filepath.Join(realRepoRoot, "skills", "reed"))
+	for _, role := range []string{"design", "implement", "ci", "review", "manage"} {
+		text, err := shared.ReadRoleSkill(realRepoRoot, role)
+		if err != nil || len(text) < 50 {
+			t.Fatalf("expected sub-skill for %s, got err=%v len=%d", role, err, len(text))
+		}
+	}
+}
+
+func TestRunWithConcurrency(t *testing.T) {
+	var inFlight int32
+	var maxSeen int32
+	items := []int{1, 2, 3, 4, 5, 6, 7, 8}
+	got := shared.RunWithConcurrency(items, 3, func(v int) int {
+		cur := atomic.AddInt32(&inFlight, 1)
+		for {
+			prev := atomic.LoadInt32(&maxSeen)
+			if cur <= prev || atomic.CompareAndSwapInt32(&maxSeen, prev, cur) {
+				break
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+		atomic.AddInt32(&inFlight, -1)
+		return v * 10
+	})
+	if maxSeen > 3 {
+		t.Fatalf("concurrency limit exceeded: maxSeen=%d", maxSeen)
+	}
+	for i, v := range items {
+		if got[i] != v*10 {
+			t.Fatalf("order mismatch at %d: got %d, want %d", i, got[i], v*10)
+		}
+	}
+}

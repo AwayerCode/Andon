@@ -1,8 +1,7 @@
-node_modules/
-__pycache__/
-*.py[cod]
-*.tgz
 .DS_Store
-apps/reed/dist/
-apps/harn/
-apps/swe/dist/
+dist/
+bin/
+*.exe
+*.test
+*.out
+coverage.txt

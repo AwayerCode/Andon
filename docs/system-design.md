@@ -1,97 +1,34 @@
-# 系统设计
+# `reed` 系统设计
 
-> ReedHarness 实现 Harness 的 Business 层，首版主线收敛为面向软件工程的 **SWE Business Harness**：以 `swe` CLI（确定性校验与交互架构视图）和六个独立 `swe-*` Skill，面向 Codex、Claude Code 等任意通用 Agent 组织可控、可验证、可恢复的工程交付。
+`reed` 是纯 Go、彻底无状态的 Business Harness（工程与业务治理护栏）CLI，仅依赖 `git` 与 `gh`，统一承载 Issue 契约与看板管理、PR 门禁与并发收口、无头任务上下文打包、worktree CoW 依赖加速及 PreToolUse 防越权卡口。唯一状态源是 GitHub Issue/PR 与 Project 看板，不在 `.git/` 或临时目录写入任何本地状态或缓存文件。
 
-首版主线不定位为通用多领域调度平台，也不以控制面服务或 GitHub Project 强绑定为前置条件。原有重控制面服务 `apps/reed/` 已收敛移出首版主线并标记为实验/暂缓模块（源码目录保留，不纳入首版发布），任务记录统一对齐轻量 GitHub Issue。
+## 目录结构
 
-## 定位
+```text
+ReedHarness/
+├── cmd/reed/
+│   └── main.go             # CLI 入口（issue / pr / task / worktree / hook / guide，支持信号取消）
+├── internal/
+│   ├── issue/              # Issue 契约校验、建单/改单与 Project 看板实时同步
+│   ├── pr/                 # PR 契约校验、APPROVE/CI 门禁、提 PR 与纯 gh+git 合并收口
+│   ├── task/               # 无头任务上下文打包（implement / review，支持 --out / --json / --dry-run）
+│   ├── worktree/           # 原生 git worktree 探测与并行原子 CoW 依赖克隆（setup）
+│   ├── hook/               # PreToolUse 命令防绕过与四角色防越权卡口（Fast Path、最小权限默认、fail-open）
+│   └── shared/             # 根目录 reed.yaml 严格配置解析、YAML 契约校验、gh/git 封装与三级 Skill 读取
+├── skills/reed/            # 1+5 声明式控制面与工程流水线子 Skill（manage / design / implement / ci / review）
+├── examples/               # 目标项目接入模板（reed.yaml / hooks.json）
+├── docs/                   # 系统设计文档
+├── tests/                  # 单元测试与回归测试
+├── go.mod
+├── Makefile                # install / uninstall / install-skill / uninstall-skill / test
+└── README.md
+```
 
-Harness 由 Environment、Agent、Business 三层组成。ReedHarness 只自建 Business 层，首版聚焦软件工程（SWE）：
+## 关键约束
 
-| 层 | 做法 |
-| --- | --- |
-| Business | 聚焦 SWE 工程交付：提供确定性校验与高带宽交互架构视图（`swe` CLI）及六个独立 `swe-*` Skill；任务与交付记录复用轻量 GitHub Issue |
-| Agent | 选用 Codex、Claude Code、DSH 等任意现成通用 Agent，承接对话、规划、执行与独立审查；不自建模型调用与 Agent 循环 |
-| Environment | 不自建沙箱，复用宿主与工作区环境落实算力、权限、凭据与硬边界 |
-
-核心工程分工遵循“确定性与不确定性分离”：确定性约束由程序（`swe` CLI 与项目测试）强制执行，不确定性工作由通用 Agent 在明确边界内承担，人位于更高一层负责制定目标、架构边界、重大取舍与最终审核。交互收敛为两种互补形态：日常指令与纠偏通过通用 Agent 对话完成，全局结构审视与边界确认通过 `swe system-design preview`（及 `serve`）交互架构图这一高带宽专用视图完成。
-
-## 核心概念
-
-| 概念 | 是什么 | 谁判断 |
-| --- | --- | --- |
-| 目标与架构边界 | 预期业务变化、系统分层/模块依赖（`system-design.yaml`）、授权范围与停止条件 | 人确定与拍板；`swe` 校验设计结构合法性 |
-| 任务 | 以轻量 GitHub Issue 明确本次工作的目标、范围、交付物与验收条件 | 人或 Agent 提出并由人确认；程序检查与独立会话审查共同验收 |
-| Skill | 六个独立 `swe-*` 能力包，封装业务建模、系统设计、实现、测试、交付与接入的专业方法与检查约定 | 通用 Agent 按任务按需加载，不要求同时安装全部 Skill |
-| 确定性校验与高带宽视图 | `swe` CLI 的结构/依赖/文档/范围检查与实时交互架构图（`preview` / `serve`） | `swe` 按确定性规则裁决并输出结构化诊断；人通过交互架构图审视结构 |
-
-委托可以停在任意一级，对应项目采用的三级渐进路径：
-
-1. **Level 1（5 分钟上手，辅助校验与审视）**：仅使用 `swe` CLI 与 `system-design.yaml`，执行结构/依赖校验并用 `swe system-design preview` 查看交互架构图。
-2. **Level 2（单任务受控交付）**：在 Level 1 基础上按需加装 `swe-implementation`、`swe-testing`，并配合 `swe scope` 约束单任务改动范围。
-3. **Level 3（全流程严谨工程）**：组合六个独立 `swe-*` Skill 协同推进，结合干净上下文的独立会话只读审查，并以轻量 GitHub Issue 沉淀交付证据。
-
-## 任务记录与状态归属
-
-首版主线移除对 GitHub Project 强绑定、`reed-goal` / `reed-task` 嵌入式 JSON 契约以及 `reed-agent-v1` 强协议的前置要求。工程事实与任务记录保持最简清晰归属：
-
-| 对象 | 权威位置 | 内容与修改责任 |
-| --- | --- | --- |
-| 任务与交付记录 | 轻量 GitHub Issue | 目标、范围、边界、完成判断与交付证据（commit/PR、诊断输出、审查记录）；不要求固定 JSON 块或 Project 看板字段 |
-| 架构与工程设计 | 项目仓库 Git（`system-design.yaml` 及设计文档） | 分层、模块职责、允许依赖与数据契约；作为 Agent 施工与 `swe` 校验的唯一设计依据，不通过放宽设计掩盖违规 |
-| 源码、测试与产物 | 项目仓库 Git | 生产代码、测试产物与构建配置；改动范围可由 `swe scope` 基线复核 |
-| 交互架构视图 | `swe system-design preview` / `serve` 实时生成 | 面向人的只读高带宽视图；生成页面与缓存不成为权威来源 |
-
-## 协作闭环与硬规则
-
-在通用 Agent 上运行的 SWE 交付闭环按需由以下环节组成，无需额外调度控制面串联：
-
-1. **明确边界与高带宽审视**：编写或更新 `system-design.yaml`，运行 `swe system-design validate`，并通过 `swe system-design preview` 在浏览器中确认层级、模块与依赖边界。
-2. **受控实现与测试**：必要时建立 `swe scope snapshot` 基线，由通用 Agent 按所选 `swe-*` Skill 完成实现与测试。
-3. **确定性拦截与修复**：运行 `swe system-design check`、`swe scope check` 与项目自有测试，依据具体文件、行号与 JSON 诊断定位并修复违规。
-4. **独立只读审查与人工拍板**：在新开干净上下文的独立会话中执行只读代码与架构审查（可用 `swe scope readonly` 核对工作区未改动），最终由人审阅结果并将证据回写轻量 GitHub Issue。
-
-以下硬规则由程序与工程流程强制落实，不依赖提示词口头保证：
-
-1. **确定性优先**：结构归属、模块依赖、文档契约与改动范围由 `swe` CLI 与项目测试强制检查，文字说明不能替代程序校验。
-2. **职责边界清晰**：`swe scope` 只校验 Git 工作区实际改动范围，不能替代宿主或 Environment 的权限隔离；`swe` 不授予写权限，不代做业务裁决。
-3. **检查通过不等于交付完成**：`swe` 返回退出码 `0` 仅证明已覆盖规则通过，不代表语义正确、功能完整或业务目标达成；必须区分结构检查、源码依赖检查、行为测试与人工验收。
-4. **权威设计不可倒写**：不得为消除 `check` 失败而把现有违规导入反写为允许依赖，也不得通过扩大或重建正在使用的范围基线掩盖越界改动。
-5. **关键动作由人授权**：目标变更、主分支合入、推送远端与正式发布等高风险动作始终由人确认授权。
-
-## 系统组成与设计入口
-
-| 组成 | 职责与边界 |
-| --- | --- |
-| `swe` CLI（`apps/swe/`） | SWE 确定性校验与交互架构视图核心：检查架构 YAML、文档、产物关系、实现映射与改动范围，提供 `preview` / `serve` / `render` 架构图能力；单二进制、零外部运行时依赖 |
-| 六个独立 SWE Skill（`skills/`） | 提供业务建模、系统设计、实现、测试、交付与项目接入的专业方法、模板、参考 Schema 与检查约定；纯文本独立闭包、互不依赖、不编入二进制 |
-| 宿主适配与插件（`plugins/`） | 将六个独立 Skill 与 `swe` CLI 组合为面向 Codex、Claude Code、DSH 的宿主插件包；不改变单 Skill 独立边界 |
-| 通用 Agent（外部复用） | Codex、Claude Code、DSH 等宿主，负责规划、实现、调用 `swe` 工具与独立会话审查 |
-
-三份设计文档各自维护唯一职责范围：本文负责 SWE Business Harness 定位、核心概念、硬规则与演进阶段；[应用设计](app-design.md)负责 `swe` CLI 的模块边界、检查协议、交互架构展示服务及暂缓模块边界；[分发设计](distribution-design.md)负责 `swe` CLI、纯文本 Skill 与宿主插件的构建、安装、更新与卸载。
-
-## 实验与暂缓模块边界
-
-`apps/reed/` 保存早期探索的管理调度控制面实验代码（包含 `reed serve` 管理页、事件与定时 Loop、GitHub Project 绑定、`reed-goal` / `reed-task` 嵌入式 JSON 契约与 `reed-agent-v1` 宿主协议）。
-
-为在首版聚焦 SWE 核心交付，`apps/reed/` 已移出首版主线与发布范围，标记为**实验/暂缓模块**：
-
-- 保留 `apps/reed/` 源码目录不物理删除（如需删除须另行授权）。
-- `apps/swe/`、六个 `swe-*` Skill 与宿主插件均完全独立于 `apps/reed/`，无需启动或配置 `reed` 即可完整使用。
-- 后续是否重启自动调度控制面或多领域扩展，待首版 SWE 主线在真实公开项目中完成交付验证并回收反馈后再决策。
-
-## 演进阶段
-
-| 阶段 | 内容 | 完成标准 |
-| --- | --- | --- |
-| 架构边界拆分（已完成） | 独立 `apps/swe/`、六个自包含 `swe-*` Skill、交互架构图服务与宿主插件打包，取消 Skill 编译内嵌 | 不依赖控制面，独立 `swe` CLI、交互架构图与各 Skill 均可单独验证和使用 |
-| 主线定位与文档收敛 | 收敛仓库文档、快速开始与接入指南至 SWE 主线，明确三级渐进采用路径并剥离 `apps/reed/` 主线耦合 | 核心文档定位一致，5 分钟可完成 Level 1 体验，`apps/swe/scripts/verify.sh` 全量通过 |
-| 首版实机分发与发布 | 完成 `swe` CLI、六个纯文本 Skill 包及 Codex / Claude Code / DSH 宿主插件本机实机验收，发布替代旧 `v0.3.0` 的正式版 | 实机安装、更新、卸载证据完整，GitHub Release 资产与校验摘要齐全且远端下载可用 |
-| 真实公开项目端到端验证 | 使用正式版 `swe` CLI 与 Skills 在真实可公开项目跑通“架构定义 → 实现 → 确定性拦截修复 → 独立审查 → 交付”闭环 | 沉淀可复查的公开交付证据包与真实摩擦点清单 |
-| 规则与适配器扩展 | 基于真实反馈按需扩展 TypeScript/前端/Electron、Go 后端等语言适配器与架构边界规则 | 新增合规与违规正反例均能被 `swe` 确定性判定并定位到具体文件与行号 |
-
-## 待确认问题
-
-1. 真实公开项目端到端交付验证中暴露出的 Skill 摩擦点与 CLI 诊断改进优先级。
-2. TypeScript（前端/Electron）与 Go 后端边界检查规则的扩展粒度与 Schema 演进方式。
-3. 基于 YAML 的交互式行为流与 3D 架构可视化探索方向（见仓库规划 Issue），以及未来是否基于真实场景重启轻量调度能力。
+- **零宿主耦合与职责正交**：`reed` 仅依赖 `git` 与 `gh` 处理确定性的工程护栏；多 Agent 进程拉起、模型路由与 worktree 创建/删除生命周期统一交由当前宿主（或 `git worktree`）负责。
+- **彻底无状态**：CLI 不维护本地 JSON 注册表或本地缓存文件；`issue`/`pr`/`task` 元数据实时查询 GitHub，`worktree setup` 实时通过 `git worktree list --porcelain`（经 `EvalSymlinks` 规范化）定位主仓并执行原子 CoW 克隆（macOS `cp -Rc` / Linux `cp -a --reflink=always`，失败清理临时目录不留半成品、不建软链）。
+- **三件套分发与三级 Skill 查找**：全局 CLI（`~/.local/bin/reed`，`make install` / `make uninstall`）+ 全局/项目可覆盖 Skill（`~/.agents/skills/reed/`，`make install-skill` / `make uninstall-skill`）+ 项目根目录唯一配置 `reed.yaml`。`shared.ReadRoleSkill` 按 `REED_SKILL_DIR`（设置时严格读取不回退）→ 项目 `.agents/skills/reed/<role>/SKILL.md`（仅 `ErrNotExist` 时回退）→ 全局 `~/.agents/skills/reed/<role>/SKILL.md` 顺序读取；`reed guide` 在非 Git 目录下同样可回退读取全局 Skill。
+- **单一配置源**：全部纯业务治理参数（`board` / `issue` / `pr` / `worktree.cloneDirs`）统一维护在项目根目录 `reed.yaml`（`KnownFields(true)` 严格校验，拒绝未知字段及空项/绝对路径/`..` 越界/重复/父子嵌套路径），源码零项目硬编码。
+- **单向依赖**：`shared` 为底层；`hook` 仅依赖 `shared`；`issue` 依赖 `shared`；`pr` 依赖 `shared` 与 `issue`；`task` 依赖 `shared`、`issue`、`pr`；`worktree` 仅依赖 `shared`。
+- **内置 PreToolUse 卡口**：`.agents/hooks.json` 匹配 `run_command|edit_file|write_file` 并调用 `reed hook pre-tool-use`；不含 `gh`/`reed`/`git` 的普通命令走 Fast Path 零 I/O 放行，豁免标签通过 `payload.cwd`（为空时回退 `os.Getwd()`）向上逐层查找根目录 `reed.yaml` 延迟加载（不调用 `git rev-parse`）；角色识别彻底无状态，仅基于 stdin JSON 的 `transcriptPath` 首条 `USER_INPUT`（兼容 `transcript_path` 与压缩截断回退只读 `transcript_full.jsonl`）及 `cwd` 路径段兜底判定 `coordinator` / `implement` / `review-isolated` / `review-readonly`（审查模式采用最小权限默认：仅显式 `isolated` / 兼容旧 `new-child` 判定为 `review-isolated`，`readonly` / 兼容旧 `reuse-impl` & `current` 或未声明均判定为 `review-readonly`）；除 4 条 `gh` 防绕过 `deny` 规则与分角色越权拦截外，对主协调者的 `reed pr close ... --force`（不含 `--dry-run` / `--help` / `-h`）返回 `force_ask` 强制人工确认，复合命令按 `deny > force_ask > allow` 合并，所有输入/配置异常均 fail-open 以退出码 `0` 输出合法单行 JSON。

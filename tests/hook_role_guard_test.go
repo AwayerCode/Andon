@@ -1,0 +1,486 @@
+package tests
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/AwayerCode/ReedHarness/internal/hook"
+)
+
+func writeTranscriptJSONL(t *testing.T, dir, filename string, lines []string) string {
+	t.Helper()
+	p := filepath.Join(dir, filename)
+	if err := os.WriteFile(p, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func userInputLine(t *testing.T, content string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"step_index": 0,
+		"type":       "USER_INPUT",
+		"content":    content,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func systemMessageLine(t *testing.T, stepIndex int, content string) string {
+	t.Helper()
+	b, err := json.Marshal(map[string]any{
+		"step_index": stepIndex,
+		"type":       "SYSTEM_MESSAGE",
+		"content":    content,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func makeToolPayload(toolName string, args map[string]any, cwd, transcriptPath string) hook.Payload {
+	return hook.Payload{
+		Cwd:            cwd,
+		TranscriptPath: transcriptPath,
+		ToolCall: &hook.ToolCall{
+			Name: toolName,
+			Args: args,
+		},
+	}
+}
+
+func makeRoleRunCmd(cmdLine, cwd, transcriptPath string) hook.Payload {
+	return makeToolPayload("run_command", map[string]any{"CommandLine": cmdLine}, cwd, transcriptPath)
+}
+
+func TestDetectRole_TranscriptPriorityAndFallbacks(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	implTranscript := writeTranscriptJSONL(t, tmpDir, "impl.jsonl", []string{
+		userInputLine(t, "# Task: Implement Issue #54\n\n- Target Issue: #54"),
+	})
+	implQuotingReview := writeTranscriptJSONL(t, tmpDir, "impl-quote.jsonl", []string{
+		userInputLine(t, "=== TASK ===\n# Task: Implement Issue #289\n\n## Authoritative Issue Snapshot\n- 命中 '# Task: Review PR #' 且含 '- Workspace Mode: readonly'"),
+	})
+	reviewReadonly := writeTranscriptJSONL(t, tmpDir, "review-readonly.jsonl", []string{
+		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: readonly（只读静态/diff 审查）"),
+	})
+	reviewLegacyReuseImpl := writeTranscriptJSONL(t, tmpDir, "review-reuse.jsonl", []string{
+		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: reuse-impl（复用开发 worktree 只读审查）"),
+	})
+	reviewLegacyCurrent := writeTranscriptJSONL(t, tmpDir, "review-current.jsonl", []string{
+		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: current（只读静态/diff 审查）"),
+	})
+	reviewIsolatedQuotingReadonly := writeTranscriptJSONL(t, tmpDir, "review-isolated.jsonl", []string{
+		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #289\n- Workspace Mode: isolated（独立隔离 worktree）\n## Authoritative Issue Snapshot\n- Workspace Mode: readonly"),
+	})
+	reviewLegacyNewChild := writeTranscriptJSONL(t, tmpDir, "review-new-child.jsonl", []string{
+		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #289\n- Workspace Mode: new-child（独立隔离 worktree）"),
+	})
+	reviewNoMode := writeTranscriptJSONL(t, tmpDir, "review-nomode.jsonl", []string{
+		userInputLine(t, "# Task: Review PR #88 for Issue #54\n\nCheck everything."),
+	})
+
+	// Double-escaped JSONL line (a JSON string wrapping a JSON object).
+	innerJSON := userInputLine(t, "# Task: Review PR #99 for Issue #54\n- Workspace Mode: readonly")
+	doubleEscapedBytes, err := json.Marshal(innerJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doubleEscapedTranscript := writeTranscriptJSONL(t, tmpDir, "double-escaped.jsonl", []string{
+		`{"step_index":0,"type":"PLANNER_RESPONSE","content":"ignored"}`,
+		string(doubleEscapedBytes),
+		userInputLine(t, "# Task: Implement Issue #54"),
+	})
+
+	// Huge (>64KB) first USER_INPUT line
+	hugePadding := strings.Repeat("x", 90*1024)
+	hugeTranscript := writeTranscriptJSONL(t, tmpDir, "huge.jsonl", []string{
+		userInputLine(t, hugePadding+"\n# Task: Review PR #77 for Issue #54\n- Workspace Mode: readonly"),
+	})
+
+	// Compact transcript.jsonl with truncated content + sibling transcript_full.jsonl.
+	truncDir := filepath.Join(tmpDir, "trunc-session")
+	if err := os.MkdirAll(truncDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	truncCompactBytes, err := json.Marshal(map[string]any{
+		"step_index":       0,
+		"type":             "USER_INPUT",
+		"content":          "<USER_REQUEST>\nYou are a dispatched worker...\n<truncated 10000 bytes>\nend",
+		"truncated_fields": []string{"content"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncCompact := writeTranscriptJSONL(t, truncDir, "transcript.jsonl", []string{string(truncCompactBytes)})
+	_ = writeTranscriptJSONL(t, truncDir, "transcript_full.jsonl", []string{
+		userInputLine(t, "<USER_REQUEST>\n...\n=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: readonly"),
+	})
+
+	normalChatTranscript := writeTranscriptJSONL(t, tmpDir, "chat.jsonl", []string{
+		userInputLine(t, "请帮我看一下最近提交的 PR"),
+	})
+
+	// Native subagent transcripts: step_index 0 is SYSTEM_MESSAGE with [Message] ... content= envelope.
+	sysImplTranscript := writeTranscriptJSONL(t, tmpDir, "sys-impl.jsonl", []string{
+		systemMessageLine(t, 0, "The following is a <SYSTEM_MESSAGE>\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:20:33Z sender=parent-conv priority=MESSAGE_PRIORITY_HIGH content=# Task: Implement Issue #320\n\n- Target Issue: #320"),
+	})
+	sysReviewReadonly := writeTranscriptJSONL(t, tmpDir, "sys-rev-ro.jsonl", []string{
+		systemMessageLine(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:24:15Z sender=parent-conv priority=MESSAGE_PRIORITY_HIGH content=# Task: Review PR #324 for Issue #323\n\n- Workspace Mode: readonly（只读静态/diff 审查）"),
+	})
+	sysReviewIsolated := writeTranscriptJSONL(t, tmpDir, "sys-rev-iso.jsonl", []string{
+		systemMessageLine(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:24:15Z sender=parent-conv priority=MESSAGE_PRIORITY_HIGH content=# Task: Review PR #324 for Issue #323\n\n- Workspace Mode: isolated（独立隔离 worktree）"),
+	})
+	// Truncated step 0 SYSTEM_MESSAGE falls back to sibling transcript_full.jsonl.
+	sysTruncDir := filepath.Join(tmpDir, "sys-trunc-session")
+	if err := os.MkdirAll(sysTruncDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sysTruncCompactBytes, err := json.Marshal(map[string]any{
+		"step_index":       0,
+		"type":             "SYSTEM_MESSAGE",
+		"content":          "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:24:15Z sender=parent content=<truncated 9000 bytes>",
+		"truncated_fields": []string{"content"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sysTruncCompact := writeTranscriptJSONL(t, sysTruncDir, "transcript.jsonl", []string{string(sysTruncCompactBytes)})
+	_ = writeTranscriptJSONL(t, sysTruncDir, "transcript_full.jsonl", []string{
+		systemMessageLine(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:24:15Z sender=parent priority=MESSAGE_PRIORITY_HIGH content=# Task: Review PR #324 for Issue #323\n- Workspace Mode: readonly"),
+	})
+	// Coordinator receiving a later SYSTEM_MESSAGE containing a task header MUST remain RoleCoordinator.
+	coordWithLaterSysMsg := writeTranscriptJSONL(t, tmpDir, "coord-later-sys.jsonl", []string{
+		userInputLine(t, "请帮我派发 Issue #320"),
+		systemMessageLine(t, 1, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-01T04:25:00Z sender=task-1 content=# Task: Implement Issue #320"),
+	})
+	// Non-zero step_index SYSTEM_MESSAGE at line 0 must not elevate to worker.
+	nonZeroStepSysMsg := writeTranscriptJSONL(t, tmpDir, "nonzero-sys.jsonl", []string{
+		systemMessageLine(t, 2, "<SYSTEM_MESSAGE>\n[Message] content=# Task: Implement Issue #320"),
+	})
+
+	cases := []struct {
+		name           string
+		cwd            string
+		transcriptPath string
+		want           hook.Role
+	}{
+		{"implement via transcript", "/repo/main", implTranscript, hook.RoleImplement},
+		{"implement quoting review header stays implement", "/repo/issue-289-impl", implQuotingReview, hook.RoleImplement},
+		{"review readonly overrides issue-impl cwd", "/Users/dev/repo/issue-54-impl", reviewReadonly, hook.RoleReviewReadonly},
+		{"review legacy reuse-impl stays readonly", "/Users/dev/repo/issue-54-impl", reviewLegacyReuseImpl, hook.RoleReviewReadonly},
+		{"review legacy current in main repo", "/Users/dev/repo", reviewLegacyCurrent, hook.RoleReviewReadonly},
+		{"review isolated stays isolated even if issue body quotes readonly", "/Users/dev/repo/issue-289-pr-88-review", reviewIsolatedQuotingReadonly, hook.RoleReviewIsolated},
+		{"review legacy new-child stays isolated", "/Users/dev/repo/issue-289-pr-88-review", reviewLegacyNewChild, hook.RoleReviewIsolated},
+		{"review without workspace mode defaults to readonly (least privilege)", "/Users/dev/repo", reviewNoMode, hook.RoleReviewReadonly},
+		{"double-escaped USER_INPUT stops at first USER_INPUT", "/Users/dev/repo/issue-54-impl", doubleEscapedTranscript, hook.RoleReviewReadonly},
+		{"huge >64KB USER_INPUT line", "/Users/dev/repo/issue-54-impl", hugeTranscript, hook.RoleReviewReadonly},
+		{"truncated transcript.jsonl falls back to transcript_full.jsonl", "/Users/dev/repo/issue-54-impl", truncCompact, hook.RoleReviewReadonly},
+		{"subagent step 0 SYSTEM_MESSAGE implement envelope", "/Users/dev/repo", sysImplTranscript, hook.RoleImplement},
+		{"subagent step 0 SYSTEM_MESSAGE review readonly envelope", "/Users/dev/repo", sysReviewReadonly, hook.RoleReviewReadonly},
+		{"subagent step 0 SYSTEM_MESSAGE review isolated envelope", "/Users/dev/repo", sysReviewIsolated, hook.RoleReviewIsolated},
+		{"subagent truncated SYSTEM_MESSAGE falls back to transcript_full.jsonl", "/Users/dev/repo", sysTruncCompact, hook.RoleReviewReadonly},
+		{"coordinator with later SYSTEM_MESSAGE stays coordinator", "/Users/dev/repo", coordWithLaterSysMsg, hook.RoleCoordinator},
+		{"non-zero step_index SYSTEM_MESSAGE stays coordinator", "/Users/dev/repo", nonZeroStepSysMsg, hook.RoleCoordinator},
+		{"cwd fallback issue-54-impl when transcript missing", "/Users/dev/repo/issue-54-impl", "", hook.RoleImplement},
+		{"cwd fallback nested subdir inside issue-54-impl", "/Users/dev/repo/issue-54-impl/reed/source", filepath.Join(tmpDir, "missing.jsonl"), hook.RoleImplement},
+		{"cwd fallback issue-54-impl when transcript has no task header", "/Users/dev/repo/issue-54-impl", normalChatTranscript, hook.RoleImplement},
+		{"cwd fallback review worktree", "/Users/dev/repo/issue-54-pr-88-review", "", hook.RoleReviewIsolated},
+		{"cwd fallback incremental review worktree", "/Users/dev/repo/issue-54-pr-88-review-r2", "", hook.RoleReviewIsolated},
+		{"invalid zero issue number falls back to coordinator", "/Users/dev/repo/issue-0-impl", "", hook.RoleCoordinator},
+		{"coordinator normal chat in main workspace", "/Users/dev/repo", normalChatTranscript, hook.RoleCoordinator},
+		{"empty payload defaults to coordinator", "", "", hook.RoleCoordinator},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := hook.DetectRole(hook.Payload{
+				Cwd:            tc.cwd,
+				TranscriptPath: tc.transcriptPath,
+			})
+			if got != tc.want {
+				t.Fatalf("DetectRole(cwd=%q, transcript=%q) = %q, want %q", tc.cwd, tc.transcriptPath, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	implTranscript := writeTranscriptJSONL(t, tmpDir, "impl.jsonl", []string{
+		userInputLine(t, "# Task: Implement Issue #54"),
+	})
+	reviewReadonlyTranscript := writeTranscriptJSONL(t, tmpDir, "review-readonly.jsonl", []string{
+		userInputLine(t, "# Task: Review PR #88 for Issue #54\n- Workspace Mode: readonly"),
+	})
+	reviewNoModeTranscript := writeTranscriptJSONL(t, tmpDir, "review-nomode.jsonl", []string{
+		userInputLine(t, "# Task: Review PR #88 for Issue #54"),
+	})
+	reviewIsolatedTranscript := writeTranscriptJSONL(t, tmpDir, "review-isolated.jsonl", []string{
+		userInputLine(t, "# Task: Review PR #88 for Issue #54\n- Workspace Mode: isolated"),
+	})
+	coordTranscript := writeTranscriptJSONL(t, tmpDir, "coord.jsonl", []string{
+		userInputLine(t, "请帮我派发 Issue #54 的开发任务"),
+	})
+
+	type checkCase struct {
+		name     string
+		toolName string
+		cmdLine  string
+		want     string
+	}
+
+	runMatrix := func(t *testing.T, label, cwd, transcript string, cases []checkCase) {
+		t.Helper()
+		t.Run(label, func(t *testing.T) {
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					var p hook.Payload
+					if tc.toolName == "run_command" {
+						p = makeRoleRunCmd(tc.cmdLine, cwd, transcript)
+					} else {
+						p = makeToolPayload(tc.toolName, map[string]any{"Path": "/repo/a.go"}, cwd, transcript)
+					}
+					got := hook.Evaluate(p, hook.DefaultExemptLabels)
+					if got.Decision != tc.want {
+						t.Fatalf("role=%s tool=%s cmd=%q: got %q (%q), want %q", label, tc.toolName, tc.cmdLine, got.Decision, got.Reason, tc.want)
+					}
+					if tc.want == "allow" && got.Reason != "" {
+						t.Fatalf("expected empty reason for allow, got %q", got.Reason)
+					}
+				})
+			}
+		})
+	}
+
+	// 1. RoleImplement
+	implementCases := []checkCase{
+		{"deny reed pr close", "run_command", "reed pr close 54 88", "deny"},
+		{"deny reed pr close --force (deny beats force_ask)", "run_command", "reed pr close 54 88 --force", "deny"},
+		{"deny reed pr merge", "run_command", "reed pr merge 88", "deny"},
+		{"deny reed task implement", "run_command", "reed task implement 55", "deny"},
+		{"deny reed task review", "run_command", "reed task review 54 88", "deny"},
+		{"allow reed pr create", "run_command", "reed pr create --title feat --body-file /tmp/pr.md", "allow"},
+		{"allow reed worktree setup", "run_command", "reed worktree setup", "allow"},
+		{"allow edit_file", "edit_file", "", "allow"},
+		{"allow write_file", "write_file", "", "allow"},
+		{"allow git commit", "run_command", "git commit -m 'feat: implement'", "allow"},
+	}
+	runMatrix(t, "implement_transcript", "/Users/dev/repo/issue-54-impl", implTranscript, implementCases)
+	runMatrix(t, "implement_cwd_fallback", "/Users/dev/repo/issue-54-impl", "", implementCases)
+
+	// 2. RoleReviewReadonly (explicit readonly AND undeclared mode default)
+	readonlyCases := []checkCase{
+		{"deny edit_file", "edit_file", "", "deny"},
+		{"deny write_file", "write_file", "", "deny"},
+		{"deny git checkout", "run_command", "git checkout dev", "deny"},
+		{"deny git -C checkout", "run_command", "git -C /Users/dev/repo/issue-54-impl checkout dev", "deny"},
+		{"deny git switch", "run_command", "git switch -c probe", "deny"},
+		{"deny git reset", "run_command", "git reset --hard HEAD", "deny"},
+		{"deny git clean", "run_command", "git clean -fd", "deny"},
+		{"deny git commit", "run_command", "git commit -m 'wip'", "deny"},
+		{"deny git merge", "run_command", "git merge origin/dev", "deny"},
+		{"deny git rebase", "run_command", "git rebase origin/dev", "deny"},
+		{"deny git cherry-pick", "run_command", "git cherry-pick abc1234", "deny"},
+		{"deny git stash", "run_command", "git stash push", "deny"},
+		{"deny gh pr checkout", "run_command", "gh pr checkout 88", "deny"},
+		{"deny reed worktree setup", "run_command", "reed worktree setup", "deny"},
+		{"deny reed pr close", "run_command", "reed pr close 54 88", "deny"},
+		{"deny reed pr close --force", "run_command", "reed pr close 54 88 --force", "deny"},
+		{"deny reed pr merge", "run_command", "reed pr merge 88", "deny"},
+		{"deny reed pr create", "run_command", "reed pr create --title x --body-file /tmp/a.md", "deny"},
+		{"deny reed task implement", "run_command", "reed task implement 55", "deny"},
+		{"deny reed task review", "run_command", "reed task review 54 88", "deny"},
+		{"deny compound fetch then checkout", "run_command", "git fetch origin dev && git checkout dev", "deny"},
+		{"allow read_file", "read_file", "", "allow"},
+		{"allow git fetch", "run_command", "git fetch origin dev", "allow"},
+		{"allow git diff", "run_command", "git diff origin/dev...HEAD", "allow"},
+		{"allow git show", "run_command", "git show HEAD:README.md", "allow"},
+		{"allow gh pr diff", "run_command", "gh pr diff 88", "allow"},
+		{"allow gh pr review", "run_command", "gh pr review 88 --approve --body-file /tmp/r.md", "allow"},
+		{"allow tmp node adversarial script", "run_command", "node -e 'console.log(1)'", "allow"},
+	}
+	runMatrix(t, "review_readonly_explicit", "/Users/dev/repo", reviewReadonlyTranscript, readonlyCases)
+	runMatrix(t, "review_readonly_undeclared_default", "/Users/dev/repo", reviewNoModeTranscript, readonlyCases)
+
+	// 3. RoleReviewIsolated (isolated transcript AND cwd fallback)
+	isolatedCases := []checkCase{
+		{"deny reed pr close", "run_command", "reed pr close 54 88", "deny"},
+		{"deny reed pr merge", "run_command", "reed pr merge 88", "deny"},
+		{"deny reed pr create", "run_command", "reed pr create --title x --body-file /tmp/a.md", "deny"},
+		{"deny reed task implement", "run_command", "reed task implement 55", "deny"},
+		{"deny reed task review", "run_command", "reed task review 54 88", "deny"},
+		{"allow reed worktree setup", "run_command", "reed worktree setup", "allow"},
+		{"allow gh pr checkout", "run_command", "gh pr checkout 88", "allow"},
+		{"allow edit_file", "edit_file", "", "allow"},
+		{"allow write_file", "write_file", "", "allow"},
+		{"allow git checkout", "run_command", "git checkout -b probe", "allow"},
+	}
+	runMatrix(t, "review_isolated_explicit", "/Users/dev/repo/issue-54-pr-88-review", reviewIsolatedTranscript, isolatedCases)
+	runMatrix(t, "review_isolated_cwd_fallback", "/Users/dev/repo/issue-54-pr-88-review-r2", "", isolatedCases)
+
+	// 4. RoleCoordinator
+	coordinatorCases := []checkCase{
+		{"allow edit_file", "edit_file", "", "allow"},
+		{"allow write_file", "write_file", "", "allow"},
+		{"allow reed task implement", "run_command", "reed task implement 54", "allow"},
+		{"allow reed task review", "run_command", "reed task review 54 88", "allow"},
+		{"allow reed worktree setup", "run_command", "reed worktree setup", "allow"},
+		{"allow reed pr close", "run_command", "reed pr close 54 88", "allow"},
+		{"allow reed pr merge", "run_command", "reed pr merge 88", "allow"},
+		{"allow git checkout", "run_command", "git checkout dev", "allow"},
+		{"force_ask reed pr close --force", "run_command", "reed pr close 54 88 --force", "force_ask"},
+	}
+	runMatrix(t, "coordinator", "/Users/dev/repo", coordTranscript, coordinatorCases)
+}
+
+func TestRunPreToolUse_CamelAndSnakeTranscriptPathAndHooksJSON(t *testing.T) {
+	tmpDir := t.TempDir()
+	reviewReadonly := writeTranscriptJSONL(t, tmpDir, "review-readonly.jsonl", []string{
+		userInputLine(t, "# Task: Review PR #88 for Issue #54\n- Workspace Mode: readonly"),
+	})
+
+	camelIn, err := json.Marshal(map[string]any{
+		"cwd":            "/Users/dev/repo/issue-54-impl",
+		"transcriptPath": reviewReadonly,
+		"toolCall": map[string]any{
+			"name": "edit_file",
+			"args": map[string]any{"Path": "/Users/dev/repo/issue-54-impl/README.md"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var camelOut bytes.Buffer
+	hook.RunPreToolUse(bytes.NewReader(camelIn), &camelOut, hook.DefaultExemptLabels)
+	if d := decodeSingleLineDecision(t, camelOut.String()); d.Decision != "deny" {
+		t.Fatalf("camelCase transcriptPath: got %+v, want deny", d)
+	}
+
+	snakeIn, err := json.Marshal(map[string]any{
+		"cwd":             "/Users/dev/repo/issue-54-impl",
+		"transcript_path": reviewReadonly,
+		"toolCall": map[string]any{
+			"name": "write_file",
+			"args": map[string]any{"Path": "/Users/dev/repo/issue-54-impl/new.txt"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var snakeOut bytes.Buffer
+	hook.RunPreToolUse(bytes.NewReader(snakeIn), &snakeOut, hook.DefaultExemptLabels)
+	if d := decodeSingleLineDecision(t, snakeOut.String()); d.Decision != "deny" {
+		t.Fatalf("snake_case transcript_path: got %+v, want deny", d)
+	}
+
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawHooks, err := os.ReadFile(filepath.Join(repoRoot, "examples", "hooks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Gate struct {
+			PreToolUse []struct {
+				Matcher string `json:"matcher"`
+				Hooks   []struct {
+					Command string `json:"command"`
+				} `json:"hooks"`
+			} `json:"PreToolUse"`
+		} `json:"reed-workflow-gate"`
+	}
+	if err := json.Unmarshal(rawHooks, &parsed); err != nil {
+		t.Fatalf("invalid .agents/hooks.json: %v", err)
+	}
+	if len(parsed.Gate.PreToolUse) == 0 || parsed.Gate.PreToolUse[0].Matcher != "run_command|edit_file|write_file" {
+		t.Fatalf("unexpected hooks.json matcher: %+v", parsed.Gate.PreToolUse)
+	}
+	if len(parsed.Gate.PreToolUse[0].Hooks) == 0 || parsed.Gate.PreToolUse[0].Hooks[0].Command != "reed hook pre-tool-use" {
+		t.Fatalf("unexpected hooks.json command: %+v", parsed.Gate.PreToolUse[0].Hooks)
+	}
+}
+
+func TestHookRoleGuard_AdversarialReviewBlockers(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Coordinator first message quotes '# Task: Review PR #' and '- Workspace Mode: readonly' inline.
+	coordQuotingReview := writeTranscriptJSONL(t, tmpDir, "coord-quote-review.jsonl", []string{
+		userInputLine(t, "请帮我给 Issue #318 写文档：当首条 USER_INPUT 含 '# Task: Review PR #' 且含 '- Workspace Mode: readonly' 时拦截 edit_file"),
+	})
+	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: coordQuotingReview}); got != hook.RoleCoordinator {
+		t.Fatalf("coordinator quoting review header inline: got %q, want %q", got, hook.RoleCoordinator)
+	}
+	for _, tc := range []struct {
+		name string
+		p    hook.Payload
+		want string
+	}{
+		{"edit_file allowed", makeToolPayload("edit_file", map[string]any{"Path": "/Users/dev/repo/README.md"}, "/Users/dev/repo", coordQuotingReview), "allow"},
+		{"reed task implement allowed", makeRoleRunCmd("reed task implement 318", "/Users/dev/repo", coordQuotingReview), "allow"},
+		{"reed pr close allowed", makeRoleRunCmd("reed pr close 318 320", "/Users/dev/repo", coordQuotingReview), "allow"},
+		{"reed pr close --force still force_ask", makeRoleRunCmd("reed pr close 318 320 --force", "/Users/dev/repo", coordQuotingReview), "force_ask"},
+	} {
+		t.Run("coord_quote_review/"+tc.name, func(t *testing.T) {
+			if d := hook.Evaluate(tc.p, hook.DefaultExemptLabels); d.Decision != tc.want {
+				t.Fatalf("got %+v, want %q", d, tc.want)
+			}
+		})
+	}
+
+	// Coordinator first message quotes '# Task: Implement Issue #' inline.
+	coordQuotingImpl := writeTranscriptJSONL(t, tmpDir, "coord-quote-impl.jsonl", []string{
+		userInputLine(t, "帮我排查为什么 '# Task: Implement Issue #' 的角色识别没有生效"),
+	})
+	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: coordQuotingImpl}); got != hook.RoleCoordinator {
+		t.Fatalf("coordinator quoting implement header inline: got %q, want %q", got, hook.RoleCoordinator)
+	}
+
+	// Attached <USER_REQUEST> tag and zero ID guard
+	attachedTag := writeTranscriptJSONL(t, tmpDir, "attached-tag.jsonl", []string{
+		userInputLine(t, "<USER_REQUEST># Task: Review PR #88 for Issue #54\n- Workspace Mode: readonly"),
+	})
+	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: attachedTag}); got != hook.RoleReviewReadonly {
+		t.Fatalf("attached <USER_REQUEST> review header: got %q, want %q", got, hook.RoleReviewReadonly)
+	}
+	zeroID := writeTranscriptJSONL(t, tmpDir, "zero-id.jsonl", []string{
+		userInputLine(t, "# Task: Review PR #0\n- Workspace Mode: readonly"),
+	})
+	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: zeroID}); got != hook.RoleCoordinator {
+		t.Fatalf("zero PR ID should not match: got %q, want %q", got, hook.RoleCoordinator)
+	}
+
+	// Compact transcript.jsonl truncates header -> falls back to transcript_full.jsonl
+	truncImplDir := filepath.Join(tmpDir, "trunc-impl-header")
+	if err := os.MkdirAll(truncImplDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	truncImplBytes, err := json.Marshal(map[string]any{
+		"step_index":       0,
+		"type":             "USER_INPUT",
+		"content":          "<USER_REQUEST>\nYou are a dispatched worker...\n<truncated 10000 bytes>\n# Task: Review PR #99\n- Workspace Mode: readonly",
+		"truncated_fields": []string{"content"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	truncImplCompact := writeTranscriptJSONL(t, truncImplDir, "transcript.jsonl", []string{string(truncImplBytes)})
+	_ = writeTranscriptJSONL(t, truncImplDir, "transcript_full.jsonl", []string{
+		userInputLine(t, "<USER_REQUEST>\n=== TASK ===\n# Task: Implement Issue #289\n\n## Authoritative Issue Snapshot\n# Task: Review PR #99\n- Workspace Mode: readonly"),
+	})
+	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo/issue-289-impl", TranscriptPath: truncImplCompact}); got != hook.RoleImplement {
+		t.Fatalf("truncated implement transcript.jsonl: got %q, want %q", got, hook.RoleImplement)
+	}
+}

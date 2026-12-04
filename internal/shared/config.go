@@ -1,0 +1,212 @@
+package shared
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"gopkg.in/yaml.v3"
+)
+
+type BoardConfig struct {
+	Owner         string            `yaml:"owner"`
+	ProjectNumber int               `yaml:"projectNumber"`
+	StatusField   string            `yaml:"statusField"`
+	Statuses      map[string]string `yaml:"statuses"`
+}
+
+type IssueConfig struct {
+	ExemptLabels []string  `yaml:"exemptLabels"`
+	Contract     yaml.Node `yaml:"contract"`
+	RequiredKeys []string  `yaml:"-"`
+}
+
+type PRConfig struct {
+	TargetBranch string    `yaml:"targetBranch"`
+	ExemptLabels []string  `yaml:"exemptLabels"`
+	Contract     yaml.Node `yaml:"contract"`
+	RequiredKeys []string  `yaml:"-"`
+}
+
+type WorktreeConfig struct {
+	CloneDirs []string `yaml:"cloneDirs"`
+}
+
+type Config struct {
+	RepoRoot string         `yaml:"-"`
+	Board    BoardConfig    `yaml:"board"`
+	Issue    IssueConfig    `yaml:"issue"`
+	PR       PRConfig       `yaml:"pr"`
+	Worktree WorktreeConfig `yaml:"worktree"`
+}
+
+func (c *Config) IsIssueExempt(labels []string) bool {
+	return hasAnyLabel(labels, c.Issue.ExemptLabels)
+}
+
+func (c *Config) IsPRExempt(labels []string, base string) bool {
+	if base != "" && base != c.PR.TargetBranch {
+		return true
+	}
+	return hasAnyLabel(labels, c.PR.ExemptLabels)
+}
+
+func hasAnyLabel(labels, exempt []string) bool {
+	for _, l := range labels {
+		for _, ex := range exempt {
+			if l == ex {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// LoadConfig loads and validates reed.yaml from the repository root.
+func LoadConfig() (*Config, error) {
+	root, err := RepoRoot()
+	if err != nil {
+		return nil, err
+	}
+	return LoadConfigFromFile(root, filepath.Join(root, "reed.yaml"))
+}
+
+// LoadConfigFromFile loads and validates a reed.yaml file from an explicit path.
+func LoadConfigFromFile(repoRoot, configPath string) (*Config, error) {
+	raw, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("[reed-config] 无法读取配置文件 %s: %w", configPath, err)
+	}
+	var cfg Config
+	dec := yaml.NewDecoder(bytes.NewReader(raw))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
+		return nil, fmt.Errorf("[reed-config] 解析 %s 失败: %w", configPath, err)
+	}
+	cfg.RepoRoot = repoRoot
+	if err := validateConfig(&cfg); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func validateConfig(cfg *Config) error {
+	cfg.Board.Owner = strings.TrimSpace(cfg.Board.Owner)
+	cfg.Board.StatusField = strings.TrimSpace(cfg.Board.StatusField)
+	if cfg.Board.Owner == "" {
+		return fmt.Errorf("[reed-config] reed.yaml 缺少 board.owner")
+	}
+	if cfg.Board.ProjectNumber <= 0 {
+		return fmt.Errorf("[reed-config] reed.yaml 的 board.projectNumber 必须是正整数")
+	}
+	if cfg.Board.StatusField == "" {
+		return fmt.Errorf("[reed-config] reed.yaml 缺少 board.statusField")
+	}
+	for k, v := range cfg.Board.Statuses {
+		cfg.Board.Statuses[k] = strings.TrimSpace(v)
+	}
+	for _, k := range []string{"todo", "in-progress", "done"} {
+		if cfg.Board.Statuses[k] == "" {
+			return fmt.Errorf("[reed-config] reed.yaml 缺少 board.statuses.%s", k)
+		}
+	}
+
+	cfg.Issue.ExemptLabels = trimNonEmpty(cfg.Issue.ExemptLabels)
+	issueKeys, err := extractMapKeys(&cfg.Issue.Contract, "reed.yaml.issue.contract")
+	if err != nil {
+		return err
+	}
+	cfg.Issue.RequiredKeys = issueKeys
+
+	cfg.PR.TargetBranch = strings.TrimSpace(cfg.PR.TargetBranch)
+	if cfg.PR.TargetBranch == "" {
+		return fmt.Errorf("[reed-config] reed.yaml 缺少 pr.targetBranch")
+	}
+	cfg.PR.ExemptLabels = trimNonEmpty(cfg.PR.ExemptLabels)
+	prKeys, err := extractMapKeys(&cfg.PR.Contract, "reed.yaml.pr.contract")
+	if err != nil {
+		return err
+	}
+	cfg.PR.RequiredKeys = prKeys
+
+	cleanedDirs, err := validateCloneDirs(cfg.Worktree.CloneDirs)
+	if err != nil {
+		return err
+	}
+	cfg.Worktree.CloneDirs = cleanedDirs
+	return nil
+}
+
+func validateCloneDirs(dirs []string) ([]string, error) {
+	if len(dirs) == 0 {
+		return nil, nil
+	}
+	cleaned := make([]string, 0, len(dirs))
+	seen := make(map[string]struct{}, len(dirs))
+	for _, raw := range dirs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 不允许包含空项")
+		}
+		if strings.Contains(trimmed, "\\") {
+			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 不允许包含反斜杠路径分隔符: %q", raw)
+		}
+		if filepath.IsAbs(trimmed) || strings.HasPrefix(trimmed, "/") {
+			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 必须为相对路径: %q", raw)
+		}
+		c := filepath.ToSlash(filepath.Clean(trimmed))
+		if c == "." || c == ".." || strings.HasPrefix(c, "../") {
+			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 包含非法路径 %q（禁止 . 或 .. 越界）", raw)
+		}
+		if _, dup := seen[c]; dup {
+			return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 包含重复路径: %q", c)
+		}
+		seen[c] = struct{}{}
+		cleaned = append(cleaned, c)
+	}
+
+	sorted := append([]string(nil), cleaned...)
+	sort.Strings(sorted)
+	for i := 0; i < len(sorted); i++ {
+		for j := i + 1; j < len(sorted); j++ {
+			if strings.HasPrefix(sorted[j], sorted[i]+"/") {
+				return nil, fmt.Errorf("[reed-config] reed.yaml.worktree.cloneDirs 包含父子嵌套路径 %q 与 %q", sorted[i], sorted[j])
+			}
+		}
+	}
+	return cleaned, nil
+}
+
+func trimNonEmpty(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, s := range items {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func extractMapKeys(node *yaml.Node, source string) ([]string, error) {
+	if node == nil || node.Kind != yaml.MappingNode || len(node.Content) == 0 {
+		return nil, fmt.Errorf("[reed-config] %s 必须是非空映射对象", source)
+	}
+	keys := make([]string, 0, len(node.Content)/2)
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k := strings.TrimSpace(node.Content[i].Value)
+		if k != "" {
+			keys = append(keys, k)
+		}
+	}
+	if len(keys) == 0 {
+		return nil, fmt.Errorf("[reed-config] %s 中未定义任何必填字段", source)
+	}
+	return keys, nil
+}
