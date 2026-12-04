@@ -13,17 +13,21 @@ import (
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
-func resolvePRWriters(stdout, stderr io.Writer) (io.Writer, io.Writer) {
-	if stdout == nil {
-		stdout = os.Stdout
-	}
-	if stderr == nil {
-		stderr = os.Stderr
-	}
-	return stdout, stderr
-}
+var (
+	remoteRefNotExistRe = regexp.MustCompile(`(?i)remote ref does not exist`)
+	prURLRe             = regexp.MustCompile(`https?://\S+/pull/([1-9]\d*)`)
+)
 
-var remoteRefNotExistRe = regexp.MustCompile(`(?i)remote ref does not exist`)
+func extractCreatedPRURL(output string) (string, int) {
+	matches := prURLRe.FindAllStringSubmatch(output, -1)
+	if len(matches) == 0 {
+		return strings.TrimSpace(output), 0
+	}
+	last := matches[len(matches)-1]
+	url := trailingURLRe.ReplaceAllString(last[0], "")
+	num, _ := strconv.Atoi(last[1])
+	return url, num
+}
 
 // CreatePROptions configures `andon pr create`.
 type CreatePROptions struct {
@@ -33,6 +37,8 @@ type CreatePROptions struct {
 	Labels   []string
 	Draft    bool
 	DryRun   bool
+	JSONOut  bool
+	Stdin    io.Reader
 	Stdout   io.Writer
 	Stderr   io.Writer
 }
@@ -55,17 +61,16 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 		base = cfg.PR.TargetBranch
 	}
 
-	bodyPath := shared.ResolveBodyFilePath(cfg.RepoRoot, opts.BodyFile)
-	bodyBytes, err := os.ReadFile(bodyPath)
+	body, fromStdin, bodyArg, err := shared.ReadBodyInput(cfg.RepoRoot, opts.BodyFile, opts.Stdin)
 	if err != nil {
-		return fmt.Errorf("[andon-pr] file specified by --body-file not found: %s", bodyPath)
+		return fmt.Errorf("[andon-pr] %w", err)
 	}
 
 	normalizedLabels := shared.SplitLabels(opts.Labels)
 	exempt := cfg.IsPRExempt(normalizedLabels, base)
 	var linkedIssue any
 	if !exempt {
-		fields, err := shared.ValidateYAMLContract(string(bodyBytes), cfg.PR.RequiredKeys, "PR")
+		fields, err := shared.ValidateYAMLContract(body, cfg.PR.RequiredKeys, "PR")
 		if err != nil {
 			return fmt.Errorf("[andon-pr] %w", err)
 		}
@@ -76,7 +81,7 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 		linkedIssue = num
 	}
 
-	prArgs := []string{"pr", "create", "--base", base, "--title", title, "--body-file", bodyPath}
+	prArgs := []string{"pr", "create", "--base", base, "--title", title, "--body-file", bodyArg}
 	for _, l := range normalizedLabels {
 		prArgs = append(prArgs, "--label", l)
 	}
@@ -84,7 +89,7 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 		prArgs = append(prArgs, "--draft")
 	}
 
-	outW, _ := resolvePRWriters(opts.Stdout, opts.Stderr)
+	outW, _ := resolveWriters(opts.Stdout, opts.Stderr)
 	cwd, _ := os.Getwd()
 	if opts.DryRun {
 		return shared.WriteJSON(outW, map[string]any{
@@ -99,9 +104,25 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 	}
 
 	// Run `gh pr create` in the caller's working directory (e.g. an implementation worktree) so it targets the active branch.
-	out, _, err := shared.RunCommand(ctx, cwd, "gh", prArgs...)
+	var out string
+	if fromStdin {
+		out, _, err = shared.RunCommandWithStdin(ctx, cwd, body, "gh", prArgs...)
+	} else {
+		out, _, err = shared.RunCommand(ctx, cwd, "gh", prArgs...)
+	}
 	if err != nil {
 		return fmt.Errorf("[andon-pr] %w", err)
+	}
+	if opts.JSONOut {
+		prURL, prNum := extractCreatedPRURL(out)
+		return shared.WriteJSON(outW, map[string]any{
+			"action":      "create",
+			"pr":          prNum,
+			"url":         prURL,
+			"exempt":      exempt,
+			"linkedIssue": linkedIssue,
+			"base":        base,
+		})
 	}
 	_, _ = fmt.Fprintln(outW, out)
 	return nil
@@ -113,6 +134,7 @@ type ClosePROptions struct {
 	PRRef    string
 	Force    bool
 	DryRun   bool
+	JSONOut  bool
 	Stdout   io.Writer
 	Stderr   io.Writer
 }
@@ -260,13 +282,15 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		planned = append(planned, []string{"git", "branch", "-D", prData.HeadRefName})
 	}
 
-	outW, errW := resolvePRWriters(opts.Stdout, opts.Stderr)
+	outW, errW := resolveWriters(opts.Stdout, opts.Stderr)
 	if opts.DryRun {
 		return shared.WriteJSON(outW, map[string]any{
 			"dryRun":   true,
 			"action":   "close",
 			"issue":    issInfo.Number,
+			"issueUrl": issInfo.URL,
 			"pr":       prData.Number,
+			"url":      prData.URL,
 			"exempt":   issueExempt,
 			"commands": planned,
 		})
@@ -332,6 +356,23 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		}
 	}
 
+	for _, w := range warnings {
+		_, _ = fmt.Fprintf(errW, "[andon-pr][warn] %s\n", w)
+	}
+	if opts.JSONOut {
+		return shared.WriteJSON(outW, map[string]any{
+			"action":       "close",
+			"issue":        issInfo.Number,
+			"issueUrl":     issInfo.URL,
+			"pr":           prData.Number,
+			"url":          prData.URL,
+			"exempt":       issueExempt,
+			"boardSynced":  syncBoard,
+			"removedLocal": removedLocal,
+			"warnings":     warnings,
+		})
+	}
+
 	if !hasBoard {
 		if issueExempt {
 			_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, exempt Issue #%d closed (no board configured; skipped sync).\n",
@@ -350,9 +391,6 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 	if removedLocal {
 		_, _ = fmt.Fprintf(outW, "[andon-pr] Deleted local branch: %s\n", prData.HeadRefName)
 	}
-	for _, w := range warnings {
-		_, _ = fmt.Fprintf(errW, "[andon-pr][warn] %s\n", w)
-	}
 	return nil
 }
 
@@ -362,6 +400,7 @@ type MergePROptions struct {
 	UseMerge  bool
 	UseSquash bool
 	DryRun    bool
+	JSONOut   bool
 	Stdout    io.Writer
 	Stderr    io.Writer
 }
@@ -382,6 +421,7 @@ func MergePR(ctx context.Context, opts MergePROptions) error {
 
 	type prInfo struct {
 		Number            int       `json:"number"`
+		URL               string    `json:"url"`
 		Body              string    `json:"body"`
 		State             string    `json:"state"`
 		IsDraft           bool      `json:"isDraft"`
@@ -391,7 +431,7 @@ func MergePR(ctx context.Context, opts MergePROptions) error {
 		Labels            []ghLabel `json:"labels"`
 	}
 	prData, err := shared.RunJSON[prInfo](ctx, cfg.RepoRoot, "gh",
-		"pr", "view", strconv.Itoa(prNum), "--json", "number,body,state,isDraft,isCrossRepository,baseRefName,headRefName,labels")
+		"pr", "view", strconv.Itoa(prNum), "--json", "number,url,body,state,isDraft,isCrossRepository,baseRefName,headRefName,labels")
 	if err != nil {
 		return fmt.Errorf("[andon-pr] %w", err)
 	}
@@ -429,12 +469,13 @@ func MergePR(ctx context.Context, opts MergePROptions) error {
 			commands = append(commands, []string{"git", "branch", "-D", prData.HeadRefName})
 		}
 	}
-	outW, errW := resolvePRWriters(opts.Stdout, opts.Stderr)
+	outW, errW := resolveWriters(opts.Stdout, opts.Stderr)
 	if opts.DryRun {
 		return shared.WriteJSON(outW, map[string]any{
 			"dryRun":   true,
 			"action":   "merge",
 			"pr":       prData.Number,
+			"url":      prData.URL,
 			"commands": commands,
 		})
 	}
@@ -453,9 +494,20 @@ func MergePR(ctx context.Context, opts MergePROptions) error {
 			}
 		}
 	}
-	_, _ = fmt.Fprintf(outW, "[andon-pr] Merged non-task PR #%d (%s -> %s)\n", prData.Number, prData.HeadRefName, prData.BaseRefName)
 	for _, w := range warnings {
 		_, _ = fmt.Fprintf(errW, "[andon-pr][warn] %s\n", w)
 	}
+	if opts.JSONOut {
+		return shared.WriteJSON(outW, map[string]any{
+			"action":   "merge",
+			"pr":       prData.Number,
+			"url":      prData.URL,
+			"base":     prData.BaseRefName,
+			"head":     prData.HeadRefName,
+			"strategy": strings.TrimPrefix(strategyFlag, "--"),
+			"warnings": warnings,
+		})
+	}
+	_, _ = fmt.Fprintf(outW, "[andon-pr] Merged non-task PR #%d (%s -> %s)\n", prData.Number, prData.HeadRefName, prData.BaseRefName)
 	return nil
 }
