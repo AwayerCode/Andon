@@ -89,6 +89,13 @@ func cardLayoutWidth(panelInnerW int) (cardOuterW int, padX int) {
 // computeLayout computes exact single-line-safe coordinates for the top ON/PAUSE/OFF switch,
 // column scroll hitboxes, and single-click card hitboxes.
 func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
+	if m.isCompactLayout() {
+		return m.computeCompactLayout(cols)
+	}
+	return m.computeWideLayout(cols)
+}
+
+func (m *BoardModel) computeWideLayout(cols [numColumns][]BoardItem) boardLayout {
 	totalW := maxInt(80, m.width)
 	totalH := maxInt(20, m.height)
 
@@ -240,6 +247,13 @@ func (m *BoardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "r":
 		return m, m.triggerManualRefresh()
+
+	case "v":
+		if !m.hasAnyModal() {
+			m.compactMode = !m.compactMode
+			m.compactScroll = 0
+		}
+		return m, nil
 	}
 	return m, nil
 }
@@ -313,8 +327,17 @@ func (m *BoardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Mouse wheel scrolls whichever column the pointer is hovering over.
+	// Mouse wheel scrolls whichever column the pointer is hovering over (or vertical compact body).
 	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
+		if m.isCompactLayout() {
+			if msg.Button == tea.MouseButtonWheelUp && m.compactScroll > 0 {
+				m.compactScroll--
+			} else if msg.Button == tea.MouseButtonWheelDown {
+				m.compactScroll++
+			}
+			m.clampCompactScroll(cols, l)
+			return m, nil
+		}
 		if c := m.columnAtX(l, msg.X); c >= 0 {
 			if msg.Button == tea.MouseButtonWheelUp && m.colScroll[c] > 0 {
 				m.colScroll[c]--

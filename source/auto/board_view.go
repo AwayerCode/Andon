@@ -142,13 +142,37 @@ func (m *BoardModel) renderClearButton() string {
 	return styleSwitchDim.Render("CLEAR")
 }
 
-// View renders the 4-column Andon observation board (Issue | Implement | Review | Merged).
+// View renders the 4-column Andon observation board (Issue | Implement | Review | Merged)
+// or the isolated vertical compact mode when terminal width < 76 cols or toggled.
 func (m *BoardModel) View() string {
-	var b strings.Builder
-
 	cols := m.columnBuckets()
 	m.clampScrolls(cols)
 	l := m.computeLayout(cols)
+
+	var baseView string
+	if m.isCompactLayout() {
+		baseView = m.renderCompactView(cols, l)
+	} else {
+		baseView = m.renderWideView(cols, l)
+	}
+
+	if m.branchModal != nil {
+		modal, modalBox, _, _ := m.buildBranchModal(l.totalW, l.totalH)
+		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
+	}
+	if m.clearModal != nil {
+		modal, modalBox, _, _ := m.buildClearModal(l.totalW, l.totalH)
+		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
+	}
+	if m.modalIssue != 0 {
+		modal, modalBox := m.buildLogModal(l.totalW, l.totalH)
+		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
+	}
+	return baseView
+}
+
+func (m *BoardModel) renderWideView(cols [numColumns][]BoardItem, l boardLayout) string {
+	var b strings.Builder
 
 	// Single-line top bar (y = 0): <repo> (<branch>)  <version>   ON PAUSE OFF  REFRESH CLEAR (leaving top-right clear for host terminal overlays).
 	b.WriteString(m.renderTopBar(l.boardOuterW) + "\n")
@@ -182,20 +206,7 @@ func (m *BoardModel) View() string {
 	footerLine := " " + styleMuted.Render(leftStatus) + strings.Repeat(" ", gapW) + styleMuted.Render(footerHint)
 	b.WriteString(footerLine)
 
-	baseView := b.String()
-	if m.branchModal != nil {
-		modal, modalBox, _, _ := m.buildBranchModal(l.totalW, l.totalH)
-		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
-	}
-	if m.clearModal != nil {
-		modal, modalBox, _, _ := m.buildClearModal(l.totalW, l.totalH)
-		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
-	}
-	if m.modalIssue != 0 {
-		modal, modalBox := m.buildLogModal(l.totalW, l.totalH)
-		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
-	}
-	return baseView
+	return b.String()
 }
 
 func (m *BoardModel) renderColumn(colIdx int, title string, items []BoardItem, innerW, innerH int) string {
@@ -373,17 +384,15 @@ func (m *BoardModel) buildClearModal(totalW, totalH int) (string, rect, rect, re
 }
 
 func (m *BoardModel) buildConfirmModal(totalW, totalH int, heading string, bodyLines []string, confirmLabel, cancelLabel string, danger bool) (string, rect, rect, rect) {
-	outerW := totalW * 2 / 3
-	if outerW < 56 {
-		outerW = minInt(totalW-4, 56)
+	desiredW := totalW * 2 / 3
+	if desiredW < 56 {
+		desiredW = 56
 	}
-	if outerW > 80 {
-		outerW = 80
+	if desiredW > 80 {
+		desiredW = 80
 	}
-	if outerW > totalW-4 {
-		outerW = maxInt(30, totalW-4)
-	}
-	innerTextW := maxInt(20, outerW-4)
+	outerW := minInt(desiredW, maxInt(18, totalW-2))
+	innerTextW := maxInt(10, outerW-4)
 
 	bodyRendered := make([]string, len(bodyLines))
 	for i, l := range bodyLines {
@@ -391,23 +400,29 @@ func (m *BoardModel) buildConfirmModal(totalW, totalH int, heading string, bodyL
 	}
 
 	closeLabel := "[×]"
-	headText := truncateText(heading, maxInt(10, innerTextW-lipgloss.Width(closeLabel)-1))
+	headText := truncateText(heading, maxInt(4, innerTextW-lipgloss.Width(closeLabel)-1))
 	headPad := maxInt(1, innerTextW-lipgloss.Width(headText)-lipgloss.Width(closeLabel))
 	titleRow := stylePrimaryText.Render(headText) + strings.Repeat(" ", headPad) + styleModalClose.Render(closeLabel)
 	divider := styleMuted.Render(strings.Repeat("─", innerTextW))
 
 	var actionRow string
 	var confirmW, cancelW int
-	cancelRendered := styleBtnCancel.Render(cancelLabel)
+	cancelRendered := styleBtnCancel.Render(truncateText(cancelLabel, maxInt(4, innerTextW-2)))
 	cancelW = lipgloss.Width(cancelRendered)
+	stackedActions := false
 	if confirmLabel != "" {
 		btnStyle := styleBtnConfirm
 		if danger {
 			btnStyle = styleBtnDanger
 		}
-		confirmRendered := btnStyle.Render(confirmLabel)
+		confirmRendered := btnStyle.Render(truncateText(confirmLabel, maxInt(4, innerTextW-2)))
 		confirmW = lipgloss.Width(confirmRendered)
-		actionRow = confirmRendered + "  " + cancelRendered
+		if confirmW+2+cancelW <= innerTextW {
+			actionRow = confirmRendered + "  " + cancelRendered
+		} else {
+			stackedActions = true
+			actionRow = confirmRendered + "\n" + cancelRendered
+		}
 	} else {
 		actionRow = cancelRendered
 	}
@@ -425,19 +440,25 @@ func (m *BoardModel) buildConfirmModal(totalW, totalH int, heading string, bodyL
 	actualW := lipgloss.Width(modal)
 	actualH := len(modalLines)
 
-	x1 := maxInt(1, (totalW-actualW)/2)
-	y1 := maxInt(1, (totalH-actualH)/2)
+	x1 := maxInt(0, (totalW-actualW)/2)
+	y1 := maxInt(0, (totalH-actualH)/2)
 	modalBox := rect{x1: x1, y1: y1, x2: x1 + actualW - 1, y2: y1 + actualH - 1}
 
-	// Action buttons sit on the last content row inside the modal border: y = y1 + actualH - 2, starting at x1 + 2 (border + padding).
+	// Action buttons sit on the last content row(s) inside the modal border, starting at x1 + 2 (border + padding).
 	actionY := y1 + actualH - 2
 	btnStartX := x1 + 2
 	confirmBox := rect{x1: 0, y1: 0, x2: -1, y2: -1} // empty rect when disabled
 	var cancelBox rect
 	if confirmLabel != "" {
-		confirmBox = rect{x1: btnStartX, y1: actionY, x2: btnStartX + confirmW - 1, y2: actionY}
-		cancelStartX := btnStartX + confirmW + 2
-		cancelBox = rect{x1: cancelStartX, y1: actionY, x2: cancelStartX + cancelW - 1, y2: actionY}
+		if stackedActions {
+			confirmY := actionY - 1
+			confirmBox = rect{x1: btnStartX, y1: confirmY, x2: btnStartX + confirmW - 1, y2: confirmY}
+			cancelBox = rect{x1: btnStartX, y1: actionY, x2: btnStartX + cancelW - 1, y2: actionY}
+		} else {
+			confirmBox = rect{x1: btnStartX, y1: actionY, x2: btnStartX + confirmW - 1, y2: actionY}
+			cancelStartX := btnStartX + confirmW + 2
+			cancelBox = rect{x1: cancelStartX, y1: actionY, x2: cancelStartX + cancelW - 1, y2: actionY}
+		}
 	} else {
 		cancelBox = rect{x1: btnStartX, y1: actionY, x2: btnStartX + cancelW - 1, y2: actionY}
 	}
@@ -549,17 +570,15 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 		}
 	}
 
-	outerW := totalW * 4 / 5
-	if outerW < 60 {
-		outerW = minInt(totalW-4, 60)
+	desiredW := totalW * 4 / 5
+	if desiredW < 60 {
+		desiredW = 60
 	}
-	if outerW > 104 {
-		outerW = 104
+	if desiredW > 104 {
+		desiredW = 104
 	}
-	if outerW > totalW-4 {
-		outerW = maxInt(30, totalW-4)
-	}
-	innerTextW := maxInt(20, outerW-4)
+	outerW := minInt(desiredW, maxInt(18, totalW-2))
+	innerTextW := maxInt(10, outerW-4)
 
 	maxBodyLines := maxInt(5, totalH-11)
 	totalLines := len(lines)
@@ -576,7 +595,7 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 	}
 
 	closeLabel := "[×]"
-	headText := truncateText(heading, maxInt(10, innerTextW-lipgloss.Width(closeLabel)-1))
+	headText := truncateText(heading, maxInt(4, innerTextW-lipgloss.Width(closeLabel)-1))
 	headPad := maxInt(1, innerTextW-lipgloss.Width(headText)-lipgloss.Width(closeLabel))
 	titleRow := stylePrimaryText.Render(headText) + strings.Repeat(" ", headPad) + styleModalClose.Render(closeLabel)
 	metaRow := styleMuted.Render(truncateText(strings.Join(metaParts, " · "), innerTextW))
@@ -601,8 +620,8 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 	actualW := lipgloss.Width(modal)
 	actualH := len(modalLines)
 
-	x1 := maxInt(1, (totalW-actualW)/2)
-	y1 := maxInt(1, (totalH-actualH)/2)
+	x1 := maxInt(0, (totalW-actualW)/2)
+	y1 := maxInt(0, (totalH-actualH)/2)
 	return modal, rect{x1: x1, y1: y1, x2: x1 + actualW - 1, y2: y1 + actualH - 1}
 }
 

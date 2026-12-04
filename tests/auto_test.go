@@ -1837,3 +1837,271 @@ func TestAuto_StageWatchdogTimeoutAndManualOffCancel(t *testing.T) {
 		t.Fatalf("expected Line OFF in footer:\n%s", offView)
 	}
 }
+
+func TestAuto_VerticalCompactModeAndNarrowModals(t *testing.T) {
+	// Verify --compact flag is registered on `andon auto`.
+	cmd := cli.NewAutoCommand()
+	if f := cmd.Flags().Lookup("compact"); f == nil {
+		t.Fatal("expected --compact flag on `andon auto` command")
+	}
+
+	cfg := &shared.Config{
+		RepoRoot: "/tmp/very-long-repository-name-for-compact-test",
+		PR:       shared.PRConfig{TargetBranch: "dev"},
+	}
+
+	var onDev atomic.Bool
+	onDev.Store(true)
+
+	snap := &auto.Snapshot{
+		RefreshedAt: time.Date(2026, 12, 4, 21, 15, 30, 0, time.UTC),
+		Items: []auto.BoardItem{
+			{IssueNumber: 101, IssueTitle: "First issue with a very long title that must truncate cleanly", Stage: auto.StageImplement, Scope: []string{"source/a"}},
+			{IssueNumber: 102, IssueTitle: "Second issue waiting on conflict", Stage: auto.StageImplement, ConflictWith: 101, Scope: []string{"source/a"}},
+			{IssueNumber: 103, IssueTitle: "Third issue blocked by circuit breaker", Stage: auto.StageBlocked, Scope: []string{"source/b"}},
+			{IssueNumber: 201, IssueTitle: "Fourth issue in draft PR", Stage: auto.StageDraft, PRNumber: 501, Scope: []string{"source/c"}},
+			{IssueNumber: 301, IssueTitle: "Fifth issue in review", Stage: auto.StageReview, PRNumber: 502, Scope: []string{"source/d"}},
+		},
+	}
+
+	opts := auto.BoardOptions{
+		Config:      cfg,
+		Agent:       auto.AgentSpec{Name: "codex"},
+		MaxParallel: 2,
+		Interval:    time.Hour,
+		ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			return snap, nil
+		},
+		ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+			<-ctx.Done()
+			return ctx.Err()
+		},
+		CheckBranchFn: func(_ context.Context, _, devBranch string) auto.BranchCheck {
+			return auto.BranchCheck{
+				CurrentBranch: "feat/other",
+				DevBranch:     devBranch,
+				OnDev:         onDev.Load(),
+			}
+		},
+		PlanClearFn: func(_ context.Context, _ *shared.Config, _ map[string]bool) auto.ClearPlan {
+			return auto.ClearPlan{
+				Worktrees: []auto.IsolatedWorktree{{Path: "/tmp/wt/issue-101"}},
+			}
+		},
+		ExecClearFn: func(_ context.Context, _ string, _ auto.ClearPlan) auto.ClearResult {
+			return auto.ClearResult{}
+		},
+	}
+
+	assertNoLineOverflow := func(t *testing.T, view string, maxW, wantH int, label string) []string {
+		t.Helper()
+		plain := stripANSIForTest(view)
+		lines := strings.Split(plain, "\n")
+		if len(lines) != wantH {
+			t.Fatalf("%s: expected %d lines, got %d:\n%s", label, wantH, len(lines), plain)
+		}
+		for idx, line := range lines {
+			if w := lipgloss.Width(line); w > maxW {
+				t.Fatalf("%s: line %d exceeded width %d (got %d): %q\nfull view:\n%s", label, idx, maxW, w, line, plain)
+			}
+		}
+		return lines
+	}
+
+	// 1. Auto-switching at < 76 cols and auto-restoring wide 4-column board at >= 76 cols.
+	m := auto.NewBoardModel(context.Background(), opts)
+	batch := m.Init()()
+	if bm, ok := batch.(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+		_, _ = m.Update(bm[0]())
+	}
+
+	for _, tc := range []struct {
+		name        string
+		w, h        int
+		wantCompact bool
+	}{
+		{"ultra_narrow_22", 22, 28, true},
+		{"sidebar_24x50", 24, 50, true},
+		{"narrow_40x30", 40, 30, true},
+		{"threshold_75", 75, 30, true},
+		{"wide_76", 76, 30, false},
+		{"wide_88", 88, 30, false},
+	} {
+		_, _ = m.Update(tea.WindowSizeMsg{Width: tc.w, Height: tc.h})
+		view := m.View()
+		maxW := tc.w
+		if !tc.wantCompact && maxW < 80 {
+			maxW = 79 // wide mode floors panelOuterW at 19 (4*19 + 3 = 79)
+		}
+		lines := assertNoLineOverflow(t, view, maxW, tc.h, tc.name)
+		plain := stripANSIForTest(view)
+		if tc.wantCompact {
+			// Compact header puts ON/PAUSE/OFF on y=1 and REFRESH/CLEAR on y=2.
+			if !strings.Contains(lines[1], "ON") || !strings.Contains(lines[1], "PAUSE") || !strings.Contains(lines[1], "OFF") {
+				t.Fatalf("%s: expected ON/PAUSE/OFF on y=1, got %q", tc.name, lines[1])
+			}
+			if !strings.Contains(lines[2], "REFRESH") || !strings.Contains(lines[2], "CLEAR") {
+				t.Fatalf("%s: expected REFRESH/CLEAR on y=2, got %q", tc.name, lines[2])
+			}
+		} else {
+			// Wide header puts all controls on y=0.
+			if !strings.Contains(lines[0], "ON") || !strings.Contains(lines[0], "CLEAR") {
+				t.Fatalf("%s: expected wide controls on y=0, got %q\n%s", tc.name, lines[0], plain)
+			}
+		}
+	}
+
+	// 2. Manual toggle via 'v' on wide 88x30 terminal and BoardOptions.Compact.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	toggledLines := assertNoLineOverflow(t, m.View(), 88, 30, "manual_v_toggle")
+	if !strings.Contains(toggledLines[1], "ON") || !strings.Contains(toggledLines[2], "REFRESH") {
+		t.Fatalf("expected 'v' key to toggle compact mode on wide terminal:\n%s", strings.Join(toggledLines, "\n"))
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	restoredLines := assertNoLineOverflow(t, m.View(), 88, 30, "manual_v_untoggle")
+	if !strings.Contains(restoredLines[0], "ON") {
+		t.Fatalf("expected second 'v' key to restore wide mode:\n%s", strings.Join(restoredLines, "\n"))
+	}
+
+	compactOpts := opts
+	compactOpts.Compact = true
+	mCompactFlag := auto.NewBoardModel(context.Background(), compactOpts)
+	_, _ = mCompactFlag.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	flagLines := assertNoLineOverflow(t, mCompactFlag.View(), 100, 30, "compact_option_flag")
+	if !strings.Contains(flagLines[1], "ON") || !strings.Contains(flagLines[2], "REFRESH") {
+		t.Fatalf("expected BoardOptions.Compact=true to render compact mode on 100-col terminal")
+	}
+
+	// 3. Empty stations collapse to 3-line header boxes on 24x50 viewport.
+	emptySnap := &auto.Snapshot{
+		RefreshedAt: time.Date(2026, 12, 4, 21, 16, 0, 0, time.UTC),
+		Items:       nil,
+	}
+	emptyOpts := opts
+	emptyOpts.ScanFn = func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+		return emptySnap, nil
+	}
+	mEmpty := auto.NewBoardModel(context.Background(), emptyOpts)
+	_, _ = mEmpty.Update(tea.WindowSizeMsg{Width: 24, Height: 24})
+	if bm, ok := mEmpty.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+		_, _ = mEmpty.Update(bm[0]())
+	}
+	emptyLines := assertNoLineOverflow(t, mEmpty.View(), 24, 24, "empty_stations_24")
+	// 4 empty stations * 3 lines each = lines 3..14, followed by blank padding before footer.
+	for idx, title := range []string{"Issue", "Implement", "Review", "Merged"} {
+		hdrLine := emptyLines[3+idx*3+1]
+		if !strings.Contains(hdrLine, title) || !strings.Contains(hdrLine, "0") {
+			t.Fatalf("expected 3-line collapsed station %q with count 0 at line %d, got %q", title, 3+idx*3+1, hdrLine)
+		}
+	}
+
+	// 4. 24x50 interactive mouse clicks on ON/PAUSE/OFF (y=1), REFRESH/CLEAR (y=2),
+	//    unscrolled & scrolled card rows, and narrow-safe modals.
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 24, Height: 50})
+	lines24 := assertNoLineOverflow(t, m.View(), 24, 50, "compact_24x50")
+
+	findX := func(line, sub string) int {
+		idx := strings.Index(line, sub)
+		if idx < 0 {
+			t.Fatalf("expected %q in line %q", sub, line)
+		}
+		return lipgloss.Width(line[:idx]) + 1
+	}
+
+	onX := findX(lines24[1], " ON ")
+	pauseX := findX(lines24[1], " PAUSE ")
+	offX := findX(lines24[1], " OFF ")
+	refreshX := findX(lines24[2], " REFRESH ")
+	clearX := findX(lines24[2], " CLEAR ")
+
+	// Click REFRESH on y=2.
+	_, refreshCmd := m.Update(tea.MouseMsg{X: refreshX, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if refreshCmd == nil {
+		t.Fatalf("expected clicking REFRESH at (%d,2) to trigger scan", refreshX)
+	}
+	_, _ = m.Update(refreshCmd())
+
+	// Click ON on y=1.
+	_, _ = m.Update(tea.MouseMsg{X: onX, Y: 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(stripANSIForTest(m.View()), "Line ON") {
+		t.Fatalf("expected clicking ON at (%d,1) to start Line ON", onX)
+	}
+
+	// Click PAUSE on y=1.
+	_, _ = m.Update(tea.MouseMsg{X: pauseX, Y: 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(stripANSIForTest(m.View()), "Line PAUSED") {
+		t.Fatalf("expected clicking PAUSE at (%d,1) to pause line", pauseX)
+	}
+
+	// Click OFF on y=1.
+	_, _ = m.Update(tea.MouseMsg{X: offX, Y: 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	if !strings.Contains(stripANSIForTest(m.View()), "Line OFF") {
+		t.Fatalf("expected clicking OFF at (%d,1) to stop line", offX)
+	}
+
+	// Click CLEAR on y=2 -> opens narrow-safe clear modal.
+	_, _ = m.Update(tea.MouseMsg{X: clearX, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	clearView := m.View()
+	assertNoLineOverflow(t, clearView, 24, 50, "clear_modal_24x50")
+	if !strings.Contains(stripANSIForTest(clearView), "Confirm Clear") {
+		t.Fatalf("expected clear modal to open on 24x50:\n%s", stripANSIForTest(clearView))
+	}
+	// 'v' must be ignored while modal is open.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Test narrow-safe branch gate modal on 24x50.
+	onDev.Store(false)
+	_, _ = m.Update(tea.MouseMsg{X: onX, Y: 1, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	branchView := m.View()
+	assertNoLineOverflow(t, branchView, 24, 50, "branch_modal_24x50")
+	if !strings.Contains(stripANSIForTest(branchView), "Switch to") {
+		t.Fatalf("expected branch modal on 24x50:\n%s", stripANSIForTest(branchView))
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	onDev.Store(true)
+
+	// Unscrolled click on #101 row in 24x18 short viewport, then scrolled click on #301.
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 24, Height: 18})
+	shortLines := assertNoLineOverflow(t, m.View(), 24, 18, "short_24x18")
+	row101 := -1
+	for y, ln := range shortLines {
+		if strings.Contains(ln, "#101") {
+			row101 = y
+			break
+		}
+	}
+	if row101 < 3 {
+		t.Fatalf("expected #101 visible in body of 24x18 view:\n%s", strings.Join(shortLines, "\n"))
+	}
+	_, _ = m.Update(tea.MouseMsg{X: 4, Y: row101, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	logModalView := m.View()
+	assertNoLineOverflow(t, logModalView, 24, 18, "log_modal_24x18")
+	if !strings.Contains(stripANSIForTest(logModalView), "Issue #101") {
+		t.Fatalf("expected clicking #101 at y=%d to open Issue #101 log modal:\n%s", row101, stripANSIForTest(logModalView))
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Scroll down via mouse wheel until #301 is visible, then click #301.
+	for i := 0; i < 15; i++ {
+		_, _ = m.Update(tea.MouseMsg{X: 4, Y: 6, Button: tea.MouseButtonWheelDown})
+	}
+	scrolledLines := assertNoLineOverflow(t, m.View(), 24, 18, "scrolled_24x18")
+	row301 := -1
+	for y, ln := range scrolledLines {
+		if strings.Contains(ln, "#301") {
+			row301 = y
+			break
+		}
+	}
+	if row301 < 3 {
+		t.Fatalf("expected #301 visible after wheel scroll in 24x18:\n%s", strings.Join(scrolledLines, "\n"))
+	}
+	_, _ = m.Update(tea.MouseMsg{X: 4, Y: row301, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	scrolledModal := m.View()
+	assertNoLineOverflow(t, scrolledModal, 24, 18, "scrolled_log_modal_24x18")
+	if !strings.Contains(stripANSIForTest(scrolledModal), "Issue #301") {
+		t.Fatalf("expected clicking scrolled #301 at y=%d to open Issue #301 log modal:\n%s", row301, stripANSIForTest(scrolledModal))
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+}
