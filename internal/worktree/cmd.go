@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -29,14 +30,50 @@ func canonicalPath(p string) string {
 	if trimmed == "" {
 		return ""
 	}
-	if resolved, err := filepath.EvalSymlinks(trimmed); err == nil {
+	normalized := filepath.Clean(filepath.FromSlash(trimmed))
+	if resolved, err := filepath.EvalSymlinks(normalized); err == nil {
 		return filepath.Clean(resolved)
 	}
-	return filepath.Clean(trimmed)
+	return normalized
 }
 
-func parseMainWorktreeRoot(porcelain string) string {
+func normalizeWindowsPath(p string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if s == "" {
+		return ""
+	}
+	unc := strings.HasPrefix(s, "//")
+	cleaned := path.Clean(s)
+	if unc && !strings.HasPrefix(cleaned, "//") {
+		cleaned = "/" + cleaned
+	}
+	return cleaned
+}
+
+// SamePath reports whether two non-empty paths refer to the same location under the given GOOS.
+// On Windows, path separators are normalized and comparison is case-insensitive.
+// On other operating systems, cleaned paths are compared with exact case equality.
+func SamePath(goos, a, b string) bool {
+	if goos == "windows" {
+		na := normalizeWindowsPath(a)
+		nb := normalizeWindowsPath(b)
+		if na == "" || nb == "" {
+			return false
+		}
+		return strings.EqualFold(na, nb)
+	}
+	na := strings.TrimSpace(a)
+	nb := strings.TrimSpace(b)
+	if na == "" || nb == "" {
+		return false
+	}
+	return path.Clean(na) == path.Clean(nb)
+}
+
+// ParseMainWorktreeRoot extracts the first worktree path from `git worktree list --porcelain` output.
+func ParseMainWorktreeRoot(porcelain string) string {
 	for _, line := range strings.Split(porcelain, "\n") {
+		line = strings.TrimRight(line, "\r")
 		if strings.HasPrefix(line, "worktree ") {
 			return strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
 		}
@@ -52,7 +89,8 @@ func randomHex(nBytes int) string {
 	return hex.EncodeToString(b)
 }
 
-func cowCloneArgs(goos, src, tmp string) ([]string, error) {
+// CowCloneArgs returns platform-specific cp arguments for atomic CoW cloning, or an error if unsupported.
+func CowCloneArgs(goos, src, tmp string) ([]string, error) {
 	switch goos {
 	case "darwin":
 		return []string{"-Rc", src, tmp}, nil
@@ -81,9 +119,9 @@ func newSetupCmd() *cobra.Command {
 				return fmt.Errorf("[reed-worktree] %w", err)
 			}
 
-			mainRoot := canonicalPath(parseMainWorktreeRoot(porcelain))
+			mainRoot := canonicalPath(ParseMainWorktreeRoot(porcelain))
 			repoRoot := canonicalPath(cfg.RepoRoot)
-			skippedMain := mainRoot == "" || mainRoot == repoRoot
+			skippedMain := mainRoot == "" || SamePath(runtime.GOOS, mainRoot, repoRoot)
 
 			if skippedMain {
 				if dryRun {
@@ -144,7 +182,7 @@ func newSetupCmd() *cobra.Command {
 				tmp := filepath.Join(dstParent, fmt.Sprintf(".%s.reed-tmp.%d.%s", filepath.Base(dst), os.Getpid(), randomHex(6)))
 
 				_ = os.RemoveAll(tmp)
-				cpArgs, err := cowCloneArgs(runtime.GOOS, src, tmp)
+				cpArgs, err := CowCloneArgs(runtime.GOOS, src, tmp)
 				if err != nil {
 					return cloneResult{
 						rel:     rel,
