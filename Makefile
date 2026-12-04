@@ -3,7 +3,7 @@
 BINDIR ?= $(HOME)/.local/bin
 DISTDIR ?= dist
 PKG_SHARED := github.com/AwayerCode/Andon/source/shared
-VERSION ?= $(shell git describe --tags --exact-match 2>/dev/null || echo dev)
+VERSION ?= $(shell tag=$$(git describe --tags --exact-match 2>/dev/null); if [ -n "$$tag" ]; then echo "$$tag"; else base=$$(git describe --tags --abbrev=0 2>/dev/null); if [ -n "$$base" ]; then count=$$(git rev-list --count "$$base..HEAD" 2>/dev/null || echo 0); echo "$${base}+dev.$${count}"; else echo dev; fi; fi)
 COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo none)
 DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS := -s -w -X $(PKG_SHARED).Version=$(VERSION) -X $(PKG_SHARED).Commit=$(COMMIT) -X $(PKG_SHARED).Date=$(DATE)

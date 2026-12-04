@@ -44,13 +44,14 @@ andon doctor  # Read-only health check for git/gh, andon.yaml, hook wiring, and 
 | Merge & Close | `andon pr close <issue#> <pr#>` | Verify `APPROVE` + green CI, then merge, close issue, mark Done, clean branch |
 | Guardrails | `andon hook pre-tool-use` | `.agents/hooks.json` PreToolUse gate against raw `gh` bypasses and role violations |
 | Live Board | `andon auto` | Interactive TUI task whiteboard with real-time GitHub refresh and manual/auto dispatch |
+| Upgrade | `andon update` | Self-update the CLI binary (SHA256-verified) and sync project `.agents/skills/andon-*` in one step |
 | Utilities | `andon guide <role>` / `andon version` | Print stage guidelines (falls back to embedded outside git) / show version |
 
 All write commands support `--dry-run` preview.
 
 ## Upgrade & Uninstall
 
-- **Upgrade**: Re-run the install script to replace the binary, then run `andon skill install --force && andon doctor` in onboarded repos to sync project skills.
+- **Upgrade**: Run `andon update` inside an onboarded repo to atomically update the `andon` binary (SHA256-verified from GitHub Releases) and sync all 5 project skills via the new binary in one step (supports `--version vX.Y.Z`, `--cli-only`, `--skills-only`, `--dry-run`, `--json`). You can also re-run the install script manually and sync skills with `andon skill install --force && andon doctor`.
 - **Uninstall**: Remove `~/.local/bin/andon` (on Windows, `%LOCALAPPDATA%\Programs\andon\bin\andon.exe`); inside a repo, run `andon skill uninstall` first.
 
 ## Development & Docs

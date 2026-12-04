@@ -1,0 +1,327 @@
+package tests
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/AwayerCode/Andon/source/cli"
+	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/workspace"
+)
+
+func buildTestTarGz(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for name, content := range files {
+		hdr := &tar.Header{
+			Name: name,
+			Mode: 0o755,
+			Size: int64(len(content)),
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func buildTestZip(t *testing.T, files map[string][]byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, content := range files {
+		fw, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func sha256Hex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func TestUpdate_CLIAndSkillsFullFlowTarGzAndZip(t *testing.T) {
+	tarBytes := buildTestTarGz(t, map[string][]byte{
+		"andon":     []byte("new-binary-v0.9.0"),
+		"README.md": []byte("readme"),
+	})
+	zipBytes := buildTestZip(t, map[string][]byte{
+		"andon.exe": []byte("new-windows-v0.9.0"),
+		"README.md": []byte("readme"),
+	})
+
+	tarName := "andon_v0.9.0_darwin_arm64.tar.gz"
+	zipName := "andon_v0.9.0_windows_amd64.zip"
+	sums := fmt.Sprintf("%s  %s\n%s  *%s\n", sha256Hex(tarBytes), tarName, sha256Hex(zipBytes), zipName)
+
+	archiveDownloads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/AwayerCode/Andon/releases/latest":
+			_, _ = w.Write([]byte(`{"tag_name":"v0.9.0"}`))
+		case "/downloads/SHA256SUMS":
+			_, _ = w.Write([]byte(sums))
+		case "/downloads/" + tarName:
+			archiveDownloads++
+			_, _ = w.Write(tarBytes)
+		case "/downloads/" + zipName:
+			archiveDownloads++
+			_, _ = w.Write(zipBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Full update (tar.gz): atomically replaces binary and delegates skill sync to the NEW binary.
+	binDir := t.TempDir()
+	targetBin := filepath.Join(binDir, "andon")
+	if err := os.WriteFile(targetBin, []byte("old-binary-v0.8.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repoRoot, _ := setupTestRepo(t)
+
+	var invokedBin, invokedRepo string
+	var invokedArgs []string
+	report, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		CurrentVersion: "v0.8.0",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     targetBin,
+		RepoRoot:       repoRoot,
+		RepoRootSet:    true,
+		APIBaseURL:     srv.URL,
+		DownloadBase:   srv.URL + "/downloads",
+		HTTPClient:     srv.Client(),
+		RunNewBinary: func(_ context.Context, binaryPath, root string, args ...string) (string, error) {
+			invokedBin = binaryPath
+			invokedRepo = root
+			invokedArgs = append([]string(nil), args...)
+			return "synced 5 skills", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunUpdate failed: %v", err)
+	}
+	if report.CLIStatus != "updated" || report.SkillsStatus != "updated" || report.TargetVersion != "v0.9.0" {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	gotBin, err := os.ReadFile(targetBin)
+	if err != nil || string(gotBin) != "new-binary-v0.9.0" {
+		t.Fatalf("expected replaced binary, err=%v got=%q", err, string(gotBin))
+	}
+	if invokedBin != targetBin || invokedRepo != repoRoot || strings.Join(invokedArgs, " ") != "skill install --force" {
+		t.Fatalf("expected new binary to run skill install --force, got bin=%q repo=%q args=%v", invokedBin, invokedRepo, invokedArgs)
+	}
+	if txt := report.FormatText(); !strings.Contains(txt, "updated") || !strings.Contains(txt, sha256Hex(tarBytes)) {
+		t.Fatalf("unexpected FormatText output:\n%s", txt)
+	}
+
+	// 2. Windows zip + --cli-only path: swaps existing .exe cleanly with no leftover .old/.tmp files.
+	winDir := t.TempDir()
+	winExe := filepath.Join(winDir, "andon.exe")
+	if err := os.WriteFile(winExe, []byte("old-win"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	winReport, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		Version:        "0.9.0",
+		CLIOnly:        true,
+		CurrentVersion: "dev",
+		OS:             "windows",
+		Arch:           "amd64",
+		BinaryPath:     winExe,
+		DownloadBase:   srv.URL + "/downloads",
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("Windows zip RunUpdate failed: %v", err)
+	}
+	if winReport.CLIStatus != "updated" || winReport.SkillsStatus != "skipped" {
+		t.Fatalf("unexpected windows report: %+v", winReport)
+	}
+	gotWin, err := os.ReadFile(winExe)
+	if err != nil || string(gotWin) != "new-windows-v0.9.0" {
+		t.Fatalf("expected replaced windows exe, err=%v got=%q", err, string(gotWin))
+	}
+	entries, _ := os.ReadDir(winDir)
+	if len(entries) != 1 {
+		t.Fatalf("expected zero leftover temp/.old files, got %d entries", len(entries))
+	}
+
+	// 3. Already up-to-date CLI skips archive download but still repairs drifted project skills in-process.
+	prevDownloads := archiveDownloads
+	driftedSkill := filepath.Join(repoRoot, ".agents", "skills", "andon-manage", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(driftedSkill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(driftedSkill, []byte("drifted content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	upToDateReport, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		CurrentVersion: "v0.9.0",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     targetBin,
+		RepoRoot:       repoRoot,
+		RepoRootSet:    true,
+		APIBaseURL:     srv.URL,
+		DownloadBase:   srv.URL + "/downloads",
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("up-to-date RunUpdate failed: %v", err)
+	}
+	if archiveDownloads != prevDownloads {
+		t.Fatalf("expected zero archive downloads when already at v0.9.0")
+	}
+	if upToDateReport.CLIStatus != "up-to-date" || upToDateReport.SkillsStatus != "updated" {
+		t.Fatalf("expected up-to-date CLI + repaired skills, got %+v", upToDateReport)
+	}
+	repaired, err := os.ReadFile(driftedSkill)
+	if err != nil || strings.Contains(string(repaired), "drifted content") {
+		t.Fatalf("expected drifted skill to be overwritten with embedded content, got %q", string(repaired))
+	}
+}
+
+func TestUpdate_ChecksumMismatchDryRunSkillsOnlyAndEdgeGuards(t *testing.T) {
+	tarBytes := buildTestTarGz(t, map[string][]byte{"andon": []byte("tampered")})
+	tarName := "andon_v0.9.1_linux_amd64.tar.gz"
+	badSums := strings.Repeat("0", 64) + "  " + tarName + "\n"
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/downloads/SHA256SUMS":
+			_, _ = w.Write([]byte(badSums))
+		case "/downloads/" + tarName:
+			_, _ = w.Write(tarBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Conflicting flags fail fast.
+	if _, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{CLIOnly: true, SkillsOnly: true}); err == nil {
+		t.Fatal("expected error when both --cli-only and --skills-only are set")
+	}
+
+	// 2. SHA256 mismatch aborts without modifying existing binary.
+	binDir := t.TempDir()
+	targetBin := filepath.Join(binDir, "andon")
+	if err := os.WriteFile(targetBin, []byte("original-safe-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		Version:        "v0.9.1",
+		CurrentVersion: "v0.9.0",
+		OS:             "linux",
+		Arch:           "amd64",
+		BinaryPath:     targetBin,
+		RepoRootSet:    true,
+		DownloadBase:   srv.URL + "/downloads",
+		HTTPClient:     srv.Client(),
+	}); err == nil || !strings.Contains(err.Error(), "SHA256 checksum mismatch") {
+		t.Fatalf("expected SHA256 mismatch error, got: %v", err)
+	}
+	afterMismatch, _ := os.ReadFile(targetBin)
+	if string(afterMismatch) != "original-safe-binary" {
+		t.Fatalf("existing binary must remain untouched on checksum mismatch, got %q", string(afterMismatch))
+	}
+
+	// 3. Dry-run reports plan without modifying binary or repo skills.
+	repoRoot, _ := setupTestRepo(t)
+	dryReport, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		Version:        "v0.9.1",
+		CurrentVersion: "v0.9.0",
+		DryRun:         true,
+		OS:             "linux",
+		Arch:           "amd64",
+		BinaryPath:     targetBin,
+		RepoRoot:       repoRoot,
+		RepoRootSet:    true,
+		DownloadBase:   srv.URL + "/downloads",
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("dry-run failed: %v", err)
+	}
+	if dryReport.CLIStatus != "would-update" || dryReport.SkillsStatus != "would-update" {
+		t.Fatalf("unexpected dry-run report: %+v", dryReport)
+	}
+
+	// 4. Outside Git repo skips skill sync cleanly.
+	outsideReport, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		SkillsOnly:  true,
+		RepoRoot:    "",
+		RepoRootSet: true,
+	})
+	if err != nil {
+		t.Fatalf("outside-repo skills-only should succeed with skipped status, got: %v", err)
+	}
+	if outsideReport.SkillsStatus != "skipped" {
+		t.Fatalf("expected skipped outside git repo, got %+v", outsideReport)
+	}
+
+	// 5. CLI `andon update --skills-only --json` inside an onboarded repo works end-to-end without network.
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(repoRoot); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		if name == "git" && len(args) >= 2 && args[0] == "rev-parse" {
+			return repoRoot, "", nil
+		}
+		return "", "", fmt.Errorf("unexpected cmd: %s %v", name, args)
+	})
+	defer restore()
+
+	var out bytes.Buffer
+	cmd := cli.NewUpdateCommand()
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--skills-only", "--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("andon update --skills-only --json failed: %v\nout=%s", err, out.String())
+	}
+	var parsed workspace.UpdateReport
+	if err := json.Unmarshal(out.Bytes(), &parsed); err != nil {
+		t.Fatalf("invalid JSON from andon update: %v\nraw=%s", err, out.String())
+	}
+	if parsed.CLIStatus != "skipped" || parsed.SkillsStatus != "updated" {
+		t.Fatalf("unexpected CLI JSON report: %+v", parsed)
+	}
+}

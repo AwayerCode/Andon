@@ -15,7 +15,7 @@ import (
 func NewRootCommand() *cobra.Command {
 	root := &cobra.Command{
 		Use:           "andon",
-		Short:         "Andon — stateless GitHub foundation CLI and automated verification gate for AI-native engineering pipelines (Init / Doctor / Auto / Issue / PR / Task / Worktree / Hook / Skill / Guide / Version)",
+		Short:         "Andon — stateless GitHub foundation CLI and automated verification gate for AI-native engineering pipelines (Init / Doctor / Update / Auto / Issue / PR / Task / Worktree / Hook / Skill / Guide / Version)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -23,6 +23,7 @@ func NewRootCommand() *cobra.Command {
 	root.AddCommand(
 		NewInitCommand(),
 		NewDoctorCommand(),
+		NewUpdateCommand(),
 		NewAutoCommand(),
 		NewIssueCommand(),
 		NewPRCommand(),
