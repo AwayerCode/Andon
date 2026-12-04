@@ -780,3 +780,58 @@ func runCmdMessages(t *testing.T, m *auto.BoardModel, cmd tea.Cmd) {
 		}
 	}
 }
+
+func TestAuto_SemanticAgentBuilderStageRoutingAndStreamFormatter(t *testing.T) {
+	// 1. Auto-detect prefers agy over claude and codex, assembling verified headless + stream-json flags.
+	noEnv := func(string) string { return "" }
+	allFound := func(bin string) (string, error) { return "/usr/local/bin/" + bin, nil }
+	spec, err := auto.ResolveStageAgent(nil, "", auto.StageImplement, noEnv, allFound)
+	if err != nil {
+		t.Fatalf("ResolveStageAgent failed: %v", err)
+	}
+	if spec.Name != "agy" || !strings.Contains(spec.Display(), "--dangerously-skip-permissions") || !strings.Contains(spec.Display(), "--output-format stream-json") {
+		t.Fatalf("expected agy-first with headless & stream-json flags, got: %s", spec.Display())
+	}
+
+	// 2. Semantic per-stage config translates {agent, model, effort} cleanly for agy / claude / codex.
+	cfg := &shared.Config{
+		Auto: shared.AutoConfig{
+			Default: shared.AgentRoleConfig{Agent: "agy", Model: "gemini-2.5-pro", Effort: "medium"},
+			Stages: shared.AutoStagesConfig{
+				Implement: shared.AgentRoleConfig{Effort: "high"},
+				Review:    shared.AgentRoleConfig{Agent: "codex", Model: "o3", Effort: "high"},
+				Fix:       shared.AgentRoleConfig{Agent: "claude", Model: "sonnet", Effort: "low"},
+			},
+		},
+	}
+	implSpec, err := auto.ResolveStageAgent(cfg, "", auto.StageImplement, noEnv, allFound)
+	if err != nil || implSpec.Display() != "agy -p --dangerously-skip-permissions --output-format stream-json --model gemini-2.5-pro --effort high" {
+		t.Fatalf("unexpected implement spec: %q err=%v", implSpec.Display(), err)
+	}
+	revSpec, err := auto.ResolveStageAgent(cfg, "", auto.StageReview, noEnv, allFound)
+	if err != nil || revSpec.Display() != "codex exec --dangerously-bypass-approvals-and-sandbox --json --model o3 -c model_reasoning_effort=high -" {
+		t.Fatalf("unexpected review spec: %q err=%v", revSpec.Display(), err)
+	}
+	fixSpec, err := auto.ResolveStageAgent(cfg, "", auto.StageFix, noEnv, allFound)
+	if err != nil || fixSpec.Display() != "claude -p --dangerously-skip-permissions --verbose --output-format stream-json --model sonnet --effort low" {
+		t.Fatalf("unexpected fix spec: %q err=%v", fixSpec.Display(), err)
+	}
+
+	// 3. Stream JSONL formatter extracts clean live lines and suppresses noisy init/user dumps.
+	claudeToolLine := `{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"andon task implement 33"}},{"type":"text","text":"Starting Issue #33"}]}}`
+	gotClaude := auto.FormatStreamLogLine(claudeToolLine)
+	if len(gotClaude) != 2 || !strings.Contains(gotClaude[0], "[tool] Bash: andon task implement 33") || !strings.Contains(gotClaude[1], "[agent] Starting Issue #33") {
+		t.Fatalf("unexpected claude/agy stream parse: %#v", gotClaude)
+	}
+	codexCmdLine := `{"type":"item.started","item":{"type":"command_execution","command":"go test ./tests/..."}}`
+	gotCodex := auto.FormatStreamLogLine(codexCmdLine)
+	if len(gotCodex) != 1 || gotCodex[0] != "[cmd] go test ./tests/..." {
+		t.Fatalf("unexpected codex stream parse: %#v", gotCodex)
+	}
+	if noisy := auto.FormatStreamLogLine(`{"type":"system","subtype":"init","tools":["a","b"]}`); len(noisy) != 0 {
+		t.Fatalf("expected system init blob to be skipped, got %#v", noisy)
+	}
+	if plain := auto.FormatStreamLogLine("plain non-json stderr line"); len(plain) != 1 || plain[0] != "plain non-json stderr line" {
+		t.Fatalf("expected plain line passthrough, got %#v", plain)
+	}
+}

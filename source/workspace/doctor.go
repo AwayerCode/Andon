@@ -166,6 +166,11 @@ func Diagnose(ctx context.Context, deps DoctorDeps) *DoctorReport {
 	// 6. skills integrity, drift detection, and legacy global skills warning
 	report.Add(checkSkills(deps, repoRoot))
 
+	// 7. optional warning for stray repo-internal or locked worktrees (zero extra item when clean)
+	if wtWarn := checkStrayWorktrees(ctx, repoRoot); wtWarn != nil {
+		report.Add(*wtWarn)
+	}
+
 	return report
 }
 
@@ -221,6 +226,14 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 	}
 
 	cfgPath := filepath.Join(repoRoot, "andon.yaml")
+	if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
+		if mainRoot := shared.MainRepoRoot(context.Background(), repoRoot); mainRoot != "" && mainRoot != repoRoot {
+			mainCfg := filepath.Join(mainRoot, "andon.yaml")
+			if _, mainErr := os.Stat(mainCfg); mainErr == nil {
+				cfgPath = mainCfg
+			}
+		}
+	}
 	if _, err := os.Stat(cfgPath); errors.Is(err, os.ErrNotExist) {
 		return CheckItem{
 			Name:    "config",
@@ -679,5 +692,66 @@ func checkSkills(deps DoctorDeps, repoRoot string) CheckItem {
 		Status:  status,
 		Message: strings.Join(messages, "; "),
 		Hint:    strings.Join(hints, "; "),
+	}
+}
+
+func checkStrayWorktrees(ctx context.Context, repoRoot string) *CheckItem {
+	if repoRoot == "" {
+		return nil
+	}
+	out, _, err := shared.RunCommand(ctx, repoRoot, "git", "worktree", "list", "--porcelain")
+	if err != nil || strings.TrimSpace(out) == "" {
+		return nil
+	}
+	normRoot := filepath.Clean(repoRoot)
+	if resolved, rErr := filepath.EvalSymlinks(normRoot); rErr == nil && resolved != "" {
+		normRoot = resolved
+	}
+	rootPrefix := normRoot + string(filepath.Separator)
+
+	var issues []string
+	var curPath string
+	var curLocked, curPrunable bool
+	flush := func() {
+		if curPath == "" {
+			return
+		}
+		normPath := filepath.Clean(curPath)
+		if resolved, rErr := filepath.EvalSymlinks(normPath); rErr == nil && resolved != "" {
+			normPath = resolved
+		}
+		if normPath == normRoot {
+			return
+		}
+		if strings.HasPrefix(normPath, rootPrefix) {
+			issues = append(issues, fmt.Sprintf("repo-internal worktree %s", normPath))
+		} else if curLocked || curPrunable {
+			issues = append(issues, fmt.Sprintf("locked/prunable worktree %s", normPath))
+		}
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(out, "\r\n", "\n"), "\n") {
+		line := strings.TrimSpace(rawLine)
+		switch {
+		case line == "":
+			flush()
+			curPath, curLocked, curPrunable = "", false, false
+		case strings.HasPrefix(line, "worktree "):
+			curPath = strings.TrimSpace(strings.TrimPrefix(line, "worktree "))
+		case line == "locked" || strings.HasPrefix(line, "locked "):
+			curLocked = true
+		case line == "prunable" || strings.HasPrefix(line, "prunable "):
+			curPrunable = true
+		}
+	}
+	flush()
+
+	if len(issues) == 0 {
+		return nil
+	}
+	return &CheckItem{
+		Name:    "worktrees",
+		Status:  CheckWarn,
+		Message: "Detected stray/nested git worktree(s): " + strings.Join(issues, "; "),
+		Hint:    "Remove leftover worktrees via `git worktree unlock <path> && git worktree remove --force <path>` and create isolated worktrees outside the repository root",
 	}
 }

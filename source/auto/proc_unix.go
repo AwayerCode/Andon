@@ -15,6 +15,8 @@ func configureAgentCmd(cmd *exec.Cmd) {
 		if cmd.Process == nil {
 			return nil
 		}
-		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		// Send SIGTERM first so agents can clean up child shells spawned in new process groups;
+		// Go's WaitDelay escalates to SIGKILL automatically if the process does not exit promptly.
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 	}
 }

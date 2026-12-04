@@ -49,7 +49,23 @@ func NewAutoCommand() *cobra.Command {
 				return err
 			}
 
-			agent, agentErr := auto.ResolveAgent(agentCmd, nil, nil)
+			// Inherit defaults from andon.yaml `auto` section unless explicitly overridden on the CLI.
+			if !cmd.Flags().Changed("parallel") && cfg.Auto.Parallel > 0 {
+				parallel = cfg.Auto.Parallel
+			}
+			if !cmd.Flags().Changed("interval") && cfg.Auto.Interval != "" {
+				if d, parseErr := time.ParseDuration(cfg.Auto.Interval); parseErr == nil && d >= 5*time.Second {
+					interval = d
+				}
+			}
+			if !cmd.Flags().Changed("max-rounds") && cfg.Auto.MaxRounds > 0 {
+				maxRounds = cfg.Auto.MaxRounds
+			}
+			if !cmd.Flags().Changed("close") && cfg.Auto.Close {
+				autoClose = true
+			}
+
+			agent, agentErr := auto.ResolveStageAgent(cfg, agentCmd, "", nil, nil)
 			if dryRun {
 				snap, err := auto.Scan(cmd.Context(), cfg, maxRounds)
 				if err != nil {
@@ -77,14 +93,15 @@ func NewAutoCommand() *cobra.Command {
 				agentErrMsg = agentErr.Error()
 			}
 			return auto.RunBoard(cmd.Context(), auto.BoardOptions{
-				Config:      cfg,
-				Agent:       agent,
-				AgentErr:    agentErrMsg,
-				MaxParallel: parallel,
-				Interval:    interval,
-				AutoClose:   autoClose,
-				MaxRounds:   maxRounds,
-				StartAuto:   false,
+				Config:        cfg,
+				Agent:         agent,
+				ExplicitAgent: agentCmd,
+				AgentErr:      agentErrMsg,
+				MaxParallel:   parallel,
+				Interval:      interval,
+				AutoClose:     autoClose,
+				MaxRounds:     maxRounds,
+				StartAuto:     false,
 			})
 		},
 	}

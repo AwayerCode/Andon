@@ -20,6 +20,28 @@ func RepoRoot() (string, error) {
 	return filepath.Clean(filepath.FromSlash(root)), nil
 }
 
+// MainRepoRoot resolves the main repository working tree root from any worktree
+// via `git rev-parse --git-common-dir`, returning "" when unavailable.
+func MainRepoRoot(ctx context.Context, dir string) string {
+	out, _, err := RunCommand(ctx, dir, "git", "rev-parse", "--git-common-dir")
+	if err != nil {
+		return ""
+	}
+	common := strings.TrimSpace(out)
+	if common == "" {
+		return ""
+	}
+	common = filepath.FromSlash(common)
+	if !filepath.IsAbs(common) && dir != "" {
+		common = filepath.Join(dir, common)
+	}
+	common = filepath.Clean(common)
+	if strings.EqualFold(filepath.Base(common), ".git") {
+		return filepath.Dir(common)
+	}
+	return ""
+}
+
 func IsProtectedBranch(branch, targetBranch string) bool {
 	b := strings.TrimSpace(branch)
 	return b == "" || b == targetBranch || b == "main" || b == "master"

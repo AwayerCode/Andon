@@ -3,6 +3,7 @@ package auto
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -400,9 +401,84 @@ func (a AgentSpec) Display() string {
 	return a.Name + " " + strings.Join(a.Args, " ")
 }
 
+// BuildAgentSpec turns a semantic {agent, model, effort} config into the concrete headless
+// CLI invocation (with stream-json logging and non-interactive approval flags) for agy, claude, or codex.
+// Full command strings containing whitespace (e.g. "my-agent --flag") are preserved verbatim.
+func BuildAgentSpec(roleCfg shared.AgentRoleConfig) (AgentSpec, error) {
+	raw := strings.TrimSpace(roleCfg.Agent)
+	if raw == "" {
+		return AgentSpec{}, fmt.Errorf("agent name cannot be empty")
+	}
+	model := strings.TrimSpace(roleCfg.Model)
+	effort := strings.TrimSpace(roleCfg.Effort)
+
+	parts := splitCommandLine(raw)
+	if len(parts) == 0 {
+		return AgentSpec{}, fmt.Errorf("invalid agent command: %q", raw)
+	}
+	if len(parts) > 1 {
+		return AgentSpec{Name: parts[0], Args: parts[1:]}, nil
+	}
+
+	name := parts[0]
+	switch strings.ToLower(name) {
+	case "agy":
+		args := []string{"-p", "--dangerously-skip-permissions", "--output-format", "stream-json"}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		if effort != "" {
+			args = append(args, "--effort", effort)
+		}
+		return AgentSpec{Name: name, Args: args}, nil
+
+	case "claude":
+		args := []string{"-p", "--dangerously-skip-permissions", "--verbose", "--output-format", "stream-json"}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		if effort != "" {
+			args = append(args, "--effort", effort)
+		}
+		return AgentSpec{Name: name, Args: args}, nil
+
+	case "codex":
+		args := []string{"exec", "--dangerously-bypass-approvals-and-sandbox", "--json"}
+		if model != "" {
+			args = append(args, "--model", model)
+		}
+		if effort != "" {
+			args = append(args, "-c", "model_reasoning_effort="+effort)
+		}
+		args = append(args, "-")
+		return AgentSpec{Name: name, Args: args}, nil
+
+	default:
+		return AgentSpec{Name: name}, nil
+	}
+}
+
+func autoDetectAgentName(lookPath func(string) (string, error)) (string, error) {
+	if lookPath == nil {
+		lookPath = exec.LookPath
+	}
+	for _, candidate := range []string{"agy", "claude", "codex"} {
+		if _, err := lookPath(candidate); err == nil {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("no supported headless agent CLI found on PATH (checked: agy, claude, codex); configure auto.default.agent in andon.yaml or pass --agent")
+}
+
 // ResolveAgent resolves the local headless agent command from --agent, ANDON_AGENT,
-// or auto-detection (claude -> codex -> agy).
+// or auto-detection (agy -> claude -> codex).
 func ResolveAgent(explicit string, getenv func(string) string, lookPath func(string) (string, error)) (AgentSpec, error) {
+	return ResolveStageAgent(nil, explicit, "", getenv, lookPath)
+}
+
+// ResolveStageAgent resolves the concrete headless AgentSpec for a given pipeline stage.
+// Precedence: explicit CLI --agent > ANDON_AGENT env > andon.yaml auto.stages.<stage>/default > auto-detect (agy -> claude -> codex).
+func ResolveStageAgent(cfg *shared.Config, explicit string, stage Stage, getenv func(string) string, lookPath func(string) (string, error)) (AgentSpec, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
@@ -415,24 +491,21 @@ func ResolveAgent(explicit string, getenv func(string) string, lookPath func(str
 		raw = strings.TrimSpace(getenv("ANDON_AGENT"))
 	}
 	if raw != "" {
-		parts := splitCommandLine(raw)
-		if len(parts) == 0 {
-			return AgentSpec{}, fmt.Errorf("invalid --agent command: %q", raw)
-		}
-		return AgentSpec{Name: parts[0], Args: parts[1:]}, nil
+		return BuildAgentSpec(shared.AgentRoleConfig{Agent: raw})
 	}
 
-	candidates := []AgentSpec{
-		{Name: "claude", Args: []string{"-p", "--dangerously-skip-permissions"}},
-		{Name: "codex", Args: []string{"exec", "-"}},
-		{Name: "agy", Args: []string{"-p"}},
+	var roleCfg shared.AgentRoleConfig
+	if cfg != nil {
+		roleCfg = cfg.Auto.EffectiveStageAgent(string(stage))
 	}
-	for _, c := range candidates {
-		if _, err := lookPath(c.Name); err == nil {
-			return c, nil
+	if roleCfg.Agent == "" {
+		detected, err := autoDetectAgentName(lookPath)
+		if err != nil {
+			return AgentSpec{}, err
 		}
+		roleCfg.Agent = detected
 	}
-	return AgentSpec{}, fmt.Errorf("no supported headless agent CLI found on PATH (checked: claude, codex, agy); pass --agent \"<cmd>\" or set ANDON_AGENT")
+	return BuildAgentSpec(roleCfg)
 }
 
 func splitCommandLine(s string) []string {
@@ -511,9 +584,20 @@ func (l *LogBuffer) Lines() []string {
 }
 
 type logLineWriter struct {
-	mu   sync.Mutex
-	buf  []byte
-	logs *LogBuffer
+	mu          sync.Mutex
+	buf         []byte
+	logs        *LogBuffer
+	parseStream bool
+}
+
+func (w *logLineWriter) emitLine(raw string) {
+	if w.parseStream {
+		for _, formatted := range FormatStreamLogLine(raw) {
+			w.logs.Append(formatted)
+		}
+		return
+	}
+	w.logs.Append(raw)
 }
 
 func (w *logLineWriter) Write(p []byte) (int, error) {
@@ -526,7 +610,7 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 			break
 		}
 		line := strings.TrimRight(string(w.buf[:idx]), "\r")
-		w.logs.Append(line)
+		w.emitLine(line)
 		w.buf = w.buf[idx+1:]
 	}
 	return len(p), nil
@@ -536,9 +620,161 @@ func (w *logLineWriter) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if len(w.buf) > 0 {
-		w.logs.Append(strings.TrimRight(string(w.buf), "\r\n"))
+		w.emitLine(strings.TrimRight(string(w.buf), "\r\n"))
 		w.buf = nil
 	}
+}
+
+// FormatStreamLogLine extracts concise human-readable progress lines from JSONL events
+// emitted by `agy --output-format stream-json`, `claude --output-format stream-json`,
+// and `codex exec --json`. Non-JSON lines pass through verbatim.
+func FormatStreamLogLine(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if !strings.HasPrefix(trimmed, "{") {
+		return []string{raw}
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return []string{raw}
+	}
+
+	evType, _ := obj["type"].(string)
+	switch evType {
+	case "assistant":
+		return extractAssistantStreamLines(obj)
+	case "tool_use", "tool_call":
+		if line := formatToolCallEvent(obj); line != "" {
+			return []string{line}
+		}
+		return nil
+	case "result":
+		if isErr, _ := obj["is_error"].(bool); isErr {
+			if msg := firstNonEmptyString(obj, "result", "error", "message"); msg != "" {
+				return []string{"[error] " + clipLogSnippet(msg, 140)}
+			}
+		}
+		if res := firstNonEmptyString(obj, "result", "text"); res != "" {
+			return []string{"[done] " + clipLogSnippet(res, 140)}
+		}
+		return nil
+	case "item.started", "item.completed":
+		return extractCodexItemLines(obj)
+	case "error":
+		if msg := firstNonEmptyString(obj, "message", "error"); msg != "" {
+			return []string{"[error] " + clipLogSnippet(msg, 140)}
+		}
+		return nil
+	case "system", "user", "thread.started", "turn.started", "turn.completed":
+		return nil
+	default:
+		if text := firstNonEmptyString(obj, "text", "delta", "message"); text != "" {
+			return []string{clipLogSnippet(text, 140)}
+		}
+		return nil
+	}
+}
+
+func extractAssistantStreamLines(obj map[string]any) []string {
+	msg, _ := obj["message"].(map[string]any)
+	content, _ := msg["content"].([]any)
+	if len(content) == 0 {
+		if text := firstNonEmptyString(obj, "text", "content"); text != "" {
+			return []string{"[agent] " + clipLogSnippet(text, 140)}
+		}
+		return nil
+	}
+	var out []string
+	for _, block := range content {
+		m, ok := block.(map[string]any)
+		if !ok {
+			continue
+		}
+		bType, _ := m["type"].(string)
+		switch bType {
+		case "tool_use":
+			if line := formatToolCallEvent(m); line != "" {
+				out = append(out, line)
+			}
+		case "text":
+			if text, _ := m["text"].(string); strings.TrimSpace(text) != "" {
+				out = append(out, "[agent] "+clipLogSnippet(text, 140))
+			}
+		}
+	}
+	return out
+}
+
+func formatToolCallEvent(m map[string]any) string {
+	name := firstNonEmptyString(m, "name", "tool_name")
+	if name == "" {
+		return ""
+	}
+	var input map[string]any
+	if v, ok := m["input"].(map[string]any); ok {
+		input = v
+	} else if v, ok := m["args"].(map[string]any); ok {
+		input = v
+	}
+	summary := firstNonEmptyString(input, "CommandLine", "command", "Path", "file_path", "path", "description", "Prompt", "prompt", "query")
+	if summary != "" {
+		return fmt.Sprintf("[tool] %s: %s", name, clipLogSnippet(summary, 110))
+	}
+	return "[tool] " + name
+}
+
+func extractCodexItemLines(obj map[string]any) []string {
+	item, ok := obj["item"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	evType, _ := obj["type"].(string)
+	iType, _ := item["type"].(string)
+	switch iType {
+	case "command_execution":
+		if evType == "item.started" {
+			if cmd := firstNonEmptyString(item, "command"); cmd != "" {
+				return []string{"[cmd] " + clipLogSnippet(cmd, 120)}
+			}
+		}
+		return nil
+	case "agent_message":
+		if text := firstNonEmptyString(item, "text"); text != "" {
+			return []string{"[agent] " + clipLogSnippet(text, 140)}
+		}
+		return nil
+	case "reasoning":
+		if text := firstNonEmptyString(item, "text"); text != "" {
+			return []string{"[think] " + clipLogSnippet(text, 120)}
+		}
+		return nil
+	}
+	return nil
+}
+
+func firstNonEmptyString(m map[string]any, keys ...string) string {
+	if m == nil {
+		return ""
+	}
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+func clipLogSnippet(s string, maxChars int) string {
+	clean := strings.Join(strings.Fields(s), " ")
+	runes := []rune(clean)
+	if len(runes) <= maxChars {
+		return clean
+	}
+	return string(runes[:maxChars-1]) + "…"
 }
 
 // BuildCoordinatorPrompt constructs the prompt handed to the Coordinator Agent
@@ -612,8 +848,9 @@ func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item 
 		return nil
 
 	case StageImplement, StageReview, StageFix:
-		if agent.Name == "" {
-			return fmt.Errorf("no headless coordinator agent configured (pass --agent \"<cmd>\")")
+		effectiveAgent := agent
+		if effectiveAgent.Name == "" {
+			return fmt.Errorf("no headless coordinator agent configured (set auto.default.agent in andon.yaml or pass --agent)")
 		}
 		logs.Append(fmt.Sprintf("Preparing coordinator directive for Issue #%d (stage: %s)...", item.IssueNumber, item.Stage))
 		prompt, err := BuildCoordinatorPrompt(cfg, item, autoClose)
@@ -621,7 +858,7 @@ func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item 
 			logs.Append("ERROR: " + err.Error())
 			return err
 		}
-		return runAgentProcess(ctx, cfg.RepoRoot, agent, prompt, logs)
+		return runAgentProcess(ctx, cfg.RepoRoot, effectiveAgent, prompt, logs)
 
 	default:
 		return fmt.Errorf("issue #%d in stage %q cannot be dispatched", item.IssueNumber, item.Stage)
@@ -635,7 +872,7 @@ func runAgentProcess(ctx context.Context, dir string, agent AgentSpec, prompt st
 	cmd.Stdin = strings.NewReader(prompt)
 	configureAgentCmd(cmd)
 
-	lw := &logLineWriter{logs: logs}
+	lw := &logLineWriter{logs: logs, parseStream: true}
 	cmd.Stdout = lw
 	cmd.Stderr = lw
 

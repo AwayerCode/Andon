@@ -1,10 +1,33 @@
-# Andon engineering pipeline configuration example (place at the target repository root as andon.yaml)
+# Andon personal local configuration example (place at repository root as andon.yaml; gitignored, not committed)
 
-# Optional: minimum required andon CLI version (SemVer 2.0.0, e.g. "0.5.0" or "v0.5.0"); local dev builds are not blocked
-# minVersion: "0.5.0"
+# Optional: minimum required andon CLI version (SemVer 2.0.0, e.g. "0.7.0"); local dev builds are not blocked
+# minVersion: "0.7.0"
 
-# Optional: GitHub Projects board sync configuration; omit this block or set board: {} when not using a board
-# If any sub-field is configured (partial config), all fields below are strictly required
+branches:
+  dev: dev           # Development branch (default PR target branch)
+  prod: main         # Optional: production/release branch (protected from branch deletion)
+
+auto:
+  parallel: 2
+  default:
+    agent: agy       # agy | claude | codex (leave empty to auto-detect: agy -> claude -> codex)
+    model: ""        # Optional: model override (empty uses agent default)
+    effort: ""       # Optional: thinking level (low | medium | high | xhigh | max)
+  stages:            # Optional: per-stage overrides; empty fields inherit auto.default
+    implement:
+      agent: ""
+      model: ""
+      effort: ""
+    fix:
+      agent: ""
+      model: ""
+      effort: ""
+    review:
+      agent: ""
+      model: ""
+      effort: ""
+
+# Optional: GitHub Projects board sync configuration; omit this block when not using a board
 board:
   owner: your-org-or-user
   projectNumber: 1
@@ -14,31 +37,7 @@ board:
     in-progress: In Progress
     done: Done
 
-issue:
-  exemptLabels:
-    - agent:meta
-    - exempt:trivial
-  contract:
-    scope:
-      - path/to/file_or_dir
-      - tests/...
-    invariants:
-      - "Non-negotiable invariant that must not regress"
-    non_goals:
-      - "Work explicitly out of scope for this issue"
-    acceptance:
-      - "Reproducible, verifiable behavior or edge condition"
-
-pr:
-  targetBranch: dev
-  exemptLabels:
-    - exempt:trivial
-  contract:
-    issue: "#123"
-    deviations: none
-    evidence:
-      - "Verification/test commands run with real outputs, or source/device inspection evidence"
-
+# Optional: relative dependency directories to CoW-clone in parallel via `andon worktree setup`
 worktree:
   cloneDirs:
     - backend/node_modules

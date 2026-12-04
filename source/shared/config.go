@@ -2,15 +2,75 @@ package shared
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
+
+var (
+	DefaultIssueRequiredKeys = []string{"scope", "invariants", "non_goals", "acceptance"}
+	DefaultPRRequiredKeys    = []string{"issue", "deviations", "evidence"}
+	DefaultIssueExemptLabels = []string{"agent:meta", "exempt:trivial"}
+	DefaultPRExemptLabels    = []string{"exempt:trivial"}
+)
+
+type BranchesConfig struct {
+	Dev  string `yaml:"dev"`
+	Prod string `yaml:"prod"`
+}
+
+type AgentRoleConfig struct {
+	Agent  string `yaml:"agent"`
+	Model  string `yaml:"model"`
+	Effort string `yaml:"effort"`
+}
+
+type AutoStagesConfig struct {
+	Implement AgentRoleConfig `yaml:"implement"`
+	Fix       AgentRoleConfig `yaml:"fix"`
+	Review    AgentRoleConfig `yaml:"review"`
+}
+
+type AutoConfig struct {
+	Parallel  int              `yaml:"parallel"`
+	Interval  string           `yaml:"interval"`
+	MaxRounds int              `yaml:"maxRounds"`
+	Close     bool             `yaml:"close"`
+	Default   AgentRoleConfig  `yaml:"default"`
+	Stages    AutoStagesConfig `yaml:"stages"`
+}
+
+// EffectiveStageAgent merges stage-specific overrides over auto.default.
+func (a AutoConfig) EffectiveStageAgent(stage string) AgentRoleConfig {
+	out := a.Default
+	var over AgentRoleConfig
+	switch strings.ToLower(strings.TrimSpace(stage)) {
+	case "implement":
+		over = a.Stages.Implement
+	case "fix":
+		over = a.Stages.Fix
+	case "review":
+		over = a.Stages.Review
+	}
+	if s := strings.TrimSpace(over.Agent); s != "" {
+		out.Agent = s
+	}
+	if s := strings.TrimSpace(over.Model); s != "" {
+		out.Model = s
+	}
+	if s := strings.TrimSpace(over.Effort); s != "" {
+		out.Effort = s
+	}
+	return out
+}
 
 type BoardConfig struct {
 	Owner         string            `yaml:"owner"`
@@ -38,11 +98,26 @@ type WorktreeConfig struct {
 
 type Config struct {
 	RepoRoot   string         `yaml:"-"`
+	ConfigPath string         `yaml:"-"`
 	MinVersion string         `yaml:"minVersion,omitempty"`
+	Branches   BranchesConfig `yaml:"branches,omitempty"`
+	Auto       AutoConfig     `yaml:"auto,omitempty"`
 	Board      *BoardConfig   `yaml:"board,omitempty"`
-	Issue      IssueConfig    `yaml:"issue"`
-	PR         PRConfig       `yaml:"pr"`
-	Worktree   WorktreeConfig `yaml:"worktree"`
+	Issue      IssueConfig    `yaml:"issue,omitempty"`
+	PR         PRConfig       `yaml:"pr,omitempty"`
+	Worktree   WorktreeConfig `yaml:"worktree,omitempty"`
+}
+
+// IsProtectedBranch reports whether branch is protected (dev, prod, main, or master).
+func (c *Config) IsProtectedBranch(branch string) bool {
+	b := strings.TrimSpace(branch)
+	if IsProtectedBranch(b, c.PR.TargetBranch) {
+		return true
+	}
+	if c != nil && c.Branches.Prod != "" && b == c.Branches.Prod {
+		return true
+	}
+	return false
 }
 
 // HasBoard reports whether GitHub Project board synchronization is configured.
@@ -73,12 +148,23 @@ func hasAnyLabel(labels, exempt []string) bool {
 }
 
 // LoadConfig loads and validates andon.yaml from the repository root.
+// Because andon.yaml is personal/gitignored, child git worktrees automatically
+// fall back to reading <mainRepoRoot>/andon.yaml when absent in the child worktree.
 func LoadConfig() (*Config, error) {
 	root, err := RepoRoot()
 	if err != nil {
 		return nil, err
 	}
-	return LoadConfigFromFile(root, filepath.Join(root, "andon.yaml"))
+	cfgPath := filepath.Join(root, "andon.yaml")
+	if _, statErr := os.Stat(cfgPath); errors.Is(statErr, os.ErrNotExist) {
+		if mainRoot := MainRepoRoot(context.Background(), root); mainRoot != "" && mainRoot != root {
+			mainCfgPath := filepath.Join(mainRoot, "andon.yaml")
+			if _, mainStatErr := os.Stat(mainCfgPath); mainStatErr == nil {
+				return LoadConfigFromFile(root, mainCfgPath)
+			}
+		}
+	}
+	return LoadConfigFromFile(root, cfgPath)
 }
 
 // LoadConfigFromFile loads and validates an andon.yaml file from an explicit path.
@@ -97,6 +183,7 @@ func LoadConfigFromFile(repoRoot, configPath string) (*Config, error) {
 		cfg.Board = nil
 	}
 	cfg.RepoRoot = repoRoot
+	cfg.ConfigPath = configPath
 	if err := validateConfig(&cfg); err != nil {
 		return nil, err
 	}
@@ -158,23 +245,75 @@ func validateConfig(cfg *Config) error {
 		}
 	}
 
-	cfg.Issue.ExemptLabels = trimNonEmpty(cfg.Issue.ExemptLabels)
-	issueKeys, err := extractMapKeys(&cfg.Issue.Contract, "andon.yaml.issue.contract")
-	if err != nil {
-		return err
-	}
-	cfg.Issue.RequiredKeys = issueKeys
-
+	// Branches: prefer branches.dev, with full backwards compatibility for legacy pr.targetBranch.
+	cfg.Branches.Dev = strings.TrimSpace(cfg.Branches.Dev)
+	cfg.Branches.Prod = strings.TrimSpace(cfg.Branches.Prod)
 	cfg.PR.TargetBranch = strings.TrimSpace(cfg.PR.TargetBranch)
 	if cfg.PR.TargetBranch == "" {
-		return fmt.Errorf("[andon-config] andon.yaml is missing pr.targetBranch")
+		cfg.PR.TargetBranch = cfg.Branches.Dev
 	}
-	cfg.PR.ExemptLabels = trimNonEmpty(cfg.PR.ExemptLabels)
-	prKeys, err := extractMapKeys(&cfg.PR.Contract, "andon.yaml.pr.contract")
-	if err != nil {
-		return err
+	if cfg.Branches.Dev == "" {
+		cfg.Branches.Dev = cfg.PR.TargetBranch
 	}
-	cfg.PR.RequiredKeys = prKeys
+	if cfg.PR.TargetBranch == "" {
+		return fmt.Errorf("[andon-config] andon.yaml is missing branches.dev (or pr.targetBranch)")
+	}
+
+	// Issue contract & exempt labels default to Andon's built-in standards when omitted.
+	if cfg.Issue.ExemptLabels == nil {
+		cfg.Issue.ExemptLabels = append([]string(nil), DefaultIssueExemptLabels...)
+	} else {
+		cfg.Issue.ExemptLabels = trimNonEmpty(cfg.Issue.ExemptLabels)
+	}
+	if cfg.Issue.Contract.Kind == 0 {
+		cfg.Issue.RequiredKeys = append([]string(nil), DefaultIssueRequiredKeys...)
+	} else {
+		issueKeys, err := extractMapKeys(&cfg.Issue.Contract, "andon.yaml.issue.contract")
+		if err != nil {
+			return err
+		}
+		cfg.Issue.RequiredKeys = issueKeys
+	}
+
+	// PR contract & exempt labels default to Andon's built-in standards when omitted.
+	if cfg.PR.ExemptLabels == nil {
+		cfg.PR.ExemptLabels = append([]string(nil), DefaultPRExemptLabels...)
+	} else {
+		cfg.PR.ExemptLabels = trimNonEmpty(cfg.PR.ExemptLabels)
+	}
+	if cfg.PR.Contract.Kind == 0 {
+		cfg.PR.RequiredKeys = append([]string(nil), DefaultPRRequiredKeys...)
+	} else {
+		prKeys, err := extractMapKeys(&cfg.PR.Contract, "andon.yaml.pr.contract")
+		if err != nil {
+			return err
+		}
+		cfg.PR.RequiredKeys = prKeys
+	}
+
+	// Auto config validation (all fields optional).
+	if cfg.Auto.Parallel < 0 {
+		return fmt.Errorf("[andon-config] andon.yaml auto.parallel must be >= 0")
+	}
+	if cfg.Auto.MaxRounds < 0 {
+		return fmt.Errorf("[andon-config] andon.yaml auto.maxRounds must be >= 0")
+	}
+	cfg.Auto.Interval = strings.TrimSpace(cfg.Auto.Interval)
+	if cfg.Auto.Interval != "" {
+		d, err := time.ParseDuration(cfg.Auto.Interval)
+		if err != nil || d < 5*time.Second {
+			return fmt.Errorf("[andon-config] andon.yaml auto.interval must be a valid duration >= 5s, got %q", cfg.Auto.Interval)
+		}
+	}
+	trimAgentRole := func(r *AgentRoleConfig) {
+		r.Agent = strings.TrimSpace(r.Agent)
+		r.Model = strings.TrimSpace(r.Model)
+		r.Effort = strings.TrimSpace(r.Effort)
+	}
+	trimAgentRole(&cfg.Auto.Default)
+	trimAgentRole(&cfg.Auto.Stages.Implement)
+	trimAgentRole(&cfg.Auto.Stages.Fix)
+	trimAgentRole(&cfg.Auto.Stages.Review)
 
 	cleanedDirs, err := validateCloneDirs(cfg.Worktree.CloneDirs)
 	if err != nil {

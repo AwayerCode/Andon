@@ -2,6 +2,8 @@ package tests
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -14,6 +16,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	andon "github.com/AwayerCode/Andon"
+	"github.com/AwayerCode/Andon/source/hook"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -324,5 +327,124 @@ func TestRunWithConcurrency(t *testing.T) {
 		if got[i] != v*10 {
 			t.Fatalf("order mismatch at %d: got %d, want %d", i, got[i], v*10)
 		}
+	}
+}
+
+func TestMinimalConfigWorktreeFallbackAndGHTransientRetry(t *testing.T) {
+	// 1. Minimal andon.yaml with only branches + auto works with built-in contract/exempt defaults.
+	mainDir := t.TempDir()
+	minYAML := `branches:
+  dev: develop
+  prod: release
+
+auto:
+  parallel: 3
+  default:
+    agent: agy
+    model: gemini-2.5-pro
+    effort: medium
+  stages:
+    implement:
+      agent: ""
+      model: ""
+      effort: high
+    fix:
+      agent: ""
+      model: ""
+      effort: ""
+    review:
+      agent: codex
+      model: o3
+      effort: high
+`
+	cfgPath := filepath.Join(mainDir, "andon.yaml")
+	if err := os.WriteFile(cfgPath, []byte(minYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := shared.LoadConfigFromFile(mainDir, cfgPath)
+	if err != nil {
+		t.Fatalf("minimal andon.yaml failed to load: %v", err)
+	}
+	if cfg.PR.TargetBranch != "develop" || cfg.Branches.Dev != "develop" || cfg.Branches.Prod != "release" {
+		t.Fatalf("unexpected branches: dev=%q prod=%q target=%q", cfg.Branches.Dev, cfg.Branches.Prod, cfg.PR.TargetBranch)
+	}
+	if !cfg.IsProtectedBranch("develop") || !cfg.IsProtectedBranch("release") || cfg.IsProtectedBranch("feat/x") {
+		t.Fatalf("unexpected IsProtectedBranch behavior for dev/prod")
+	}
+	if len(cfg.Issue.RequiredKeys) != 4 || len(cfg.PR.RequiredKeys) != 3 {
+		t.Fatalf("expected built-in default contract keys, got issue=%v pr=%v", cfg.Issue.RequiredKeys, cfg.PR.RequiredKeys)
+	}
+	implEff := cfg.Auto.EffectiveStageAgent("implement")
+	if implEff.Agent != "agy" || implEff.Model != "gemini-2.5-pro" || implEff.Effort != "high" {
+		t.Fatalf("expected implement stage to inherit default agent/model and override effort, got %+v", implEff)
+	}
+	revEff := cfg.Auto.EffectiveStageAgent("review")
+	if revEff.Agent != "codex" || revEff.Model != "o3" || revEff.Effort != "high" {
+		t.Fatalf("expected review stage override, got %+v", revEff)
+	}
+
+	// 2. Child worktree without local andon.yaml falls back to main repo andon.yaml in both shared.LoadConfig and hook.
+	if err := os.MkdirAll(filepath.Join(mainDir, ".git", "worktrees", "wt-33"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	customExemptYAML := minYAML + "issue:\n  exemptLabels: [custom:skip]\n"
+	if err := os.WriteFile(cfgPath, []byte(customExemptYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	childWT := t.TempDir()
+	gitPtr := "gitdir: " + filepath.Join(mainDir, ".git", "worktrees", "wt-33") + "\n"
+	if err := os.WriteFile(filepath.Join(childWT, ".git"), []byte(gitPtr), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gotHookExempt := hook.LoadExemptLabelsFromWorkdir(childWT)
+	if len(gotHookExempt.Issue) != 1 || gotHookExempt.Issue[0] != "custom:skip" {
+		t.Fatalf("expected hook to resolve main repo andon.yaml from child worktree, got %+v", gotHookExempt)
+	}
+
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		cmdStr := name + " " + strings.Join(args, " ")
+		switch cmdStr {
+		case "git rev-parse --show-toplevel":
+			return childWT, "", nil
+		case "git rev-parse --git-common-dir":
+			return filepath.Join(mainDir, ".git"), "", nil
+		default:
+			return "", "", errors.New("unexpected: " + cmdStr)
+		}
+	})
+	loadedFromWT, err := shared.LoadConfig()
+	restore()
+	if err != nil {
+		t.Fatalf("expected LoadConfig in child worktree to fall back to main repo andon.yaml, got: %v", err)
+	}
+	if loadedFromWT.RepoRoot != childWT || loadedFromWT.ConfigPath != cfgPath {
+		t.Fatalf("unexpected fallback config roots: RepoRoot=%q ConfigPath=%q", loadedFromWT.RepoRoot, loadedFromWT.ConfigPath)
+	}
+
+	// 3. Read-only `gh` queries retry transient TLS timeout errors; mutating commands do not retry.
+	readAttempts := 0
+	mutAttempts := 0
+	restoreRetry := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		if name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "view" {
+			readAttempts++
+			if readAttempts < 3 {
+				return "", "", errors.New(`Post "https://api.github.com/graphql": net/http: TLS handshake timeout`)
+			}
+			return `{"number":34}`, "", nil
+		}
+		if name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "create" {
+			mutAttempts++
+			return "", "", errors.New(`net/http: TLS handshake timeout`)
+		}
+		return "", "", errors.New("unexpected")
+	})
+	defer restoreRetry()
+
+	out, _, err := shared.RunCommand(context.Background(), "", "gh", "issue", "view", "34")
+	if err != nil || readAttempts != 3 || out != `{"number":34}` {
+		t.Fatalf("expected gh read retry to succeed on 3rd attempt, attempts=%d err=%v out=%q", readAttempts, err, out)
+	}
+	if _, _, err := shared.RunCommand(context.Background(), "", "gh", "issue", "create", "--title", "x"); err == nil || mutAttempts != 1 {
+		t.Fatalf("mutating gh command must not retry, attempts=%d err=%v", mutAttempts, err)
 	}
 }

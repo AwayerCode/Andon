@@ -69,6 +69,11 @@ func LoadExemptLabelsFromWorkdir(startDir string) ExemptLabels {
 		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
 			return LoadExemptLabelsFromFile(candidate)
 		}
+		// In a child git worktree, `.git` is a regular file pointing at `<main>/.git/worktrees/<name>`.
+		// Resolve the main repo's personal/gitignored `andon.yaml` without spawning git.
+		if mainCfg := findMainWorktreeConfig(cur); mainCfg != "" {
+			return LoadExemptLabelsFromFile(mainCfg)
+		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			break
@@ -76,6 +81,43 @@ func LoadExemptLabelsFromWorkdir(startDir string) ExemptLabels {
 		cur = parent
 	}
 	return DefaultExemptLabels()
+}
+
+func findMainWorktreeConfig(dir string) string {
+	gitEntry := filepath.Join(dir, ".git")
+	info, err := os.Stat(gitEntry)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	raw, err := os.ReadFile(gitEntry)
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(line, "gitdir:") {
+		return ""
+	}
+	gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if gitDir == "" {
+		return ""
+	}
+	gitDir = filepath.FromSlash(gitDir)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(dir, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+	// Expected layout: <mainRepo>/.git/worktrees/<name>
+	worktreesDir := filepath.Dir(gitDir)
+	if strings.EqualFold(filepath.Base(worktreesDir), "worktrees") {
+		dotGit := filepath.Dir(worktreesDir)
+		if strings.EqualFold(filepath.Base(dotGit), ".git") {
+			candidate := filepath.Join(filepath.Dir(dotGit), "andon.yaml")
+			if st, statErr := os.Stat(candidate); statErr == nil && !st.IsDir() {
+				return candidate
+			}
+		}
+	}
+	return ""
 }
 
 // LoadExemptLabelsFromFile loads exempt labels from an explicit andon.yaml path

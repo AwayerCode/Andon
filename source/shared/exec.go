@@ -83,11 +83,85 @@ func RunCommand(ctx context.Context, dir, name string, args ...string) (string, 
 }
 
 // RunCommandWithStdin executes an external command feeding stdin when non-empty.
+// Read-only `gh` queries automatically retry up to 2 times on transient network/TLS errors.
 func RunCommandWithStdin(ctx context.Context, dir, stdin, name string, args ...string) (string, string, error) {
 	commandExecutorMu.RLock()
 	fn := commandExecutor
 	commandExecutorMu.RUnlock()
-	return fn(ctx, dir, stdin, name, args...)
+
+	maxAttempts := 1
+	if stdin == "" && isRetryableGHRead(name, args) {
+		maxAttempts = 3
+	}
+
+	var (
+		stdout string
+		stderr string
+		err    error
+	)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * 350 * time.Millisecond
+			if ctx != nil {
+				select {
+				case <-ctx.Done():
+					return stdout, stderr, err
+				case <-time.After(delay):
+				}
+			} else {
+				time.Sleep(delay)
+			}
+		}
+		stdout, stderr, err = fn(ctx, dir, stdin, name, args...)
+		if err == nil || !isTransientNetworkError(err) || (ctx != nil && ctx.Err() != nil) {
+			return stdout, stderr, err
+		}
+	}
+	return stdout, stderr, err
+}
+
+func isRetryableGHRead(name string, args []string) bool {
+	if !strings.EqualFold(name, "gh") || len(args) < 2 {
+		return false
+	}
+	sub1, sub2 := strings.ToLower(args[0]), strings.ToLower(args[1])
+	switch sub1 {
+	case "issue":
+		return sub2 == "view" || sub2 == "list"
+	case "pr":
+		return sub2 == "view" || sub2 == "list" || sub2 == "checks" || sub2 == "diff"
+	case "project":
+		return sub2 == "view" || sub2 == "field-list" || sub2 == "item-list"
+	case "auth":
+		return sub2 == "status"
+	default:
+		return false
+	}
+}
+
+func isTransientNetworkError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"tls handshake timeout",
+		"i/o timeout",
+		"connection reset by peer",
+		"unexpected eof",
+		"http 502",
+		"http 503",
+		"http 504",
+		"bad gateway",
+		"service unavailable",
+		"gateway timeout",
+		"temporary failure in name resolution",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 // RunJSON executes an external command and decodes its JSON stdout into T.

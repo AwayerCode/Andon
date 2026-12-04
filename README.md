@@ -25,12 +25,12 @@ Prebuilt archives are also available on [GitHub Releases](https://github.com/Awa
 Run two commands at the root of your target repository:
 
 ```bash
-andon init    # Generate andon.yaml (board-free by default), safely merge .agents/hooks.json, install 5 project skills
-andon doctor  # Read-only health check for git/gh, andon.yaml, hook wiring, and skill drift
+andon init    # Generate personal andon.yaml (added to .gitignore), safely merge .agents/hooks.json, install 5 project skills
+andon doctor  # Read-only health check for git/gh, andon.yaml, hook wiring, worktrees, and skill drift
 ```
 
-- To sync a GitHub Projects board, pass `andon init --with-board` or uncomment `board` in `andon.yaml` (see [examples/andon.yaml](examples/andon.yaml)).
-- All 5 stage skills (`andon-{manage,design,implement,ci,review}`) are embedded in the binary and installed into `.agents/skills/` for per-project overrides.
+- `andon.yaml` is your single personal local config (gitignored, automatically inherited by child worktrees): configure `branches` (`dev` / `prod`), `auto` (`parallel`, `default`, and per-stage `implement` / `fix` / `review` `{agent, model, effort}`), and optional `board` / `worktree.cloneDirs` (see [examples/andon.yaml](examples/andon.yaml)).
+- All 5 stage skills (`andon-{manage,design,implement,ci,review}`) are embedded in the binary and installed into `.agents/skills/` for per-project governance.
 
 ## Core Commands
 

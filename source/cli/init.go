@@ -42,6 +42,9 @@ func NewInitCommand() *cobra.Command {
 func printOnboardSummary(w io.Writer, res *workspace.OnboardResult) {
 	fmt.Fprintf(w, "Andon project onboarding complete: %s (targetBranch: %s)\n", res.RepoRoot, res.TargetBranch)
 	printFileAction(w, res.Config)
+	if res.GitIgnore.Name != "" {
+		printFileAction(w, res.GitIgnore)
+	}
 	printFileAction(w, res.Hooks)
 	if res.Skills != nil {
 		for _, item := range res.Skills.Items {

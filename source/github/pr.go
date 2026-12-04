@@ -238,7 +238,7 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		}
 	}
 
-	canDeleteHeadBranch := !prData.IsCrossRepository && !shared.IsProtectedBranch(prData.HeadRefName, cfg.PR.TargetBranch)
+	canDeleteHeadBranch := !prData.IsCrossRepository && !cfg.IsProtectedBranch(prData.HeadRefName)
 
 	var planned [][]string
 	if prData.State == "OPEN" {
@@ -421,7 +421,7 @@ func MergePR(ctx context.Context, opts MergePROptions) error {
 		strategyFlag = "--merge"
 	}
 	mergeArgs := []string{"pr", "merge", strconv.Itoa(prData.Number), strategyFlag}
-	canDeleteHeadBranch := !prData.IsCrossRepository && !shared.IsProtectedBranch(prData.HeadRefName, cfg.PR.TargetBranch)
+	canDeleteHeadBranch := !prData.IsCrossRepository && !cfg.IsProtectedBranch(prData.HeadRefName)
 	commands := [][]string{append([]string{"gh"}, mergeArgs...)}
 	if canDeleteHeadBranch {
 		commands = append(commands, []string{"git", "push", "origin", "--delete", prData.HeadRefName})

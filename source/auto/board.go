@@ -21,14 +21,15 @@ const (
 
 // BoardOptions configures the interactive `andon auto` TUI Kanban whiteboard.
 type BoardOptions struct {
-	Config      *shared.Config
-	Agent       AgentSpec
-	AgentErr    string
-	MaxParallel int
-	Interval    time.Duration
-	AutoClose   bool
-	MaxRounds   int
-	StartAuto   bool
+	Config        *shared.Config
+	Agent         AgentSpec
+	ExplicitAgent string // non-empty only when explicitly overridden via --agent / ANDON_AGENT
+	AgentErr      string
+	MaxParallel   int
+	Interval      time.Duration
+	AutoClose     bool
+	MaxRounds     int
+	StartAuto     bool
 
 	// Optional hooks for deterministic offline testing (default to Scan and ExecuteItem).
 	ScanFn func(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, error)
@@ -326,6 +327,11 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 
 	cfg := m.opts.Config
 	agent := m.opts.Agent
+	if cfg != nil && m.opts.ExplicitAgent == "" && item.Stage != StageClose {
+		if stageAgent, err := ResolveStageAgent(cfg, "", item.Stage, nil, nil); err == nil && stageAgent.Name != "" {
+			agent = stageAgent
+		}
+	}
 	autoClose := m.opts.AutoClose
 	execFn := m.opts.ExecFn
 	return func() tea.Msg {
