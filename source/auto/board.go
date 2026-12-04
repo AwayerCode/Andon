@@ -245,7 +245,7 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.snapshot = msg.snap
 		m.reconcileHistoryWithSnapshot(msg.snap)
 		m.clampScrolls(m.columnBuckets())
-		note := fmt.Sprintf("Synced %d item(s) at %s", len(msg.snap.Items), msg.snap.RefreshedAt.Format("15:04:05"))
+		note := fmt.Sprintf("Synced %s", msg.snap.RefreshedAt.Format("15:04:05"))
 		if len(msg.snap.Warnings) > 0 {
 			note += " · WARN: " + msg.snap.Warnings[0]
 		}

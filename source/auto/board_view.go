@@ -33,8 +33,8 @@ var columnTitles = [numColumns]string{
 // Strict Andon observation visual system:
 //   - Zero selection states (no focused column, no selected card).
 //   - All text is monochrome (white primary + muted gray secondary).
-//   - Card border COLOR is the sole status indicator on the board (gray / amber / green / red).
-//   - Top bar exposes the 3-state assembly-line switch: ON / PAUSE / OFF.
+//   - Uniform neutral card borders + 3-signal solid pill badges in card top-right (green/amber/red).
+//   - Top bar exposes the 3-state assembly-line switch: ON / PAUSE / OFF and CLEAR.
 var (
 	colorSurfaceBorder = lipgloss.Color("238") // uniform calm border for all 4 columns & empty box
 	colorIdleBorder    = lipgloss.Color("240") // idle card border
@@ -62,11 +62,26 @@ var (
 	styleMuted       = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 	styleLogErr      = lipgloss.NewStyle().Foreground(colorSignalRed)
 	styleLogDone     = lipgloss.NewStyle().Foreground(colorSignalGreen)
+	stylePillBlocked = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(colorSignalRed).Padding(0, 1)
+	stylePillRunning = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
+	stylePillWaiting = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalAmber).Padding(0, 1)
 	styleModalClose  = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237"))
 	styleLogBox      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorModalBorder).Background(colorModalBg).Padding(0, 1)
 )
 
-func (m *BoardModel) headerPrefix(totalW int) string {
+func (m *BoardModel) renderTopBarControls() string {
+	var swParts []string
+	for _, seg := range lineSwitchSegments {
+		swParts = append(swParts, m.renderSwitchSegment(seg))
+	}
+	return strings.Join(swParts, " ") + "  " + m.renderClearButton()
+}
+
+func (m *BoardModel) topBarRightStartX(boardOuterW int) int {
+	return maxInt(0, boardOuterW-lipgloss.Width(m.renderTopBarControls()))
+}
+
+func (m *BoardModel) renderTopBar(boardOuterW int) string {
 	repoName := "Andon"
 	targetBranch := ""
 	if m.opts.Config != nil {
@@ -75,9 +90,25 @@ func (m *BoardModel) headerPrefix(totalW int) string {
 		}
 		targetBranch = m.opts.Config.PR.TargetBranch
 	}
-	title := fmt.Sprintf("Andon %s · %s (%s)", shared.BuildInfo().Version, repoName, targetBranch)
-	maxTitle := maxInt(16, totalW/2)
-	return " " + styleHeaderTitle.Render(truncateText(title, maxTitle)) + "  "
+	repoLabel := repoName
+	if targetBranch != "" {
+		repoLabel = fmt.Sprintf("%s (%s)", repoName, targetBranch)
+	}
+	version := strings.TrimSpace(shared.BuildInfo().Version)
+
+	controls := m.renderTopBarControls()
+	rightStartX := maxInt(0, boardOuterW-lipgloss.Width(controls))
+	availLeft := maxInt(0, rightStartX-2)
+
+	var leftContent string
+	if version != "" && lipgloss.Width(repoLabel)+2+lipgloss.Width(version) <= availLeft {
+		leftContent = styleHeaderTitle.Render(repoLabel) + "  " + styleMuted.Render(version)
+	} else {
+		leftContent = styleHeaderTitle.Render(truncateText(repoLabel, availLeft))
+	}
+	leftRendered := " " + leftContent
+	pad := maxInt(1, rightStartX-lipgloss.Width(leftRendered))
+	return leftRendered + strings.Repeat(" ", pad) + controls
 }
 
 func (m *BoardModel) renderSwitchSegment(seg lineSwitchSpec) string {
@@ -109,16 +140,8 @@ func (m *BoardModel) View() string {
 	m.clampScrolls(cols)
 	l := m.computeLayout(cols)
 
-	// Single-line top bar (y = 0): repo title + [ON] [PAUSE] [OFF]  [CLEAR] + active slots.
-	var swParts []string
-	for _, seg := range lineSwitchSegments {
-		swParts = append(swParts, m.renderSwitchSegment(seg))
-	}
-	slots := styleMuted.Render(fmt.Sprintf("%d/%d", len(m.active), m.opts.MaxParallel))
-	if len(m.active) > 0 {
-		slots = stylePrimaryText.Render(fmt.Sprintf("%d/%d", len(m.active), m.opts.MaxParallel))
-	}
-	b.WriteString(m.headerPrefix(l.totalW) + strings.Join(swParts, " ") + "  " + m.renderClearButton() + "  " + slots + "\n")
+	// Single-line top bar (y = 0): <repo> (<branch>)  <version> on left, flush-right ON PAUSE OFF  CLEAR.
+	b.WriteString(m.renderTopBar(l.boardOuterW) + "\n")
 
 	renderedCols := make([]string, numColumns)
 	for c := 0; c < numColumns; c++ {
@@ -133,19 +156,21 @@ func (m *BoardModel) View() string {
 	)
 	b.WriteString(boardRow + "\n")
 
-	// Single-line monochrome status + minimal key hints.
+	// Single-line monochrome status + minimal key hints aligned to boardOuterW.
 	statusText := m.statusNote
 	if m.lastErr != "" {
 		statusText = "ERROR: " + compactErrorText(m.lastErr)
 	}
-	hint := "click card · [1/2/3] ON/PAUSE/OFF · [4/c] CLEAR · [r] refresh · [q] quit"
-	footerLine := statusText
-	if footerLine != "" {
-		footerLine += "  ·  " + hint
-	} else {
-		footerLine = hint
+	const footerHint = "[r] refresh  [q] quit"
+	hintW := lipgloss.Width(footerHint)
+	availStatus := maxInt(0, l.boardOuterW-1-hintW-2)
+	leftStatus := truncateText(statusText, availStatus)
+	gapW := maxInt(2, l.boardOuterW-1-lipgloss.Width(leftStatus)-hintW)
+	if leftStatus == "" {
+		gapW = maxInt(0, l.boardOuterW-1-hintW)
 	}
-	b.WriteString(" " + styleMuted.Render(truncateText(footerLine, maxInt(20, l.totalW-2))))
+	footerLine := " " + styleMuted.Render(leftStatus) + strings.Repeat(" ", gapW) + styleMuted.Render(footerHint)
+	b.WriteString(footerLine)
 
 	baseView := b.String()
 	if m.branchModal != nil {
@@ -215,18 +240,24 @@ func (m *BoardModel) renderCard(colIdx int, it BoardItem, cardOuterW int) string
 	w, running := m.active[it.IssueNumber]
 	rec := m.history[it.IssueNumber]
 
-	// Line 1: monochrome issue ID on the left + timer (running) or PR number on the right.
-	idRaw := fmt.Sprintf("#%d", it.IssueNumber)
-	rightTag := ""
+	var elapsed time.Duration
 	if running {
-		rightTag = formatDurationShort(m.now.Sub(w.StartedAt))
-	} else if it.PRNumber > 0 {
-		rightTag = fmt.Sprintf("PR #%d", it.PRNumber)
+		elapsed = m.now.Sub(w.StartedAt)
 	}
+
+	// Line 1: monochrome issue ID on the left + 3-signal solid status pill on the right.
+	idRaw := fmt.Sprintf("#%d", it.IssueNumber)
 	metaLine := styleCardID.Render(truncateText(idRaw, textW))
-	if rightTag != "" && textW-lipgloss.Width(idRaw)-lipgloss.Width(rightTag) >= 1 {
-		pad := textW - lipgloss.Width(idRaw) - lipgloss.Width(rightTag)
-		metaLine = styleCardID.Render(idRaw) + strings.Repeat(" ", pad) + styleMuted.Render(rightTag)
+	if pill := renderCardStatusPill(colIdx, it, running, elapsed, rec); pill != "" {
+		idW := lipgloss.Width(idRaw)
+		if textW-idW-lipgloss.Width(pill) < 1 {
+			if label, style, ok := cardStatusPillSpec(colIdx, it, running, elapsed, rec); ok {
+				pill = style.Padding(0, 0).Render(label)
+			}
+		}
+		if pad := textW - idW - lipgloss.Width(pill); pad >= 1 {
+			metaLine = styleCardID.Render(idRaw) + strings.Repeat(" ", pad) + pill
+		}
 	}
 
 	// Lines 2..4: cleanly wrapped monochrome Issue title so brief content is readable even on narrow splits.
@@ -247,21 +278,38 @@ func (m *BoardModel) renderCard(colIdx int, it BoardItem, cardOuterW int) string
 		MaxHeight(approxCardHeight).
 		Padding(0, 1).
 		Border(lipgloss.RoundedBorder()).
-		BorderForeground(cardStatusBorderColor(colIdx, it, running, rec)).
+		BorderForeground(colorIdleBorder).
 		Render(strings.Join(cardLines, "\n"))
 }
 
-func cardStatusBorderColor(colIdx int, it BoardItem, running bool, rec *finishedRecord) lipgloss.Color {
-	switch {
-	case (rec != nil && rec.Err != "") || it.Stage == StageBlocked || it.Stage == StageInvalid:
-		return colorSignalRed
-	case colIdx == colDone || it.Stage == StageClose:
-		return colorSignalGreen
-	case running || it.Stage == StageFix || it.ConflictWith > 0:
-		return colorSignalAmber
-	default:
-		return colorIdleBorder
+func cardStatusPillSpec(colIdx int, it BoardItem, running bool, elapsed time.Duration, rec *finishedRecord) (string, lipgloss.Style, bool) {
+	if colIdx == colDone {
+		return "", lipgloss.Style{}, false
 	}
+	if (rec != nil && rec.Err != "") || it.Stage == StageBlocked || it.Stage == StageInvalid {
+		return "blocked", stylePillBlocked, true
+	}
+	if running {
+		return formatDurationShort(elapsed), stylePillRunning, true
+	}
+	switch {
+	case it.ConflictWith > 0:
+		return fmt.Sprintf("wait #%d", it.ConflictWith), stylePillWaiting, true
+	case it.Stage == StageWaitCI:
+		return "wait ci", stylePillWaiting, true
+	case it.Stage == StageDraft:
+		return "draft", stylePillWaiting, true
+	default:
+		return "", lipgloss.Style{}, false
+	}
+}
+
+func renderCardStatusPill(colIdx int, it BoardItem, running bool, elapsed time.Duration, rec *finishedRecord) string {
+	label, style, ok := cardStatusPillSpec(colIdx, it, running, elapsed, rec)
+	if !ok {
+		return ""
+	}
+	return style.Render(label)
 }
 
 func (m *BoardModel) buildBranchModal(totalW, totalH int) (string, rect, rect, rect) {
