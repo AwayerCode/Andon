@@ -305,7 +305,7 @@ func TestAuto_BoardModelInteractiveTransitions(t *testing.T) {
 	if !strings.Contains(viewBefore, filepath.Base(cfg.RepoRoot)) || !strings.Contains(viewBefore, "(dev)") || !strings.Contains(viewBefore, "ON") || !strings.Contains(viewBefore, "PAUSE") || !strings.Contains(viewBefore, "OFF") {
 		t.Fatalf("unexpected initial board view:\n%s", viewBefore)
 	}
-	for _, colTitle := range []string{"Todo", "In progress", "In review", "Done"} {
+	for _, colTitle := range []string{"Issue", "Implement", "Review", "Merged"} {
 		if !strings.Contains(viewBefore, colTitle) {
 			t.Fatalf("expected 4-column Kanban header %q in view:\n%s", colTitle, viewBefore)
 		}
@@ -482,7 +482,7 @@ func TestAuto_BoardLineSwitchAndSingleClickModal(t *testing.T) {
 	// 4. Single-click card #14 in Todo (col 0, x=6, y=5) -> immediately opens centered floating modal.
 	_, _ = m.Update(tea.MouseMsg{X: 6, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	modalView := m.View()
-	if !strings.Contains(modalView, "Issue #14") || !strings.Contains(modalView, "Click outside / [×] / Esc to close") || !strings.Contains(modalView, "Done") {
+	if !strings.Contains(modalView, "Issue #14") || !strings.Contains(modalView, "Click outside / [×] / Esc to close") || !strings.Contains(modalView, "Merged") {
 		t.Fatalf("expected single-click on card to open floating modal over board:\n%s", modalView)
 	}
 
@@ -786,7 +786,17 @@ func runCmdMessages(t *testing.T, m *auto.BoardModel, cmd tea.Cmd) {
 		if cur == nil {
 			continue
 		}
-		msg := cur()
+		ch := make(chan tea.Msg, 1)
+		go func(c tea.Cmd) {
+			ch <- c()
+		}(cur)
+		var msg tea.Msg
+		select {
+		case msg = <-ch:
+		case <-time.After(50 * time.Millisecond):
+			// Ignore long-lived background timers (e.g., 60s refreshTickCmd / 1s uiTickCmd).
+			continue
+		}
 		if msg == nil {
 			continue
 		}
@@ -1312,11 +1322,26 @@ func TestAuto_HeaderFooterAlignmentAndCardStatusPills(t *testing.T) {
 				t.Fatalf("expected PR #N tags replaced by status pills, got:\n%s", plain)
 			}
 
-			// Verify right-aligned mouse hitboxes for ON, PAUSE, OFF, CLEAR.
+			// Verify right-aligned mouse hitboxes for ON, PAUSE, OFF, REFRESH, CLEAR.
 			onX := lipgloss.Width(line0[:strings.Index(line0, " ON ")]) + 1
 			pauseX := lipgloss.Width(line0[:strings.Index(line0, " PAUSE ")]) + 1
 			offX := lipgloss.Width(line0[:strings.Index(line0, " OFF ")]) + 1
+			refreshX := lipgloss.Width(line0[:strings.Index(line0, " REFRESH ")]) + 1
 			clearX := lipgloss.Width(line0[:strings.Index(line0, " CLEAR ")]) + 1
+
+			// Clicking REFRESH before ON triggers manual scan and keeps top-bar width exact while scanning.
+			_, refreshCmd := m.Update(tea.MouseMsg{X: refreshX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+			if refreshCmd == nil {
+				t.Fatalf("expected clicking REFRESH at x=%d to return a scan command", refreshX)
+			}
+			scanningLine0 := stripANSIForTest(strings.Split(m.View(), "\n")[0])
+			if lipgloss.Width(scanningLine0) != boardOuterW {
+				t.Fatalf("expected top bar width %d while scanning (zero width shift), got %d (%q)", boardOuterW, lipgloss.Width(scanningLine0), scanningLine0)
+			}
+			if !strings.Contains(scanningLine0, " REFRESH ") {
+				t.Fatalf("expected REFRESH label to remain fixed-width while scanning, got: %q", scanningLine0)
+			}
+			_, _ = m.Update(refreshCmd())
 
 			_, _ = m.Update(tea.MouseMsg{X: onX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 			onView := stripANSIForTest(m.View())
@@ -1342,7 +1367,230 @@ func TestAuto_HeaderFooterAlignmentAndCardStatusPills(t *testing.T) {
 			if !strings.Contains(stripANSIForTest(m.View()), "Confirm Clear All Local State") {
 				t.Fatalf("expected clicking CLEAR at x=%d to open clear modal", clearX)
 			}
+			// Clicking REFRESH while a modal is open must be ignored.
+			_, modalRefreshCmd := m.Update(tea.MouseMsg{X: refreshX, Y: 0, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+			if modalRefreshCmd != nil {
+				t.Fatalf("expected clicking REFRESH while modal is open to be ignored")
+			}
 			_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 		})
+	}
+}
+
+func TestAuto_PollingLifecycleRefreshButtonAndErrorSmoothing(t *testing.T) {
+	if auto.DefaultInterval != 60*time.Second {
+		t.Fatalf("expected DefaultInterval == 60s, got %v", auto.DefaultInterval)
+	}
+
+	cfg := &shared.Config{
+		RepoRoot: t.TempDir(),
+		PR:       shared.PRConfig{TargetBranch: "dev"},
+		Branches: shared.BranchesConfig{Dev: "dev"},
+	}
+
+	var scanCalls int
+	var scanErr error
+	snap := &auto.Snapshot{
+		RefreshedAt: time.Date(2026, 4, 1, 10, 0, 0, 0, time.UTC),
+		Items: []auto.BoardItem{
+			{IssueNumber: 1, IssueTitle: "First task", Stage: auto.StageImplement, Scope: []string{"source/a"}},
+			{IssueNumber: 2, IssueTitle: "Second task", Stage: auto.StageImplement, Scope: []string{"source/b"}},
+		},
+	}
+
+	m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+		Config:   cfg,
+		Agent:    auto.AgentSpec{Name: "codex"},
+		Interval: 20 * time.Millisecond,
+		ScanFn: func(ctx context.Context, cfg *shared.Config, maxRounds int) (*auto.Snapshot, error) {
+			scanCalls++
+			if scanErr != nil {
+				return nil, scanErr
+			}
+			return snap, nil
+		},
+		ExecFn: func(ctx context.Context, cfg *shared.Config, agent auto.AgentSpec, item auto.BoardItem, autoClose bool, logs *auto.LogBuffer) error {
+			return nil
+		},
+		CheckBranchFn: func(ctx context.Context, repoRoot, devBranch string) auto.BranchCheck {
+			return auto.BranchCheck{CurrentBranch: "dev", DevBranch: "dev", OnDev: true}
+		},
+	})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+
+	// Helper to flatten and run non-uiTick commands from a tea.Cmd (optionally waiting for refreshTickMsg).
+	collectBatch := func(cmd tea.Cmd) []tea.Msg {
+		if cmd == nil {
+			return nil
+		}
+		msg := cmd()
+		if msg == nil {
+			return nil
+		}
+		if bm, ok := msg.(tea.BatchMsg); ok {
+			var out []tea.Msg
+			for _, sub := range bm {
+				if sub != nil {
+					out = append(out, sub())
+				}
+			}
+			return out
+		}
+		return []tea.Msg{msg}
+	}
+
+	// 1. Startup Init() in OFF state: runs 1 initial scan + uiTickCmd (no refreshTickCmd).
+	initBatch, ok := m.Init()().(tea.BatchMsg)
+	if !ok || len(initBatch) != 2 {
+		t.Fatalf("expected Init() in OFF state to return 2 cmds (scan + uiTick), got %T len=%d", initBatch, len(initBatch))
+	}
+	_, _ = m.Update(initBatch[0]())
+	if scanCalls != 1 {
+		t.Fatalf("expected 1 startup scan in OFF state, got %d", scanCalls)
+	}
+
+	// 2. OFF -> ON triggers immediate scan, dispatches workers, and starts periodic polling timer.
+	_, onCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	msgs := collectBatch(onCmd)
+	var tickFromFirstOn tea.Msg
+	var workerDoneInPause tea.Msg
+	for _, msg := range msgs {
+		switch fmt.Sprintf("%T", msg) {
+		case "auto.scanResultMsg":
+			_, _ = m.Update(msg)
+		case "auto.refreshTickMsg":
+			tickFromFirstOn = msg
+		case "auto.workerDoneMsg":
+			workerDoneInPause = msg
+		}
+	}
+	if scanCalls != 2 {
+		t.Fatalf("expected OFF -> ON to trigger immediate scan (total 2), got %d", scanCalls)
+	}
+	if tickFromFirstOn == nil {
+		t.Fatalf("expected OFF -> ON to schedule refreshTickMsg")
+	}
+
+	// 3. Delivering refreshTickMsg while ON triggers a background scan and reschedules next tick.
+	_, tickCmd := m.Update(tickFromFirstOn)
+	tickBatch := collectBatch(tickCmd)
+	var tickAfterScan tea.Msg
+	for _, msg := range tickBatch {
+		switch fmt.Sprintf("%T", msg) {
+		case "auto.scanResultMsg":
+			_, _ = m.Update(msg)
+		case "auto.refreshTickMsg":
+			tickAfterScan = msg
+		}
+	}
+	if scanCalls != 3 {
+		t.Fatalf("expected refreshTickMsg in ON state to run scan (total 3), got %d", scanCalls)
+	}
+
+	// 4. Transition ON -> PAUSE: refreshTickMsg must NOT scan, but workerDoneMsg MUST still trigger immediate scan.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	_, pausedTickCmd := m.Update(tickAfterScan)
+	if pausedTickCmd != nil {
+		t.Fatalf("expected refreshTickMsg in PAUSE state to return nil cmd and skip scanning")
+	}
+	if scanCalls != 3 {
+		t.Fatalf("expected 0 scans from refreshTickMsg in PAUSE state, got %d", scanCalls)
+	}
+	if workerDoneInPause == nil {
+		t.Fatalf("expected workerDoneMsg to be captured")
+	}
+	_, wdCmd := m.Update(workerDoneInPause)
+	for _, msg := range collectBatch(wdCmd) {
+		_, _ = m.Update(msg)
+	}
+	if scanCalls != 4 {
+		t.Fatalf("expected workerDoneMsg in PAUSE state to trigger immediate scan (total 4), got %d", scanCalls)
+	}
+
+	// 5. Repeated PAUSE -> ON -> OFF -> ON transitions must not stack duplicate timers (stale pollGen ignored).
+	_, onCmd2 := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	var staleTick tea.Msg
+	for _, msg := range collectBatch(onCmd2) {
+		switch fmt.Sprintf("%T", msg) {
+		case "auto.scanResultMsg":
+			_, _ = m.Update(msg)
+		case "auto.refreshTickMsg":
+			staleTick = msg
+		}
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}}) // OFF
+	if _, offTickCmd := m.Update(staleTick); offTickCmd != nil {
+		t.Fatalf("expected refreshTickMsg in OFF state to be ignored")
+	}
+	_, onCmd3 := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}}) // ON again (new pollGen)
+	var activeTick tea.Msg
+	for _, msg := range collectBatch(onCmd3) {
+		switch fmt.Sprintf("%T", msg) {
+		case "auto.scanResultMsg":
+			_, _ = m.Update(msg)
+		case "auto.refreshTickMsg":
+			activeTick = msg
+		}
+	}
+	if _, staleRes := m.Update(staleTick); staleRes != nil {
+		t.Fatalf("expected stale refreshTickMsg from previous ON session to be ignored")
+	}
+	if _, activeRes := m.Update(activeTick); activeRes == nil {
+		t.Fatalf("expected active refreshTickMsg from current ON session to schedule scan")
+	} else {
+		for _, msg := range collectBatch(activeRes) {
+			if fmt.Sprintf("%T", msg) == "auto.scanResultMsg" {
+				_, _ = m.Update(msg)
+			}
+		}
+	}
+
+	// 6. Error smoothing: 1st background error is quiet; 2nd consecutive background error surfaces ERROR:;
+	//    success resets counter; manual refresh ('r') surfaces ERROR: immediately on 1st failure.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}}) // back to OFF
+	scanErr = fmt.Errorf("transient network blip")
+
+	// Trigger background scan via OFF -> ON immediate scan (1st failure).
+	_, bgErrCmd1 := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	for _, msg := range collectBatch(bgErrCmd1) {
+		if fmt.Sprintf("%T", msg) == "auto.scanResultMsg" {
+			_, _ = m.Update(msg)
+		}
+	}
+	viewAfter1BgErr := stripANSIForTest(m.View())
+	if strings.Contains(viewAfter1BgErr, "ERROR:") {
+		t.Fatalf("expected 1st transient background scan error to NOT surface ERROR:, got:\n%s", viewAfter1BgErr)
+	}
+	if !strings.Contains(viewAfter1BgErr, "#1") {
+		t.Fatalf("expected previous snapshot to be preserved on 1st transient error:\n%s", viewAfter1BgErr)
+	}
+
+	// Trigger 2nd consecutive background scan failure via fresh OFF -> ON.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	_, bgErrCmd2 := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	for _, msg := range collectBatch(bgErrCmd2) {
+		if fmt.Sprintf("%T", msg) == "auto.scanResultMsg" {
+			_, _ = m.Update(msg)
+		}
+	}
+	viewAfter2BgErr := stripANSIForTest(m.View())
+	if !strings.Contains(viewAfter2BgErr, "ERROR: transient network blip") {
+		t.Fatalf("expected 2nd consecutive background scan error to surface ERROR:, got:\n%s", viewAfter2BgErr)
+	}
+
+	// Successful scan resets consecutive error counter and clears ERROR:.
+	scanErr = nil
+	_, rCmdOK := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	_, _ = m.Update(rCmdOK())
+	if strings.Contains(stripANSIForTest(m.View()), "ERROR:") {
+		t.Fatalf("expected successful scan to clear ERROR:, got:\n%s", stripANSIForTest(m.View()))
+	}
+
+	// Manual refresh ('r') surfaces ERROR: immediately on 1st failure.
+	scanErr = fmt.Errorf("manual auth failure")
+	_, rCmdErr := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	_, _ = m.Update(rCmdErr())
+	if !strings.Contains(stripANSIForTest(m.View()), "ERROR: manual auth failure") {
+		t.Fatalf("expected manual refresh error to surface ERROR: immediately, got:\n%s", stripANSIForTest(m.View()))
 	}
 }

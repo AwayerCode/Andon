@@ -38,6 +38,7 @@ type boardLayout struct {
 	panelInnerH int
 	colBoxes    [numColumns]rect
 	switches    []switchHit
+	refreshBtn  rect
 	clearBtn    rect
 	cards       []cardHit
 }
@@ -107,7 +108,7 @@ func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 		panelInnerH: panelInnerH,
 	}
 
-	// Top bar ON / PAUSE / OFF switch segments + CLEAR action button on y = 0, flush right-aligned to boardOuterW.
+	// Top bar ON / PAUSE / OFF switch segments + REFRESH + CLEAR action buttons on y = 0, flush right-aligned to boardOuterW.
 	curX := m.topBarRightStartX(boardOuterW)
 	for _, seg := range lineSwitchSegments {
 		w := lipgloss.Width(m.renderSwitchSegment(seg))
@@ -117,7 +118,10 @@ func (m *BoardModel) computeLayout(cols [numColumns][]BoardItem) boardLayout {
 		})
 		curX += w + 1
 	}
-	curX++ // extra visual separation before CLEAR action button
+	curX++ // extra visual separation before action buttons
+	refreshW := lipgloss.Width(m.renderRefreshButton())
+	l.refreshBtn = rect{x1: curX, y1: 0, x2: curX + refreshW - 1, y2: 0}
+	curX += refreshW + 1
 	clearW := lipgloss.Width(m.renderClearButton())
 	l.clearBtn = rect{x1: curX, y1: 0, x2: curX + clearW - 1, y2: 0}
 
@@ -235,12 +239,7 @@ func (m *BoardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case "r":
-		if !m.scanning {
-			m.scanning = true
-			m.statusNote = "Refreshing GitHub..."
-			return m, m.scanCmd()
-		}
-		return m, nil
+		return m, m.triggerManualRefresh()
 	}
 	return m, nil
 }
@@ -333,11 +332,14 @@ func (m *BoardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// 1. Click top bar ON / PAUSE / OFF switch or CLEAR button.
+	// 1. Click top bar ON / PAUSE / OFF switch, REFRESH, or CLEAR button.
 	for _, sw := range l.switches {
 		if sw.box.contains(msg.X, msg.Y) {
 			return m, m.setLineState(sw.state)
 		}
+	}
+	if l.refreshBtn.contains(msg.X, msg.Y) {
+		return m, m.triggerManualRefresh()
 	}
 	if l.clearBtn.contains(msg.X, msg.Y) {
 		m.openClearModal()
