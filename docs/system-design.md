@@ -6,6 +6,9 @@
 
 ```text
 ReedHarness/
+├── .github/workflows/
+│   ├── ci.yml              # PR / main 分支校验与 6 平台交叉编译检查
+│   └── release.yml         # v*.*.* tag 发布流水线（Linux/Windows 测试、6 平台静态构建、SHA256SUMS、GitHub Release）
 ├── embed.go                # 零内部依赖根包，导出内嵌 SkillsFS（skills/reed-*/SKILL.md）与 ExamplesFS（examples/*）
 ├── cmd/reed/
 │   └── main.go             # CLI 入口（init / doctor / issue / pr / task / worktree / hook / skill / guide / version，支持信号取消）
@@ -19,12 +22,15 @@ ReedHarness/
 │   ├── hook/               # PreToolUse 命令防绕过与四角色防越权卡口（Fast Path、最小权限默认、fail-open）
 │   ├── skill/              # 项目级白名单 5 个 reed-* Skill 释放与卸载（CRLF 归一化漂移检测、冲突防半成品、--force / --dry-run）
 │   └── shared/             # 根目录 reed.yaml 严格配置解析、纯 Go SemVer 比较、YAML 契约校验、gh/git 封装、构建版本信息与三级 Skill 读取
+├── scripts/
+│   ├── install.sh          # macOS / Linux POSIX sh 一键安装脚本（自动探测 OS/Arch、强制 SHA256 校验、原子替换单一二进制）
+│   └── install.ps1         # Windows PowerShell 5.1/7+ 一键安装脚本（强制 SHA256 校验、安全替换 reed.exe、去重追加用户 PATH）
 ├── skills/                 # 5 个独立顶层阶段 Skill（reed-manage / reed-design / reed-implement / reed-ci / reed-review）
 ├── examples/               # 目标项目接入模板（reed.yaml / hooks.json）
 ├── docs/                   # 系统设计文档
 ├── tests/                  # 单元测试与回归测试
 ├── go.mod
-├── Makefile                # install（含 -ldflags 版本注入）/ uninstall / build / test / tidy
+├── Makefile                # install（CGO_ENABLED=0 + -ldflags 版本注入）/ uninstall / build / dist / clean / test / tidy
 └── README.md
 ```
 
@@ -37,3 +43,4 @@ ReedHarness/
 - **单向依赖**：根包 `embed.go` 零内部依赖；`shared` 为底层（可读取根包 `SkillsFS`）；`hook` / `skill` / `worktree` / `issue` 仅依赖 `shared`；`initcmd` 依赖根包 `ExamplesFS`、`shared` 与 `skill`；`doctor` 依赖 `shared` 与 `issue`；`pr` 依赖 `shared` 与 `issue`；`task` 依赖 `shared`、`issue`、`pr`。
 - **一键接入与只读自检**：`reed init [--target-branch <branch>] [--with-board] [--no-skills] [--force] [--dry-run]` 在落盘前全量预检 `.agents/hooks.json` 合法性/冲突及 5 个项目级 Skill 冲突（防半成品写入），仅在当前仓库写入 `reed.yaml` / 合并 `.agents/hooks.json`（保留其他无关 hook）/ 安装 `.agents/skills/reed-*`（绝不写全局 `~/.agents/skills/`），默认生成的 `reed.yaml` 均严格通过 `shared.LoadConfigFromFile`。`reed doctor [--json]` 全程纯只读无状态，通过 `exec.LookPath` 跨平台探测 `git`/`gh`（兼容 `.exe`），支持 `hooks.json` 跨平台路径与 `reed.exe` 识别、CRLF 归一化 Skill 漂移检测与旧版全局 `~/.agents/skills/reed*` 只读残留告警；阻断项（`fail`）返回非零退出码，告警项（`warn`）不阻断。
 - **内置 PreToolUse 卡口**：`.agents/hooks.json` 匹配 `run_command|edit_file|write_file` 并调用 `reed hook pre-tool-use`；不含 `gh`/`reed`/`git` 的普通命令走 Fast Path 零 I/O 放行，豁免标签通过 `payload.cwd`（为空时回退 `os.Getwd()`）向上逐层查找根目录 `reed.yaml` 延迟加载（不调用 `git rev-parse`）；角色识别彻底无状态，仅基于 stdin JSON 的 `transcriptPath` 首条 `USER_INPUT`（兼容 `transcript_path` 与压缩截断回退只读 `transcript_full.jsonl`）及 `cwd` 路径段兜底判定 `coordinator` / `implement` / `review-isolated` / `review-readonly`（审查模式采用最小权限默认：仅显式 `isolated` / 兼容旧 `new-child` 判定为 `review-isolated`，`readonly` / 兼容旧 `reuse-impl` & `current` 或未声明均判定为 `review-readonly`）；除 4 条 `gh` 防绕过 `deny` 规则与分角色越权拦截外，对主协调者的 `reed pr close ... --force`（不含 `--dry-run` / `--help` / `-h`）返回 `force_ask` 强制人工确认，复合命令按 `deny > force_ask > allow` 合并，所有输入/配置异常均 fail-open 以退出码 `0` 输出合法单行 JSON。
+- **跨平台静态发布与安全安装**：推送 `v*.*.*` tag 触发 `.github/workflows/release.yml`（同时支持 `workflow_dispatch` 演练构建而不发版），先在 `ubuntu-latest` 与 `windows-latest` 执行测试及安装脚本语法/AST 校验，再以 `CGO_ENABLED=0` + `-trimpath` + `-ldflags`（注入 `Version` / `Commit` / `Date`）静态交叉编译 6 目标（`darwin`/`linux` `.tar.gz` 与 `windows` `.zip`，归档顶层含可执行文件、`README.md`、`LICENSE`），在 `dist/` 生成确定顺序的 `SHA256SUMS` 并通过 `gh release create` 发布 GitHub Release。`scripts/install.sh`（POSIX sh）与 `scripts/install.ps1`（Windows PowerShell 5.1/7+）均支持自动探测 OS/Arch、`REED_VERSION`、自定义安装目录及 `REED_DOWNLOAD_BASE`，安装前强制执行 `SHA256SUMS` 校验（失败中止且不破坏已有二进制），仅原子替换单一 `reed` / `reed.exe` 二进制，绝不触碰全局 `~/.agents/skills/`；升级二进制后在目标项目内通过 `reed skill install --force` 同步项目级 Skill。
