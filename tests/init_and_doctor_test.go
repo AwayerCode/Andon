@@ -891,6 +891,29 @@ func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
 	if !parsedFail.HasFailures() || parsedFail.Summary.Fail != 1 {
 		t.Fatalf("expected 1 fail in JSON report, got %+v", parsedFail)
 	}
+
+	// 3. Human-readable text rendering for doctor (`FormatText`) and `andon init --dry-run` summary.
+	var textOut bytes.Buffer
+	cmdText := cli.NewDoctorCommand()
+	cmdText.SetOut(&textOut)
+	_ = cmdText.Execute()
+	if !strings.Contains(textOut.String(), "Andon Doctor Report") || !strings.Contains(textOut.String(), "[FAIL] hooks") {
+		t.Fatalf("expected formatted doctor report text, got:\n%s", textOut.String())
+	}
+
+	if err := os.Remove(filepath.Join(repo, ".agents", "hooks.json")); err != nil {
+		t.Fatal(err)
+	}
+	var initOut bytes.Buffer
+	initCmd := cli.NewInitCommand()
+	initCmd.SetOut(&initOut)
+	initCmd.SetArgs([]string{"--dry-run", "--target-branch", "main"})
+	if err := initCmd.Execute(); err != nil {
+		t.Fatalf("expected andon init --dry-run to succeed, got: %v\nout=%s", err, initOut.String())
+	}
+	if !strings.Contains(initOut.String(), "andon.yaml") || !strings.Contains(initOut.String(), ".agents/hooks.json") {
+		t.Fatalf("expected formatted init summary text, got:\n%s", initOut.String())
+	}
 }
 
 func mustReadFile(t *testing.T, path string) []byte {

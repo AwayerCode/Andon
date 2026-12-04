@@ -33,20 +33,8 @@ func CurrentBranch(ctx context.Context, repoRoot string) string {
 	return strings.TrimSpace(out)
 }
 
-func ListLocalBranches(ctx context.Context, repoRoot string) []string {
-	out, _, err := RunCommand(ctx, repoRoot, "git", "branch", "--format=%(refname:short)")
-	if err != nil {
-		return nil
-	}
-	var branches []string
-	for _, line := range strings.Split(out, "\n") {
-		if b := strings.TrimSpace(line); b != "" {
-			branches = append(branches, b)
-		}
-	}
-	return branches
-}
-
+// LocalBranchExists reports whether branchName is a deletable local branch
+// (exists as an exact ref under refs/heads/, is not protected, and is not checked out).
 func LocalBranchExists(ctx context.Context, repoRoot, branchName, targetBranch string) bool {
 	if IsProtectedBranch(branchName, targetBranch) {
 		return false
@@ -54,6 +42,6 @@ func LocalBranchExists(ctx context.Context, repoRoot, branchName, targetBranch s
 	if CurrentBranch(ctx, repoRoot) == branchName {
 		return false
 	}
-	out, _, err := RunCommand(ctx, repoRoot, "git", "branch", "--list", branchName)
-	return err == nil && strings.TrimSpace(out) != ""
+	_, _, err := RunCommand(ctx, repoRoot, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branchName)
+	return err == nil
 }

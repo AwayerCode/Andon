@@ -1,10 +1,9 @@
 package auto
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"sort"
@@ -143,6 +142,12 @@ func Scan(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, er
 		RepoRoot:     cfg.RepoRoot,
 		TargetBranch: cfg.PR.TargetBranch,
 	}
+	if len(issues) >= github.ListLimit {
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("open issue query reached limit (%d); additional issues may be truncated", github.ListLimit))
+	}
+	if len(prs) >= github.ListLimit {
+		snap.Warnings = append(snap.Warnings, fmt.Sprintf("open PR query reached limit (%d); additional PRs may be truncated", github.ListLimit))
+	}
 
 	// Track scopes of already-open PRs to flag conflicts with new implementation candidates.
 	type scopeOwner struct {
@@ -198,6 +203,14 @@ func Scan(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, er
 				item.Stage = StageDraft
 				item.Detail = fmt.Sprintf("PR #%d is Draft", p.Number)
 				break
+			}
+
+			if !cfg.IsPRExempt(p.LabelNames(), p.BaseRefName) {
+				if _, prContractErr := shared.ValidateYAMLContract(p.Body, cfg.PR.RequiredKeys, "PR"); prContractErr != nil {
+					item.Stage = StageInvalid
+					item.Detail = fmt.Sprintf("PR #%d contract invalid: %v", p.Number, prContractErr)
+					break
+				}
 			}
 
 			derivePRStage(&item, p, maxRounds)
@@ -313,14 +326,26 @@ func PlanDispatch(items []BoardItem, activeIssues map[int]bool, activeWriteScope
 		return nil
 	}
 
-	writeScopes := make([][]string, 0, len(activeWriteScopes))
-	writeScopes = append(writeScopes, activeWriteScopes...)
+	fixWriteScopes := make([][]string, 0, len(activeWriteScopes))
+	fixWriteScopes = append(fixWriteScopes, activeWriteScopes...)
+
+	implementWriteScopes := make([][]string, 0, len(activeWriteScopes))
+	implementWriteScopes = append(implementWriteScopes, activeWriteScopes...)
 
 	// Include open PR scopes for items currently in-flight (not StageImplement) to prevent merge conflicts.
 	for _, it := range items {
 		if it.PRNumber > 0 && it.Stage != StageBlocked && it.Stage != StageInvalid {
-			writeScopes = append(writeScopes, it.Scope)
+			implementWriteScopes = append(implementWriteScopes, it.Scope)
 		}
+	}
+
+	hasScopeConflict := func(scope []string, scopes [][]string) bool {
+		for _, ws := range scopes {
+			if ScopesConflict(scope, ws) {
+				return true
+			}
+		}
+		return false
 	}
 
 	var batch []BoardItem
@@ -340,19 +365,18 @@ func PlanDispatch(items []BoardItem, activeIssues map[int]bool, activeWriteScope
 		case StageReview:
 			batch = append(batch, it)
 		case StageFix:
-			batch = append(batch, it)
-		case StageImplement:
-			conflict := false
-			for _, ws := range writeScopes {
-				if ScopesConflict(it.Scope, ws) {
-					conflict = true
-					break
-				}
-			}
-			if conflict {
+			if hasScopeConflict(it.Scope, fixWriteScopes) {
 				continue
 			}
-			writeScopes = append(writeScopes, it.Scope)
+			fixWriteScopes = append(fixWriteScopes, it.Scope)
+			implementWriteScopes = append(implementWriteScopes, it.Scope)
+			batch = append(batch, it)
+		case StageImplement:
+			if hasScopeConflict(it.Scope, implementWriteScopes) {
+				continue
+			}
+			fixWriteScopes = append(fixWriteScopes, it.Scope)
+			implementWriteScopes = append(implementWriteScopes, it.Scope)
 			batch = append(batch, it)
 		}
 	}
@@ -486,16 +510,35 @@ func (l *LogBuffer) Lines() []string {
 	return out
 }
 
-// LastLine returns the most recent non-empty log line.
-func (l *LogBuffer) LastLine() string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	for i := len(l.lines) - 1; i >= 0; i-- {
-		if s := strings.TrimSpace(l.lines[i]); s != "" {
-			return s
+type logLineWriter struct {
+	mu   sync.Mutex
+	buf  []byte
+	logs *LogBuffer
+}
+
+func (w *logLineWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = append(w.buf, p...)
+	for {
+		idx := bytes.IndexByte(w.buf, '\n')
+		if idx < 0 {
+			break
 		}
+		line := strings.TrimRight(string(w.buf[:idx]), "\r")
+		w.logs.Append(line)
+		w.buf = w.buf[idx+1:]
 	}
-	return ""
+	return len(p), nil
+}
+
+func (w *logLineWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.buf) > 0 {
+		w.logs.Append(strings.TrimRight(string(w.buf), "\r\n"))
+		w.buf = nil
+	}
 }
 
 // BuildCoordinatorPrompt constructs the prompt handed to the Coordinator Agent
@@ -553,10 +596,14 @@ func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item 
 	switch item.Stage {
 	case StageClose:
 		logs.Append(fmt.Sprintf("Closing Issue #%d / PR #%d...", item.IssueNumber, item.PRNumber))
+		lw := &logLineWriter{logs: logs}
 		err := github.ClosePR(ctx, github.ClosePROptions{
 			IssueRef: strconv.Itoa(item.IssueNumber),
 			PRRef:    strconv.Itoa(item.PRNumber),
+			Stdout:   lw,
+			Stderr:   lw,
 		})
+		lw.Flush()
 		if err != nil {
 			logs.Append("ERROR: " + err.Error())
 			return err
@@ -586,35 +633,15 @@ func runAgentProcess(ctx context.Context, dir string, agent AgentSpec, prompt st
 	cmd := exec.CommandContext(ctx, agent.Name, agent.Args...)
 	cmd.Dir = dir
 	cmd.Stdin = strings.NewReader(prompt)
+	configureAgentCmd(cmd)
 
-	stdout, err := cmd.StdoutPipe()
+	lw := &logLineWriter{logs: logs}
+	cmd.Stdout = lw
+	cmd.Stderr = lw
+
+	err := cmd.Run()
+	lw.Flush()
 	if err != nil {
-		return err
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
-	if err := cmd.Start(); err != nil {
-		logs.Append("ERROR: " + err.Error())
-		return err
-	}
-
-	var pipeWg sync.WaitGroup
-	stream := func(r io.Reader) {
-		defer pipeWg.Done()
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-		for sc.Scan() {
-			logs.Append(sc.Text())
-		}
-	}
-	pipeWg.Add(2)
-	go stream(stdout)
-	go stream(stderr)
-	pipeWg.Wait()
-
-	if err := cmd.Wait(); err != nil {
 		logs.Append("EXIT ERROR: " + err.Error())
 		return err
 	}

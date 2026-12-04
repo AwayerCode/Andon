@@ -159,6 +159,31 @@ func (m *BoardModel) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "esc":
 		m.modalIssue = 0
+		m.modalScroll = 0
+		return m, nil
+
+	case "up", "k":
+		if m.modalIssue != 0 {
+			m.modalScroll++
+		}
+		return m, nil
+
+	case "down", "j":
+		if m.modalIssue != 0 && m.modalScroll > 0 {
+			m.modalScroll--
+		}
+		return m, nil
+
+	case "pgup":
+		if m.modalIssue != 0 {
+			m.modalScroll += 10
+		}
+		return m, nil
+
+	case "pgdown":
+		if m.modalIssue != 0 {
+			m.modalScroll = maxInt(0, m.modalScroll-10)
+		}
 		return m, nil
 
 	case "1", "o":
@@ -186,10 +211,19 @@ func (m *BoardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	m.clampScrolls(cols)
 	l := m.computeLayout(cols)
 
-	// When inspection modal is open: click outside, click [×], or right-click to close.
+	// When inspection modal is open: wheel scrolls logs; click outside, click [×], or right-click closes.
 	if m.modalIssue != 0 {
+		if msg.Button == tea.MouseButtonWheelUp {
+			m.modalScroll += 3
+			return m, nil
+		}
+		if msg.Button == tea.MouseButtonWheelDown {
+			m.modalScroll = maxInt(0, m.modalScroll-3)
+			return m, nil
+		}
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight {
 			m.modalIssue = 0
+			m.modalScroll = 0
 			return m, nil
 		}
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
@@ -197,6 +231,7 @@ func (m *BoardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			closeBtn := rect{x1: modalBox.x2 - 4, y1: modalBox.y1 + 1, x2: modalBox.x2 - 1, y2: modalBox.y1 + 1}
 			if !modalBox.contains(msg.X, msg.Y) || closeBtn.contains(msg.X, msg.Y) {
 				m.modalIssue = 0
+				m.modalScroll = 0
 			}
 		}
 		return m, nil
@@ -233,6 +268,7 @@ func (m *BoardModel) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		if ch.box.contains(msg.X, msg.Y) {
 			m.modalIssue = ch.item.IssueNumber
 			m.modalCol = ch.col
+			m.modalScroll = 0
 			return m, nil
 		}
 	}

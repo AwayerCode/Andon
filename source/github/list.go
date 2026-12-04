@@ -2,6 +2,7 @@ package github
 
 import (
 	"context"
+	"strconv"
 
 	"github.com/AwayerCode/Andon/source/shared"
 )
@@ -45,16 +46,19 @@ func (p PRSummary) LabelNames() []string {
 	return extractLabelNames(p.Labels)
 }
 
+// ListLimit is the per-query cap passed to `gh issue list` and `gh pr list`.
+const ListLimit = 100
+
 // ListOpenIssues queries live open Issues from GitHub without local caching.
 func ListOpenIssues(ctx context.Context, cfg *shared.Config) ([]IssueSummary, error) {
 	return shared.RunJSON[[]IssueSummary](ctx, cfg.RepoRoot, "gh",
-		"issue", "list", "--state", "open", "--limit", "100",
+		"issue", "list", "--state", "open", "--limit", strconv.Itoa(ListLimit),
 		"--json", "number,title,body,url,state,labels")
 }
 
 // ListOpenPRs queries live open PRs targeting cfg.PR.TargetBranch without local caching.
 func ListOpenPRs(ctx context.Context, cfg *shared.Config) ([]PRSummary, error) {
 	return shared.RunJSON[[]PRSummary](ctx, cfg.RepoRoot, "gh",
-		"pr", "list", "--state", "open", "--base", cfg.PR.TargetBranch, "--limit", "100",
+		"pr", "list", "--state", "open", "--base", cfg.PR.TargetBranch, "--limit", strconv.Itoa(ListLimit),
 		"--json", "number,title,body,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,labels,reviews,comments,statusCheckRollup")
 }

@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -477,5 +480,229 @@ func TestAuto_BoardLineSwitchAndSingleClickModal(t *testing.T) {
 	_, _ = m.Update(tea.MouseMsg{X: 2, Y: 2, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	if strings.Contains(m.View(), "Click outside / [×] / Esc to close") {
 		t.Fatalf("expected clicking outside modal to close it:\n%s", m.View())
+	}
+}
+
+func TestAuto_ExecuteItemSubprocessCancelAndStageCloseIsolation(t *testing.T) {
+	repoRoot, cfg := setupTestRepo(t)
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(repoRoot); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	// 1. StageClose routes all ClosePR output into LogBuffer and writes zero bytes to os.Stdout.
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		cmdStr := name + " " + strings.Join(args, " ")
+		switch {
+		case cmdStr == "git rev-parse --show-toplevel":
+			return repoRoot, "", nil
+		case strings.HasPrefix(cmdStr, "gh issue view 10 "):
+			return `{"number":10,"url":"https://github.com/o/r/issues/10","state":"OPEN","labels":[]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh pr view 31 "):
+			return `{"number":31,"url":"https://github.com/o/r/pull/31","body":"` + "```yaml\\nissue: \\\"#10\\\"\\ndeviations: none\\nevidence:\\n  - \\\"ok\\\"\\n```" + `","state":"OPEN","isDraft":false,"isCrossRepository":false,"baseRefName":"dev","headRefName":"feat/10","headRefOid":"abc1234","reviewDecision":"APPROVED","reviews":[{"state":"COMMENTED","body":"## Verdict: APPROVE","commit":{"oid":"abc1234"},"submittedAt":"2026-01-01T00:00:00Z"}],"comments":[],"statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh project view "):
+			return `{"id":"PVT_1"}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh project field-list "):
+			return `{"fields":[{"id":"F_1","name":"Status","options":[{"id":"OPT_DONE","name":"Done"}]}]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh pr merge 31 "):
+			return "", "", nil
+		case strings.HasPrefix(cmdStr, "gh issue close 10 "):
+			return "", "", nil
+		case strings.HasPrefix(cmdStr, "gh project item-add "):
+			return `{"id":"ITEM_1"}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh project item-edit "):
+			return "", "", nil
+		case strings.HasPrefix(cmdStr, "git push origin --delete "):
+			return "", "", nil
+		case strings.HasPrefix(cmdStr, "git branch --show-current"):
+			return "dev", "", nil
+		case strings.HasPrefix(cmdStr, "git show-ref --verify --quiet "):
+			return "", "", errors.New("not found")
+		default:
+			return "", "", errors.New("unexpected command: " + cmdStr)
+		}
+	})
+	defer restore()
+
+	closeLogs := &auto.LogBuffer{}
+	stdout, stderr, err := captureOutputs(t, func() error {
+		return auto.ExecuteItem(context.Background(), cfg, auto.AgentSpec{}, auto.BoardItem{
+			IssueNumber: 10,
+			PRNumber:    31,
+			Stage:       auto.StageClose,
+		}, true, closeLogs)
+	})
+	if err != nil {
+		t.Fatalf("ExecuteItem(StageClose) failed: %v", err)
+	}
+	if stdout != "" || stderr != "" {
+		t.Fatalf("expected StageClose not to leak to global stdout/stderr, got stdout=%q stderr=%q", stdout, stderr)
+	}
+	joinedCloseLogs := strings.Join(closeLogs.Lines(), "\n")
+	if !strings.Contains(joinedCloseLogs, "Closeout complete: PR #31") {
+		t.Fatalf("expected ClosePR output captured in LogBuffer, got:\n%s", joinedCloseLogs)
+	}
+
+	// 2. Real subprocess execution streams stdout/stderr and kills grandchild process group on cancel without hanging.
+	if runtime.GOOS != "windows" {
+		streamLogs := &auto.LogBuffer{}
+		err := auto.ExecuteItem(context.Background(), cfg, auto.AgentSpec{
+			Name: "sh",
+			Args: []string{"-c", "echo stdout-line; echo stderr-line >&2"},
+		}, auto.BoardItem{
+			IssueNumber: 14,
+			IssueTitle:  "Stream test",
+			Stage:       auto.StageImplement,
+		}, false, streamLogs)
+		if err != nil {
+			t.Fatalf("ExecuteItem stream subprocess failed: %v", err)
+		}
+		gotStream := strings.Join(streamLogs.Lines(), "\n")
+		if !strings.Contains(gotStream, "stdout-line") || !strings.Contains(gotStream, "stderr-line") {
+			t.Fatalf("expected both stdout and stderr lines in LogBuffer, got:\n%s", gotStream)
+		}
+
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		cancelLogs := &auto.LogBuffer{}
+		cancelErr := auto.ExecuteItem(cancelCtx, cfg, auto.AgentSpec{
+			Name: "sh",
+			Args: []string{"-c", "sleep 30 & echo spawned; wait"},
+		}, auto.BoardItem{
+			IssueNumber: 15,
+			IssueTitle:  "Cancel grandchild test",
+			Stage:       auto.StageImplement,
+		}, false, cancelLogs)
+		elapsed := time.Since(start)
+		if cancelErr == nil {
+			t.Fatal("expected cancelled subprocess to return error")
+		}
+		if elapsed > 4*time.Second {
+			t.Fatalf("expected process-group cancel to return quickly without grandchild pipe hang, took %v", elapsed)
+		}
+	}
+}
+
+func TestAuto_CircuitBreakerRecoveryFixConflictAndModalScroll(t *testing.T) {
+	_, cfg := setupTestRepo(t)
+
+	// 1. PlanDispatch prevents overlapping StageFix tasks from running concurrently.
+	fixBatch := auto.PlanDispatch([]auto.BoardItem{
+		{IssueNumber: 20, PRNumber: 50, Stage: auto.StageFix, Scope: []string{"source/auto"}},
+		{IssueNumber: 21, PRNumber: 51, Stage: auto.StageFix, Scope: []string{"source/auto/board.go"}},
+		{IssueNumber: 22, PRNumber: 52, Stage: auto.StageFix, Scope: []string{"source/hook"}},
+	}, map[int]bool{}, nil, 3, false)
+	if len(fixBatch) != 2 || fixBatch[0].IssueNumber != 20 || fixBatch[1].IssueNumber != 22 {
+		t.Fatalf("expected disjoint StageFix batch [20, 22], got %+v", fixBatch)
+	}
+
+	// 2. No-progress circuit breaker stops infinite re-dispatch; remote state change or OFF->ON clears lock.
+	currentHead := "aaa1111"
+	execCount := 0
+	m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+		Config:      cfg,
+		Agent:       auto.AgentSpec{Name: "fake-agent"},
+		MaxParallel: 1,
+		MaxRounds:   2,
+		ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			return &auto.Snapshot{
+				RefreshedAt: time.Now(),
+				Items: []auto.BoardItem{
+					{
+						IssueNumber: 40,
+						IssueTitle:  "No progress test",
+						PRNumber:    80,
+						PRHeadOID:   currentHead,
+						Stage:       auto.StageFix,
+						Scope:       []string{"source/auto"},
+					},
+				},
+			}, nil
+		},
+		ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+			execCount++
+			for i := 1; i <= 40; i++ {
+				logs.Append(fmt.Sprintf("log-line-%02d", i))
+			}
+			return nil
+		},
+	})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	if bm, ok := m.Init()().(tea.BatchMsg); ok {
+		_, _ = m.Update(bm[0]())
+	}
+
+	// Turn ON -> dispatches Issue #40 once.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	if execCount != 0 && cmd == nil {
+		t.Fatal("expected dispatch cmd")
+	}
+	// Run dispatched worker command (exits 0 without changing GitHub state).
+	runCmdMessages(t, m, cmd)
+	if execCount != 1 {
+		t.Fatalf("expected 1 worker run, got %d", execCount)
+	}
+	// Because currentHead did not change, circuit breaker must prevent a 2nd infinite re-dispatch!
+	if execCount > 1 {
+		t.Fatalf("expected circuit breaker to halt no-progress re-dispatch, got %d runs", execCount)
+	}
+
+	// Click card #40 in In progress (col 1, x=30, y=5) and verify modal log scrolling works!
+	_, _ = m.Update(tea.MouseMsg{X: 30, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	bottomView := m.View()
+	if !strings.Contains(bottomView, "log-line-40") || !strings.Contains(bottomView, "Lines ") {
+		t.Fatalf("expected modal to show latest log lines with scroll indicator:\n%s", bottomView)
+	}
+	// Scroll up with pgup/wheel to reach earlier lines (log-line-01).
+	for i := 0; i < 15; i++ {
+		_, _ = m.Update(tea.MouseMsg{X: 50, Y: 12, Button: tea.MouseButtonWheelUp})
+	}
+	topView := m.View()
+	if !strings.Contains(topView, "log-line-01") {
+		t.Fatalf("expected scrolling up in modal to reveal log-line-01:\n%s", topView)
+	}
+	// Close modal with Esc.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Simulate remote push (new HEAD) + manual refresh -> clears breaker lock and dispatches again!
+	currentHead = "bbb2222"
+	_, refreshCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	runCmdMessages(t, m, refreshCmd)
+	if execCount != 2 {
+		t.Fatalf("expected remote HEAD change to clear lock and dispatch once more (total 2), got %d", execCount)
+	}
+
+	// Toggle OFF -> ON resets lock and allows manual retry even without remote HEAD change.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+	_, retryCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	runCmdMessages(t, m, retryCmd)
+	if execCount != 3 {
+		t.Fatalf("expected OFF->ON to clear failure lock and allow retry (total 3), got %d", execCount)
+	}
+}
+
+func runCmdMessages(t *testing.T, m *auto.BoardModel, cmd tea.Cmd) {
+	t.Helper()
+	queue := []tea.Cmd{cmd}
+	for steps := 0; len(queue) > 0 && steps < 20; steps++ {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == nil {
+			continue
+		}
+		msg := cur()
+		if msg == nil {
+			continue
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			queue = append(queue, batch...)
+			continue
+		}
+		_, next := m.Update(msg)
+		if next != nil {
+			queue = append(queue, next)
+		}
 	}
 }

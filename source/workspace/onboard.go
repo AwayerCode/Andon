@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -228,7 +227,7 @@ func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, erro
 	if err != nil {
 		return FileAction{}, nil, false, fmt.Errorf("failed to read embedded template examples/hooks.json: %w", err)
 	}
-	templateMap, err := decodeOnboardJSONObject(templateBytes, "examples/hooks.json")
+	templateMap, err := decodeJSONObject(templateBytes, "examples/hooks.json")
 	if err != nil {
 		return FileAction{}, nil, false, err
 	}
@@ -253,7 +252,7 @@ func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, erro
 		return FileAction{}, nil, false, fmt.Errorf("failed to read %s: %w", hooksPath, err)
 	}
 
-	existingMap, err := decodeOnboardJSONObject(existingBytes, hooksPath)
+	existingMap, err := decodeJSONObject(existingBytes, hooksPath)
 	if err != nil {
 		return FileAction{}, nil, false, fmt.Errorf("%w (original file left unmodified)", err)
 	}
@@ -305,24 +304,6 @@ func planHooksFile(hooksPath string, force bool) (FileAction, []byte, bool, erro
 		Status: StatusUpdated,
 		Detail: "Preserved other hook configs and force-updated " + hooksGateKey,
 	}, out, false, nil
-}
-
-func decodeOnboardJSONObject(raw []byte, source string) (map[string]any, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	var val any
-	if err := dec.Decode(&val); err != nil {
-		return nil, fmt.Errorf("failed to parse %s (invalid JSON): %w", source, err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		return nil, fmt.Errorf("failed to parse %s (unexpected trailing content)", source)
-	}
-	obj, ok := val.(map[string]any)
-	if !ok || obj == nil {
-		return nil, fmt.Errorf("%s top-level value must be a JSON object", source)
-	}
-	return obj, nil
 }
 
 func jsonValuesEqual(a, b any) (bool, error) {

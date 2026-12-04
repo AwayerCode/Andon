@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -135,12 +137,20 @@ func RunWithConcurrency[T any, R any](items []T, limit int, fn func(T) R) []R {
 	return results
 }
 
-// PrintJSON marshals v as indented JSON and prints it to stdout.
-func PrintJSON(v any) error {
+// WriteJSON marshals v as indented JSON and writes it to w (defaulting to os.Stdout).
+func WriteJSON(w io.Writer, v any) error {
+	if w == nil {
+		w = os.Stdout
+	}
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err
 	}
-	fmt.Println(string(b))
-	return nil
+	_, err = fmt.Fprintln(w, string(b))
+	return err
+}
+
+// PrintJSON marshals v as indented JSON and prints it to stdout.
+func PrintJSON(v any) error {
+	return WriteJSON(os.Stdout, v)
 }

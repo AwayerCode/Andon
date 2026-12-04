@@ -72,6 +72,7 @@ type transcriptLine struct {
 	StepIndex       *int     `json:"step_index"`
 	Type            string   `json:"type"`
 	Content         any      `json:"content"`
+	Message         any      `json:"message"`
 	Text            string   `json:"text"`
 	TruncatedFields []string `json:"truncated_fields"`
 }
@@ -96,8 +97,11 @@ func readInitialPrompt(path string) (content string, truncated bool, ok bool) {
 				isInitialSystem := isFirstJSON &&
 					entryType == "SYSTEM_MESSAGE" &&
 					(entry.StepIndex == nil || *entry.StepIndex == 0)
-				if entryType == "USER_INPUT" || isInitialSystem {
+				if entryType == "USER_INPUT" || entryType == "USER" || isInitialSystem {
 					text := extractEntryText(entry.Content)
+					if text == "" {
+						text = extractEntryText(entry.Message)
+					}
 					if text == "" {
 						text = entry.Text
 					}
@@ -162,8 +166,10 @@ func extractEntryText(v any) string {
 		if s, ok := val["text"].(string); ok {
 			return s
 		}
-		if s, ok := val["content"].(string); ok {
-			return s
+		if c, ok := val["content"]; ok {
+			if s := extractEntryText(c); s != "" {
+				return s
+			}
 		}
 	}
 	return ""

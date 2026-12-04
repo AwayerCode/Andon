@@ -45,18 +45,25 @@ const (
 )
 
 type activeWorker struct {
-	Item      BoardItem
-	StartedAt time.Time
-	Logs      *LogBuffer
-	Cancel    context.CancelFunc
+	Item           BoardItem
+	StartSignature string
+	StartedAt      time.Time
+	Logs           *LogBuffer
+	Cancel         context.CancelFunc
 }
 
 type finishedRecord struct {
-	Item       BoardItem
-	Stage      Stage
-	FinishedAt time.Time
-	Err        string
-	Logs       *LogBuffer
+	Item           BoardItem
+	Stage          Stage
+	StartSignature string
+	CheckPending   bool
+	FinishedAt     time.Time
+	Err            string
+	Logs           *LogBuffer
+}
+
+func progressSignature(it BoardItem) string {
+	return fmt.Sprintf("%s|%d|%s|%d", it.Stage, it.PRNumber, it.PRHeadOID, it.ReviewRounds)
 }
 
 type (
@@ -81,17 +88,19 @@ type BoardModel struct {
 	lineState  LineState
 	width      int
 	height     int
-	colScroll  [numColumns]int
-	modalIssue int // 0 means modal is closed
-	modalCol   int
-	scanning   bool
-	statusNote string
-	lastErr    string
-	snapshot   *Snapshot
-	active     map[int]*activeWorker
-	history    map[int]*finishedRecord
-	doneItems  []BoardItem
-	now        time.Time
+	colScroll   [numColumns]int
+	modalIssue  int // 0 means modal is closed
+	modalCol    int
+	modalScroll int // lines scrolled up from bottom of modal log view
+	scanning    bool
+	statusNote  string
+	lastErr     string
+	snapshot    *Snapshot
+	active      map[int]*activeWorker
+	history     map[int]*finishedRecord
+	fixAttempts map[int]int
+	doneItems   []BoardItem
+	now         time.Time
 }
 
 // NewBoardModel constructs a Bubble Tea model for the 4-column Andon Kanban board.
@@ -132,9 +141,10 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 		height:     34,
 		scanning:   true,
 		statusNote: note,
-		active:     make(map[int]*activeWorker),
-		history:    make(map[int]*finishedRecord),
-		now:        time.Now(),
+		active:      make(map[int]*activeWorker),
+		history:     make(map[int]*finishedRecord),
+		fixAttempts: make(map[int]int),
+		now:         time.Now(),
 	}
 }
 
@@ -206,8 +216,13 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.lastErr = ""
 		m.snapshot = msg.snap
+		m.reconcileHistoryWithSnapshot(msg.snap)
 		m.clampScrolls(m.columnBuckets())
-		m.statusNote = fmt.Sprintf("Synced %d item(s) at %s", len(msg.snap.Items), msg.snap.RefreshedAt.Format("15:04:05"))
+		note := fmt.Sprintf("Synced %d item(s) at %s", len(msg.snap.Items), msg.snap.RefreshedAt.Format("15:04:05"))
+		if len(msg.snap.Warnings) > 0 {
+			note += " · WARN: " + msg.snap.Warnings[0]
+		}
+		m.statusNote = note
 		return m, tea.Batch(m.autoDispatchCmds()...)
 
 	case workerDoneMsg:
@@ -221,15 +236,20 @@ func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			w.Cancel()
 		}
 		rec := &finishedRecord{
-			Item:       w.Item,
-			Stage:      msg.stage,
-			FinishedAt: time.Now(),
-			Logs:       w.Logs,
+			Item:           w.Item,
+			Stage:          msg.stage,
+			StartSignature: w.StartSignature,
+			FinishedAt:     time.Now(),
+			Logs:           w.Logs,
 		}
 		if msg.err != nil {
 			rec.Err = msg.err.Error()
 			m.statusNote = fmt.Sprintf("ANDON: Issue #%d (%s) failed: %v", msg.issueNumber, msg.stage, msg.err)
 		} else {
+			rec.CheckPending = true
+			if msg.stage == StageFix {
+				m.fixAttempts[msg.issueNumber]++
+			}
 			if msg.stage == StageClose && w.Item.IssueNumber > 0 {
 				m.recordDone(w.Item)
 			}
@@ -254,6 +274,10 @@ func (m *BoardModel) setLineState(target LineState) tea.Cmd {
 		if m.opts.Agent.Name == "" {
 			m.statusNote = "Cannot start line: no headless coordinator agent configured (pass --agent \"<cmd>\")"
 			return nil
+		}
+		// Toggling OFF -> ON resets prior failure/circuit-breaker locks so operators can retry cleanly.
+		if m.lineState == LineOff {
+			m.resetFailureLocks()
 		}
 		m.lineState = LineOn
 		m.statusNote = "Line ON — dispatching tasks"
@@ -292,10 +316,11 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 	wctx, cancel := context.WithCancel(m.ctx)
 	logs := &LogBuffer{}
 	m.active[item.IssueNumber] = &activeWorker{
-		Item:      item,
-		StartedAt: time.Now(),
-		Logs:      logs,
-		Cancel:    cancel,
+		Item:           item,
+		StartSignature: progressSignature(item),
+		StartedAt:      time.Now(),
+		Logs:           logs,
+		Cancel:         cancel,
 	}
 	delete(m.history, item.IssueNumber)
 
@@ -331,6 +356,64 @@ func (m *BoardModel) stopAllWorkers() int {
 		}
 	}
 	return stopped
+}
+
+func (m *BoardModel) resetFailureLocks() {
+	for _, rec := range m.history {
+		rec.Err = ""
+		rec.CheckPending = false
+	}
+	clear(m.fixAttempts)
+}
+
+// reconcileHistoryWithSnapshot enforces two safety invariants after each GitHub scan:
+//  1. Circuit-break tasks whose coordinator exited 0 without advancing GitHub state
+//     (or exceeded MaxRounds fix attempts across CI/review retries) to prevent infinite token burn.
+//  2. Automatically clear stale failure/circuit-breaker locks whenever remote GitHub state changes
+//     (e.g., a human pushed a new commit or resolved the PR blocker).
+func (m *BoardModel) reconcileHistoryWithSnapshot(snap *Snapshot) {
+	if snap == nil {
+		return
+	}
+	byIssue := make(map[int]BoardItem, len(snap.Items))
+	for _, it := range snap.Items {
+		byIssue[it.IssueNumber] = it
+	}
+	for num, rec := range m.history {
+		it, stillOpen := byIssue[num]
+		if !stillOpen {
+			rec.CheckPending = false
+			delete(m.fixAttempts, num)
+			continue
+		}
+		curSig := progressSignature(it)
+		if rec.CheckPending {
+			rec.CheckPending = false
+			if rec.StartSignature != "" && curSig == rec.StartSignature {
+				rec.Err = fmt.Sprintf("ANDON: coordinator exited 0 for %s without advancing GitHub state (paused; toggle OFF→ON or push new state to retry)", rec.Stage)
+				if rec.Logs != nil {
+					rec.Logs.Append(rec.Err)
+				}
+				continue
+			}
+			if rec.Stage == StageFix && it.Stage == StageFix && m.fixAttempts[num] >= m.opts.MaxRounds {
+				rec.Err = fmt.Sprintf("ANDON: reached max fix attempts (%d/%d) without leaving fix stage", m.fixAttempts[num], m.opts.MaxRounds)
+				if rec.Logs != nil {
+					rec.Logs.Append(rec.Err)
+				}
+				continue
+			}
+			if it.Stage != StageFix {
+				delete(m.fixAttempts, num)
+			}
+			continue
+		}
+		if rec.Err != "" && rec.StartSignature != "" && curSig != rec.StartSignature {
+			rec.Err = ""
+			rec.StartSignature = curSig
+			delete(m.fixAttempts, num)
+		}
+	}
 }
 
 func (m *BoardModel) autoDispatchCmds() []tea.Cmd {

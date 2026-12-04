@@ -22,6 +22,8 @@ func newPRCreateCmd() *cobra.Command {
 		Use:   "create",
 		Short: "Validate PR YAML contract and open a PR against the target branch",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts.Stdout = cmd.OutOrStdout()
+			opts.Stderr = cmd.ErrOrStderr()
 			return github.CreatePR(cmd.Context(), opts)
 		},
 	}
@@ -43,6 +45,8 @@ func newPRCloseCmd() *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.IssueRef = args[0]
 			opts.PRRef = args[1]
+			opts.Stdout = cmd.OutOrStdout()
+			opts.Stderr = cmd.ErrOrStderr()
 			return github.ClosePR(cmd.Context(), opts)
 		},
 	}
@@ -59,6 +63,8 @@ func newPRMergeCmd() *cobra.Command {
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.PRRef = args[0]
+			opts.Stdout = cmd.OutOrStdout()
+			opts.Stderr = cmd.ErrOrStderr()
 			return github.MergePR(cmd.Context(), opts)
 		},
 	}

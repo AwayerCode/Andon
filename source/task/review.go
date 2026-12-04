@@ -55,12 +55,16 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 		return fmt.Errorf("[andon-task] --workspace supports only readonly | isolated, got: %q", workspaceMode)
 	}
 
+	type issueLabel struct {
+		Name string `json:"name"`
+	}
 	type issueData struct {
-		Number int    `json:"number"`
-		Title  string `json:"title"`
-		Body   string `json:"body"`
-		URL    string `json:"url"`
-		State  string `json:"state"`
+		Number int          `json:"number"`
+		Title  string       `json:"title"`
+		Body   string       `json:"body"`
+		URL    string       `json:"url"`
+		State  string       `json:"state"`
+		Labels []issueLabel `json:"labels"`
 	}
 	type prData struct {
 		Number            int                        `json:"number"`
@@ -88,7 +92,7 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 	go func() {
 		defer wg.Done()
 		iss, issErr = shared.RunJSON[issueData](ctx, cfg.RepoRoot, "gh",
-			"issue", "view", strconv.Itoa(issueNum), "--json", "number,title,body,url,state")
+			"issue", "view", strconv.Itoa(issueNum), "--json", "number,title,body,url,state,labels")
 	}()
 	go func() {
 		defer wg.Done()
@@ -114,8 +118,16 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 		return fmt.Errorf("[andon-task] PR #%d targets branch %q, expected configured targetBranch %q", prInfo.Number, prInfo.BaseRefName, cfg.PR.TargetBranch)
 	}
 
-	if _, err := shared.ValidateYAMLContract(iss.Body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
-		return fmt.Errorf("[andon-task] %w", err)
+	issueLabels := make([]string, 0, len(iss.Labels))
+	for _, l := range iss.Labels {
+		if name := strings.TrimSpace(l.Name); name != "" {
+			issueLabels = append(issueLabels, name)
+		}
+	}
+	if !cfg.IsIssueExempt(issueLabels) {
+		if _, err := shared.ValidateYAMLContract(iss.Body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
+			return fmt.Errorf("[andon-task] %w", err)
+		}
 	}
 	prFields, err := shared.ValidateYAMLContract(prInfo.Body, cfg.PR.RequiredKeys, "PR")
 	if err != nil {

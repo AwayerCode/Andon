@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/AwayerCode/Andon/source/cli"
+	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -779,5 +781,119 @@ worktree:
 	clonedBytes, err := os.ReadFile(filepath.Join(subWT, "backend", "node_modules", "ok.txt"))
 	if err != nil || string(clonedBytes) != "cloned" {
 		t.Fatalf("expected atomically renamed clone in backend/node_modules, err=%v content=%q", err, string(clonedBytes))
+	}
+}
+
+func TestPRCreate_ContractExemptDryRunAndWriterIsolation(t *testing.T) {
+	repoRoot, _ := setupTestRepo(t)
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(repoRoot); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	validBody := filepath.Join(repoRoot, "valid-pr.md")
+	if err := os.WriteFile(validBody, []byte("```yaml\nissue: \"#42\"\ndeviations: none\nevidence:\n  - \"make test passed\"\n```\n\nBody.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	invalidBody := filepath.Join(repoRoot, "invalid-pr.md")
+	if err := os.WriteFile(invalidBody, []byte("no yaml contract here\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var capturedDir string
+	var capturedArgs []string
+	restore := shared.SetCommandExecutor(func(_ context.Context, dir, _, name string, args ...string) (string, string, error) {
+		if name == "git" && len(args) >= 2 && args[0] == "rev-parse" {
+			return repoRoot, "", nil
+		}
+		if name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "create" {
+			capturedDir = dir
+			capturedArgs = append([]string(nil), args...)
+			return "https://github.com/o/r/pull/99", "", nil
+		}
+		return "", "", errors.New("unexpected command: " + name + " " + strings.Join(args, " "))
+	})
+	defer restore()
+
+	// 1. Non-exempt PR missing YAML contract fails before invoking gh.
+	if err := github.CreatePR(context.Background(), github.CreatePROptions{
+		Title:    "Bad PR",
+		BodyFile: invalidBody,
+	}); err == nil || !strings.Contains(strings.ToLower(err.Error()), "yaml") {
+		t.Fatalf("expected contract validation error, got: %v", err)
+	}
+
+	// 2. Dry-run writes structured JSON into custom Stdout without calling gh.
+	var dryBuf bytes.Buffer
+	if err := github.CreatePR(context.Background(), github.CreatePROptions{
+		Title:    "Good PR",
+		BodyFile: validBody,
+		Draft:    true,
+		DryRun:   true,
+		Stdout:   &dryBuf,
+	}); err != nil {
+		t.Fatalf("CreatePR dry-run failed: %v", err)
+	}
+	if !strings.Contains(dryBuf.String(), `"linkedIssue": 42`) || !strings.Contains(dryBuf.String(), `"base": "dev"`) || !strings.Contains(dryBuf.String(), `"--draft"`) {
+		t.Fatalf("unexpected CreatePR dry-run output:\n%s", dryBuf.String())
+	}
+
+	// 3. Exempt PR bypasses YAML contract and executes `gh pr create` in caller's cwd, writing URL to custom Stdout.
+	var outBuf bytes.Buffer
+	if err := github.CreatePR(context.Background(), github.CreatePROptions{
+		Title:    "Exempt PR",
+		BodyFile: invalidBody,
+		Labels:   []string{"exempt:trivial"},
+		Stdout:   &outBuf,
+	}); err != nil {
+		t.Fatalf("exempt CreatePR failed: %v", err)
+	}
+	if strings.TrimSpace(outBuf.String()) != "https://github.com/o/r/pull/99" {
+		t.Fatalf("expected PR URL in custom Stdout, got %q", outBuf.String())
+	}
+	realWD, _ := filepath.EvalSymlinks(repoRoot)
+	realCaptured, _ := filepath.EvalSymlinks(capturedDir)
+	if realCaptured != realWD {
+		t.Fatalf("expected gh pr create in caller cwd %q, got %q", realWD, realCaptured)
+	}
+	if !strings.Contains(strings.Join(capturedArgs, " "), "--base dev") || !strings.Contains(strings.Join(capturedArgs, " "), "--label exempt:trivial") {
+		t.Fatalf("unexpected gh pr create args: %v", capturedArgs)
+	}
+}
+
+func TestTaskReview_AllowsExemptIssueWithoutContract(t *testing.T) {
+	repoRoot, _ := setupTestRepo(t)
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(repoRoot); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		cmdStr := name + " " + strings.Join(args, " ")
+		switch {
+		case cmdStr == "git rev-parse --show-toplevel":
+			return repoRoot, "", nil
+		case strings.HasPrefix(cmdStr, "gh issue view 60 "):
+			return `{"number":60,"title":"Exempt chore","body":"No YAML contract block at all","url":"https://github.com/o/r/issues/60","state":"OPEN","labels":[{"name":"exempt:trivial"}]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh pr view 61 "):
+			return `{"number":61,"title":"Fix chore","body":"` + "```yaml\\nissue: \\\"#60\\\"\\ndeviations: none\\nevidence:\\n  - \\\"tested\\\"\\n```" + `","url":"https://github.com/o/r/pull/61","state":"OPEN","isDraft":false,"headRefName":"chore/60","headRefOid":"aaaa1111","baseRefName":"dev","reviews":[],"comments":[],"statusCheckRollup":[]}`, "", nil
+		default:
+			return "", "", errors.New("unexpected command: " + cmdStr)
+		}
+	})
+	defer restore()
+
+	stdout, _, err := captureOutputs(t, func() error {
+		cmd := cli.NewTaskCommand()
+		cmd.SetArgs([]string{"review", "60", "61", "--dry-run"})
+		return cmd.Execute()
+	})
+	if err != nil {
+		t.Fatalf("expected task review to allow exempt Issue without YAML contract, got: %v", err)
+	}
+	if !strings.Contains(stdout, `"issue": 60`) || !strings.Contains(stdout, `"pr": 61`) {
+		t.Fatalf("unexpected task review output:\n%s", stdout)
 	}
 }

@@ -21,13 +21,16 @@ type Payload struct {
 	ToolCall       *ToolCall `json:"toolCall"`
 }
 
-// UnmarshalJSON supports both camelCase ("transcriptPath") and snake_case ("transcript_path").
+// UnmarshalJSON supports both Antigravity (`toolCall` + `transcriptPath`)
+// and Claude Code (`tool_name` + `tool_input` + `transcript_path`) PreToolUse payloads.
 func (p *Payload) UnmarshalJSON(data []byte) error {
 	type alias struct {
-		Cwd                 string    `json:"cwd"`
-		TranscriptPath      string    `json:"transcriptPath"`
-		TranscriptPathSnake string    `json:"transcript_path"`
-		ToolCall            *ToolCall `json:"toolCall"`
+		Cwd                 string         `json:"cwd"`
+		TranscriptPath      string         `json:"transcriptPath"`
+		TranscriptPathSnake string         `json:"transcript_path"`
+		ToolCall            *ToolCall      `json:"toolCall"`
+		ToolName            string         `json:"tool_name"`
+		ToolInput           map[string]any `json:"tool_input"`
 	}
 	var aux alias
 	if err := json.Unmarshal(data, &aux); err != nil {
@@ -39,6 +42,12 @@ func (p *Payload) UnmarshalJSON(data []byte) error {
 		p.TranscriptPath = aux.TranscriptPathSnake
 	}
 	p.ToolCall = aux.ToolCall
+	if p.ToolCall == nil && strings.TrimSpace(aux.ToolName) != "" {
+		p.ToolCall = &ToolCall{
+			Name: aux.ToolName,
+			Args: aux.ToolInput,
+		}
+	}
 	return nil
 }
 
@@ -79,12 +88,18 @@ var (
 		"checkout":    true,
 		"switch":      true,
 		"reset":       true,
+		"restore":     true,
 		"clean":       true,
 		"commit":      true,
 		"merge":       true,
 		"rebase":      true,
 		"cherry-pick": true,
 		"stash":       true,
+		"apply":       true,
+		"am":          true,
+		"pull":        true,
+		"rm":          true,
+		"mv":          true,
 	}
 
 	// Common value-taking flags whose values (e.g. "-h" / "--help") must not be mistaken for help queries.
@@ -146,18 +161,18 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 	if payload.ToolCall == nil {
 		return Allow()
 	}
-	if payload.ToolCall.Name == "edit_file" || payload.ToolCall.Name == "write_file" {
+	if isWriteToolName(payload.ToolCall.Name) {
 		if DetectRole(payload) == RoleReviewReadonly {
 			return Deny("Read-only review worker (readonly mode) is forbidden from calling " + payload.ToolCall.Name + " to modify or create workspace files.")
 		}
 		return Allow()
 	}
-	if payload.ToolCall.Name != "" && payload.ToolCall.Name != "run_command" {
+	if !isShellToolName(payload.ToolCall.Name) {
 		return Allow()
 	}
 
-	commandLine, ok := payload.ToolCall.Args["CommandLine"].(string)
-	if !ok || strings.TrimSpace(commandLine) == "" {
+	commandLine := extractCommandLine(payload.ToolCall.Args)
+	if strings.TrimSpace(commandLine) == "" {
 		return Allow()
 	}
 
@@ -295,6 +310,13 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 		if ghSub1 == "pr" && ghSub2 == "checkout" {
 			if getRole() == RoleReviewReadonly {
 				return Deny("Read-only review worker (readonly mode) is forbidden from calling `gh pr checkout`; use `gh pr diff` / `git diff` / `git show` for read-only inspection.")
+			}
+		}
+
+		// 8. Block `gh pr review` for implement workers to prevent single-account self-approval bypass
+		if ghSub1 == "pr" && ghSub2 == "review" {
+			if getRole() == RoleImplement {
+				return Deny("Implement worker is forbidden from calling `gh pr review` to self-review its own PR; hand off to the coordinator for independent review.")
 			}
 		}
 	}
@@ -454,16 +476,98 @@ func tokenizeSegment(segment string) []string {
 		tokens = append(tokens, current.String())
 	}
 
-	// Skip leading environment variable assignments, e.g. FOO=1 gh issue create ...
+	// Skip leading shell wrappers: KEY=VALUE assignments, `env [...]`, `command [-p]`, and PowerShell `&`.
 	idx := 0
-	for idx < len(tokens) && envAssignRe.MatchString(tokens[idx]) {
-		idx++
-	}
-	// Skip PowerShell call operator &, e.g. & "C:\Program Files\GitHub CLI\gh.exe" ...
-	if idx < len(tokens) && tokens[idx] == "&" {
-		idx++
+	for idx < len(tokens) {
+		tok := tokens[idx]
+		if envAssignRe.MatchString(tok) {
+			idx++
+			continue
+		}
+		if tok == "&" {
+			idx++
+			continue
+		}
+		base := commandBaseName(tok)
+		if base == "env" {
+			idx++
+			for idx < len(tokens) {
+				arg := tokens[idx]
+				if arg == "--" {
+					idx++
+					break
+				}
+				if arg == "-u" || arg == "-C" || arg == "-S" || arg == "--unset" || arg == "--chdir" {
+					idx += 2
+					continue
+				}
+				if strings.HasPrefix(arg, "-") {
+					idx++
+					continue
+				}
+				if envAssignRe.MatchString(arg) {
+					idx++
+					continue
+				}
+				break
+			}
+			continue
+		}
+		if base == "command" {
+			// `command -v` / `command -V` inspects PATH without executing the target command.
+			next := idx + 1
+			isQuery := false
+			for next < len(tokens) && strings.HasPrefix(tokens[next], "-") {
+				arg := tokens[next]
+				if arg == "--" {
+					next++
+					break
+				}
+				if strings.ContainsAny(arg[1:], "vV") {
+					isQuery = true
+					break
+				}
+				next++
+			}
+			if isQuery {
+				break
+			}
+			idx = next
+			continue
+		}
+		break
 	}
 	return tokens[idx:]
+}
+
+func isWriteToolName(name string) bool {
+	switch name {
+	case "edit_file", "write_file", "Edit", "Write", "MultiEdit", "NotebookEdit":
+		return true
+	default:
+		return false
+	}
+}
+
+func isShellToolName(name string) bool {
+	switch name {
+	case "", "run_command", "Bash":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractCommandLine(args map[string]any) string {
+	if args == nil {
+		return ""
+	}
+	for _, key := range []string{"CommandLine", "commandLine", "command"} {
+		if s, ok := args[key].(string); ok && strings.TrimSpace(s) != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func isHelpQuery(tokens []string) bool {

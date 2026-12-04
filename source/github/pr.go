@@ -3,6 +3,7 @@ package github
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strconv"
@@ -11,6 +12,16 @@ import (
 
 	"github.com/AwayerCode/Andon/source/shared"
 )
+
+func resolvePRWriters(stdout, stderr io.Writer) (io.Writer, io.Writer) {
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	return stdout, stderr
+}
 
 var remoteRefNotExistRe = regexp.MustCompile(`(?i)remote ref does not exist`)
 
@@ -22,6 +33,8 @@ type CreatePROptions struct {
 	Labels   []string
 	Draft    bool
 	DryRun   bool
+	Stdout   io.Writer
+	Stderr   io.Writer
 }
 
 // CreatePR validates the PR YAML contract and opens a pull request against the target branch.
@@ -71,9 +84,10 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 		prArgs = append(prArgs, "--draft")
 	}
 
+	outW, _ := resolvePRWriters(opts.Stdout, opts.Stderr)
 	cwd, _ := os.Getwd()
 	if opts.DryRun {
-		return shared.PrintJSON(map[string]any{
+		return shared.WriteJSON(outW, map[string]any{
 			"dryRun":      true,
 			"action":      "create",
 			"exempt":      exempt,
@@ -89,7 +103,7 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 	if err != nil {
 		return fmt.Errorf("[andon-pr] %w", err)
 	}
-	fmt.Println(out)
+	_, _ = fmt.Fprintln(outW, out)
 	return nil
 }
 
@@ -99,6 +113,8 @@ type ClosePROptions struct {
 	PRRef    string
 	Force    bool
 	DryRun   bool
+	Stdout   io.Writer
+	Stderr   io.Writer
 }
 
 // ClosePR verifies review and CI gates, merges the PR, closes the Issue, syncs the board to Done, and cleans branches.
@@ -244,8 +260,9 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		planned = append(planned, []string{"git", "branch", "-D", prData.HeadRefName})
 	}
 
+	outW, errW := resolvePRWriters(opts.Stdout, opts.Stderr)
 	if opts.DryRun {
-		return shared.PrintJSON(map[string]any{
+		return shared.WriteJSON(outW, map[string]any{
 			"dryRun":   true,
 			"action":   "close",
 			"issue":    issInfo.Number,
@@ -317,24 +334,24 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 
 	if !hasBoard {
 		if issueExempt {
-			fmt.Printf("[andon-pr] Closeout complete: PR #%d -> %s, exempt Issue #%d closed (no board configured; skipped sync).\n",
+			_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, exempt Issue #%d closed (no board configured; skipped sync).\n",
 				prData.Number, cfg.PR.TargetBranch, issInfo.Number)
 		} else {
-			fmt.Printf("[andon-pr] Closeout complete: PR #%d -> %s, Issue #%d closed (no board configured; skipped sync).\n",
+			_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, Issue #%d closed (no board configured; skipped sync).\n",
 				prData.Number, cfg.PR.TargetBranch, issInfo.Number)
 		}
 	} else if issueExempt {
-		fmt.Printf("[andon-pr] Closeout complete: PR #%d -> %s, exempt Issue #%d closed (excluded from Project #%d).\n",
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, exempt Issue #%d closed (excluded from Project #%d).\n",
 			prData.Number, cfg.PR.TargetBranch, issInfo.Number, cfg.Board.ProjectNumber)
 	} else {
-		fmt.Printf("[andon-pr] Closeout complete: PR #%d -> %s, Issue #%d closed and Project #%d updated to %s.\n",
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, Issue #%d closed and Project #%d updated to %s.\n",
 			prData.Number, cfg.PR.TargetBranch, issInfo.Number, cfg.Board.ProjectNumber, doneName)
 	}
 	if removedLocal {
-		fmt.Printf("[andon-pr] Deleted local branch: %s\n", prData.HeadRefName)
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Deleted local branch: %s\n", prData.HeadRefName)
 	}
 	for _, w := range warnings {
-		fmt.Fprintf(os.Stderr, "[andon-pr][warn] %s\n", w)
+		_, _ = fmt.Fprintf(errW, "[andon-pr][warn] %s\n", w)
 	}
 	return nil
 }
@@ -345,6 +362,8 @@ type MergePROptions struct {
 	UseMerge  bool
 	UseSquash bool
 	DryRun    bool
+	Stdout    io.Writer
+	Stderr    io.Writer
 }
 
 // MergePR merges an exempt or non-target-branch PR while blocking task PRs from bypassing `andon pr close`.
@@ -410,8 +429,9 @@ func MergePR(ctx context.Context, opts MergePROptions) error {
 			commands = append(commands, []string{"git", "branch", "-D", prData.HeadRefName})
 		}
 	}
+	outW, errW := resolvePRWriters(opts.Stdout, opts.Stderr)
 	if opts.DryRun {
-		return shared.PrintJSON(map[string]any{
+		return shared.WriteJSON(outW, map[string]any{
 			"dryRun":   true,
 			"action":   "merge",
 			"pr":       prData.Number,
@@ -433,9 +453,9 @@ func MergePR(ctx context.Context, opts MergePROptions) error {
 			}
 		}
 	}
-	fmt.Printf("[andon-pr] Merged non-task PR #%d (%s -> %s)\n", prData.Number, prData.HeadRefName, prData.BaseRefName)
+	_, _ = fmt.Fprintf(outW, "[andon-pr] Merged non-task PR #%d (%s -> %s)\n", prData.Number, prData.HeadRefName, prData.BaseRefName)
 	for _, w := range warnings {
-		fmt.Fprintf(os.Stderr, "[andon-pr][warn] %s\n", w)
+		_, _ = fmt.Fprintf(errW, "[andon-pr][warn] %s\n", w)
 	}
 	return nil
 }

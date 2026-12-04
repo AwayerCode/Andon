@@ -383,6 +383,7 @@ func checkHooks(repoRoot string) CheckItem {
 
 func decodeJSONObject(raw []byte, source string) (map[string]any, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
 	var val any
 	if err := dec.Decode(&val); err != nil {
 		return nil, fmt.Errorf("%s is not valid JSON: %w", source, err)

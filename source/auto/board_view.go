@@ -287,14 +287,19 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 	innerTextW := maxInt(20, outerW-4)
 
 	maxBodyLines := maxInt(5, totalH-10)
-	if len(lines) > maxBodyLines {
-		lines = lines[len(lines)-maxBodyLines:]
-	}
 	if len(lines) == 0 {
 		lines = []string{"(waiting for coordinator output...)"}
 	}
-	bodyRendered := make([]string, len(lines))
-	for i, l := range lines {
+	totalLines := len(lines)
+	maxScroll := maxInt(0, totalLines-maxBodyLines)
+	scroll := minInt(maxInt(0, m.modalScroll), maxScroll)
+	m.modalScroll = scroll
+	endIdx := totalLines - scroll
+	startIdx := maxInt(0, endIdx-maxBodyLines)
+	visibleLines := lines[startIdx:endIdx]
+
+	bodyRendered := make([]string, len(visibleLines))
+	for i, l := range visibleLines {
 		bodyRendered[i] = styleBodyText.Render(truncateText(l, innerTextW))
 	}
 
@@ -303,7 +308,11 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 	headPad := maxInt(1, innerTextW-lipgloss.Width(headText)-lipgloss.Width(closeLabel))
 	titleRow := stylePrimaryText.Render(headText) + strings.Repeat(" ", headPad) + styleModalClose.Render(closeLabel)
 	divider := styleMuted.Render(strings.Repeat("─", innerTextW))
-	footerRow := styleMuted.Render(truncateText("Click outside / [×] / Esc to close", innerTextW))
+	footerHint := "Click outside / [×] / Esc to close"
+	if totalLines > maxBodyLines {
+		footerHint = fmt.Sprintf("Lines %d-%d/%d (scroll/↑↓) · Click outside / [×] / Esc to close", startIdx+1, endIdx, totalLines)
+	}
+	footerRow := styleMuted.Render(truncateText(footerHint, innerTextW))
 
 	content := strings.Join([]string{
 		titleRow,

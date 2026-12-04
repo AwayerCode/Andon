@@ -484,3 +484,115 @@ func TestHookRoleGuard_AdversarialReviewBlockers(t *testing.T) {
 		t.Fatalf("truncated implement transcript.jsonl: got %q, want %q", got, hook.RoleImplement)
 	}
 }
+
+func TestHookEvaluate_SelfReviewEnvWrappersReadonlyGitAndClaudePayload(t *testing.T) {
+	tmpDir := t.TempDir()
+	implTranscript := writeTranscriptJSONL(t, tmpDir, "impl-self-review.jsonl", []string{
+		userInputLine(t, "<USER_REQUEST>\n# Task: Implement Issue #77\n</USER_REQUEST>"),
+	})
+	readonlyTranscript := writeTranscriptJSONL(t, tmpDir, "readonly-git.jsonl", []string{
+		userInputLine(t, "<USER_REQUEST>\n# Task: Review PR #91\n- Workspace Mode: readonly\n</USER_REQUEST>"),
+	})
+
+	// 1. Implement worker is strictly forbidden from calling `gh pr review` (closes single-account self-approval bypass).
+	for _, cmd := range []string{
+		"gh pr review 91 --comment -b '## Verdict: APPROVE'",
+		"gh pr review 91 --approve --body-file /tmp/r.md",
+		"env GH_PAGER=cat gh pr review 91 --comment -b ok",
+	} {
+		d := hook.Evaluate(makeRoleRunCmd(cmd, "/Users/dev/repo/issue-77-impl", implTranscript), hook.DefaultExemptLabels)
+		if d.Decision != "deny" || !strings.Contains(d.Reason, "gh pr review") {
+			t.Fatalf("expected RoleImplement %q to be denied, got %+v", cmd, d)
+		}
+	}
+
+	// 2. Leading `env` / `command` wrappers must not bypass gh or role rules; `command -v gh` remains allowed.
+	wrapperCases := []struct {
+		cmd  string
+		want string
+	}{
+		{"env GH_PAGER=cat gh pr merge 1 --squash", "deny"},
+		{"env -u GH_TOKEN -C /tmp -- gh issue create --title x", "deny"},
+		{"command gh pr create --title x --body-file /tmp/p.md", "deny"},
+		{"command -p gh pr merge 2", "deny"},
+		{"command -v gh", "allow"},
+		{"command -V gh", "allow"},
+	}
+	for _, tc := range wrapperCases {
+		d := hook.Evaluate(makeRoleRunCmd(tc.cmd, "/Users/dev/repo", ""), hook.DefaultExemptLabels)
+		if d.Decision != tc.want {
+			t.Fatalf("wrapper %q: got %+v, want %q", tc.cmd, d, tc.want)
+		}
+	}
+
+	// 3. Expanded mutating git subcommands are denied for RoleReviewReadonly.
+	for _, gitCmd := range []string{
+		"git restore README.md",
+		"git apply /tmp/x.patch",
+		"git am /tmp/x.mbox",
+		"git pull origin main",
+		"git rm foo.go",
+		"git mv a.go b.go",
+	} {
+		d := hook.Evaluate(makeRoleRunCmd(gitCmd, "/Users/dev/repo", readonlyTranscript), hook.DefaultExemptLabels)
+		if d.Decision != "deny" {
+			t.Fatalf("readonly review %q: expected deny, got %+v", gitCmd, d)
+		}
+	}
+
+	// 4. Claude Code PreToolUse JSON payloads (`tool_name`, `tool_input`, `transcript_path` with `type:"user"`).
+	claudeReadonlyLine, err := json.Marshal(map[string]any{
+		"type": "user",
+		"message": map[string]any{
+			"role":    "user",
+			"content": "# Task: Review PR #91\n- Workspace Mode: readonly\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claudeReadonlyTranscript := writeTranscriptJSONL(t, tmpDir, "claude-readonly.jsonl", []string{string(claudeReadonlyLine)})
+
+	claudePayloads := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "claude bash gh pr merge denied",
+			raw:  `{"cwd":"/Users/dev/repo","tool_name":"Bash","tool_input":{"command":"gh pr merge 91 --squash"}}`,
+			want: "deny",
+		},
+		{
+			name: "claude readonly edit denied via transcript_path",
+			raw:  `{"cwd":"/Users/dev/repo","transcript_path":` + strconvQuote(claudeReadonlyTranscript) + `,"tool_name":"Edit","tool_input":{"file_path":"README.md"}}`,
+			want: "deny",
+		},
+		{
+			name: "claude readonly git restore denied",
+			raw:  `{"cwd":"/Users/dev/repo","transcript_path":` + strconvQuote(claudeReadonlyTranscript) + `,"tool_name":"Bash","tool_input":{"command":"git restore README.md"}}`,
+			want: "deny",
+		},
+		{
+			name: "claude readonly gh pr review allowed",
+			raw:  `{"cwd":"/Users/dev/repo","transcript_path":` + strconvQuote(claudeReadonlyTranscript) + `,"tool_name":"Bash","tool_input":{"command":"gh pr review 91 --comment -b ok"}}`,
+			want: "allow",
+		},
+	}
+	for _, tc := range claudePayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			var p hook.Payload
+			if err := json.Unmarshal([]byte(tc.raw), &p); err != nil {
+				t.Fatalf("unmarshal failed: %v", err)
+			}
+			if d := hook.Evaluate(p, hook.DefaultExemptLabels); d.Decision != tc.want {
+				t.Fatalf("got %+v, want %q", d, tc.want)
+			}
+		})
+	}
+}
+
+func strconvQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}
