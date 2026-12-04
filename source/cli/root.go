@@ -5,34 +5,75 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 
 	"github.com/spf13/cobra"
 
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
+const (
+	groupPipeline = "pipeline"
+	groupSetup    = "setup"
+	groupInternal = "internal"
+)
+
 // NewRootCommand constructs the root `andon` Cobra command tree.
 func NewRootCommand() *cobra.Command {
+	var showVersion bool
+
 	root := &cobra.Command{
-		Use:           "andon",
-		Short:         "Andon — stateless GitHub foundation CLI and automated verification gate for AI-native engineering pipelines (Init / Doctor / Update / Auto / Issue / PR / Task / Worktree / Hook / Skill / Guide / Version)",
+		Use:   "andon",
+		Short: "Andon — stateless GitHub foundation CLI and automated verification gate for AI-native engineering pipelines",
+		Example: strings.Trim(`
+  andon status
+  andon auto
+  andon issue check 34
+  andon pr create --title "feat: ..." --body-file pr.md`, "\n"),
 		SilenceUsage:  true,
 		SilenceErrors: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if showVersion {
+				fmt.Fprintln(cmd.OutOrStdout(), shared.BuildInfo().String())
+				return nil
+			}
+			return cmd.Help()
+		},
 	}
 
-	root.AddCommand(
-		NewInitCommand(),
-		NewDoctorCommand(),
-		NewUpdateCommand(),
+	root.Flags().BoolVarP(&showVersion, "version", "v", false, "Print andon build version metadata")
+
+	root.AddGroup(
+		&cobra.Group{ID: groupPipeline, Title: "Pipeline Operations:"},
+		&cobra.Group{ID: groupSetup, Title: "Onboarding & Maintenance:"},
+		&cobra.Group{ID: groupInternal, Title: "Internal & Utilities:"},
+	)
+
+	addGrouped := func(groupID string, cmds ...*cobra.Command) {
+		for _, c := range cmds {
+			c.GroupID = groupID
+			root.AddCommand(c)
+		}
+	}
+
+	addGrouped(groupPipeline,
+		NewStatusCommand(),
 		NewAutoCommand(),
 		NewIssueCommand(),
 		NewPRCommand(),
 		NewTaskCommand(),
 		NewWorktreeCommand(),
-		NewHookCommand(),
+	)
+	addGrouped(groupSetup,
+		NewInitCommand(),
+		NewDoctorCommand(),
+		NewUpdateCommand(),
 		NewSkillCommand(),
-		newGuideCmd(),
 		newVersionCmd(),
+	)
+	addGrouped(groupInternal,
+		newGuideCmd(),
+		NewHookCommand(),
 	)
 
 	return root
@@ -57,6 +98,12 @@ func newGuideCmd() *cobra.Command {
 		Use:   "guide <design|implement|ci|review|manage>",
 		Short: "Print a stage skill specification (checks ANDON_SKILL_DIR, then .agents/skills/andon-<role>, then embedded SkillsFS)",
 		Args:  cobra.ExactArgs(1),
+		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {
+			if len(args) != 0 {
+				return nil, cobra.ShellCompDirectiveNoFileComp
+			}
+			return shared.ManagedSkillRoles, cobra.ShellCompDirectiveNoFileComp
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
 			root, err := shared.RepoRoot()
 			if err != nil {
