@@ -2,13 +2,78 @@
 
 纯 Go、彻底无状态的 Business Harness（软件工程治理护栏）CLI，仅依赖 `git` 与 `gh`，采用「全局单二进制 CLI（内嵌阶段 Skill 与接入模板）+ 项目级独立阶段 Skill（`.agents/skills/reed-*`）+ 项目根目录 `reed.yaml`」三件套分发模型，驱动设计、开发、CI、独立验收与合并收口闭环。
 
-## 安装、卸载与测试
+## 安装与卸载
+
+安装脚本与预编译包**仅安装单一 `reed` 二进制文件**，并在落盘前强制校验 `SHA256SUMS`（校验失败直接中止且不破坏已有二进制），**绝不写入全局 `~/.agents/skills/`**。
+
+### macOS / Linux 一键安装
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AwayerCode/ReedHarness/main/scripts/install.sh | sh
+```
+
+可选环境变量：
+
+```bash
+# 指定版本与安装目录（默认最新版本，安装目录默认 ~/.local/bin）
+curl -fsSL https://raw.githubusercontent.com/AwayerCode/ReedHarness/main/scripts/install.sh | REED_VERSION=v0.4.0 BINDIR=/usr/local/bin sh
+```
+
+### Windows (PowerShell) 一键安装
+
+兼容 Windows PowerShell 5.1 与 PowerShell 7+（默认安装至 `%LOCALAPPDATA%\Programs\reed\bin` 并自动追加至用户 `PATH`）：
+
+```powershell
+irm https://raw.githubusercontent.com/AwayerCode/ReedHarness/main/scripts/install.ps1 | iex
+```
+
+可选环境变量：
+
+```powershell
+$env:REED_VERSION = "v0.4.0"
+$env:REED_BINDIR  = "$env:LOCALAPPDATA\Programs\reed\bin"
+irm https://raw.githubusercontent.com/AwayerCode/ReedHarness/main/scripts/install.ps1 | iex
+```
+
+### 通过 `go install` 安装
+
+需已安装 Go 1.24+：
+
+```bash
+go install github.com/AwayerCode/ReedHarness/cmd/reed@latest
+```
+
+### GitHub Release 手动安装
+
+1. 前往 [GitHub Releases](https://github.com/AwayerCode/ReedHarness/releases) 下载对应平台归档包与 `SHA256SUMS`：
+   - macOS / Linux：`reed_<version>_<darwin|linux>_<amd64|arm64>.tar.gz`
+   - Windows：`reed_<version>_windows_<amd64|arm64>.zip`
+2. 校验 SHA256 校验和：
+   - macOS / Linux：`sha256sum -c SHA256SUMS --ignore-missing`（或 `shasum -a 256 -c SHA256SUMS --ignore-missing`）
+   - Windows PowerShell：`(Get-FileHash .\reed_<version>_windows_amd64.zip -Algorithm SHA256).Hash` 并与 `SHA256SUMS` 对应行比对
+3. 解压并将 `reed`（或 `reed.exe`）放入 `PATH` 目录，运行 `reed version` 验证。
+
+### 源码构建、测试与本地打包
 
 ```bash
 make test       # 运行 go vet 与全量单元测试（-race）
-make install    # 编译并安装到 ~/.local/bin/reed（通过 -ldflags 注入 version/commit/date，支持 BINDIR=... 覆盖）
+make install    # 纯 Go（CGO_ENABLED=0）编译并安装到 ~/.local/bin/reed（支持 BINDIR=... 覆盖）
+make dist       # 交叉编译 6 平台归档包（.tar.gz / .zip）与 SHA256SUMS 至 dist/
+make clean      # 清理 dist/ 产物目录
 make uninstall  # 卸载 $(BINDIR)/reed
 ```
+
+### 升级与卸载
+
+- **升级二进制与同步项目 Skill**：重新运行上述一键安装命令即可原子替换 `reed` 二进制；在已接入的业务仓库内执行以下命令同步内嵌阶段 Skill 并自检：
+  ```bash
+  reed skill install --force
+  reed doctor
+  ```
+- **卸载**：
+  - macOS / Linux：`rm -f ~/.local/bin/reed`（或在源码目录运行 `make uninstall`；若曾自定义 `BINDIR`，删除对应路径下的 `reed`）
+  - Windows PowerShell：`Remove-Item -Force "$env:LOCALAPPDATA\Programs\reed\bin\reed.exe"`（按需在环境变量中移除 `%LOCALAPPDATA%\Programs\reed\bin`）
+  - 如需同时移除某个项目内的阶段 Skill，请在卸载二进制前于该项目根目录运行 `reed skill uninstall`。
 
 ## 项目接入
 
