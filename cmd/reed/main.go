@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -13,6 +14,7 @@ import (
 	"github.com/AwayerCode/ReedHarness/internal/issue"
 	"github.com/AwayerCode/ReedHarness/internal/pr"
 	"github.com/AwayerCode/ReedHarness/internal/shared"
+	"github.com/AwayerCode/ReedHarness/internal/skill"
 	"github.com/AwayerCode/ReedHarness/internal/task"
 	"github.com/AwayerCode/ReedHarness/internal/worktree"
 )
@@ -20,9 +22,9 @@ import (
 func newGuideCmd() *cobra.Command {
 	return &cobra.Command{
 		Use:   "guide <design|implement|ci|review|manage>",
-		Short: "输出阶段 Skill 规范（优先 REED_SKILL_DIR，其次项目级 .agents/skills/reed-<role>，最后过渡回退全局 ~/.agents/skills/reed-<role>）",
+		Short: "输出阶段 Skill 规范（优先 REED_SKILL_DIR，其次项目级 .agents/skills/reed-<role>，最后二进制内嵌 SkillsFS 兜底）",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) error {
 			root, err := shared.RepoRoot()
 			if err != nil {
 				root = ""
@@ -31,10 +33,34 @@ func newGuideCmd() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("[reed-guide] %w", err)
 			}
-			fmt.Println(text)
+			fmt.Fprintln(cmd.OutOrStdout(), text)
 			return nil
 		},
 	}
+}
+
+func newVersionCmd() *cobra.Command {
+	var jsonOut bool
+	cmd := &cobra.Command{
+		Use:   "version",
+		Short: "输出 reed 构建版本信息（支持 --json）",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			info := shared.BuildInfo()
+			if jsonOut {
+				b, err := json.MarshalIndent(info, "", "  ")
+				if err != nil {
+					return fmt.Errorf("[reed-version] %w", err)
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), string(b))
+				return nil
+			}
+			fmt.Fprintln(cmd.OutOrStdout(), info.String())
+			return nil
+		},
+	}
+	cmd.Flags().BoolVar(&jsonOut, "json", false, "以 JSON 格式输出版本信息")
+	return cmd
 }
 
 func main() {
@@ -43,7 +69,7 @@ func main() {
 
 	root := &cobra.Command{
 		Use:           "reed",
-		Short:         "软件工程与业务治理 CLI（Issue / PR / Task / Worktree / Guide / Hook）",
+		Short:         "软件工程与业务治理 CLI（Issue / PR / Task / Worktree / Skill / Guide / Hook / Version）",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -54,7 +80,9 @@ func main() {
 		task.NewCommand(),
 		worktree.NewCommand(),
 		hook.NewCommand(),
+		skill.NewCommand(),
 		newGuideCmd(),
+		newVersionCmd(),
 	)
 
 	if err := root.ExecuteContext(ctx); err != nil {
