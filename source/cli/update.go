@@ -16,16 +16,19 @@ func NewUpdateCommand() *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "update",
-		Short: "Update the andon CLI binary (SHA256-verified) and sync project-level skills in one step",
-		Args:  cobra.NoArgs,
+		Use:          "update",
+		Short:        "Update the andon CLI binary (SHA256-verified) and sync project-level skills in one step",
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		Example:      "  andon update\n  andon update --dry-run --json\n  andon update --skills-only",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			report, err := workspace.RunUpdate(cmd.Context(), opts)
 			if report != nil {
+				out := cmd.OutOrStdout()
 				if jsonOut {
-					_ = writeJSON(cmd.OutOrStdout(), report)
+					_ = writeJSON(out, report)
 				} else {
-					fmt.Fprint(cmd.OutOrStdout(), report.FormatText())
+					fmt.Fprint(out, report.FormatTextWithColor(shouldUseColor(out)))
 				}
 			}
 			if err != nil {

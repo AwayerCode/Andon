@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strconv"
 	"strings"
@@ -22,11 +23,21 @@ type ReviewOptions struct {
 	OutPath       string
 	JSONOut       bool
 	DryRun        bool
+	Stdout        io.Writer
+	Stderr        io.Writer
 }
 
 // RunReview validates Issue/PR contracts, guards against redundant re-reviews,
 // and emits a full or incremental headless review task packet.
 func RunReview(ctx context.Context, opts ReviewOptions) error {
+	outW := opts.Stdout
+	if outW == nil {
+		outW = os.Stdout
+	}
+	errW := opts.Stderr
+	if errW == nil {
+		errW = os.Stderr
+	}
 	cfg, err := shared.LoadConfig()
 	if err != nil {
 		return err
@@ -268,7 +279,7 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 		if outPath != "" {
 			payload["outPath"] = outPath
 		}
-		return shared.PrintJSON(payload)
+		return shared.WriteJSON(outW, payload)
 	}
 
 	if outPath != "" {
@@ -294,14 +305,14 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 		} else {
 			payload["prompt"] = prompt
 		}
-		return shared.PrintJSON(payload)
+		return shared.WriteJSON(outW, payload)
 	}
 
 	if outPath != "" {
-		fmt.Fprintf(os.Stderr, "[andon-task] Wrote review task packet for PR #%d (Issue #%d) to %s (%d bytes)\n", prInfo.Number, iss.Number, outPath, len(prompt))
+		fmt.Fprintf(errW, "[andon-task] Wrote review task packet for PR #%d (Issue #%d) to %s (%d bytes)\n", prInfo.Number, iss.Number, outPath, len(prompt))
 		return nil
 	}
 
-	fmt.Print(prompt)
+	fmt.Fprint(outW, prompt)
 	return nil
 }

@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -31,11 +32,21 @@ type ImplementOptions struct {
 	OutPath  string
 	JSONOut  bool
 	DryRun   bool
+	Stdout   io.Writer
+	Stderr   io.Writer
 }
 
 // RunImplement validates the Issue contract, optionally syncs the board to In Progress,
 // and emits the headless implementation task packet.
 func RunImplement(ctx context.Context, opts ImplementOptions) error {
+	outW := opts.Stdout
+	if outW == nil {
+		outW = os.Stdout
+	}
+	errW := opts.Stderr
+	if errW == nil {
+		errW = os.Stderr
+	}
 	cfg, err := shared.LoadConfig()
 	if err != nil {
 		return err
@@ -134,18 +145,18 @@ func RunImplement(ctx context.Context, opts ImplementOptions) error {
 		if outPath != "" {
 			payload["outPath"] = outPath
 		}
-		return shared.PrintJSON(payload)
+		return shared.WriteJSON(outW, payload)
 	}
 
 	statusSynced := false
 	if hasBoard && !exempt {
 		if metaErr != nil {
-			fmt.Fprintf(os.Stderr, "[andon-task][warn] failed to fetch board metadata (continuing to generate task packet): %v\n", metaErr)
+			fmt.Fprintf(errW, "[andon-task][warn] failed to fetch board metadata (continuing to generate task packet): %v\n", metaErr)
 		} else if err := github.AddAndSetStatus(ctx, cfg, iss.URL, "in-progress", meta); err != nil {
-			fmt.Fprintf(os.Stderr, "[andon-task][warn] failed to set Issue #%d to In Progress (continuing to generate task packet): %v\n", iss.Number, err)
+			fmt.Fprintf(errW, "[andon-task][warn] failed to set Issue #%d to In Progress (continuing to generate task packet): %v\n", iss.Number, err)
 		} else {
 			statusSynced = true
-			fmt.Fprintf(os.Stderr, "[andon-issue] Synced Issue #%d to Project #%d (%s)\n", iss.Number, cfg.Board.ProjectNumber, cfg.Board.Statuses["in-progress"])
+			fmt.Fprintf(errW, "[andon-issue] Synced Issue #%d to Project #%d (%s)\n", iss.Number, cfg.Board.ProjectNumber, cfg.Board.Statuses["in-progress"])
 		}
 	}
 
@@ -169,14 +180,14 @@ func RunImplement(ctx context.Context, opts ImplementOptions) error {
 		} else {
 			payload["prompt"] = prompt
 		}
-		return shared.PrintJSON(payload)
+		return shared.WriteJSON(outW, payload)
 	}
 
 	if outPath != "" {
-		fmt.Fprintf(os.Stderr, "[andon-task] Wrote implementation task packet for Issue #%d to %s (%d bytes)\n", iss.Number, outPath, len(prompt))
+		fmt.Fprintf(errW, "[andon-task] Wrote implementation task packet for Issue #%d to %s (%d bytes)\n", iss.Number, outPath, len(prompt))
 		return nil
 	}
 
-	fmt.Print(prompt)
+	fmt.Fprint(outW, prompt)
 	return nil
 }
