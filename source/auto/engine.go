@@ -1,9 +1,7 @@
 package auto
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,7 +20,6 @@ const (
 	DefaultMaxRounds  = 3
 	DefaultInterval   = 30 * time.Second
 	DefaultParallel   = 2
-	maxLogBufferLines = 250
 )
 
 // Stage describes the live derived engineering stage for an open Issue.
@@ -403,6 +400,21 @@ func (a AgentSpec) Display() string {
 	return strings.Join(parts, " ")
 }
 
+// ShortLabel returns a compact "agent / model" label for stage dividers and modal metadata.
+func (a AgentSpec) ShortLabel() string {
+	if a.Name == "" {
+		return "(none)"
+	}
+	for i := 0; i < len(a.Args)-1; i++ {
+		if a.Args[i] == "--model" || a.Args[i] == "-m" {
+			if m := strings.TrimSpace(a.Args[i+1]); m != "" {
+				return a.Name + " / " + m
+			}
+		}
+	}
+	return a.Name
+}
+
 // BuildAgentSpec turns a semantic {agent, model, effort} config into the concrete headless
 // CLI invocation (with stream-json logging and non-interactive approval flags) for agy, claude, or codex.
 // Full command strings containing whitespace (e.g. "my-agent --flag") are preserved verbatim.
@@ -557,290 +569,6 @@ func splitCommandLine(s string) []string {
 	}
 	flush()
 	return out
-}
-
-// LogBuffer stores a bounded, thread-safe stream of worker log lines for the TUI log viewer.
-type LogBuffer struct {
-	mu    sync.Mutex
-	lines []string
-}
-
-// Append adds a line to the ring buffer.
-func (l *LogBuffer) Append(line string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	trimmed := strings.TrimRight(line, "\r\n")
-	if len(l.lines) >= maxLogBufferLines {
-		l.lines = append(l.lines[1:], trimmed)
-	} else {
-		l.lines = append(l.lines, trimmed)
-	}
-}
-
-// Lines returns a snapshot copy of all buffered lines.
-func (l *LogBuffer) Lines() []string {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	out := make([]string, len(l.lines))
-	copy(out, l.lines)
-	return out
-}
-
-type logLineWriter struct {
-	mu          sync.Mutex
-	buf         []byte
-	logs        *LogBuffer
-	parseStream bool
-}
-
-func (w *logLineWriter) emitLine(raw string) {
-	if w.parseStream {
-		for _, formatted := range FormatStreamLogLine(raw) {
-			w.logs.Append(formatted)
-		}
-		return
-	}
-	w.logs.Append(raw)
-}
-
-func (w *logLineWriter) Write(p []byte) (int, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	w.buf = append(w.buf, p...)
-	for {
-		idx := bytes.IndexByte(w.buf, '\n')
-		if idx < 0 {
-			break
-		}
-		line := strings.TrimRight(string(w.buf[:idx]), "\r")
-		w.emitLine(line)
-		w.buf = w.buf[idx+1:]
-	}
-	return len(p), nil
-}
-
-func (w *logLineWriter) Flush() {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if len(w.buf) > 0 {
-		w.emitLine(strings.TrimRight(string(w.buf), "\r\n"))
-		w.buf = nil
-	}
-}
-
-// FormatStreamLogLine extracts concise human-readable progress lines from JSONL events
-// emitted by `agy --output-format stream-json`, `claude --output-format stream-json`,
-// and `codex exec --json`. Non-JSON lines pass through verbatim.
-func FormatStreamLogLine(raw string) []string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return nil
-	}
-	if !strings.HasPrefix(trimmed, "{") {
-		return []string{raw}
-	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
-		return []string{raw}
-	}
-
-	// Antigravity (`agy --output-format stream-json`) uses top-level `"event": "init" | "step_update" | "result"`.
-	if agyEvent, ok := obj["event"].(string); ok && agyEvent != "" {
-		return extractAgyStreamLines(agyEvent, obj)
-	}
-
-	evType, _ := obj["type"].(string)
-	switch evType {
-	case "assistant":
-		return extractAssistantStreamLines(obj)
-	case "tool_use", "tool_call":
-		if line := formatToolCallEvent(obj); line != "" {
-			return []string{line}
-		}
-		return nil
-	case "result":
-		if isErr, _ := obj["is_error"].(bool); isErr {
-			if msg := firstNonEmptyString(obj, "result", "error", "message"); msg != "" {
-				return []string{"[error] " + clipLogSnippet(msg, 140)}
-			}
-		}
-		if res := firstNonEmptyString(obj, "result", "text"); res != "" {
-			return []string{"[done] " + clipLogSnippet(res, 140)}
-		}
-		return nil
-	case "item.started", "item.completed":
-		return extractCodexItemLines(obj)
-	case "error":
-		if msg := firstNonEmptyString(obj, "message", "error"); msg != "" {
-			return []string{"[error] " + clipLogSnippet(msg, 140)}
-		}
-		return nil
-	case "system", "user", "thread.started", "turn.started", "turn.completed":
-		return nil
-	default:
-		if text := firstNonEmptyString(obj, "text", "delta", "message"); text != "" {
-			return []string{clipLogSnippet(text, 140)}
-		}
-		return nil
-	}
-}
-
-func extractAgyStreamLines(ev string, obj map[string]any) []string {
-	switch ev {
-	case "init":
-		if initObj, ok := obj["init"].(map[string]any); ok {
-			if model := firstNonEmptyString(initObj, "model"); model != "" {
-				return []string{"[session] model=" + model}
-			}
-		}
-		return nil
-	case "step_update":
-		su, ok := obj["step_update"].(map[string]any)
-		if !ok {
-			return nil
-		}
-		stepType := firstNonEmptyString(su, "step_type")
-		state := firstNonEmptyString(su, "state")
-		if stepType == "user_input" {
-			return nil
-		}
-		if delta := firstNonEmptyString(su, "text_delta"); delta != "" {
-			return []string{"[agent] " + clipLogSnippet(delta, 140)}
-		}
-		if toolName := firstNonEmptyString(su, "tool_name", "name"); toolName != "" {
-			if state == "" || state == "ACTIVE" || state == "RUNNING" {
-				summary := firstNonEmptyString(su, "command", "CommandLine", "path", "Path", "summary")
-				if summary != "" {
-					return []string{fmt.Sprintf("[tool] %s: %s", toolName, clipLogSnippet(summary, 110))}
-				}
-				return []string{"[tool] " + toolName}
-			}
-			return nil
-		}
-		if stepType != "" && stepType != "agent_response" && (state == "ACTIVE" || state == "DONE") {
-			return []string{fmt.Sprintf("[step] %s (%s)", stepType, strings.ToLower(state))}
-		}
-		return nil
-	case "result":
-		if resObj, ok := obj["result"].(map[string]any); ok {
-			status := firstNonEmptyString(resObj, "status")
-			resp := firstNonEmptyString(resObj, "response", "error")
-			if resp != "" {
-				return []string{fmt.Sprintf("[done] %s: %s", status, clipLogSnippet(resp, 120))}
-			}
-			if status != "" {
-				return []string{"[done] " + status}
-			}
-		}
-		return nil
-	default:
-		return nil
-	}
-}
-
-func extractAssistantStreamLines(obj map[string]any) []string {
-	msg, _ := obj["message"].(map[string]any)
-	content, _ := msg["content"].([]any)
-	if len(content) == 0 {
-		if text := firstNonEmptyString(obj, "text", "content"); text != "" {
-			return []string{"[agent] " + clipLogSnippet(text, 140)}
-		}
-		return nil
-	}
-	var out []string
-	for _, block := range content {
-		m, ok := block.(map[string]any)
-		if !ok {
-			continue
-		}
-		bType, _ := m["type"].(string)
-		switch bType {
-		case "tool_use":
-			if line := formatToolCallEvent(m); line != "" {
-				out = append(out, line)
-			}
-		case "text":
-			if text, _ := m["text"].(string); strings.TrimSpace(text) != "" {
-				out = append(out, "[agent] "+clipLogSnippet(text, 140))
-			}
-		}
-	}
-	return out
-}
-
-func formatToolCallEvent(m map[string]any) string {
-	name := firstNonEmptyString(m, "name", "tool_name")
-	if name == "" {
-		return ""
-	}
-	var input map[string]any
-	if v, ok := m["input"].(map[string]any); ok {
-		input = v
-	} else if v, ok := m["args"].(map[string]any); ok {
-		input = v
-	}
-	summary := firstNonEmptyString(input, "CommandLine", "command", "Path", "file_path", "path", "description", "Prompt", "prompt", "query")
-	if summary != "" {
-		return fmt.Sprintf("[tool] %s: %s", name, clipLogSnippet(summary, 110))
-	}
-	return "[tool] " + name
-}
-
-func extractCodexItemLines(obj map[string]any) []string {
-	item, ok := obj["item"].(map[string]any)
-	if !ok {
-		return nil
-	}
-	// Antigravity (`agy --output-format stream-json`) uses top-level `"event": "init" | "step_update" | "result"`.
-	if agyEvent, ok := obj["event"].(string); ok && agyEvent != "" {
-		return extractAgyStreamLines(agyEvent, obj)
-	}
-
-	evType, _ := obj["type"].(string)
-	iType, _ := item["type"].(string)
-	switch iType {
-	case "command_execution":
-		if evType == "item.started" {
-			if cmd := firstNonEmptyString(item, "command"); cmd != "" {
-				return []string{"[cmd] " + clipLogSnippet(cmd, 120)}
-			}
-		}
-		return nil
-	case "agent_message":
-		if text := firstNonEmptyString(item, "text"); text != "" {
-			return []string{"[agent] " + clipLogSnippet(text, 140)}
-		}
-		return nil
-	case "reasoning":
-		if text := firstNonEmptyString(item, "text"); text != "" {
-			return []string{"[think] " + clipLogSnippet(text, 120)}
-		}
-		return nil
-	}
-	return nil
-}
-
-func firstNonEmptyString(m map[string]any, keys ...string) string {
-	if m == nil {
-		return ""
-	}
-	for _, k := range keys {
-		if s, ok := m[k].(string); ok {
-			if trimmed := strings.TrimSpace(s); trimmed != "" {
-				return trimmed
-			}
-		}
-	}
-	return ""
-}
-
-func clipLogSnippet(s string, maxChars int) string {
-	clean := strings.Join(strings.Fields(s), " ")
-	runes := []rune(clean)
-	if len(runes) <= maxChars {
-		return clean
-	}
-	return string(runes[:maxChars-1]) + "…"
 }
 
 // BuildCoordinatorPrompt constructs the prompt handed to the Coordinator Agent

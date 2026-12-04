@@ -60,6 +60,8 @@ var (
 	styleCardID      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("248"))
 	styleBodyText    = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
 	styleMuted       = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	styleLogErr      = lipgloss.NewStyle().Foreground(colorSignalRed)
+	styleLogDone     = lipgloss.NewStyle().Foreground(colorSignalGreen)
 	styleModalClose  = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237"))
 	styleLogBox      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorModalBorder).Background(colorModalBg).Padding(0, 1)
 )
@@ -387,50 +389,117 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 	item, ok := m.findModalItem()
 	var lines []string
 	var heading string
+	var metaParts []string
+
 	if !ok {
 		heading = "Card Details"
+		metaParts = append(metaParts, "unavailable")
 		lines = []string{"Item no longer present."}
-	} else if w, running := m.active[item.IssueNumber]; running {
-		heading = fmt.Sprintf("Live Logs · #%d (%s · %s)", item.IssueNumber, w.Item.Stage, formatDurationShort(m.now.Sub(w.StartedAt)))
-		lines = w.Logs.Lines()
-	} else if rec, exists := m.history[item.IssueNumber]; exists && rec.Logs != nil {
-		heading = fmt.Sprintf("Last Run · #%d (%s)", item.IssueNumber, rec.Stage)
-		lines = rec.Logs.Lines()
 	} else {
-		heading = fmt.Sprintf("Issue #%d (%s)", item.IssueNumber, item.Stage)
-		lines = []string{
-			"Title:  " + item.IssueTitle,
-			"URL:    " + item.IssueURL,
-			"Stage:  " + string(item.Stage),
-			"Detail: " + item.Detail,
+		heading = fmt.Sprintf("Issue #%d · %s", item.IssueNumber, item.IssueTitle)
+
+		var logs *LogBuffer
+		w, running := m.active[item.IssueNumber]
+		rec, hasHistory := m.history[item.IssueNumber]
+
+		if running {
+			logs = w.Logs
+			metaParts = append(metaParts, "LIVE "+string(w.Item.Stage))
+		} else if hasHistory {
+			if rec.Err != "" {
+				metaParts = append(metaParts, "FAILED "+string(rec.Stage))
+			} else {
+				metaParts = append(metaParts, "DONE "+string(rec.Stage))
+			}
+			logs = rec.Logs
+		} else {
+			metaParts = append(metaParts, string(item.Stage))
 		}
-		if len(item.Scope) > 0 {
-			lines = append(lines, "Scope:  "+strings.Join(item.Scope, ", "))
+		if logs == nil && m.logsByIssue != nil {
+			logs = m.logsByIssue[item.IssueNumber]
 		}
-		if item.PRURL != "" {
-			lines = append(lines, "PR:     "+item.PRURL)
+
+		if item.PRNumber > 0 {
+			metaParts = append(metaParts, fmt.Sprintf("PR #%d", item.PRNumber))
+		} else {
+			metaParts = append(metaParts, "no PR")
 		}
 		if item.CISummary != "" {
-			lines = append(lines, "CI:     "+item.CISummary)
+			metaParts = append(metaParts, item.CISummary)
+		}
+		if running {
+			metaParts = append(metaParts, formatDurationShort(m.now.Sub(w.StartedAt)))
+		} else if hasHistory {
+			metaParts = append(metaParts, rec.FinishedAt.Format("15:04:05"))
+		}
+
+		agentLabel := m.opts.Agent.ShortLabel()
+		if running && w.Agent.Name != "" {
+			agentLabel = w.Agent.ShortLabel()
+		} else if hasHistory && rec.Agent.Name != "" {
+			agentLabel = rec.Agent.ShortLabel()
+		}
+		if item.Stage == StageClose {
+			agentLabel = "deterministic"
+		}
+		if agentLabel != "" && agentLabel != "(none)" {
+			metaParts = append(metaParts, agentLabel)
+		}
+
+		if logs != nil {
+			lines = logs.Lines()
+			if running {
+				if sub, hasSub := logs.LatestSubagent(); hasSub {
+					if tail := ReadSubagentTranscriptTail("", sub.ConversationID, 8); len(tail) > 0 {
+						shortID := sub.ConversationID
+						if len(shortID) > 8 {
+							shortID = shortID[:8]
+						}
+						subHeader := fmt.Sprintf("── subagent (%s) ──", shortID)
+						if sub.Role != "" {
+							subHeader = fmt.Sprintf("── subagent: %s (%s) ──", sub.Role, shortID)
+						}
+						lines = append(lines, subHeader)
+						lines = append(lines, tail...)
+					}
+				}
+			}
+			if len(lines) == 0 {
+				lines = []string{"(waiting for coordinator output...)"}
+			}
+		} else {
+			lines = []string{
+				"Title:  " + item.IssueTitle,
+				"URL:    " + item.IssueURL,
+				"Stage:  " + string(item.Stage),
+				"Detail: " + item.Detail,
+			}
+			if len(item.Scope) > 0 {
+				lines = append(lines, "Scope:  "+strings.Join(item.Scope, ", "))
+			}
+			if item.PRURL != "" {
+				lines = append(lines, "PR:     "+item.PRURL)
+			}
+			if item.CISummary != "" {
+				lines = append(lines, "CI:     "+item.CISummary)
+			}
+			lines = append(lines, "", "(No console output yet — switch line ON to dispatch)")
 		}
 	}
 
-	outerW := totalW * 2 / 3
-	if outerW < 56 {
-		outerW = minInt(totalW-4, 56)
+	outerW := totalW * 4 / 5
+	if outerW < 60 {
+		outerW = minInt(totalW-4, 60)
 	}
-	if outerW > 88 {
-		outerW = 88
+	if outerW > 104 {
+		outerW = 104
 	}
 	if outerW > totalW-4 {
 		outerW = maxInt(30, totalW-4)
 	}
 	innerTextW := maxInt(20, outerW-4)
 
-	maxBodyLines := maxInt(5, totalH-10)
-	if len(lines) == 0 {
-		lines = []string{"(waiting for coordinator output...)"}
-	}
+	maxBodyLines := maxInt(5, totalH-11)
 	totalLines := len(lines)
 	maxScroll := maxInt(0, totalLines-maxBodyLines)
 	scroll := minInt(maxInt(0, m.modalScroll), maxScroll)
@@ -441,13 +510,14 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 
 	bodyRendered := make([]string, len(visibleLines))
 	for i, l := range visibleLines {
-		bodyRendered[i] = styleBodyText.Render(truncateText(l, innerTextW))
+		bodyRendered[i] = renderModalLogLine(l, innerTextW)
 	}
 
 	closeLabel := "[×]"
 	headText := truncateText(heading, maxInt(10, innerTextW-lipgloss.Width(closeLabel)-1))
 	headPad := maxInt(1, innerTextW-lipgloss.Width(headText)-lipgloss.Width(closeLabel))
 	titleRow := stylePrimaryText.Render(headText) + strings.Repeat(" ", headPad) + styleModalClose.Render(closeLabel)
+	metaRow := styleMuted.Render(truncateText(strings.Join(metaParts, " · "), innerTextW))
 	divider := styleMuted.Render(strings.Repeat("─", innerTextW))
 	footerHint := "Click outside / [×] / Esc to close"
 	if totalLines > maxBodyLines {
@@ -457,6 +527,7 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 
 	content := strings.Join([]string{
 		titleRow,
+		metaRow,
 		divider,
 		strings.Join(bodyRendered, "\n"),
 		divider,
@@ -471,6 +542,24 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 	x1 := maxInt(1, (totalW-actualW)/2)
 	y1 := maxInt(1, (totalH-actualH)/2)
 	return modal, rect{x1: x1, y1: y1, x2: x1 + actualW - 1, y2: y1 + actualH - 1}
+}
+
+func renderModalLogLine(line string, width int) string {
+	clipped := truncateText(line, width)
+	switch {
+	case strings.HasPrefix(line, "─── "):
+		return stylePrimaryText.Render(clipped)
+	case strings.Contains(line, "] $ ") || strings.Contains(line, "] [cmd] "):
+		return stylePrimaryText.Render(clipped)
+	case strings.Contains(line, "] [error]") || strings.HasPrefix(line, "ERROR:") || strings.HasPrefix(line, "EXIT ERROR:") || strings.HasPrefix(line, "ANDON:"):
+		return styleLogErr.Render(clipped)
+	case strings.Contains(line, "] [done]"):
+		return styleLogDone.Render(clipped)
+	case strings.HasPrefix(line, "↳ ") || strings.HasPrefix(line, "── subagent") || strings.Contains(line, "] [subagent]") || strings.HasPrefix(line, "| ") || strings.Contains(line, "] | "):
+		return styleMuted.Render(clipped)
+	default:
+		return styleBodyText.Render(clipped)
+	}
 }
 
 func overlayModal(baseView, modal string, x, y, totalW int) string {
