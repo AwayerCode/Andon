@@ -22,6 +22,11 @@ func (i IssueSummary) LabelNames() []string {
 	return extractLabelNames(i.Labels)
 }
 
+// PipelineLabels parses canonical state:* and stage:* labels attached to the issue.
+func (i IssueSummary) PipelineLabels() PipelineLabelState {
+	return ParsePipelineLabels(i.LabelNames())
+}
+
 // PRSummary represents an open GitHub Pull Request returned by `gh pr list`.
 type PRSummary struct {
 	Number            int                 `json:"number"`

@@ -20,8 +20,9 @@ func newIssueCreateCmd() *cobra.Command {
 	var opts github.CreateIssueOptions
 	cmd := &cobra.Command{
 		Use:   "create",
-		Short: "Validate Issue YAML contract and create a GitHub Issue",
+		Short: "Validate Issue YAML contract and create a GitHub Issue with pipeline labels",
 		Example: `  andon issue create -t "feat: add widget" -F issue.md
+  andon issue create --design -t "feat: explore widget" -F raw-idea.md
   andon issue template | andon issue create -t "feat: add widget" -F -
   andon issue create -t "chore: typo" -F - -l exempt:trivial --json < notes.md`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -34,6 +35,7 @@ func newIssueCreateCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&opts.Title, "title", "t", "", "Issue title")
 	cmd.Flags().StringVarP(&opts.BodyFile, "body-file", "F", "", "Path to Issue body markdown file (or - for stdin)")
 	cmd.Flags().StringArrayVarP(&opts.Labels, "label", "l", nil, "Issue labels (repeatable or comma-separated)")
+	cmd.Flags().BoolVar(&opts.Design, "design", false, "Allow creating a raw design-stage Issue without a YAML contract (initializes state:ready + stage:design)")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Preview commands without executing")
 	cmd.Flags().BoolVar(&opts.JSONOut, "json", false, "Output structured JSON")
 	return cmd
@@ -43,7 +45,7 @@ func newIssueUpdateCmd() *cobra.Command {
 	var opts github.UpdateIssueOptions
 	cmd := &cobra.Command{
 		Use:   "update <issue#>",
-		Short: "Validate Issue YAML contract and update Issue body",
+		Short: "Validate Issue YAML contract, update Issue body, and advance stage:design to stage:implement",
 		Example: `  andon issue update 42 -F updated-issue.md
   cat updated-issue.md | andon issue update 42 -F - --json`,
 		Args: cobra.ExactArgs(1),

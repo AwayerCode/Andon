@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,7 +69,10 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 
 	normalizedLabels := shared.SplitLabels(opts.Labels)
 	exempt := cfg.IsPRExempt(normalizedLabels, base)
-	var linkedIssue any
+	var (
+		linkedIssue    any
+		linkedIssueNum int
+	)
 	if !exempt {
 		fields, err := shared.ValidateYAMLContract(body, cfg.PR.RequiredKeys, "PR")
 		if err != nil {
@@ -79,6 +83,30 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 			return fmt.Errorf("[andon-pr] PR top YAML issue field must be a valid Issue number (e.g. \"#123\"), got: %v", fields["issue"])
 		}
 		linkedIssue = num
+		linkedIssueNum = num
+	}
+
+	var labelPlan LabelTransitionPlan
+	if !exempt && !opts.Draft && linkedIssueNum > 0 {
+		issInfo, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
+			"issue", "view", strconv.Itoa(linkedIssueNum), "--json", "number,url,labels")
+		if err != nil {
+			return fmt.Errorf("[andon-pr] failed to inspect linked Issue #%d: %w", linkedIssueNum, err)
+		}
+		issueLabels := extractLabelNames(issInfo.Labels)
+		if !cfg.IsIssueExempt(issueLabels) {
+			parsed := ParsePipelineLabels(issueLabels)
+			if parsed.Stage == LabelStageImplement {
+				targetState := LabelStateInProgress
+				if slices.Contains(parsed.States, LabelStateBlocked) {
+					targetState = LabelStateBlocked
+				}
+				labelPlan, err = PlanIssueLabelTransition(linkedIssueNum, issueLabels, targetState, LabelStageVerify)
+				if err != nil {
+					return fmt.Errorf("[andon-pr] %w", err)
+				}
+			}
+		}
 	}
 
 	prArgs := []string{"pr", "create", "--base", base, "--title", title, "--body-file", bodyArg}
@@ -89,18 +117,25 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 		prArgs = append(prArgs, "--draft")
 	}
 
+	commands := [][]string{append([]string{"gh"}, prArgs...)}
+	if !labelPlan.IsNoop() {
+		commands = append(commands, append([]string{"gh"}, labelPlan.EditArgs()...))
+	}
+
 	outW, _ := resolveWriters(opts.Stdout, opts.Stderr)
 	cwd, _ := os.Getwd()
 	if opts.DryRun {
-		return shared.WriteJSON(outW, map[string]any{
+		payload := map[string]any{
 			"dryRun":      true,
 			"action":      "create",
 			"exempt":      exempt,
 			"linkedIssue": linkedIssue,
 			"base":        base,
 			"cwd":         cwd,
-			"commands":    [][]string{append([]string{"gh"}, prArgs...)},
-		})
+			"commands":    commands,
+		}
+		attachLabelTransitionJSON(payload, labelPlan)
+		return shared.WriteJSON(outW, payload)
 	}
 
 	// Run `gh pr create` in the caller's working directory (e.g. an implementation worktree) so it targets the active branch.
@@ -113,18 +148,28 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 	if err != nil {
 		return fmt.Errorf("[andon-pr] %w", err)
 	}
+	if !labelPlan.IsNoop() {
+		if err := applyLabelTransitionPlan(ctx, cfg.RepoRoot, labelPlan); err != nil {
+			return fmt.Errorf("[andon-pr] %w", err)
+		}
+	}
 	if opts.JSONOut {
 		prURL, prNum := extractCreatedPRURL(out)
-		return shared.WriteJSON(outW, map[string]any{
+		payload := map[string]any{
 			"action":      "create",
 			"pr":          prNum,
 			"url":         prURL,
 			"exempt":      exempt,
 			"linkedIssue": linkedIssue,
 			"base":        base,
-		})
+		}
+		attachLabelTransitionJSON(payload, labelPlan)
+		return shared.WriteJSON(outW, payload)
 	}
 	_, _ = fmt.Fprintln(outW, out)
+	if !labelPlan.IsNoop() {
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s, %s)\n", linkedIssueNum, labelPlan.State, labelPlan.Stage)
+	}
 	return nil
 }
 
@@ -203,7 +248,8 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 	if prErr != nil {
 		return fmt.Errorf("[andon-pr] %w", prErr)
 	}
-	issueExempt := cfg.IsIssueExempt(extractLabelNames(issInfo.Labels))
+	issueLabels := extractLabelNames(issInfo.Labels)
+	issueExempt := cfg.IsIssueExempt(issueLabels)
 
 	if prData.BaseRefName != cfg.PR.TargetBranch {
 		return fmt.Errorf("[andon-pr] PR #%d targets branch %q, expected configured targetBranch %q", prData.Number, prData.BaseRefName, cfg.PR.TargetBranch)
@@ -235,6 +281,14 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		}
 	}
 
+	var labelPlan LabelTransitionPlan
+	if !issueExempt && ParsePipelineLabels(issueLabels).HasAny() {
+		labelPlan, err = PlanIssueLabelTransition(issInfo.Number, issueLabels, LabelStateDone, LabelStageDone)
+		if err != nil {
+			return fmt.Errorf("[andon-pr] %w", err)
+		}
+	}
+
 	canDeleteHeadBranch := !prData.IsCrossRepository && !cfg.IsProtectedBranch(prData.HeadRefName)
 
 	var planned [][]string
@@ -243,6 +297,9 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 	}
 	if issInfo.State != "CLOSED" {
 		planned = append(planned, []string{"gh", "issue", "close", strconv.Itoa(issInfo.Number), "--comment", fmt.Sprintf("Merged via PR #%d", prData.Number)})
+	}
+	if !labelPlan.IsNoop() {
+		planned = append(planned, append([]string{"gh"}, labelPlan.EditArgs()...))
 	}
 	if canDeleteHeadBranch {
 		planned = append(planned, []string{"git", "push", "origin", "--delete", prData.HeadRefName})
@@ -253,7 +310,7 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 
 	outW, errW := resolveWriters(opts.Stdout, opts.Stderr)
 	if opts.DryRun {
-		return shared.WriteJSON(outW, map[string]any{
+		payload := map[string]any{
 			"dryRun":   true,
 			"action":   "close",
 			"issue":    issInfo.Number,
@@ -262,7 +319,9 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 			"url":      prData.URL,
 			"exempt":   issueExempt,
 			"commands": planned,
-		})
+		}
+		attachLabelTransitionJSON(payload, labelPlan)
+		return shared.WriteJSON(outW, payload)
 	}
 
 	// 1. Merge PR without --delete-branch so an active worktree checkout does not cause a non-zero exit.
@@ -300,6 +359,13 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		return fmt.Errorf("[andon-pr] %w", closeErr)
 	}
 
+	// 3. Synchronize pipeline Issue labels to state:done + stage:done.
+	if !labelPlan.IsNoop() {
+		if err := applyLabelTransitionPlan(ctx, cfg.RepoRoot, labelPlan); err != nil {
+			return fmt.Errorf("[andon-pr] %w", err)
+		}
+	}
+
 	var warnings []string
 	if remoteErr != nil && !remoteRefNotExistRe.MatchString(remoteErr.Error()) {
 		warnings = append(warnings, fmt.Sprintf("failed to delete remote branch %s (please verify manually): %v", prData.HeadRefName, remoteErr))
@@ -318,7 +384,7 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		_, _ = fmt.Fprintf(errW, "[andon-pr][warn] %s\n", w)
 	}
 	if opts.JSONOut {
-		return shared.WriteJSON(outW, map[string]any{
+		payload := map[string]any{
 			"action":       "close",
 			"issue":        issInfo.Number,
 			"issueUrl":     issInfo.URL,
@@ -327,7 +393,9 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 			"exempt":       issueExempt,
 			"removedLocal": removedLocal,
 			"warnings":     warnings,
-		})
+		}
+		attachLabelTransitionJSON(payload, labelPlan)
+		return shared.WriteJSON(outW, payload)
 	}
 
 	if issueExempt {
@@ -336,6 +404,9 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 	} else {
 		_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, Issue #%d closed.\n",
 			prData.Number, cfg.PR.TargetBranch, issInfo.Number)
+	}
+	if !labelPlan.IsNoop() {
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s, %s)\n", issInfo.Number, labelPlan.State, labelPlan.Stage)
 	}
 	if removedLocal {
 		_, _ = fmt.Fprintf(outW, "[andon-pr] Deleted local branch: %s\n", prData.HeadRefName)

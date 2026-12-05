@@ -1,10 +1,17 @@
 package tests
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/AwayerCode/Andon/source/github"
+	"github.com/AwayerCode/Andon/source/shared"
 )
 
 func TestExtractStructuredVerdict(t *testing.T) {
@@ -164,5 +171,132 @@ func TestEvaluateCIChecks(t *testing.T) {
 	})
 	if !okRes.OK {
 		t.Fatalf("expected passing CI checks, got: %+v", okRes)
+	}
+}
+
+func TestPRGate_CloseLabelSyncRespectsGatesAndForce(t *testing.T) {
+	repoRoot, _ := setupTestRepo(t)
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(repoRoot); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	prBody := "```yaml\\nissue: \\\"#55\\\"\\ndeviations: none\\nevidence:\\n  - \\\"ok\\\"\\n```"
+
+	var (
+		mu           sync.Mutex
+		ghCalls      []string
+		reviewsJSON  string
+		checksJSON   string
+		failCloseIss bool
+	)
+
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		cmdStr := name + " " + strings.Join(args, " ")
+		if name == "git" {
+			if len(args) >= 2 && args[0] == "rev-parse" {
+				return repoRoot, "", nil
+			}
+			return "", "", nil
+		}
+		if name == "gh" && len(args) >= 2 {
+			mu.Lock()
+			ghCalls = append(ghCalls, cmdStr)
+			revSnap := reviewsJSON
+			chkSnap := checksJSON
+			failClose := failCloseIss
+			mu.Unlock()
+			switch args[0] + " " + args[1] {
+			case "issue view":
+				return `{"number":55,"url":"https://github.com/o/r/issues/55","state":"OPEN","labels":[{"name":"state:in-progress"},{"name":"stage:verify"}]}`, "", nil
+			case "pr view":
+				return `{"number":99,"url":"https://github.com/o/r/pull/99","body":"` + prBody + `","state":"OPEN","isDraft":false,"isCrossRepository":false,"baseRefName":"dev","headRefName":"feat/issue-55","headRefOid":"abc1234","reviewDecision":"","reviews":` + revSnap + `,"comments":[],"statusCheckRollup":` + chkSnap + `}`, "", nil
+			case "pr merge", "label create", "issue edit":
+				return "", "", nil
+			case "issue close":
+				if failClose {
+					return "", "api error", errors.New("exit 1")
+				}
+				return "", "", nil
+			}
+		}
+		return "", "", errors.New("unexpected command: " + cmdStr)
+	})
+	defer restore()
+
+	assertNoLabelMutations := func(t *testing.T, calls []string) {
+		t.Helper()
+		for _, c := range calls {
+			if strings.HasPrefix(c, "gh label create ") || strings.HasPrefix(c, "gh issue edit ") {
+				t.Fatalf("expected zero label mutations on failed gate/close, got calls: %v", calls)
+			}
+		}
+	}
+
+	// 1. Failing review gate blocks close and performs zero label mutations
+	ghCalls = nil
+	reviewsJSON = `[]`
+	checksJSON = `[{"name":"CI","status":"COMPLETED","conclusion":"SUCCESS"}]`
+	failCloseIss = false
+	if err := github.ClosePR(context.Background(), github.ClosePROptions{
+		IssueRef: "55",
+		PRRef:    "99",
+		Stdout:   &bytes.Buffer{},
+		Stderr:   &bytes.Buffer{},
+	}); err == nil || !strings.Contains(err.Error(), "review gate failed") {
+		t.Fatalf("expected review gate failure, got: %v", err)
+	}
+	assertNoLabelMutations(t, ghCalls)
+
+	// 2. Failing CI gate blocks close and performs zero label mutations
+	ghCalls = nil
+	reviewsJSON = `[{"state":"APPROVED","body":"## Verdict: APPROVE","commit":{"oid":"abc1234"},"submittedAt":"2026-01-01T00:00:00Z"}]`
+	checksJSON = `[{"name":"CI","status":"COMPLETED","conclusion":"FAILURE"}]`
+	if err := github.ClosePR(context.Background(), github.ClosePROptions{
+		IssueRef: "55",
+		PRRef:    "99",
+		Stdout:   &bytes.Buffer{},
+		Stderr:   &bytes.Buffer{},
+	}); err == nil || !strings.Contains(err.Error(), "CI gate failed") {
+		t.Fatalf("expected CI gate failure, got: %v", err)
+	}
+	assertNoLabelMutations(t, ghCalls)
+
+	// 3. Issue close failure aborts before transitioning labels to state:done + stage:done
+	ghCalls = nil
+	checksJSON = `[{"name":"CI","status":"COMPLETED","conclusion":"SUCCESS"}]`
+	failCloseIss = true
+	if err := github.ClosePR(context.Background(), github.ClosePROptions{
+		IssueRef: "55",
+		PRRef:    "99",
+		Stdout:   &bytes.Buffer{},
+		Stderr:   &bytes.Buffer{},
+	}); err == nil {
+		t.Fatal("expected error when gh issue close fails")
+	}
+	assertNoLabelMutations(t, ghCalls)
+
+	// 4. --force bypasses gates and transitions stage:verify -> state:done + stage:done
+	ghCalls = nil
+	reviewsJSON = `[]`
+	checksJSON = `[{"name":"CI","status":"COMPLETED","conclusion":"FAILURE"}]`
+	failCloseIss = false
+	var outBuf bytes.Buffer
+	if err := github.ClosePR(context.Background(), github.ClosePROptions{
+		IssueRef: "55",
+		PRRef:    "99",
+		Force:    true,
+		Stdout:   &outBuf,
+		Stderr:   &bytes.Buffer{},
+	}); err != nil {
+		t.Fatalf("force ClosePR failed: %v", err)
+	}
+	wantEdit := "gh issue edit 55 --remove-label state:in-progress --remove-label stage:verify --add-label state:done --add-label stage:done"
+	if !slices.Contains(ghCalls, wantEdit) {
+		t.Fatalf("expected force close to apply %q, got calls: %v", wantEdit, ghCalls)
+	}
+	if !strings.Contains(outBuf.String(), "state:done, stage:done") {
+		t.Fatalf("expected force close text output to report state:done/stage:done, got:\n%s", outBuf.String())
 	}
 }
