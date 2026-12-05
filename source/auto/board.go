@@ -53,6 +53,7 @@ type BoardOptions struct {
 	SwitchBranchFn       func(ctx context.Context, repoRoot, devBranch string) error
 	PlanClearFn          func(ctx context.Context, cfg *shared.Config, openPRBranches map[string]bool) ClearPlan
 	ExecClearFn          func(ctx context.Context, repoRoot string, plan ClearPlan) ClearResult
+	InspectWIPFn         func(ctx context.Context, repoRoot string, issueNumber int, prBranch string) *WorktreeWIP
 	MenubarSocketPath    string
 	MenubarDriverFactory func() MenubarDriver
 	TransientBackoffs    []time.Duration // optional backoff schedule for transient startup failures; nil defaults to [5s, 15s]
@@ -88,6 +89,7 @@ type finishedRecord struct {
 	CheckPending   bool
 	FinishedAt     time.Time
 	Err            string
+	WIP            *WorktreeWIP
 	Logs           *LogBuffer
 }
 
@@ -122,6 +124,7 @@ type (
 		issueNumber int
 		stage       Stage
 		err         error
+		wip         *WorktreeWIP
 	}
 	// MenubarActionMsg routes a macOS menu bar action (ON/PAUSE/OFF/Refresh) into BoardModel.
 	MenubarActionMsg struct {
@@ -194,6 +197,9 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 	}
 	if opts.ExecClearFn == nil {
 		opts.ExecClearFn = ExecuteClear
+	}
+	if opts.InspectWIPFn == nil {
+		opts.InspectWIPFn = InspectIssueWorktreeWIP
 	}
 
 	state := LineOff
@@ -575,12 +581,18 @@ func (m *BoardModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Agent:          w.Agent,
 			StartSignature: w.StartSignature,
 			FinishedAt:     time.Now(),
+			WIP:            msg.wip,
 			Logs:           w.Logs,
 		}
 		if msg.err != nil {
 			delete(m.retries, msg.issueNumber)
 			rec.Err = msg.err.Error()
-			m.statusNote = fmt.Sprintf("ANDON: Issue #%d (%s) failed: %v", msg.issueNumber, msg.stage, msg.err)
+			if msg.wip != nil {
+				m.statusNote = fmt.Sprintf("ANDON: Issue #%d (%s) failed — WIP: %d dirty, %d unpushed (%s)",
+					msg.issueNumber, msg.stage, msg.wip.DirtyFiles, msg.wip.UnpushedCommits, msg.wip.Path)
+			} else {
+				m.statusNote = fmt.Sprintf("ANDON: Issue #%d (%s) failed: %v", msg.issueNumber, msg.stage, msg.err)
+			}
 		} else {
 			delete(m.retries, msg.issueNumber)
 			rec.CheckPending = true
@@ -634,7 +646,7 @@ func (m *BoardModel) setLineState(target LineState) tea.Cmd {
 	switch target {
 	case LineOn:
 		if m.opts.Agent.Name == "" {
-			m.statusNote = "Cannot start line: no headless coordinator agent configured (set auto.default.agent in andon.yaml or pass --agent)"
+			m.statusNote = "Cannot start line: no headless agent configured (set auto.default.agent in andon.yaml or pass --agent)"
 			return nil
 		}
 		if dev := m.configuredDevBranch(); dev != "" && m.opts.Config != nil && m.opts.Config.RepoRoot != "" {
@@ -808,6 +820,11 @@ func (m *BoardModel) effectiveStageTimeout(stage Stage) time.Duration {
 	return timeout
 }
 
+var (
+	errManualLineOff = errors.New("stopped by manual line OFF")
+	errIdleStall     = errors.New("stopped by idle stall watchdog")
+)
+
 func (m *BoardModel) effectiveIdleTimeout() time.Duration {
 	if m.opts.IdleTimeoutExplicit && m.opts.IdleTimeout > 0 {
 		return m.opts.IdleTimeout
@@ -846,7 +863,14 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 
 	ceiling := m.effectiveStageTimeout(item.Stage)
 	idleTimeout := m.effectiveIdleTimeout()
-	wctx, cancel := context.WithTimeout(m.ctx, ceiling)
+	baseCtx, manualCancel := context.WithCancelCause(m.ctx)
+	timeoutCtx, timeoutCancel := context.WithTimeout(baseCtx, ceiling)
+	wctx, idleCancel := context.WithCancelCause(timeoutCtx)
+	cancel := func() {
+		manualCancel(errManualLineOff)
+		idleCancel(errManualLineOff)
+		timeoutCancel()
+	}
 	if m.logsByIssue == nil {
 		m.logsByIssue = make(map[int]*LogBuffer)
 	}
@@ -878,6 +902,12 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 
 	autoClose := m.opts.AutoClose
 	execFn := m.opts.ExecFn
+	inspectWIPFn := m.opts.InspectWIPFn
+	parentCtx := m.ctx
+	repoRoot := ""
+	if cfg != nil {
+		repoRoot = cfg.RepoRoot
+	}
 	brainRoot := m.opts.SubagentBrainRoot
 	return func() tea.Msg {
 		var idleTriggered atomic.Bool
@@ -929,7 +959,7 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 						}
 						if time.Since(lastAct) >= idleTimeout {
 							idleTriggered.Store(true)
-							cancel()
+							idleCancel(errIdleStall)
 							return
 						}
 					}
@@ -942,7 +972,7 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 			close(stopWatchdog)
 			<-watchdogDone
 		}
-		if m.ctx.Err() == nil {
+		if parentCtx.Err() == nil {
 			if err != nil && idleTriggered.Load() {
 				logs.Append(fmt.Sprintf("[watchdog] stage %s stalled with no output for %s; worker terminated", item.Stage, idleTimeout))
 				err = fmt.Errorf("stage %s stalled (no activity for %s)", item.Stage, idleTimeout)
@@ -951,10 +981,26 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 				err = fmt.Errorf("stage %s timed out after %s", item.Stage, ceiling)
 			}
 		}
+		var wip *WorktreeWIP
+		if err != nil && !errors.Is(context.Cause(wctx), errManualLineOff) && item.IsWriteStage() && inspectWIPFn != nil && parentCtx.Err() == nil {
+			wipCtx, wipCancel := context.WithTimeout(parentCtx, 3*time.Second)
+			inspected := inspectWIPFn(wipCtx, repoRoot, item.IssueNumber, item.PRHeadRef)
+			wipCancel()
+			if inspected != nil && (inspected.DirtyFiles > 0 || inspected.UnpushedCommits > 0) {
+				wip = inspected
+				branchLabel := inspected.Branch
+				if branchLabel == "" {
+					branchLabel = "(detached)"
+				}
+				logs.Append(fmt.Sprintf("[wip] preserved worktree %s (branch %s: %d dirty file(s), %d unpushed commit(s))",
+					inspected.Path, branchLabel, inspected.DirtyFiles, inspected.UnpushedCommits))
+			}
+		}
 		return workerDoneMsg{
 			issueNumber: item.IssueNumber,
 			stage:       item.Stage,
 			err:         err,
+			wip:         wip,
 		}
 	}
 }
@@ -983,6 +1029,7 @@ func (m *BoardModel) stopAllWorkers() int {
 func (m *BoardModel) resetFailureLocks() {
 	for _, rec := range m.history {
 		rec.Err = ""
+		rec.WIP = nil
 		rec.CheckPending = false
 	}
 	clear(m.fixAttempts)
@@ -990,7 +1037,7 @@ func (m *BoardModel) resetFailureLocks() {
 }
 
 // reconcileHistoryWithSnapshot enforces two safety invariants after each GitHub scan:
-//  1. Circuit-break tasks whose coordinator exited 0 without advancing GitHub state
+//  1. Circuit-break tasks whose worker exited 0 without advancing GitHub state
 //     (or exceeded MaxRounds fix attempts across StageFix -> StageWaitCI/StageReview -> StageFix
 //     cycles) to prevent infinite token burn.
 //  2. Automatically clear stale failure/circuit-breaker locks whenever remote GitHub state changes
@@ -1017,7 +1064,7 @@ func (m *BoardModel) reconcileHistoryWithSnapshot(snap *Snapshot) {
 		if rec.CheckPending {
 			rec.CheckPending = false
 			if rec.StartSignature != "" && curSig == rec.StartSignature {
-				rec.Err = fmt.Sprintf("ANDON: coordinator exited 0 for %s without advancing GitHub state (paused; toggle OFF→ON or push new state to retry)", rec.Stage)
+				rec.Err = fmt.Sprintf("ANDON: worker exited 0 for %s without advancing GitHub state (paused; toggle OFF→ON or push new state to retry)", rec.Stage)
 				if rec.Logs != nil {
 					rec.Logs.Append(rec.Err)
 				}
@@ -1028,6 +1075,7 @@ func (m *BoardModel) reconcileHistoryWithSnapshot(snap *Snapshot) {
 		if rec.Err != "" {
 			if rec.StartSignature != "" && curSig != rec.StartSignature {
 				rec.Err = ""
+				rec.WIP = nil
 				rec.StartSignature = curSig
 				delete(m.fixAttempts, num)
 			}

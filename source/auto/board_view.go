@@ -62,6 +62,7 @@ var (
 	styleBodyText    = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
 	styleMuted       = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 	styleLogErr      = lipgloss.NewStyle().Foreground(colorSignalRed)
+	styleLogWarn     = lipgloss.NewStyle().Foreground(colorSignalAmber)
 	styleLogDone     = lipgloss.NewStyle().Foreground(colorSignalGreen)
 	stylePillBlocked = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(colorSignalRed).Padding(0, 1)
 	stylePillRunning = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
@@ -470,6 +471,7 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 	var lines []string
 	var heading string
 	var metaParts []string
+	var wipBanner string
 
 	if !ok {
 		heading = "Card Details"
@@ -495,6 +497,14 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 				metaParts = append(metaParts, "DONE "+string(rec.Stage))
 			}
 			logs = rec.Logs
+			if rec.WIP != nil {
+				branchLabel := rec.WIP.Branch
+				if branchLabel == "" {
+					branchLabel = "(detached)"
+				}
+				wipBanner = fmt.Sprintf("WIP preserved: %s (%s, %d dirty, %d unpushed)",
+					rec.WIP.Path, branchLabel, rec.WIP.DirtyFiles, rec.WIP.UnpushedCommits)
+			}
 		} else {
 			metaParts = append(metaParts, string(item.Stage))
 		}
@@ -580,7 +590,14 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 	outerW := minInt(desiredW, maxInt(18, totalW-2))
 	innerTextW := maxInt(10, outerW-4)
 
-	maxBodyLines := maxInt(5, totalH-11)
+	var wipRows []string
+	if wipBanner != "" {
+		for _, wl := range wrapText(wipBanner, innerTextW, 2) {
+			wipRows = append(wipRows, styleLogWarn.Render(wl))
+		}
+	}
+
+	maxBodyLines := maxInt(4, totalH-11-len(wipRows))
 	totalLines := len(lines)
 	maxScroll := maxInt(0, totalLines-maxBodyLines)
 	scroll := minInt(maxInt(0, m.modalScroll), maxScroll)
@@ -606,14 +623,15 @@ func (m *BoardModel) buildLogModal(totalW, totalH int) (string, rect) {
 	}
 	footerRow := styleMuted.Render(truncateText(footerHint, innerTextW))
 
-	content := strings.Join([]string{
-		titleRow,
-		metaRow,
+	headerParts := []string{titleRow, metaRow}
+	headerParts = append(headerParts, wipRows...)
+	headerParts = append(headerParts,
 		divider,
 		strings.Join(bodyRendered, "\n"),
 		divider,
 		footerRow,
-	}, "\n")
+	)
+	content := strings.Join(headerParts, "\n")
 
 	modal := styleLogBox.Width(outerW - 2).Render(content)
 	modalLines := strings.Split(modal, "\n")
@@ -634,6 +652,8 @@ func renderModalLogLine(line string, width int) string {
 		return stylePrimaryText.Render(clipped)
 	case strings.Contains(line, "] [error]") || strings.HasPrefix(line, "ERROR:") || strings.HasPrefix(line, "EXIT ERROR:") || strings.HasPrefix(line, "ANDON:"):
 		return styleLogErr.Render(clipped)
+	case strings.HasPrefix(line, "[wip] ") || strings.HasPrefix(line, "[watchdog] "):
+		return styleLogWarn.Render(clipped)
 	case strings.Contains(line, "] [done]"):
 		return styleLogDone.Render(clipped)
 	case strings.HasPrefix(line, "↳ ") || strings.HasPrefix(line, "── subagent") || strings.Contains(line, "] [subagent]") || strings.HasPrefix(line, "| ") || strings.Contains(line, "] | "):

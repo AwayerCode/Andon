@@ -27,43 +27,53 @@ type ReviewOptions struct {
 	Stderr        io.Writer
 }
 
-// RunReview validates Issue/PR contracts, guards against redundant re-reviews,
-// and emits a full or incremental headless review task packet.
-func RunReview(ctx context.Context, opts ReviewOptions) error {
-	outW := opts.Stdout
-	if outW == nil {
-		outW = os.Stdout
-	}
-	errW := opts.Stderr
-	if errW == nil {
-		errW = os.Stderr
-	}
-	cfg, err := shared.LoadConfig()
+type reviewPacketResult struct {
+	issueNumber                int
+	prNumber                   int
+	round                      int
+	reviewMode                 string
+	workspaceMode              string
+	sinceSHA                   string
+	headRefOID                 string
+	inlinedPriorRequestChanges bool
+	prompt                     string
+}
+
+// BuildReviewPacket validates Issue/PR contracts, guards against redundant re-reviews,
+// and returns the full or incremental headless review task packet.
+func BuildReviewPacket(ctx context.Context, cfg *shared.Config, issueNum, prNum int, workspaceMode string) (string, error) {
+	res, err := prepareReviewPacket(ctx, cfg, issueNum, prNum, "", false, workspaceMode)
 	if err != nil {
-		return err
+		return "", err
 	}
-	issueNum, err := shared.ParsePositiveInt(opts.IssueRef, "issue#")
-	if err != nil {
-		return fmt.Errorf("[andon-task] %w", err)
+	return res.prompt, nil
+}
+
+func prepareReviewPacket(ctx context.Context, cfg *shared.Config, issueNum, prNum int, explicitSince string, sinceChanged bool, rawWorkspaceMode string) (reviewPacketResult, error) {
+	var zero reviewPacketResult
+	if cfg == nil {
+		return zero, fmt.Errorf("[andon-task] config cannot be nil")
 	}
-	prNum, err := shared.ParsePositiveInt(opts.PRRef, "pr#")
-	if err != nil {
-		return fmt.Errorf("[andon-task] %w", err)
+	if issueNum <= 0 {
+		return zero, fmt.Errorf("[andon-task] issue# must be a positive integer")
 	}
-	explicitSince := opts.ExplicitSince
-	if opts.SinceChanged {
+	if prNum <= 0 {
+		return zero, fmt.Errorf("[andon-task] pr# must be a positive integer")
+	}
+	if sinceChanged {
+		var err error
 		explicitSince, err = shared.ParseCommitSHA(explicitSince)
 		if err != nil {
-			return fmt.Errorf("[andon-task] %w", err)
+			return zero, fmt.Errorf("[andon-task] %w", err)
 		}
 	}
 
-	workspaceMode := strings.ToLower(strings.TrimSpace(opts.WorkspaceMode))
+	workspaceMode := strings.ToLower(strings.TrimSpace(rawWorkspaceMode))
 	if workspaceMode == "" {
 		workspaceMode = "readonly"
 	}
 	if workspaceMode != "readonly" && workspaceMode != "isolated" {
-		return fmt.Errorf("[andon-task] --workspace supports only readonly | isolated, got: %q", workspaceMode)
+		return zero, fmt.Errorf("[andon-task] --workspace supports only readonly | isolated, got: %q", workspaceMode)
 	}
 
 	type issueLabel struct {
@@ -114,19 +124,19 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 	wg.Wait()
 
 	if issErr != nil {
-		return fmt.Errorf("[andon-task] %w", issErr)
+		return zero, fmt.Errorf("[andon-task] %w", issErr)
 	}
 	if prErr != nil {
-		return fmt.Errorf("[andon-task] %w", prErr)
+		return zero, fmt.Errorf("[andon-task] %w", prErr)
 	}
 	if strings.ToUpper(strings.TrimSpace(prInfo.State)) != "OPEN" {
-		return fmt.Errorf("[andon-task] PR #%d state is %q; only OPEN PRs can be reviewed", prInfo.Number, prInfo.State)
+		return zero, fmt.Errorf("[andon-task] PR #%d state is %q; only OPEN PRs can be reviewed", prInfo.Number, prInfo.State)
 	}
 	if prInfo.IsDraft {
-		return fmt.Errorf("[andon-task] PR #%d is still a Draft; mark it Ready for review before requesting review", prInfo.Number)
+		return zero, fmt.Errorf("[andon-task] PR #%d is still a Draft; mark it Ready for review before requesting review", prInfo.Number)
 	}
 	if prInfo.BaseRefName != cfg.PR.TargetBranch {
-		return fmt.Errorf("[andon-task] PR #%d targets branch %q, expected configured targetBranch %q", prInfo.Number, prInfo.BaseRefName, cfg.PR.TargetBranch)
+		return zero, fmt.Errorf("[andon-task] PR #%d targets branch %q, expected configured targetBranch %q", prInfo.Number, prInfo.BaseRefName, cfg.PR.TargetBranch)
 	}
 
 	issueLabels := make([]string, 0, len(iss.Labels))
@@ -137,16 +147,16 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 	}
 	if !cfg.IsIssueExempt(issueLabels) {
 		if _, err := shared.ValidateYAMLContract(iss.Body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
-			return fmt.Errorf("[andon-task] %w", err)
+			return zero, fmt.Errorf("[andon-task] %w", err)
 		}
 	}
 	prFields, err := shared.ValidateYAMLContract(prInfo.Body, cfg.PR.RequiredKeys, "PR")
 	if err != nil {
-		return fmt.Errorf("[andon-task] %w", err)
+		return zero, fmt.Errorf("[andon-task] %w", err)
 	}
 	linked, ok := shared.ExtractLinkedIssueNumber(prFields)
 	if !ok || linked != iss.Number {
-		return fmt.Errorf("[andon-task] PR #%d top YAML issue field (%v) does not match argument Issue #%d", prInfo.Number, prFields["issue"], iss.Number)
+		return zero, fmt.Errorf("[andon-task] PR #%d top YAML issue field (%v) does not match argument Issue #%d", prInfo.Number, prFields["issue"], iss.Number)
 	}
 
 	timeline := github.BuildReviewTimeline(prInfo.Reviews, prInfo.Comments)
@@ -170,7 +180,7 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 		if len(short) > 8 {
 			short = short[:8]
 		}
-		return fmt.Errorf("[andon-task] PR #%d has no new commits since the last REQUEST_CHANGES (%s); redundant re-review skipped", prInfo.Number, short)
+		return zero, fmt.Errorf("[andon-task] PR #%d has no new commits since the last REQUEST_CHANGES (%s); redundant re-review skipped", prInfo.Number, short)
 	}
 
 	sinceSHA := explicitSince
@@ -226,7 +236,7 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 
 	reviewGuide, err := shared.ReadRoleSkill(cfg.RepoRoot, "review")
 	if err != nil {
-		return fmt.Errorf("[andon-task] %w", err)
+		return zero, fmt.Errorf("[andon-task] %w", err)
 	}
 
 	promptLines := []string{
@@ -256,25 +266,67 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 	promptLines = append(promptLines, "", "---", "", reviewGuide, "")
 	prompt := strings.Join(promptLines, "\n")
 
+	return reviewPacketResult{
+		issueNumber:                iss.Number,
+		prNumber:                   prInfo.Number,
+		round:                      round,
+		reviewMode:                 reviewMode,
+		workspaceMode:              workspaceMode,
+		sinceSHA:                   sinceSHA,
+		headRefOID:                 prInfo.HeadRefOID,
+		inlinedPriorRequestChanges: shouldInlinePriorReq,
+		prompt:                     prompt,
+	}, nil
+}
+
+// RunReview validates Issue/PR contracts, guards against redundant re-reviews,
+// and emits a full or incremental headless review task packet.
+func RunReview(ctx context.Context, opts ReviewOptions) error {
+	outW := opts.Stdout
+	if outW == nil {
+		outW = os.Stdout
+	}
+	errW := opts.Stderr
+	if errW == nil {
+		errW = os.Stderr
+	}
+	cfg, err := shared.LoadConfig()
+	if err != nil {
+		return err
+	}
+	issueNum, err := shared.ParsePositiveInt(opts.IssueRef, "issue#")
+	if err != nil {
+		return fmt.Errorf("[andon-task] %w", err)
+	}
+	prNum, err := shared.ParsePositiveInt(opts.PRRef, "pr#")
+	if err != nil {
+		return fmt.Errorf("[andon-task] %w", err)
+	}
+
+	res, err := prepareReviewPacket(ctx, cfg, issueNum, prNum, opts.ExplicitSince, opts.SinceChanged, opts.WorkspaceMode)
+	if err != nil {
+		return err
+	}
+
 	var sinceOut any
-	if sinceSHA != "" {
-		sinceOut = sinceSHA
+	if res.sinceSHA != "" {
+		sinceOut = res.sinceSHA
 	}
 
 	outPath := strings.TrimSpace(opts.OutPath)
 	if opts.DryRun {
 		payload := map[string]any{
 			"dryRun":                     true,
-			"issue":                      iss.Number,
-			"pr":                         prInfo.Number,
-			"reviewRound":                round,
-			"reviewMode":                 reviewMode,
-			"workspaceMode":              workspaceMode,
+			"issue":                      res.issueNumber,
+			"pr":                         res.prNumber,
+			"reviewRound":                res.round,
+			"reviewMode":                 res.reviewMode,
+			"workspaceMode":              res.workspaceMode,
 			"sinceSha":                   sinceOut,
-			"headRefOid":                 prInfo.HeadRefOID,
-			"inlinedPriorRequestChanges": shouldInlinePriorReq,
-			"promptBytes":                len(prompt),
-			"prompt":                     prompt,
+			"headRefOid":                 res.headRefOID,
+			"inlinedPriorRequestChanges": res.inlinedPriorRequestChanges,
+			"promptBytes":                len(res.prompt),
+			"prompt":                     res.prompt,
 		}
 		if outPath != "" {
 			payload["outPath"] = outPath
@@ -283,36 +335,36 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 	}
 
 	if outPath != "" {
-		if err := writePromptFile(outPath, prompt); err != nil {
+		if err := writePromptFile(outPath, res.prompt); err != nil {
 			return fmt.Errorf("[andon-task] %w", err)
 		}
 	}
 
 	if opts.JSONOut {
 		payload := map[string]any{
-			"issue":                      iss.Number,
-			"pr":                         prInfo.Number,
-			"reviewRound":                round,
-			"reviewMode":                 reviewMode,
-			"workspaceMode":              workspaceMode,
+			"issue":                      res.issueNumber,
+			"pr":                         res.prNumber,
+			"reviewRound":                res.round,
+			"reviewMode":                 res.reviewMode,
+			"workspaceMode":              res.workspaceMode,
 			"sinceSha":                   sinceOut,
-			"headRefOid":                 prInfo.HeadRefOID,
-			"inlinedPriorRequestChanges": shouldInlinePriorReq,
-			"promptBytes":                len(prompt),
+			"headRefOid":                 res.headRefOID,
+			"inlinedPriorRequestChanges": res.inlinedPriorRequestChanges,
+			"promptBytes":                len(res.prompt),
 		}
 		if outPath != "" {
 			payload["outPath"] = outPath
 		} else {
-			payload["prompt"] = prompt
+			payload["prompt"] = res.prompt
 		}
 		return shared.WriteJSON(outW, payload)
 	}
 
 	if outPath != "" {
-		fmt.Fprintf(errW, "[andon-task] Wrote review task packet for PR #%d (Issue #%d) to %s (%d bytes)\n", prInfo.Number, iss.Number, outPath, len(prompt))
+		fmt.Fprintf(errW, "[andon-task] Wrote review task packet for PR #%d (Issue #%d) to %s (%d bytes)\n", res.prNumber, res.issueNumber, outPath, len(res.prompt))
 		return nil
 	}
 
-	fmt.Fprint(outW, prompt)
+	fmt.Fprint(outW, res.prompt)
 	return nil
 }
