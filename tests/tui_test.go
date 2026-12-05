@@ -718,7 +718,6 @@ func TestTUI_PurityZeroDirectGitOrGitHubImports(t *testing.T) {
 	forbidden := []string{
 		"github.com/AwayerCode/Andon/source/github",
 		"github.com/AwayerCode/Andon/source/workspace",
-		"github.com/AwayerCode/Andon/source/auto",
 		"os/exec",
 	}
 

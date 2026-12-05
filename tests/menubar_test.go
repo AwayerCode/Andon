@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -927,4 +931,55 @@ func TestMenubar_MenuController_MenuDidCloseAndClickOrdering(t *testing.T) {
 			t.Fatal("stale deferred spec must be discarded once superseded by newer rebuild")
 		}
 	})
+}
+
+func TestMenubar_PurityZeroTUIOrGitOrTaskLogs(t *testing.T) {
+	menubarDir := filepath.Join("..", "source", "ui", "menubar")
+	entries, err := os.ReadDir(menubarDir)
+	if err != nil {
+		t.Fatalf("failed reading %s: %v", menubarDir, err)
+	}
+
+	forbiddenImports := []string{
+		"github.com/AwayerCode/Andon/source/github",
+		"github.com/AwayerCode/Andon/source/workspace",
+		"github.com/AwayerCode/Andon/source/ui/tui",
+		"github.com/charmbracelet/bubbletea",
+		"os/exec",
+	}
+
+	fset := token.NewFileSet()
+	checked := 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+			continue
+		}
+		path := filepath.Join(menubarDir, e.Name())
+		file, parseErr := parser.ParseFile(fset, path, nil, 0)
+		if parseErr != nil {
+			t.Fatalf("failed parsing %s: %v", path, parseErr)
+		}
+		checked++
+		for _, imp := range file.Imports {
+			impPath := strings.Trim(imp.Path.Value, `"`)
+			for _, bad := range forbiddenImports {
+				if impPath == bad {
+					t.Errorf("%s imports forbidden package %q; source/ui/menubar must remain a peer observer of source/pipeline.Controller", path, impPath)
+				}
+			}
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if sel.Sel != nil && (sel.Sel.Name == "TaskLogs" || sel.Sel.Name == "ActiveWorkers") {
+				t.Errorf("%s references .%s; source/ui/menubar must consume immutable Snapshot only and never access TaskLogs", path, sel.Sel.Name)
+			}
+			return true
+		})
+	}
+	if checked < 4 {
+		t.Fatalf("expected at least 4 Go files in %s, checked %d", menubarDir, checked)
+	}
 }
