@@ -1,33 +1,36 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/AwayerCode/Andon/source/pipeline"
 	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/ui/menubar"
 	"github.com/AwayerCode/Andon/source/ui/tui"
 )
 
 // NewAutoCommand creates the `andon auto` live TUI whiteboard command.
 func NewAutoCommand() *cobra.Command {
 	var (
-		agentCmd     string
-		parallel     int
-		interval     time.Duration
-		maxRounds    int
-		stageTimeout time.Duration
-		idleTimeout  time.Duration
-		autoClose    bool
-		dryRun       bool
-		demo         bool
-		compact      bool
-		menubar      = runtime.GOOS == "darwin"
+		agentCmd      string
+		parallel      int
+		interval      time.Duration
+		maxRounds     int
+		stageTimeout  time.Duration
+		idleTimeout   time.Duration
+		autoClose     bool
+		dryRun        bool
+		demo          bool
+		compact       bool
+		enableMenubar = runtime.GOOS == "darwin"
 	)
 
 	cmd := &cobra.Command{
@@ -65,13 +68,16 @@ func NewAutoCommand() *cobra.Command {
 					opts.IdleTimeout = idleTimeout
 					opts.IdleTimeoutExplicit = true
 				}
-				// Keep --menubar accepted and compiling until source/ui/menubar migration completes.
-				_ = menubar
 				ctrl := pipeline.NewController(cmd.Context(), opts)
 				defer ctrl.Close()
-				return tui.Run(cmd.Context(), ctrl, tui.Options{
-					Compact:    compact,
-					AgentLabel: opts.Agent.ShortLabel(),
+				return menubar.Run(cmd.Context(), ctrl, menubar.Options{
+					Enabled:   enableMenubar,
+					DevBranch: configuredDevBranch(opts.Config),
+				}, func(runCtx context.Context) error {
+					return tui.Run(runCtx, ctrl, tui.Options{
+						Compact:    compact,
+						AgentLabel: opts.Agent.ShortLabel(),
+					})
 				})
 			}
 
@@ -139,8 +145,6 @@ func NewAutoCommand() *cobra.Command {
 			if agentErr != nil {
 				agentErrMsg = agentErr.Error()
 			}
-			// Keep --menubar accepted and compiling until source/ui/menubar migration completes.
-			_ = menubar
 			autoCloseCopy := autoClose
 			ctrl := pipeline.NewController(cmd.Context(), pipeline.ControllerOptions{
 				Config:               cfg,
@@ -157,10 +161,15 @@ func NewAutoCommand() *cobra.Command {
 			})
 			defer ctrl.Close()
 
-			return tui.Run(cmd.Context(), ctrl, tui.Options{
-				Compact:    compact,
-				AgentLabel: agent.ShortLabel(),
-				AgentErr:   agentErrMsg,
+			return menubar.Run(cmd.Context(), ctrl, menubar.Options{
+				Enabled:   enableMenubar,
+				DevBranch: configuredDevBranch(cfg),
+			}, func(runCtx context.Context) error {
+				return tui.Run(runCtx, ctrl, tui.Options{
+					Compact:    compact,
+					AgentLabel: agent.ShortLabel(),
+					AgentErr:   agentErrMsg,
+				})
 			})
 		},
 	}
@@ -175,9 +184,19 @@ func NewAutoCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Scan live GitHub state and print the dispatch plan as JSON without opening the TUI")
 	cmd.Flags().BoolVar(&demo, "demo", false, "Launch the TUI whiteboard with offline simulated Issues/PRs and workers (zero GitHub/LLM calls)")
 	cmd.Flags().BoolVar(&compact, "compact", false, "Use vertical compact TUI layout (auto-enabled when terminal width < 76 cols)")
-	cmd.Flags().BoolVar(&menubar, "menubar", runtime.GOOS == "darwin", "Attach a merged macOS menu bar status monitor (macOS only; no-op on other platforms)")
+	cmd.Flags().BoolVar(&enableMenubar, "menubar", runtime.GOOS == "darwin", "Attach a merged macOS menu bar status monitor (macOS only; no-op on other platforms)")
 
 	return cmd
+}
+
+func configuredDevBranch(cfg *shared.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	if s := strings.TrimSpace(cfg.Branches.Dev); s != "" {
+		return s
+	}
+	return strings.TrimSpace(cfg.PR.TargetBranch)
 }
 
 func isCharDevice(v any) bool {

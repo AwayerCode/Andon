@@ -1,4 +1,4 @@
-package auto
+package menubar
 
 import (
 	"bufio"
@@ -13,34 +13,334 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/AwayerCode/Andon/source/pipeline"
 )
 
-// MenubarRole describes whether the current `andon auto` process owns the menu bar UI
+// Role describes whether the current `andon auto` process owns the menu bar UI
 // (RoleHost) or forwards state to an existing Host over the ephemeral Unix socket (RoleClient).
-type MenubarRole string
+type Role string
 
 const (
-	RoleHost   MenubarRole = "host"
-	RoleClient MenubarRole = "client"
+	RoleHost   Role = "host"
+	RoleClient Role = "client"
 )
 
-// MenubarDriver abstracts the platform menu bar UI (AppKit on darwin, nil on other OSes).
-type MenubarDriver interface {
+// Driver abstracts the platform menu bar UI (AppKit on darwin, nil on other OSes).
+type Driver interface {
 	Run(ctx context.Context) error
-	Update(spec MenubarMenuSpec)
-	SetOnClick(fn func(targetID string, action MenubarAction))
+	Update(spec MenuSpec)
+	SetOnClick(fn func(targetID string, action Action))
 	Stop()
 }
 
-// DefaultMenubarSocketPath returns the ephemeral per-user Unix domain socket path in os.TempDir().
-func DefaultMenubarSocketPath() string {
+// DefaultSocketPath returns the ephemeral per-user Unix domain socket path in os.TempDir().
+func DefaultSocketPath() string {
 	return filepath.Join(os.TempDir(), fmt.Sprintf("andon-menubar-%d.sock", os.Getuid()))
 }
 
+// Options configures the peer menubar observer attached to a pipeline.Controller.
+type Options struct {
+	Enabled       bool
+	SocketPath    string
+	DevBranch     string
+	DriverFactory func() Driver
+}
+
+// Run attaches a peer menubar observer to ctrl and executes the AppKit status bar loop
+// on the calling goroutine (OS Thread 0 on darwin) while runForeground (typically ui/tui)
+// executes on a child goroutine.
+//
+// When opts.Enabled is false or the current platform provides no menubar driver (non-darwin
+// builds with CGO_ENABLED=0), Run executes runForeground directly without starting IPC or AppKit.
+func Run(ctx context.Context, ctrl *pipeline.Controller, opts Options, runForeground func(context.Context) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	makeDriver := opts.DriverFactory
+	if makeDriver == nil {
+		makeDriver = newPlatformDriver
+	}
+
+	var firstDriver Driver
+	if opts.Enabled {
+		firstDriver = makeDriver()
+	}
+	if firstDriver == nil {
+		if runForeground == nil {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		return runForeground(ctx)
+	}
+
+	peerCtx, cancelPeer := context.WithCancel(ctx)
+	defer cancelPeer()
+
+	var (
+		driverMu sync.RWMutex
+		curDrv   = firstDriver
+	)
+
+	fgStopped := make(chan struct{})
+	fgErrCh := make(chan error, 1)
+	promoteCh := make(chan struct{}, 1)
+	demoteCh := make(chan struct{}, 1)
+
+	var tracker runningTracker
+	projectFrom := func(snap pipeline.Snapshot) ProjectState {
+		now := time.Now()
+		var statusNote, lastErr string
+		if ctrl != nil {
+			statusNote = ctrl.StatusNote()
+			lastErr = ctrl.LastErr()
+		}
+		return ProjectSnapshot(snap, ProjectMeta{
+			DevBranch:  opts.DevBranch,
+			StatusNote: statusNote,
+			LastErr:    lastErr,
+			StartedAt:  tracker.sync(snap, now),
+			Now:        now,
+		})
+	}
+
+	var (
+		snapCh  <-chan pipeline.Snapshot
+		unsub   = func() {}
+		initial ProjectState
+	)
+	if ctrl != nil {
+		snapCh, unsub = ctrl.Subscribe()
+		initial = projectFrom(ctrl.Snapshot())
+	} else {
+		initial = ProjectSnapshot(pipeline.Snapshot{Pipeline: pipeline.PipelineOff}, ProjectMeta{
+			DevBranch: opts.DevBranch,
+			Now:       time.Now(),
+		})
+	}
+	defer unsub()
+
+	var actionWG sync.WaitGroup
+	peer := NewPeer(PeerConfig{
+		SocketPath: opts.SocketPath,
+		Initial:    initial,
+		OnAction: func(action Action) {
+			if ctrl == nil {
+				return
+			}
+			select {
+			case <-fgStopped:
+				return
+			case <-peerCtx.Done():
+				return
+			default:
+			}
+			actionWG.Add(1)
+			go func() {
+				defer actionWG.Done()
+				dispatchControllerAction(peerCtx, ctrl, action)
+			}()
+		},
+		OnPromote: func() {
+			select {
+			case promoteCh <- struct{}{}:
+			default:
+			}
+		},
+		OnDemote: func() {
+			select {
+			case demoteCh <- struct{}{}:
+			default:
+			}
+		},
+		OnUpdate: func(agg Aggregate) {
+			driverMu.RLock()
+			drv := curDrv
+			driverMu.RUnlock()
+			if drv != nil {
+				drv.Update(BuildMenuSpec(agg, time.Now()))
+			}
+		},
+	})
+
+	subDone := make(chan struct{})
+	if snapCh != nil {
+		go func(last ProjectState) {
+			defer close(subDone)
+			for {
+				select {
+				case <-peerCtx.Done():
+					return
+				case <-fgStopped:
+					return
+				case snap, ok := <-snapCh:
+					if !ok {
+						return
+					}
+					st := projectFrom(snap)
+					if projectStateEqual(st, last) {
+						continue
+					}
+					last = st
+					peer.PublishLocalState(st)
+				}
+			}
+		}(initial)
+	} else {
+		close(subDone)
+	}
+
+	go func() {
+		var err error
+		if runForeground != nil {
+			err = runForeground(ctx)
+		} else {
+			<-ctx.Done()
+		}
+		close(fgStopped)
+		fgErrCh <- err
+	}()
+
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		peer.Run(peerCtx)
+	}()
+
+	defer func() {
+		cancelPeer()
+		peer.Close()
+		<-peerDone
+		<-subDone
+		actionWG.Wait()
+	}()
+
+	usedFirst := false
+	for {
+		select {
+		case <-fgStopped:
+			return <-fgErrCh
+		case <-promoteCh:
+			var drv Driver
+			if !usedFirst {
+				usedFirst = true
+				drv = firstDriver
+			} else {
+				drv = makeDriver()
+			}
+			if drv == nil {
+				cancelPeer()
+				peer.Close()
+				return <-fgErrCh
+			}
+			drv.SetOnClick(func(targetID string, action Action) {
+				peer.DispatchAction(targetID, action)
+			})
+			driverMu.Lock()
+			curDrv = drv
+			driverMu.Unlock()
+
+			drv.Update(BuildMenuSpec(peer.CurrentAggregate(), time.Now()))
+
+			hostStop := make(chan struct{})
+			go func(activeDrv Driver) {
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-hostStop:
+						return
+					case <-fgStopped:
+						activeDrv.Stop()
+						return
+					case <-demoteCh:
+						activeDrv.Stop()
+						return
+					case now := <-ticker.C:
+						if peer.HasActiveWorkers() {
+							activeDrv.Update(BuildMenuSpec(peer.CurrentAggregate(), now))
+						}
+					}
+				}
+			}(drv)
+
+			runErr := drv.Run(peerCtx)
+			close(hostStop)
+			if runErr != nil {
+				cancelPeer()
+				peer.Close()
+				return <-fgErrCh
+			}
+			select {
+			case <-fgStopped:
+				return <-fgErrCh
+			default:
+			}
+		}
+	}
+}
+
+func dispatchControllerAction(ctx context.Context, ctrl *pipeline.Controller, action Action) {
+	switch action {
+	case ActionOn:
+		_ = ctrl.SetPipelineState(ctx, pipeline.PipelineOn)
+	case ActionPause:
+		_ = ctrl.SetPipelineState(ctx, pipeline.PipelinePause)
+	case ActionOff:
+		_ = ctrl.SetPipelineState(ctx, pipeline.PipelineOff)
+	case ActionRefresh:
+		_ = ctrl.Refresh(ctx)
+	}
+}
+
+type runningTrackKey struct {
+	stage    pipeline.Stage
+	workKind pipeline.WorkKind
+}
+
+type runningTrackEntry struct {
+	key       runningTrackKey
+	startedAt time.Time
+}
+
+// runningTracker records local observation timestamps when tasks transition into
+// SchedulerRunning in immutable Snapshots, avoiding any calls to TaskLogs or ActiveWorkers.
+type runningTracker struct {
+	entries map[int]runningTrackEntry
+}
+
+func (rt *runningTracker) sync(snap pipeline.Snapshot, now time.Time) map[int]time.Time {
+	if rt.entries == nil {
+		rt.entries = make(map[int]runningTrackEntry)
+	}
+	activeSet := make(map[int]bool)
+	started := make(map[int]time.Time)
+	for _, t := range snap.Tasks {
+		if t.SchedulerStatus != pipeline.SchedulerRunning {
+			continue
+		}
+		activeSet[t.IssueNumber] = true
+		k := runningTrackKey{stage: t.BoardColumn(), workKind: t.WorkKind}
+		if cur, ok := rt.entries[t.IssueNumber]; ok && cur.key == k {
+			started[t.IssueNumber] = cur.startedAt
+		} else {
+			rt.entries[t.IssueNumber] = runningTrackEntry{key: k, startedAt: now}
+			started[t.IssueNumber] = now
+		}
+	}
+	for num := range rt.entries {
+		if !activeSet[num] {
+			delete(rt.entries, num)
+		}
+	}
+	return started
+}
+
 type ipcMessage struct {
-	Type   string               `json:"type"`
-	State  *MenubarProjectState `json:"state,omitempty"`
-	Action MenubarAction        `json:"action,omitempty"`
+	Type   string        `json:"type"`
+	State  *ProjectState `json:"state,omitempty"`
+	Action Action        `json:"action,omitempty"`
 }
 
 type ipcClientConn struct {
@@ -66,28 +366,28 @@ func (c *ipcClientConn) writeFrameLocked(msg ipcMessage) error {
 	return err
 }
 
-// MenubarPeerConfig configures multi-project menu bar IPC election, aggregation, and failover.
-type MenubarPeerConfig struct {
+// PeerConfig configures multi-project menu bar IPC election, aggregation, and failover.
+type PeerConfig struct {
 	SocketPath string
-	Initial    MenubarProjectState
-	OnAction   func(MenubarAction)
+	Initial    ProjectState
+	OnAction   func(Action)
 	OnPromote  func()
 	OnDemote   func()
-	OnUpdate   func(MenubarAggregate)
+	OnUpdate   func(Aggregate)
 }
 
-// MenubarPeer coordinates atomic Host/Client election, multi-project state aggregation,
+// Peer coordinates atomic Host/Client election, multi-project state aggregation,
 // command routing, and automatic Client-to-Host failover over an ephemeral Unix socket.
-type MenubarPeer struct {
-	cfg MenubarPeerConfig
+type Peer struct {
+	cfg PeerConfig
 
 	mu               sync.Mutex
 	closed           bool
 	stopCh           chan struct{}
 	stopOnce         sync.Once
-	role             MenubarRole
-	local            MenubarProjectState
-	projects         map[string]MenubarProjectState
+	role             Role
+	local            ProjectState
+	projects         map[string]ProjectState
 	listener         net.Listener
 	listenerInfo     os.FileInfo
 	clients          map[*ipcClientConn]struct{}
@@ -97,12 +397,12 @@ type MenubarPeer struct {
 	wg sync.WaitGroup
 }
 
-// NewMenubarPeer creates a MenubarPeer ready to run Host/Client election.
-func NewMenubarPeer(cfg MenubarPeerConfig) *MenubarPeer {
+// NewPeer creates a Peer ready to run Host/Client election.
+func NewPeer(cfg PeerConfig) *Peer {
 	if cfg.SocketPath == "" {
-		cfg.SocketPath = DefaultMenubarSocketPath()
+		cfg.SocketPath = DefaultSocketPath()
 	}
-	return &MenubarPeer{
+	return &Peer{
 		cfg:    cfg,
 		stopCh: make(chan struct{}),
 		local:  cfg.Initial,
@@ -110,29 +410,29 @@ func NewMenubarPeer(cfg MenubarPeerConfig) *MenubarPeer {
 }
 
 // Role returns the peer's current elected role (RoleHost, RoleClient, or empty while electing).
-func (p *MenubarPeer) Role() MenubarRole {
+func (p *Peer) Role() Role {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.role
 }
 
 // CurrentAggregate returns the latest aggregated snapshot when acting as Host.
-func (p *MenubarPeer) CurrentAggregate() MenubarAggregate {
+func (p *Peer) CurrentAggregate() Aggregate {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if len(p.projects) == 0 {
 		if p.local.ProjectID == "" {
-			return MenubarAggregate{}
+			return Aggregate{}
 		}
-		return AggregateMenubarProjects(map[string]MenubarProjectState{
+		return AggregateProjects(map[string]ProjectState{
 			p.local.ProjectID: p.local,
 		})
 	}
-	return AggregateMenubarProjects(p.projects)
+	return AggregateProjects(p.projects)
 }
 
 // HasActiveWorkers reports whether any aggregated project currently has running workers.
-func (p *MenubarPeer) HasActiveWorkers() bool {
+func (p *Peer) HasActiveWorkers() bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for _, proj := range p.projects {
@@ -144,7 +444,7 @@ func (p *MenubarPeer) HasActiveWorkers() bool {
 }
 
 // Run executes the election, serving, and failover loop until ctx is cancelled or Close is called.
-func (p *MenubarPeer) Run(ctx context.Context) {
+func (p *Peer) Run(ctx context.Context) {
 	defer p.wg.Wait()
 	for {
 		if p.isStopping(ctx) {
@@ -184,7 +484,7 @@ func (p *MenubarPeer) Run(ctx context.Context) {
 }
 
 // Close initiates non-blocking shutdown of active listeners and connections.
-func (p *MenubarPeer) Close() {
+func (p *Peer) Close() {
 	p.stopOnce.Do(func() {
 		close(p.stopCh)
 	})
@@ -209,16 +509,16 @@ func (p *MenubarPeer) Close() {
 	}
 }
 
-// PublishLocalState records the latest local BoardModel state and either updates the Host
+// PublishLocalState records the latest local projected state and either updates the Host
 // menu bar immediately or sends a JSON state frame to the Host.
-func (p *MenubarPeer) PublishLocalState(st MenubarProjectState) {
+func (p *Peer) PublishLocalState(st ProjectState) {
 	p.mu.Lock()
 	p.local = st
 	role := p.role
 	cc := p.clientConn
 	if role == RoleHost && st.ProjectID != "" {
 		if p.projects == nil {
-			p.projects = make(map[string]MenubarProjectState)
+			p.projects = make(map[string]ProjectState)
 		}
 		p.projects[st.ProjectID] = st
 	}
@@ -233,9 +533,9 @@ func (p *MenubarPeer) PublishLocalState(st MenubarProjectState) {
 	}
 }
 
-// DispatchAction routes a menu bar action from the Host to the local BoardModel, a specific
+// DispatchAction routes a menu bar action from the Host to the local Controller, a specific
 // connected Client (when targetID matches), or all projects (when targetID is "" or "all").
-func (p *MenubarPeer) DispatchAction(targetID string, action MenubarAction) {
+func (p *Peer) DispatchAction(targetID string, action Action) {
 	if action == "" {
 		return
 	}
@@ -267,7 +567,7 @@ func (p *MenubarPeer) DispatchAction(targetID string, action MenubarAction) {
 	}
 }
 
-func (p *MenubarPeer) isStopping(ctx context.Context) bool {
+func (p *Peer) isStopping(ctx context.Context) bool {
 	if ctx != nil && ctx.Err() != nil {
 		return true
 	}
@@ -282,7 +582,7 @@ func (p *MenubarPeer) isStopping(ctx context.Context) bool {
 	return closed
 }
 
-func (p *MenubarPeer) sleep(ctx context.Context, d time.Duration) bool {
+func (p *Peer) sleep(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
 		return !p.isStopping(ctx)
 	}
@@ -302,7 +602,7 @@ func (p *MenubarPeer) sleep(ctx context.Context, d time.Duration) bool {
 	}
 }
 
-func (p *MenubarPeer) elect(ctx context.Context) (MenubarRole, net.Listener, os.FileInfo, net.Conn, error) {
+func (p *Peer) elect(ctx context.Context) (Role, net.Listener, os.FileInfo, net.Conn, error) {
 	dialer := &net.Dialer{Timeout: 300 * time.Millisecond}
 
 	for attempt := 0; attempt < 8; attempt++ {
@@ -377,7 +677,7 @@ func (p *MenubarPeer) elect(ctx context.Context) (MenubarRole, net.Listener, os.
 	return "", nil, nil, nil, fmt.Errorf("menubar election exceeded retries for %s", p.cfg.SocketPath)
 }
 
-func (p *MenubarPeer) serveHost(ctx context.Context, ln net.Listener, lnInfo os.FileInfo) {
+func (p *Peer) serveHost(ctx context.Context, ln net.Listener, lnInfo os.FileInfo) {
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
@@ -390,7 +690,7 @@ func (p *MenubarPeer) serveHost(ctx context.Context, ln net.Listener, lnInfo os.
 	p.listenerInfo = lnInfo
 	p.clients = make(map[*ipcClientConn]struct{})
 	p.clientsByProject = make(map[string]*ipcClientConn)
-	p.projects = make(map[string]MenubarProjectState)
+	p.projects = make(map[string]ProjectState)
 	if p.local.ProjectID != "" {
 		p.projects[p.local.ProjectID] = p.local
 	}
@@ -454,7 +754,7 @@ func (p *MenubarPeer) serveHost(ctx context.Context, ln net.Listener, lnInfo os.
 	}
 }
 
-func (p *MenubarPeer) handleHostClient(cc *ipcClientConn) {
+func (p *Peer) handleHostClient(cc *ipcClientConn) {
 	defer func() {
 		_ = cc.conn.Close()
 		p.removeHostClient(cc)
@@ -474,7 +774,7 @@ func (p *MenubarPeer) handleHostClient(cc *ipcClientConn) {
 	}
 }
 
-func (p *MenubarPeer) updateRemoteClientState(cc *ipcClientConn, st MenubarProjectState) {
+func (p *Peer) updateRemoteClientState(cc *ipcClientConn, st ProjectState) {
 	p.mu.Lock()
 	if p.role != RoleHost || p.closed {
 		p.mu.Unlock()
@@ -494,7 +794,7 @@ func (p *MenubarPeer) updateRemoteClientState(cc *ipcClientConn, st MenubarProje
 	p.notifyUpdate()
 }
 
-func (p *MenubarPeer) removeHostClient(cc *ipcClientConn) {
+func (p *Peer) removeHostClient(cc *ipcClientConn) {
 	p.mu.Lock()
 	delete(p.clients, cc)
 	changed := false
@@ -511,7 +811,7 @@ func (p *MenubarPeer) removeHostClient(cc *ipcClientConn) {
 	}
 }
 
-func (p *MenubarPeer) serveClient(ctx context.Context, conn net.Conn) {
+func (p *Peer) serveClient(ctx context.Context, conn net.Conn) {
 	cc := &ipcClientConn{conn: conn}
 	// Hold writeMu before publishing clientConn so the initial snapshot frame is always
 	// ordered before any concurrent PublishLocalState(newerState) write.
@@ -578,7 +878,7 @@ func (p *MenubarPeer) serveClient(ctx context.Context, conn net.Conn) {
 	}
 }
 
-func (p *MenubarPeer) notifyUpdate() {
+func (p *Peer) notifyUpdate() {
 	if p.cfg.OnUpdate == nil {
 		return
 	}

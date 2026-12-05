@@ -25,7 +25,6 @@ func TestPipelineStage_ZeroUIImports(t *testing.T) {
 		"github.com/charmbracelet/x/ansi",
 		"github.com/ebitengine/purego",
 		"github.com/AwayerCode/Andon/source/ui",
-		"github.com/AwayerCode/Andon/source/auto",
 	}
 
 	pipelineDir := filepath.Join("..", "source", "pipeline")

@@ -1,6 +1,6 @@
 //go:build darwin
 
-package auto
+package menubar
 
 import (
 	"context"
@@ -16,7 +16,7 @@ import (
 
 const (
 	nsApplicationActivationPolicyAccessory uintptr = 1
-	nsVariableStatusItemLength           float64 = -1.0
+	nsVariableStatusItemLength             float64 = -1.0
 	nsEventTypeApplicationDefined          uintptr = 15
 	nsControlStateValueOff                 uintptr = 0
 	nsControlStateValueOn                  uintptr = 1
@@ -85,11 +85,11 @@ var (
 	dispatchTasks  = make(map[uintptr]func())
 
 	activeDriverMu sync.Mutex
-	activeDriver   *darwinMenubarDriver
+	activeDriver   *darwinDriver
 )
 
-func newPlatformMenubarDriver() MenubarDriver {
-	return &darwinMenubarDriver{}
+func newPlatformDriver() Driver {
+	return &darwinDriver{}
 }
 
 func initAppKitRuntime() error {
@@ -236,10 +236,10 @@ func nsString(s string) objc.ID {
 	return objc.ID(clsNSString).Send(selStringWithUTF8, clean)
 }
 
-type darwinMenubarDriver struct {
+type darwinDriver struct {
 	mu          sync.Mutex
-	onClick     func(targetID string, action MenubarAction)
-	pendingSpec MenubarMenuSpec
+	onClick     func(targetID string, action Action)
+	pendingSpec MenuSpec
 	hasPending  bool
 	running     bool
 	stopped     atomic.Bool
@@ -249,16 +249,16 @@ type darwinMenubarDriver struct {
 	statusItem objc.ID
 	menu       objc.ID
 	targetObj  objc.ID
-	ctrl       MenubarMenuController
+	ctrl       MenuController
 }
 
-func (d *darwinMenubarDriver) SetOnClick(fn func(targetID string, action MenubarAction)) {
+func (d *darwinDriver) SetOnClick(fn func(targetID string, action Action)) {
 	d.mu.Lock()
 	d.onClick = fn
 	d.mu.Unlock()
 }
 
-func (d *darwinMenubarDriver) Update(spec MenubarMenuSpec) {
+func (d *darwinDriver) Update(spec MenuSpec) {
 	d.mu.Lock()
 	d.pendingSpec = spec
 	d.hasPending = true
@@ -284,7 +284,7 @@ func (d *darwinMenubarDriver) Update(spec MenubarMenuSpec) {
 
 // Run initializes NSApplication (Accessory policy, no Dock icon) and runs the AppKit event
 // loop on OS Thread 0 until Stop() is called or ctx is cancelled.
-func (d *darwinMenubarDriver) Run(ctx context.Context) error {
+func (d *darwinDriver) Run(ctx context.Context) error {
 	if err := initAppKitRuntime(); err != nil {
 		return err
 	}
@@ -333,7 +333,7 @@ func (d *darwinMenubarDriver) Run(ctx context.Context) error {
 	if hasInitial {
 		d.applySpecOnMain(initialSpec)
 	} else {
-		d.applySpecOnMain(MenubarMenuSpec{Title: "◎"})
+		d.applySpecOnMain(MenuSpec{Title: "◎"})
 	}
 	autoreleasePoolPop(pool)
 
@@ -360,7 +360,7 @@ func (d *darwinMenubarDriver) Run(ctx context.Context) error {
 }
 
 // Stop tears down the status item and posts an application-defined event to exit [NSApp run].
-func (d *darwinMenubarDriver) Stop() {
+func (d *darwinDriver) Stop() {
 	if !d.stopped.CompareAndSwap(false, true) {
 		return
 	}
@@ -401,7 +401,7 @@ func (d *darwinMenubarDriver) Stop() {
 	})
 }
 
-func (d *darwinMenubarDriver) cleanupOnMain() {
+func (d *darwinDriver) cleanupOnMain() {
 	d.mu.Lock()
 	d.running = false
 	d.mu.Unlock()
@@ -425,7 +425,7 @@ func (d *darwinMenubarDriver) cleanupOnMain() {
 	}
 }
 
-func (d *darwinMenubarDriver) applySpecOnMain(spec MenubarMenuSpec) {
+func (d *darwinDriver) applySpecOnMain(spec MenuSpec) {
 	if d.statusItem == 0 || d.menu == 0 {
 		return
 	}
@@ -445,14 +445,14 @@ func (d *darwinMenubarDriver) applySpecOnMain(spec MenubarMenuSpec) {
 	d.populateMenuOnMain(d.menu, spec.Items)
 }
 
-func (d *darwinMenubarDriver) populateMenuOnMain(menu objc.ID, items []MenubarMenuItem) {
+func (d *darwinDriver) populateMenuOnMain(menu objc.ID, items []MenuItem) {
 	for _, it := range items {
 		switch it.Kind {
-		case MenuItemSeparator:
+		case ItemSeparator:
 			sep := objc.ID(clsNSMenuItem).Send(selSeparatorItem)
 			menu.Send(selAddItem, sep)
 
-		case MenuItemSubmenu:
+		case ItemSubmenu:
 			mi := objc.ID(clsNSMenuItem).Send(selAlloc).Send(
 				selInitMenuItem,
 				nsString(it.Title),
@@ -468,7 +468,7 @@ func (d *darwinMenubarDriver) populateMenuOnMain(menu objc.ID, items []MenubarMe
 			menu.Send(selAddItem, mi)
 			mi.Send(selRelease)
 
-		case MenuItemAction:
+		case ItemAction:
 			tag := d.ctrl.BindAction(it.TargetID, it.Action)
 			mi := objc.ID(clsNSMenuItem).Send(selAlloc).Send(
 				selInitMenuItem,
@@ -487,7 +487,7 @@ func (d *darwinMenubarDriver) populateMenuOnMain(menu objc.ID, items []MenubarMe
 			menu.Send(selAddItem, mi)
 			mi.Send(selRelease)
 
-		default: // MenuItemHeader, MenuItemInfo
+		default: // ItemHeader, ItemInfo
 			mi := objc.ID(clsNSMenuItem).Send(selAlloc).Send(
 				selInitMenuItem,
 				nsString(it.Title),
@@ -501,7 +501,7 @@ func (d *darwinMenubarDriver) populateMenuOnMain(menu objc.ID, items []MenubarMe
 	}
 }
 
-func (d *darwinMenubarDriver) handleClickOnMain(sender objc.ID) {
+func (d *darwinDriver) handleClickOnMain(sender objc.ID) {
 	if sender == 0 {
 		return
 	}
@@ -519,11 +519,11 @@ func (d *darwinMenubarDriver) handleClickOnMain(sender objc.ID) {
 	}
 }
 
-func (d *darwinMenubarDriver) handleMenuWillOpenOnMain() {
+func (d *darwinDriver) handleMenuWillOpenOnMain() {
 	d.ctrl.MenuWillOpen()
 }
 
-func (d *darwinMenubarDriver) handleMenuDidCloseOnMain() {
+func (d *darwinDriver) handleMenuDidCloseOnMain() {
 	if !d.ctrl.MenuDidClose() {
 		return
 	}
