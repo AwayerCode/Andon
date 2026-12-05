@@ -159,6 +159,101 @@ pr:
 			}
 		})
 	}
+
+	// Valid auto.idleTimeout cases
+	validIdleTimeouts := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{"30s", "auto:\n  idleTimeout: 30s\n", "30s"},
+		{"5m", "auto:\n  idleTimeout: 5m\n", "5m"},
+		{"trimmed", "auto:\n  idleTimeout: \" 45s \"\n", "45s"},
+	}
+	for _, tc := range validIdleTimeouts {
+		t.Run("accept_idleTimeout_"+tc.name, func(t *testing.T) {
+			c, err := writeAndLoad("good-idle-"+tc.name+".yaml", baseValid+tc.yaml)
+			if err != nil {
+				t.Fatalf("expected idleTimeout case %q to succeed, got: %v", tc.name, err)
+			}
+			if c.Auto.IdleTimeout != tc.want {
+				t.Fatalf("expected IdleTimeout %q, got %q", tc.want, c.Auto.IdleTimeout)
+			}
+		})
+	}
+
+	// Invalid auto.idleTimeout cases
+	invalidIdleTimeouts := []struct {
+		name string
+		yaml string
+	}{
+		{"unparseable", "auto:\n  idleTimeout: not-a-duration\n"},
+		{"whitespace_only", "auto:\n  idleTimeout: \"   \"\n"},
+		{"below_30s", "auto:\n  idleTimeout: 29s\n"},
+		{"zero", "auto:\n  idleTimeout: 0s\n"},
+		{"negative", "auto:\n  idleTimeout: -1m\n"},
+	}
+	for _, tc := range invalidIdleTimeouts {
+		t.Run("reject_idleTimeout_"+tc.name, func(t *testing.T) {
+			if _, err := writeAndLoad("bad-idle-"+tc.name+".yaml", baseValid+tc.yaml); err == nil {
+				t.Fatalf("expected idleTimeout case %q to fail validation", tc.name)
+			}
+		})
+	}
+
+	// Valid per-stage timeout cases + EffectiveStageTimeout precedence
+	cStage, err := writeAndLoad("good-per-stage-timeout.yaml", baseValid+`auto:
+  stageTimeout: 18m
+  stages:
+    implement:
+      timeout: " 25m "
+    review:
+      timeout: 1m
+`)
+	if err != nil {
+		t.Fatalf("expected valid per-stage timeouts to pass, got: %v", err)
+	}
+	if cStage.Auto.Stages.Implement.Timeout != "25m" {
+		t.Fatalf("expected trimmed implement timeout 25m, got %q", cStage.Auto.Stages.Implement.Timeout)
+	}
+	if cStage.Auto.Stages.Review.Timeout != "1m" {
+		t.Fatalf("expected review timeout 1m, got %q", cStage.Auto.Stages.Review.Timeout)
+	}
+	if got := cStage.Auto.EffectiveStageTimeout("implement"); got != "25m" {
+		t.Fatalf("expected EffectiveStageTimeout(implement)=25m, got %q", got)
+	}
+	if got := cStage.Auto.EffectiveStageTimeout("fix"); got != "25m" {
+		t.Fatalf("expected EffectiveStageTimeout(fix)=25m (shared with implement), got %q", got)
+	}
+	if got := cStage.Auto.EffectiveStageTimeout("review"); got != "1m" {
+		t.Fatalf("expected EffectiveStageTimeout(review)=1m, got %q", got)
+	}
+	if got := cStage.Auto.EffectiveStageTimeout("close"); got != "18m" {
+		t.Fatalf("expected EffectiveStageTimeout(close) fallback to stageTimeout=18m, got %q", got)
+	}
+
+	// Invalid per-stage timeout and unknown key cases
+	invalidPerStage := []struct {
+		name string
+		yaml string
+	}{
+		{"implement_below_1m", "auto:\n  stages:\n    implement:\n      timeout: 59s\n"},
+		{"implement_zero", "auto:\n  stages:\n    implement:\n      timeout: 0s\n"},
+		{"implement_negative", "auto:\n  stages:\n    implement:\n      timeout: -2m\n"},
+		{"implement_unparseable", "auto:\n  stages:\n    implement:\n      timeout: bad\n"},
+		{"implement_whitespace", "auto:\n  stages:\n    implement:\n      timeout: \"   \"\n"},
+		{"review_below_1m", "auto:\n  stages:\n    review:\n      timeout: 30s\n"},
+		{"review_unparseable", "auto:\n  stages:\n    review:\n      timeout: nope\n"},
+		{"unknown_stage_key", "auto:\n  stages:\n    fix:\n      timeout: 15m\n"},
+		{"unknown_auto_key", "auto:\n  unknownTimeout: 5m\n"},
+	}
+	for _, tc := range invalidPerStage {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			if _, err := writeAndLoad("bad-stage-"+tc.name+".yaml", baseValid+tc.yaml); err == nil {
+				t.Fatalf("expected case %q to fail validation", tc.name)
+			}
+		})
+	}
 }
 
 func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
