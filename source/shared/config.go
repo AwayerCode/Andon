@@ -28,9 +28,10 @@ type BranchesConfig struct {
 }
 
 type AgentRoleConfig struct {
-	Agent  string `yaml:"agent"`
-	Model  string `yaml:"model"`
-	Effort string `yaml:"effort"`
+	Agent   string `yaml:"agent"`
+	Model   string `yaml:"model"`
+	Effort  string `yaml:"effort"`
+	Timeout string `yaml:"timeout,omitempty"`
 }
 
 type AutoStagesConfig struct {
@@ -43,9 +44,30 @@ type AutoConfig struct {
 	Interval     string           `yaml:"interval"`
 	MaxRounds    int              `yaml:"maxRounds"`
 	StageTimeout string           `yaml:"stageTimeout,omitempty"`
+	IdleTimeout  string           `yaml:"idleTimeout,omitempty"`
 	Close        *bool            `yaml:"close,omitempty"`
 	Default      AgentRoleConfig  `yaml:"default"`
 	Stages       AutoStagesConfig `yaml:"stages"`
+}
+
+// EffectiveStageTimeout resolves the configured wall-clock ceiling string for a stage.
+// Precedence: auto.stages.<implement|review>.timeout > auto.stageTimeout > auto.default.timeout.
+// Rework fixes ("fix") share stages.implement, matching EffectiveStageAgent.
+func (a AutoConfig) EffectiveStageTimeout(stage string) string {
+	switch strings.ToLower(strings.TrimSpace(stage)) {
+	case "implement", "fix":
+		if s := strings.TrimSpace(a.Stages.Implement.Timeout); s != "" {
+			return s
+		}
+	case "review":
+		if s := strings.TrimSpace(a.Stages.Review.Timeout); s != "" {
+			return s
+		}
+	}
+	if s := strings.TrimSpace(a.StageTimeout); s != "" {
+		return s
+	}
+	return strings.TrimSpace(a.Default.Timeout)
 }
 
 // AutoCloseEnabled returns whether automatic PR merge/closeout is enabled (defaults to true).
@@ -330,14 +352,37 @@ func validateConfig(cfg *Config) error {
 		}
 		cfg.Auto.StageTimeout = trimmed
 	}
-	trimAgentRole := func(r *AgentRoleConfig) {
+	if cfg.Auto.IdleTimeout != "" {
+		trimmed := strings.TrimSpace(cfg.Auto.IdleTimeout)
+		d, err := time.ParseDuration(trimmed)
+		if err != nil || d < 30*time.Second {
+			return fmt.Errorf("[andon-config] andon.yaml auto.idleTimeout must be a valid duration >= 30s, got %q", cfg.Auto.IdleTimeout)
+		}
+		cfg.Auto.IdleTimeout = trimmed
+	}
+	validateAgentRole := func(scope string, r *AgentRoleConfig) error {
 		r.Agent = strings.TrimSpace(r.Agent)
 		r.Model = strings.TrimSpace(r.Model)
 		r.Effort = strings.TrimSpace(r.Effort)
+		if r.Timeout != "" {
+			trimmed := strings.TrimSpace(r.Timeout)
+			d, err := time.ParseDuration(trimmed)
+			if err != nil || d < time.Minute {
+				return fmt.Errorf("[andon-config] andon.yaml %s.timeout must be a valid duration >= 1m, got %q", scope, r.Timeout)
+			}
+			r.Timeout = trimmed
+		}
+		return nil
 	}
-	trimAgentRole(&cfg.Auto.Default)
-	trimAgentRole(&cfg.Auto.Stages.Implement)
-	trimAgentRole(&cfg.Auto.Stages.Review)
+	if err := validateAgentRole("auto.default", &cfg.Auto.Default); err != nil {
+		return err
+	}
+	if err := validateAgentRole("auto.stages.implement", &cfg.Auto.Stages.Implement); err != nil {
+		return err
+	}
+	if err := validateAgentRole("auto.stages.review", &cfg.Auto.Stages.Review); err != nil {
+		return err
+	}
 
 	cleanedDirs, err := validateCloneDirs(cfg.Worktree.CloneDirs)
 	if err != nil {

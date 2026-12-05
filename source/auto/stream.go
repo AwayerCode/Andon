@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,21 +28,44 @@ type SubagentRef struct {
 // LogBuffer stores a bounded, thread-safe stream of worker log lines for the TUI log viewer
 // along with any sub-agent conversations spawned during execution.
 type LogBuffer struct {
-	mu        sync.Mutex
-	lines     []string
-	subagents []SubagentRef
+	mu           sync.Mutex
+	lines        []string
+	subagents    []SubagentRef
+	lastActivity atomic.Int64
+}
+
+// TouchActivity records that the worker or an active sub-agent produced activity right now.
+func (l *LogBuffer) TouchActivity() {
+	if l == nil {
+		return
+	}
+	l.lastActivity.Store(time.Now().UnixNano())
+}
+
+// LastActivity returns the timestamp of the most recent recorded activity,
+// or the zero time if no activity has been recorded yet.
+func (l *LogBuffer) LastActivity() time.Time {
+	if l == nil {
+		return time.Time{}
+	}
+	ns := l.lastActivity.Load()
+	if ns <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
 }
 
 // Append adds a line to the ring buffer, keeping at most maxLogBufferLines entries.
 func (l *LogBuffer) Append(line string) {
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	trimmed := strings.TrimRight(line, "\r\n")
 	if len(l.lines) >= maxLogBufferLines {
 		l.lines = append(l.lines[1:], trimmed)
 	} else {
 		l.lines = append(l.lines, trimmed)
 	}
+	l.mu.Unlock()
+	l.TouchActivity()
 }
 
 // Lines returns a snapshot copy of all buffered lines.
@@ -61,16 +85,19 @@ func (l *LogBuffer) AddSubagent(convID, role string) {
 		return
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	for i := range l.subagents {
 		if l.subagents[i].ConversationID == convID {
 			if role != "" {
 				l.subagents[i].Role = role
 			}
+			l.mu.Unlock()
+			l.TouchActivity()
 			return
 		}
 	}
 	l.subagents = append(l.subagents, SubagentRef{ConversationID: convID, Role: role})
+	l.mu.Unlock()
+	l.TouchActivity()
 }
 
 // LatestSubagent returns the most recently recorded sub-agent reference, if any.
@@ -216,6 +243,10 @@ func (w *logLineWriter) trackAgySubagent(su map[string]any) {
 func (w *logLineWriter) Write(p []byte) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(p) > 0 && w.logs != nil {
+		// Renew liveness on any raw stdout/stderr bytes, including partial non-newline bursts.
+		w.logs.TouchActivity()
+	}
 	w.buf = append(w.buf, p...)
 	for {
 		idx := bytes.IndexByte(w.buf, '\n')
@@ -626,22 +657,54 @@ func clipLogSnippet(s string, maxChars int) string {
 	return string(runes[:maxChars-1]) + "…"
 }
 
-// ReadSubagentTranscriptTail performs a read-only tail of an Antigravity sub-agent's
-// transcript.jsonl and extracts the latest PLANNER_RESPONSE tool call summaries.
-// When brainRoot is empty, it defaults to ~/.gemini/antigravity-cli/brain.
-func ReadSubagentTranscriptTail(brainRoot, convID string, maxLines int) []string {
+func subagentTranscriptLogsDir(brainRoot, convID string) (string, bool) {
 	convID = strings.TrimSpace(convID)
-	if convID == "" || maxLines <= 0 || filepath.Base(convID) != convID {
-		return nil
+	if convID == "" || filepath.Base(convID) != convID {
+		return "", false
 	}
 	if brainRoot == "" {
 		home, err := os.UserHomeDir()
 		if err != nil {
-			return nil
+			return "", false
 		}
 		brainRoot = filepath.Join(home, ".gemini", "antigravity-cli", "brain")
 	}
-	path := filepath.Join(brainRoot, convID, ".system_generated", "logs", "transcript.jsonl")
+	return filepath.Join(brainRoot, convID, ".system_generated", "logs"), true
+}
+
+// SubagentTranscriptActivity returns the latest modification time and combined size
+// of a sub-agent's transcript files so the idle watchdog recognizes active sub-agent work.
+func SubagentTranscriptActivity(brainRoot, convID string) (modTime time.Time, size int64, ok bool) {
+	logsDir, valid := subagentTranscriptLogsDir(brainRoot, convID)
+	if !valid {
+		return time.Time{}, 0, false
+	}
+	for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
+		info, err := os.Stat(filepath.Join(logsDir, name))
+		if err != nil {
+			continue
+		}
+		ok = true
+		size += info.Size()
+		if info.ModTime().After(modTime) {
+			modTime = info.ModTime()
+		}
+	}
+	return modTime, size, ok
+}
+
+// ReadSubagentTranscriptTail performs a read-only tail of an Antigravity sub-agent's
+// transcript.jsonl and extracts the latest PLANNER_RESPONSE tool call summaries.
+// When brainRoot is empty, it defaults to ~/.gemini/antigravity-cli/brain.
+func ReadSubagentTranscriptTail(brainRoot, convID string, maxLines int) []string {
+	if maxLines <= 0 {
+		return nil
+	}
+	logsDir, valid := subagentTranscriptLogsDir(brainRoot, convID)
+	if !valid {
+		return nil
+	}
+	path := filepath.Join(logsDir, "transcript.jsonl")
 	f, err := os.Open(path)
 	if err != nil {
 		return nil

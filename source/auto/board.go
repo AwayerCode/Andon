@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -31,15 +32,19 @@ type BoardOptions struct {
 	Agent         AgentSpec
 	ExplicitAgent string // non-empty only when explicitly overridden via --agent / ANDON_AGENT
 	AgentErr      string
-	MaxParallel   int
-	Interval      time.Duration
-	AutoClose     bool
-	MaxRounds     int
-	StageTimeout  time.Duration
-	StartAuto     bool
-	Compact       bool
-	Menubar       bool
-	OnStateChange func(MenubarProjectState)
+	MaxParallel          int
+	Interval             time.Duration
+	AutoClose            bool
+	MaxRounds            int
+	StageTimeout         time.Duration
+	StageTimeoutExplicit bool
+	IdleTimeout          time.Duration
+	IdleTimeoutExplicit  bool
+	SubagentBrainRoot    string
+	StartAuto            bool
+	Compact              bool
+	Menubar              bool
+	OnStateChange        func(MenubarProjectState)
 
 	// Optional hooks for deterministic offline testing (default to live Scan, ExecuteItem, git helpers).
 	ScanFn               func(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, error)
@@ -156,9 +161,6 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 	}
 	if opts.MaxRounds <= 0 {
 		opts.MaxRounds = DefaultMaxRounds
-	}
-	if opts.StageTimeout <= 0 {
-		opts.StageTimeout = DefaultStageTimeout
 	}
 	if opts.ScanFn == nil {
 		opts.ScanFn = Scan
@@ -701,15 +703,62 @@ func (m *BoardModel) confirmClear() tea.Cmd {
 	return nil
 }
 
+func defaultStageTimeout(stage Stage) time.Duration {
+	switch stage {
+	case StageImplement:
+		return DefaultImplementTimeout
+	case StageFix:
+		return DefaultFixTimeout
+	case StageReview:
+		return DefaultReviewTimeout
+	case StageClose:
+		return DefaultCloseTimeout
+	default:
+		return DefaultStageTimeout
+	}
+}
+
 func (m *BoardModel) effectiveStageTimeout(stage Stage) time.Duration {
-	timeout := m.opts.StageTimeout
+	var timeout time.Duration
+	if m.opts.StageTimeoutExplicit && m.opts.StageTimeout > 0 {
+		timeout = m.opts.StageTimeout
+	} else if m.opts.Config != nil {
+		if raw := m.opts.Config.Auto.EffectiveStageTimeout(string(stage)); raw != "" {
+			if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+				timeout = d
+			}
+		}
+	}
+	if timeout <= 0 && m.opts.StageTimeout > 0 {
+		timeout = m.opts.StageTimeout
+	}
 	if timeout <= 0 {
-		timeout = DefaultStageTimeout
+		timeout = defaultStageTimeout(stage)
 	}
 	if stage == StageClose && timeout > DefaultCloseTimeout {
 		return DefaultCloseTimeout
 	}
 	return timeout
+}
+
+func (m *BoardModel) effectiveIdleTimeout() time.Duration {
+	if m.opts.IdleTimeoutExplicit && m.opts.IdleTimeout > 0 {
+		return m.opts.IdleTimeout
+	}
+	if m.opts.Config != nil && m.opts.Config.Auto.IdleTimeout != "" {
+		if d, err := time.ParseDuration(strings.TrimSpace(m.opts.Config.Auto.IdleTimeout)); err == nil && d > 0 {
+			return d
+		}
+	}
+	if m.opts.IdleTimeout > 0 {
+		return m.opts.IdleTimeout
+	}
+	return DefaultIdleTimeout
+}
+
+type subagentActivitySnapshot struct {
+	mod  time.Time
+	size int64
 }
 
 func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
@@ -728,8 +777,9 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 		}
 	}
 
-	timeout := m.effectiveStageTimeout(item.Stage)
-	wctx, cancel := context.WithTimeout(m.ctx, timeout)
+	ceiling := m.effectiveStageTimeout(item.Stage)
+	idleTimeout := m.effectiveIdleTimeout()
+	wctx, cancel := context.WithTimeout(m.ctx, ceiling)
 	if m.logsByIssue == nil {
 		m.logsByIssue = make(map[int]*LogBuffer)
 	}
@@ -746,12 +796,14 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 		agentLabel = "deterministic"
 	}
 	logs.Append(fmt.Sprintf("─── [%s] %s ───", item.Stage, agentLabel))
+	startedAt := time.Now()
+	logs.TouchActivity()
 
 	m.active[item.IssueNumber] = &activeWorker{
 		Item:           item,
 		Agent:          agent,
 		StartSignature: progressSignature(item),
-		StartedAt:      time.Now(),
+		StartedAt:      startedAt,
 		Logs:           logs,
 		Cancel:         cancel,
 	}
@@ -759,11 +811,78 @@ func (m *BoardModel) launchItem(item BoardItem) tea.Cmd {
 
 	autoClose := m.opts.AutoClose
 	execFn := m.opts.ExecFn
+	brainRoot := m.opts.SubagentBrainRoot
 	return func() tea.Msg {
+		var idleTriggered atomic.Bool
+		var stopWatchdog chan struct{}
+		var watchdogDone chan struct{}
+		if idleTimeout > 0 && item.Stage != StageClose {
+			stopWatchdog = make(chan struct{})
+			watchdogDone = make(chan struct{})
+			pollInterval := idleTimeout / 4
+			if pollInterval < 5*time.Millisecond {
+				pollInterval = 5 * time.Millisecond
+			}
+			if pollInterval > 5*time.Second {
+				pollInterval = 5 * time.Second
+			}
+			go func() {
+				defer close(watchdogDone)
+				ticker := time.NewTicker(pollInterval)
+				defer ticker.Stop()
+				seenSub := make(map[string]subagentActivitySnapshot)
+				for {
+					select {
+					case <-stopWatchdog:
+						return
+					case <-wctx.Done():
+						return
+					case <-ticker.C:
+						lastAct := logs.LastActivity()
+						if lastAct.IsZero() {
+							lastAct = startedAt
+						}
+						for _, sub := range logs.Subagents() {
+							mod, size, found := SubagentTranscriptActivity(brainRoot, sub.ConversationID)
+							if !found {
+								continue
+							}
+							prev, tracked := seenSub[sub.ConversationID]
+							if !tracked {
+								seenSub[sub.ConversationID] = subagentActivitySnapshot{mod: mod, size: size}
+								if mod.After(lastAct) {
+									logs.TouchActivity()
+									lastAct = logs.LastActivity()
+								}
+							} else if size != prev.size || mod.After(prev.mod) {
+								seenSub[sub.ConversationID] = subagentActivitySnapshot{mod: mod, size: size}
+								logs.TouchActivity()
+								lastAct = logs.LastActivity()
+							}
+						}
+						if time.Since(lastAct) >= idleTimeout {
+							idleTriggered.Store(true)
+							cancel()
+							return
+						}
+					}
+				}
+			}()
+		}
+
 		err := execFn(wctx, cfg, agent, item, autoClose, logs)
-		if errors.Is(wctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil {
-			logs.Append(fmt.Sprintf("[watchdog] stage %s timed out after %s; worker terminated", item.Stage, timeout))
-			err = fmt.Errorf("stage %s timed out after %s", item.Stage, timeout)
+		if stopWatchdog != nil {
+			close(stopWatchdog)
+			<-watchdogDone
+		}
+		if m.ctx.Err() == nil {
+			if err != nil && idleTriggered.Load() {
+				logs.Append(fmt.Sprintf("[watchdog] stage %s stalled with no output for %s; worker terminated", item.Stage, idleTimeout))
+				err = fmt.Errorf("stage %s stalled (no activity for %s)", item.Stage, idleTimeout)
+			} else if !idleTriggered.Load() && errors.Is(wctx.Err(), context.DeadlineExceeded) {
+				logs.Append(fmt.Sprintf("[watchdog] stage %s reached wall-clock limit %s; worker terminated", item.Stage, ceiling))
+				err = fmt.Errorf("stage %s timed out after %s", item.Stage, ceiling)
+			}
 		}
 		return workerDoneMsg{
 			issueNumber: item.IssueNumber,

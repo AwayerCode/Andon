@@ -1735,7 +1735,7 @@ func TestAuto_StageWatchdogTimeoutAndManualOffCancel(t *testing.T) {
 	// Open modal for #101 (first card in Todo/col 0, x=15, y=5) to verify [watchdog] log line.
 	_, _ = m.Update(tea.MouseMsg{X: 15, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	modalView := stripANSIForTest(m.View())
-	if !strings.Contains(modalView, "[watchdog] stage implement timed out after 40ms; worker terminated") {
+	if !strings.Contains(modalView, "[watchdog] stage implement reached wall-clock limit 40ms; worker terminated") {
 		t.Fatalf("expected [watchdog] log entry in modal for #101:\n%s", modalView)
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -2108,4 +2108,479 @@ func TestAuto_VerticalCompactModeAndNarrowModals(t *testing.T) {
 		t.Fatalf("expected clicking scrolled #301 at y=%d to open Issue #301 log modal:\n%s", row301, stripANSIForTest(scrolledModal))
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+}
+
+func TestAuto_IdleStallWatchdogAndActivityRenewal(t *testing.T) {
+	cfg := &shared.Config{
+		RepoRoot: t.TempDir(),
+		Branches: shared.BranchesConfig{Dev: "dev"},
+		PR:       shared.PRConfig{TargetBranch: "dev"},
+	}
+
+	drainBoardCmds := func(m *auto.BoardModel, cmd tea.Cmd) []string {
+		var views []string
+		queue := []tea.Cmd{cmd}
+		for steps := 0; len(queue) > 0 && steps < 20; steps++ {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur == nil {
+				continue
+			}
+			ch := make(chan tea.Msg, 1)
+			go func(c tea.Cmd) { ch <- c() }(cur)
+			var msg tea.Msg
+			select {
+			case msg = <-ch:
+			case <-time.After(500 * time.Millisecond):
+				continue
+			}
+			if msg == nil {
+				continue
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				queue = append(queue, batch...)
+				continue
+			}
+			if strings.Contains(fmt.Sprintf("%T", msg), "TickMsg") {
+				continue
+			}
+			_, next := m.Update(msg)
+			views = append(views, stripANSIForTest(m.View()))
+			if next != nil {
+				queue = append(queue, next)
+			}
+		}
+		return views
+	}
+
+	initAndStart := func(opts auto.BoardOptions) (*auto.BoardModel, []string) {
+		opts.Config = cfg
+		opts.Agent = auto.AgentSpec{Name: "fake-agent"}
+		opts.MaxParallel = 1
+		opts.MaxRounds = 2
+		opts.CheckBranchFn = func(_ context.Context, _, _ string) auto.BranchCheck {
+			return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+		}
+		m := auto.NewBoardModel(context.Background(), opts)
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		views := drainBoardCmds(m, startCmd)
+		return m, views
+	}
+
+	t.Run("silent_worker_triggers_idle_stall", func(t *testing.T) {
+		var runs atomic.Int32
+		start := time.Now()
+		m, views := initAndStart(auto.BoardOptions{
+			StageTimeout: 5 * time.Second,
+			IdleTimeout:  45 * time.Millisecond,
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 101, IssueTitle: "Silent hung worker", Stage: auto.StageImplement, Scope: []string{"source/a"}},
+					},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+				runs.Add(1)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected idle stall watchdog to terminate promptly well before 5s ceiling, took %v", elapsed)
+		}
+		if runs.Load() != 1 {
+			t.Fatalf("expected worker to run once, got %d", runs.Load())
+		}
+		allViews := strings.Join(views, "\n")
+		if !strings.Contains(allViews, "stalled (no activity for 45ms)") {
+			t.Fatalf("expected distinct idle-stall error in board status view, got:\n%s", allViews)
+		}
+		if !strings.Contains(stripANSIForTest(m.View()), "blocked") {
+			t.Fatalf("expected #101 card to remain blocked:\n%s", stripANSIForTest(m.View()))
+		}
+		_, _ = m.Update(tea.MouseMsg{X: 15, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+		modalView := stripANSIForTest(m.View())
+		if !strings.Contains(modalView, "[watchdog] stage implement stalled with no output for 45ms; worker terminated") {
+			t.Fatalf("expected [watchdog] idle-stall log entry in modal:\n%s", modalView)
+		}
+	})
+
+	t.Run("streaming_worker_survives_past_idle_timeout", func(t *testing.T) {
+		var done atomic.Bool
+		m, _ := initAndStart(auto.BoardOptions{
+			StageTimeout: 2 * time.Second,
+			IdleTimeout:  55 * time.Millisecond,
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				if done.Load() {
+					return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+				}
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 102, IssueTitle: "Streaming worker", Stage: auto.StageImplement, Scope: []string{"source/b"}},
+					},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+				for i := 0; i < 8; i++ {
+					select {
+					case <-ctx.Done():
+						return fmt.Errorf("unexpected cancellation at step %d: %w", i, ctx.Err())
+					case <-time.After(20 * time.Millisecond):
+						if i%2 == 0 {
+							logs.Append(fmt.Sprintf("progress %d", i))
+						} else {
+							logs.TouchActivity()
+						}
+					}
+				}
+				done.Store(true)
+				return nil
+			},
+		})
+		if !done.Load() {
+			t.Fatalf("expected streaming worker to complete cleanly past idleTimeout; view:\n%s", stripANSIForTest(m.View()))
+		}
+		view := stripANSIForTest(m.View())
+		if strings.Contains(view, "stalled") || strings.Contains(view, "timed out") {
+			t.Fatalf("expected zero watchdog errors for actively streaming worker:\n%s", view)
+		}
+	})
+
+	t.Run("subagent_transcript_growth_renews_liveness", func(t *testing.T) {
+		brainRoot := t.TempDir()
+		convID := "12345678-1234-1234-1234-1234567890ab"
+		transcriptPath := filepath.Join(brainRoot, convID, ".system_generated", "logs", "transcript.jsonl")
+		if err := os.MkdirAll(filepath.Dir(transcriptPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(transcriptPath, []byte("{\"type\":\"USER_INPUT\"}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var done atomic.Bool
+		m, _ := initAndStart(auto.BoardOptions{
+			StageTimeout:      2 * time.Second,
+			IdleTimeout:       60 * time.Millisecond,
+			SubagentBrainRoot: brainRoot,
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				if done.Load() {
+					return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+				}
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 103, IssueTitle: "Subagent active worker", Stage: auto.StageImplement, Scope: []string{"source/c"}},
+					},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+				logs.AddSubagent(convID, "Implementer")
+				for i := 0; i < 8; i++ {
+					select {
+					case <-ctx.Done():
+						return fmt.Errorf("unexpected subagent idle cancellation at step %d: %w", i, ctx.Err())
+					case <-time.After(22 * time.Millisecond):
+						f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0o644)
+						if err != nil {
+							return err
+						}
+						_, _ = fmt.Fprintf(f, "{\"type\":\"PLANNER_RESPONSE\",\"step\":%d}\n", i)
+						_ = f.Close()
+					}
+				}
+				done.Store(true)
+				return nil
+			},
+		})
+		if !done.Load() {
+			t.Fatalf("expected worker with active subagent transcript to survive past idleTimeout; view:\n%s", stripANSIForTest(m.View()))
+		}
+	})
+
+	t.Run("active_worker_bounded_by_wall_clock_ceiling", func(t *testing.T) {
+		var runs atomic.Int32
+		m, views := initAndStart(auto.BoardOptions{
+			StageTimeout: 90 * time.Millisecond,
+			IdleTimeout:  50 * time.Millisecond,
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 104, IssueTitle: "Runaway streaming worker", Stage: auto.StageImplement, Scope: []string{"source/d"}},
+					},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+				runs.Add(1)
+				ticker := time.NewTicker(15 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-ticker.C:
+						logs.Append("still working...")
+					}
+				}
+			},
+		})
+		if runs.Load() != 1 {
+			t.Fatalf("expected runaway worker to run once, got %d", runs.Load())
+		}
+		allViews := strings.Join(views, "\n")
+		if !strings.Contains(allViews, "stage implement timed out after 90ms") {
+			t.Fatalf("expected wall-clock timeout error for runaway active worker, got:\n%s", allViews)
+		}
+		_, _ = m.Update(tea.MouseMsg{X: 15, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+		modalView := stripANSIForTest(m.View())
+		if !strings.Contains(modalView, "[watchdog] stage implement reached wall-clock limit 90ms; worker terminated") {
+			t.Fatalf("expected [watchdog] wall-clock limit log entry in modal:\n%s", modalView)
+		}
+	})
+
+	t.Run("stage_close_skips_idle_watchdog", func(t *testing.T) {
+		var closed atomic.Bool
+		m, _ := initAndStart(auto.BoardOptions{
+			AutoClose:    true,
+			StageTimeout: 500 * time.Millisecond,
+			IdleTimeout:  30 * time.Millisecond,
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				if closed.Load() {
+					return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+				}
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 105, PRNumber: 205, IssueTitle: "Close item", Stage: auto.StageClose, Scope: []string{"source/e"}},
+					},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(75 * time.Millisecond):
+					closed.Store(true)
+					return nil
+				}
+			},
+		})
+		if !closed.Load() {
+			t.Fatalf("expected StageClose to ignore idle watchdog and finish cleanly; view:\n%s", stripANSIForTest(m.View()))
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("subprocess_partial_stdout_renews_liveness", func(t *testing.T) {
+			var finished atomic.Bool
+			subCfg := &shared.Config{
+				RepoRoot: t.TempDir(),
+				Branches: shared.BranchesConfig{Dev: "dev"},
+				PR:       shared.PRConfig{TargetBranch: "dev"},
+			}
+			m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+				Config:        subCfg,
+				Agent:         auto.AgentSpec{Name: "sh", Args: []string{"-c", "cat >/dev/null; printf a; sleep 0.03; printf b; sleep 0.03; printf c; sleep 0.03; echo done"}},
+				ExplicitAgent: "sh",
+				MaxParallel:   1,
+				MaxRounds:     2,
+				StageTimeout:  2 * time.Second,
+				IdleTimeout:   70 * time.Millisecond,
+				CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+					return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+				},
+				ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+					if finished.Load() {
+						return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+					}
+					return &auto.Snapshot{
+						RefreshedAt: time.Now(),
+						Items: []auto.BoardItem{
+							{IssueNumber: 106, IssueTitle: "Partial stdout subprocess", Stage: auto.StageImplement, Scope: []string{"source/f"}},
+						},
+					}, nil
+				},
+				ExecFn: func(ctx context.Context, c *shared.Config, a auto.AgentSpec, it auto.BoardItem, ac bool, l *auto.LogBuffer) error {
+					err := auto.ExecuteItem(ctx, c, a, it, ac, l)
+					if err == nil {
+						finished.Store(true)
+					}
+					return err
+				},
+			})
+			_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+			if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+				_, _ = m.Update(bm[0]())
+			}
+			_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+			drainBoardCmds(m, startCmd)
+			if !finished.Load() {
+				t.Fatalf("expected partial non-newline subprocess output to keep idle watchdog alive; view:\n%s", stripANSIForTest(m.View()))
+			}
+		})
+	}
+}
+
+func TestAuto_StageTimeoutPrecedenceAndCLIFlags(t *testing.T) {
+	// 1. Verify CLI flag registration and validation bounds.
+	cmd := cli.NewAutoCommand()
+	if f := cmd.Flags().Lookup("idle-timeout"); f == nil || f.DefValue != auto.DefaultIdleTimeout.String() {
+		t.Fatalf("expected --idle-timeout flag with default %s, got %+v", auto.DefaultIdleTimeout, f)
+	}
+	if f := cmd.Flags().Lookup("stage-timeout"); f == nil || f.DefValue != auto.DefaultStageTimeout.String() {
+		t.Fatalf("expected --stage-timeout flag with default %s, got %+v", auto.DefaultStageTimeout, f)
+	}
+
+	badIdle := cli.NewAutoCommand()
+	badIdle.SetArgs([]string{"--idle-timeout", "29s", "--demo"})
+	if err := badIdle.Execute(); err == nil || !strings.Contains(err.Error(), "--idle-timeout must be >= 30s") {
+		t.Fatalf("expected --idle-timeout 29s to fail validation, got %v", err)
+	}
+
+	badStage := cli.NewAutoCommand()
+	badStage.SetArgs([]string{"--stage-timeout", "59s", "--demo"})
+	if err := badStage.Execute(); err == nil || !strings.Contains(err.Error(), "--stage-timeout must be >= 1m") {
+		t.Fatalf("expected --stage-timeout 59s to fail validation, got %v", err)
+	}
+
+	// 2. Verify effectiveStageTimeout precedence across defaults, global stageTimeout,
+	//    per-stage config, and explicit CLI override via live ExecFn context deadlines.
+	captureDeadlines := func(t *testing.T, opts auto.BoardOptions, items []auto.BoardItem) map[auto.Stage]time.Duration {
+		t.Helper()
+		var mu sync.Mutex
+		got := make(map[auto.Stage]time.Duration)
+		var done atomic.Bool
+
+		opts.Agent = auto.AgentSpec{Name: "fake-agent"}
+		opts.MaxParallel = 4
+		opts.AutoClose = true
+		opts.CheckBranchFn = func(_ context.Context, _, _ string) auto.BranchCheck {
+			return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+		}
+		opts.ScanFn = func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			if done.Load() {
+				return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+			}
+			return &auto.Snapshot{RefreshedAt: time.Now(), Items: items}, nil
+		}
+		opts.ExecFn = func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				return fmt.Errorf("missing deadline for stage %s", item.Stage)
+			}
+			mu.Lock()
+			got[item.Stage] = time.Until(dl)
+			if len(got) == len(items) {
+				done.Store(true)
+			}
+			mu.Unlock()
+			return nil
+		}
+
+		m := auto.NewBoardModel(context.Background(), opts)
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		runCmdMessages(t, m, startCmd)
+		return got
+	}
+
+	assertNear := func(t *testing.T, stage auto.Stage, got, want time.Duration) {
+		t.Helper()
+		diff := got - want
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 10*time.Second {
+			t.Fatalf("stage %s deadline=%v, want ~%v", stage, got, want)
+		}
+	}
+
+	allStages := []auto.BoardItem{
+		{IssueNumber: 1, IssueTitle: "Impl", Stage: auto.StageImplement, Scope: []string{"s/1"}},
+		{IssueNumber: 2, PRNumber: 12, IssueTitle: "Fix", Stage: auto.StageFix, Scope: []string{"s/2"}},
+		{IssueNumber: 3, PRNumber: 13, IssueTitle: "Review", Stage: auto.StageReview, Scope: []string{"s/3"}},
+		{IssueNumber: 4, PRNumber: 14, IssueTitle: "Close", Stage: auto.StageClose, Scope: []string{"s/4"}},
+	}
+
+	t.Run("built_in_defaults", func(t *testing.T) {
+		cfg := &shared.Config{
+			RepoRoot: t.TempDir(),
+			Branches: shared.BranchesConfig{Dev: "dev"},
+			PR:       shared.PRConfig{TargetBranch: "dev"},
+		}
+		got := captureDeadlines(t, auto.BoardOptions{Config: cfg}, allStages)
+		assertNear(t, auto.StageImplement, got[auto.StageImplement], 25*time.Minute)
+		assertNear(t, auto.StageFix, got[auto.StageFix], 15*time.Minute)
+		assertNear(t, auto.StageReview, got[auto.StageReview], 10*time.Minute)
+		assertNear(t, auto.StageClose, got[auto.StageClose], 5*time.Minute)
+	})
+
+	t.Run("global_stageTimeout_config", func(t *testing.T) {
+		cfg := &shared.Config{
+			RepoRoot: t.TempDir(),
+			Branches: shared.BranchesConfig{Dev: "dev"},
+			PR:       shared.PRConfig{TargetBranch: "dev"},
+			Auto:     shared.AutoConfig{StageTimeout: "18m"},
+		}
+		got := captureDeadlines(t, auto.BoardOptions{Config: cfg}, allStages)
+		assertNear(t, auto.StageImplement, got[auto.StageImplement], 18*time.Minute)
+		assertNear(t, auto.StageFix, got[auto.StageFix], 18*time.Minute)
+		assertNear(t, auto.StageReview, got[auto.StageReview], 18*time.Minute)
+		assertNear(t, auto.StageClose, got[auto.StageClose], 5*time.Minute)
+	})
+
+	t.Run("per_stage_config_overrides_global", func(t *testing.T) {
+		cfg := &shared.Config{
+			RepoRoot: t.TempDir(),
+			Branches: shared.BranchesConfig{Dev: "dev"},
+			PR:       shared.PRConfig{TargetBranch: "dev"},
+			Auto: shared.AutoConfig{
+				StageTimeout: "18m",
+				Stages: shared.AutoStagesConfig{
+					Implement: shared.AgentRoleConfig{Timeout: "30m"},
+					Review:    shared.AgentRoleConfig{Timeout: "12m"},
+				},
+			},
+		}
+		got := captureDeadlines(t, auto.BoardOptions{Config: cfg}, allStages)
+		assertNear(t, auto.StageImplement, got[auto.StageImplement], 30*time.Minute)
+		assertNear(t, auto.StageFix, got[auto.StageFix], 30*time.Minute)
+		assertNear(t, auto.StageReview, got[auto.StageReview], 12*time.Minute)
+		assertNear(t, auto.StageClose, got[auto.StageClose], 5*time.Minute)
+	})
+
+	t.Run("explicit_cli_overrides_per_stage_config", func(t *testing.T) {
+		cfg := &shared.Config{
+			RepoRoot: t.TempDir(),
+			Branches: shared.BranchesConfig{Dev: "dev"},
+			PR:       shared.PRConfig{TargetBranch: "dev"},
+			Auto: shared.AutoConfig{
+				StageTimeout: "18m",
+				Stages: shared.AutoStagesConfig{
+					Implement: shared.AgentRoleConfig{Timeout: "30m"},
+					Review:    shared.AgentRoleConfig{Timeout: "12m"},
+				},
+			},
+		}
+		got := captureDeadlines(t, auto.BoardOptions{
+			Config:               cfg,
+			StageTimeout:         7 * time.Minute,
+			StageTimeoutExplicit: true,
+		}, allStages)
+		assertNear(t, auto.StageImplement, got[auto.StageImplement], 7*time.Minute)
+		assertNear(t, auto.StageFix, got[auto.StageFix], 7*time.Minute)
+		assertNear(t, auto.StageReview, got[auto.StageReview], 7*time.Minute)
+		assertNear(t, auto.StageClose, got[auto.StageClose], 5*time.Minute)
+	})
 }
