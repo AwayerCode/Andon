@@ -197,19 +197,21 @@ func TestMenubar_IPC_AggregationRoutingDisconnectAndFailover(t *testing.T) {
 
 	// Update peerB state and confirm Host sees live change.
 	peerB.PublishLocalState(menubar.ProjectState{
-		ProjectID:      "/work/beta#102",
-		RepoName:       "beta",
-		RepoRoot:       "/work/beta",
-		PID:            102,
-		PipelineState:  pipeline.PipelineOn,
-		DevBranch:      "dev",
-		ImplementCount: 1,
-		Active:         []menubar.WorkerState{{IssueNumber: 55, Stage: pipeline.StageImplement, StartedAt: time.Now()}},
+		ProjectID:     "/work/beta#102",
+		RepoName:      "beta",
+		RepoRoot:      "/work/beta",
+		PID:           102,
+		PipelineState: pipeline.PipelineOn,
+		DevBranch:     "dev",
+		StageCounts: []menubar.StageCount{
+			{ID: pipeline.StageImplement, Title: "Implement", Count: 1},
+		},
+		Active: []menubar.WorkerState{{IssueNumber: 55, Stage: pipeline.StageImplement, StartedAt: time.Now()}},
 	})
 	waitUntil(t, 2*time.Second, "host receives peerB live state", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return lastAgg.TotalActive == 1 && lastAgg.TotalImplement == 1
+		return lastAgg.TotalActive == 1 && lastAgg.StageTotal(pipeline.StageImplement) == 1
 	})
 
 	// Targeted command goes only to peerB.
@@ -412,12 +414,14 @@ func TestMenubar_IPC_ClientInitialSnapshotOrdering(t *testing.T) {
 	client := menubar.NewPeer(menubar.PeerConfig{
 		SocketPath: sockPath,
 		Initial: menubar.ProjectState{
-			ProjectID:      "/work/client#2",
-			RepoName:       "client",
-			RepoRoot:       "/work/client",
-			PID:            2,
-			PipelineState:  pipeline.PipelineOff,
-			ImplementCount: 1,
+			ProjectID:     "/work/client#2",
+			RepoName:      "client",
+			RepoRoot:      "/work/client",
+			PID:           2,
+			PipelineState: pipeline.PipelineOff,
+			StageCounts: []menubar.StageCount{
+				{ID: pipeline.StageImplement, Title: "Implement", Count: 1},
+			},
 		},
 	})
 
@@ -434,12 +438,14 @@ func TestMenubar_IPC_ClientInitialSnapshotOrdering(t *testing.T) {
 				return
 			default:
 				client.PublishLocalState(menubar.ProjectState{
-					ProjectID:      "/work/client#2",
-					RepoName:       "client",
-					RepoRoot:       "/work/client",
-					PID:            2,
-					PipelineState:  pipeline.PipelineOn,
-					ImplementCount: i,
+					ProjectID:     "/work/client#2",
+					RepoName:      "client",
+					RepoRoot:      "/work/client",
+					PID:           2,
+					PipelineState: pipeline.PipelineOn,
+					StageCounts: []menubar.StageCount{
+						{ID: pipeline.StageImplement, Title: "Implement", Count: i},
+					},
 				})
 				time.Sleep(time.Millisecond)
 			}
@@ -456,22 +462,115 @@ func TestMenubar_IPC_ClientInitialSnapshotOrdering(t *testing.T) {
 	pubWG.Wait()
 
 	finalState := menubar.ProjectState{
-		ProjectID:      "/work/client#2",
-		RepoName:       "client",
-		RepoRoot:       "/work/client",
-		PID:            2,
-		PipelineState:  pipeline.PipelineOn,
-		ImplementCount: 999,
+		ProjectID:     "/work/client#2",
+		RepoName:      "client",
+		RepoRoot:      "/work/client",
+		PID:           2,
+		PipelineState: pipeline.PipelineOn,
+		StageCounts: []menubar.StageCount{
+			{ID: pipeline.StageImplement, Title: "Implement", Count: 999},
+		},
 	}
 	client.PublishLocalState(finalState)
 	waitUntil(t, 2*time.Second, "host reflects final state without stale initial overwrite", func() bool {
 		for _, p := range host.CurrentAggregate().Projects {
 			if p.ProjectID == "/work/client#2" {
-				return p.PipelineState == pipeline.PipelineOn && p.ImplementCount == 999
+				return p.PipelineState == pipeline.PipelineOn && p.StageCount(pipeline.StageImplement) == 999
 			}
 		}
 		return false
 	})
+
+	client.Close()
+	host.Close()
+	wg.Wait()
+}
+
+func TestMenubar_IPC_DynamicStageCountsRoundTrip(t *testing.T) {
+	sockPath := shortTempSocketPath(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	const stageTest pipeline.StageID = "test"
+	now := time.Now()
+
+	hostState := menubar.ProjectSnapshot(pipeline.Snapshot{
+		RefreshedAt:  now,
+		RepoRoot:     "/work/three-col",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOn,
+		Columns: []pipeline.ColumnSpec{
+			{ID: pipeline.StageImplement, Title: "Implement"},
+			{ID: pipeline.StageVerify, Title: "Verify"},
+			{ID: pipeline.StageDone, Title: "Done"},
+		},
+		Tasks: []pipeline.Task{
+			{IssueNumber: 1, State: pipeline.StateReady, Stage: pipeline.StageImplement},
+			{IssueNumber: 2, State: pipeline.StateDone, Stage: pipeline.StageDone},
+		},
+	}, menubar.ProjectMeta{PID: 101, Now: now})
+
+	clientState := menubar.ProjectSnapshot(pipeline.Snapshot{
+		RefreshedAt:  now,
+		RepoRoot:     "/work/five-col",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOn,
+		Columns: []pipeline.ColumnSpec{
+			{ID: pipeline.StageDesign, Title: "Design"},
+			{ID: pipeline.StageImplement, Title: "Implement"},
+			{ID: stageTest, Title: "Test"},
+			{ID: pipeline.StageVerify, Title: "Verify"},
+			{ID: pipeline.StageDone, Title: "Done"},
+		},
+		Tasks: []pipeline.Task{
+			{IssueNumber: 10, State: pipeline.StateReady, Stage: pipeline.StageDesign},
+			{IssueNumber: 11, State: pipeline.StateInProgress, Stage: stageTest, SchedulerStatus: pipeline.SchedulerRunning},
+			{IssueNumber: 12, State: pipeline.StateReady, Stage: stageTest},
+			{IssueNumber: 13, State: pipeline.StateInProgress, Stage: pipeline.StageVerify},
+		},
+	}, menubar.ProjectMeta{
+		PID:       202,
+		StartedAt: map[int]time.Time{11: now.Add(-30 * time.Second)},
+		Now:       now,
+	})
+
+	var wg sync.WaitGroup
+	host := menubar.NewPeer(menubar.PeerConfig{
+		SocketPath: sockPath,
+		Initial:    hostState,
+	})
+	wg.Add(1)
+	go func() { defer wg.Done(); host.Run(ctx) }()
+	waitUntil(t, 3*time.Second, "host ready", func() bool {
+		return host.Role() == menubar.RoleHost
+	})
+
+	client := menubar.NewPeer(menubar.PeerConfig{
+		SocketPath: sockPath,
+		Initial:    clientState,
+	})
+	wg.Add(1)
+	go func() { defer wg.Done(); client.Run(ctx) }()
+
+	waitUntil(t, 3*time.Second, "host aggregates 3-column and 5-column dynamic stage counts over IPC", func() bool {
+		agg := host.CurrentAggregate()
+		return len(agg.Projects) == 2 &&
+			agg.TotalActive == 1 &&
+			agg.StageTotal(pipeline.StageDesign) == 1 &&
+			agg.StageTotal(pipeline.StageImplement) == 1 &&
+			agg.StageTotal(stageTest) == 2 &&
+			agg.StageTotal(pipeline.StageVerify) == 1 &&
+			agg.StageTotal(pipeline.StageDone) == 1
+	})
+
+	spec := menubar.BuildMenuSpec(host.CurrentAggregate(), now)
+	if spec.Title != "● 1▶ 1◎" {
+		t.Fatalf("Title = %q, want %q", spec.Title, "● 1▶ 1◎")
+	}
+	if !hasMenuTitleContaining(spec, "Implement: 1 · Verify: 0 · Done: 1 · Blocked: 0") ||
+		!hasMenuTitleContaining(spec, "Design: 1 · Implement: 0 · Test: 2 · Verify: 1 · Done: 0 · Blocked: 0") {
+		t.Fatalf("unexpected IPC-aggregated menu summaries: %+v", spec.Items)
+	}
 
 	client.Close()
 	host.Close()

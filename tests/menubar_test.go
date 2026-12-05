@@ -38,9 +38,11 @@ func TestMenubar_FormatTitle(t *testing.T) {
 		{
 			name: "all_off_no_blockers",
 			agg: menubar.Aggregate{
-				TotalDesign:    1,
-				TotalImplement: 3,
-				TotalVerify:    2,
+				StageTotals: []menubar.StageCount{
+					{ID: pipeline.StageDesign, Title: "Design", Count: 1},
+					{ID: pipeline.StageImplement, Title: "Implement", Count: 3},
+					{ID: pipeline.StageVerify, Title: "Verify", Count: 2},
+				},
 			},
 			want: "◎",
 		},
@@ -64,15 +66,19 @@ func TestMenubar_FormatTitle(t *testing.T) {
 			agg: menubar.Aggregate{
 				AnyOn:       true,
 				TotalActive: 2,
-				TotalVerify: 1,
+				StageTotals: []menubar.StageCount{
+					{ID: pipeline.StageVerify, Title: "Verify", Count: 1},
+				},
 			},
 			want: "● 2▶ 1◎",
 		},
 		{
 			name: "on_with_verify_pending",
 			agg: menubar.Aggregate{
-				AnyOn:       true,
-				TotalVerify: 3,
+				AnyOn: true,
+				StageTotals: []menubar.StageCount{
+					{ID: pipeline.StageVerify, Title: "Verify", Count: 3},
+				},
 			},
 			want: "● 3◎",
 		},
@@ -82,7 +88,9 @@ func TestMenubar_FormatTitle(t *testing.T) {
 				AnyOn:        true,
 				TotalBlocked: 1,
 				TotalActive:  2,
-				TotalVerify:  4,
+				StageTotals: []menubar.StageCount{
+					{ID: pipeline.StageVerify, Title: "Verify", Count: 4},
+				},
 			},
 			want: "● 1! 2▶",
 		},
@@ -111,7 +119,9 @@ func TestMenubar_FormatTitle(t *testing.T) {
 					RepoRoot:      "/work/repo",
 					PID:           1,
 					PipelineState: pipeline.PipelineOn,
-					VerifyCount:   1,
+					StageCounts: []menubar.StageCount{
+						{ID: pipeline.StageVerify, Title: "Verify", Count: 1},
+					},
 					Active: []menubar.WorkerState{
 						{IssueNumber: 10, Stage: pipeline.StageVerify},
 					},
@@ -203,9 +213,12 @@ func TestMenubar_ProjectSnapshot_StagesBlockedAndNoTaskLogs(t *testing.T) {
 	if st.PipelineState != pipeline.PipelineOn {
 		t.Fatalf("PipelineState = %q, want %q", st.PipelineState, pipeline.PipelineOn)
 	}
-	if st.DesignCount != 1 || st.ImplementCount != 1 || st.VerifyCount != 1 || st.DoneCount != 1 || st.BlockedCount != 2 {
-		t.Fatalf("unexpected counts: design=%d implement=%d verify=%d done=%d blocked=%d",
-			st.DesignCount, st.ImplementCount, st.VerifyCount, st.DoneCount, st.BlockedCount)
+	if st.StageCount(pipeline.StageDesign) != 1 ||
+		st.StageCount(pipeline.StageImplement) != 1 ||
+		st.StageCount(pipeline.StageVerify) != 1 ||
+		st.StageCount(pipeline.StageDone) != 1 ||
+		st.BlockedCount != 2 {
+		t.Fatalf("unexpected counts: stageCounts=%+v blocked=%d", st.StageCounts, st.BlockedCount)
 	}
 	if len(st.Active) != 1 || st.Active[0].IssueNumber != 2 || st.Active[0].Stage != pipeline.StageImplement || !st.Active[0].StartedAt.Equal(started) {
 		t.Fatalf("unexpected active workers: %+v", st.Active)
@@ -244,11 +257,13 @@ func TestMenubar_BuildMenuSpec_SingleAndMultiProject(t *testing.T) {
 						StartedAt:   now.Add(-125 * time.Second),
 					},
 				},
-				DesignCount:    1,
-				ImplementCount: 3,
-				VerifyCount:    1,
-				DoneCount:      2,
-				BlockedCount:   1,
+				StageCounts: []menubar.StageCount{
+					{ID: pipeline.StageDesign, Title: "Design", Count: 1},
+					{ID: pipeline.StageImplement, Title: "Implement", Count: 3},
+					{ID: pipeline.StageVerify, Title: "Verify", Count: 1},
+					{ID: pipeline.StageDone, Title: "Done", Count: 2},
+				},
+				BlockedCount: 1,
 				BlockedItems: []menubar.BlockedItem{
 					{IssueNumber: 99, Title: "Broken migration", Reason: "max rounds"},
 				},
@@ -295,7 +310,9 @@ func TestMenubar_BuildMenuSpec_SingleAndMultiProject(t *testing.T) {
 				PID:           202,
 				PipelineState: pipeline.PipelinePause,
 				DevBranch:     "dev",
-				VerifyCount:   2,
+				StageCounts: []menubar.StageCount{
+					{ID: pipeline.StageVerify, Title: "Verify", Count: 2},
+				},
 			},
 			"/tmp/demo#101": {
 				ProjectID:     "/tmp/demo#101",
@@ -304,7 +321,9 @@ func TestMenubar_BuildMenuSpec_SingleAndMultiProject(t *testing.T) {
 				PID:           101,
 				PipelineState: pipeline.PipelineOn,
 				DevBranch:     "dev",
-				VerifyCount:   1,
+				StageCounts: []menubar.StageCount{
+					{ID: pipeline.StageVerify, Title: "Verify", Count: 1},
+				},
 				Active: []menubar.WorkerState{
 					{IssueNumber: 7, Stage: pipeline.StageVerify, StartedAt: now.Add(-15 * time.Second)},
 				},
@@ -982,4 +1001,193 @@ func TestMenubar_PurityZeroTUIOrGitOrTaskLogs(t *testing.T) {
 	if checked < 4 {
 		t.Fatalf("expected at least 4 Go files in %s, checked %d", menubarDir, checked)
 	}
+}
+
+func TestMenubar_DynamicStageCounts_3_4_5_Columns(t *testing.T) {
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	const stageTest pipeline.StageID = "test"
+
+	cols3 := []pipeline.ColumnSpec{
+		{ID: pipeline.StageImplement, Title: "Implement"},
+		{ID: pipeline.StageVerify, Title: "Verify"},
+		{ID: pipeline.StageDone, Title: "Done"},
+	}
+	cols5 := []pipeline.ColumnSpec{
+		{ID: pipeline.StageDesign, Title: "Design"},
+		{ID: pipeline.StageImplement, Title: "Implement"},
+		{ID: stageTest, Title: "Test"},
+		{ID: pipeline.StageVerify, Title: "Verify"},
+		{ID: pipeline.StageDone, Title: "Done"},
+	}
+
+	t.Run("three_column_snapshot_and_menu_summary", func(t *testing.T) {
+		snap := pipeline.Snapshot{
+			RefreshedAt:  now,
+			RepoRoot:     "/work/repo3",
+			TargetBranch: "dev",
+			Pipeline:     pipeline.PipelineOn,
+			Columns:      cols3,
+			Tasks: []pipeline.Task{
+				{IssueNumber: 1, IssueTitle: "Impl task", State: pipeline.StateReady, Stage: pipeline.StageImplement},
+				{IssueNumber: 2, IssueTitle: "Unmatched stage fallback", State: pipeline.StateReady, Stage: ""},
+				{IssueNumber: 3, IssueTitle: "Verify PR", State: pipeline.StateInProgress, Stage: pipeline.StageVerify},
+				{IssueNumber: 4, IssueTitle: "Done task", State: pipeline.StateDone, Stage: pipeline.StageDone},
+				{IssueNumber: 5, IssueTitle: "Blocked task", State: pipeline.StateBlocked, Stage: "", BlockReason: "missing stage"},
+			},
+		}
+		st := menubar.ProjectSnapshot(snap, menubar.ProjectMeta{PID: 301, Now: now})
+		if len(st.StageCounts) != 3 {
+			t.Fatalf("expected 3 StageCounts, got %+v", st.StageCounts)
+		}
+		if st.StageCount(pipeline.StageDesign) != 0 ||
+			st.StageCount(pipeline.StageImplement) != 2 ||
+			st.StageCount(pipeline.StageVerify) != 1 ||
+			st.StageCount(pipeline.StageDone) != 1 ||
+			st.BlockedCount != 1 {
+			t.Fatalf("unexpected 3-column counts: %+v blocked=%d", st.StageCounts, st.BlockedCount)
+		}
+		spec := menubar.BuildMenuSpec(menubar.AggregateProjects(map[string]menubar.ProjectState{st.ProjectID: st}), now)
+		if !hasMenuTitleContaining(spec, "Implement: 2 · Verify: 1 · Done: 1 · Blocked: 1") {
+			t.Fatalf("expected 3-column summary without Design, got items=%+v", spec.Items)
+		}
+		if hasMenuTitleContaining(spec, "Design:") {
+			t.Fatalf("3-column menu must not include Design count: %+v", spec.Items)
+		}
+	})
+
+	t.Run("five_column_snapshot_with_custom_test_stage_and_ipc_json", func(t *testing.T) {
+		started := now.Add(-65 * time.Second)
+		snap := pipeline.Snapshot{
+			RefreshedAt:  now,
+			RepoRoot:     "/work/repo5",
+			TargetBranch: "dev",
+			Pipeline:     pipeline.PipelineOn,
+			Columns:      cols5,
+			Tasks: []pipeline.Task{
+				{IssueNumber: 10, IssueTitle: "Design doc", State: pipeline.StateReady, Stage: pipeline.StageDesign},
+				{IssueNumber: 11, IssueTitle: "Implement API", State: pipeline.StateReady, Stage: pipeline.StageImplement},
+				{IssueNumber: 12, IssueTitle: "Run E2E suite", State: pipeline.StateInProgress, Stage: stageTest, SchedulerStatus: pipeline.SchedulerRunning},
+				{IssueNumber: 13, IssueTitle: "Queued test", State: pipeline.StateReady, Stage: stageTest},
+				{IssueNumber: 14, IssueTitle: "Verify PR", State: pipeline.StateInProgress, Stage: pipeline.StageVerify},
+				{IssueNumber: 15, IssueTitle: "Done item", State: pipeline.StateDone, Stage: pipeline.StageDone},
+			},
+		}
+		st := menubar.ProjectSnapshot(snap, menubar.ProjectMeta{
+			PID:       501,
+			StartedAt: map[int]time.Time{12: started},
+			Now:       now,
+		})
+		if len(st.StageCounts) != 5 {
+			t.Fatalf("expected 5 StageCounts, got %+v", st.StageCounts)
+		}
+		if st.StageCount(pipeline.StageDesign) != 1 ||
+			st.StageCount(pipeline.StageImplement) != 1 ||
+			st.StageCount(stageTest) != 2 ||
+			st.StageCount(pipeline.StageVerify) != 1 ||
+			st.StageCount(pipeline.StageDone) != 1 {
+			t.Fatalf("unexpected 5-column counts: %+v", st.StageCounts)
+		}
+		if len(st.Active) != 1 || st.Active[0].Stage != stageTest {
+			t.Fatalf("expected active worker in custom test stage, got %+v", st.Active)
+		}
+
+		// JSON round-trip preserves dynamic StageCounts and excludes TaskLogs.
+		raw, err := json.Marshal(st)
+		if err != nil {
+			t.Fatalf("marshal 5-column ProjectState: %v", err)
+		}
+		payload := string(raw)
+		if strings.Contains(payload, "taskLogs") || strings.Contains(payload, "lastLog") {
+			t.Fatalf("IPC payload must not carry TaskLogs: %s", payload)
+		}
+		var decoded menubar.ProjectState
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal 5-column ProjectState: %v", err)
+		}
+		if decoded.StageCount(stageTest) != 2 {
+			t.Fatalf("expected decoded test stage count=2, got %+v", decoded.StageCounts)
+		}
+
+		spec := menubar.BuildMenuSpec(menubar.AggregateProjects(map[string]menubar.ProjectState{decoded.ProjectID: decoded}), now)
+		if spec.Title != "● 1▶ 1◎" {
+			t.Fatalf("Title = %q, want %q", spec.Title, "● 1▶ 1◎")
+		}
+		if !hasMenuTitleContaining(spec, "#12 Test 01:05 · Run E2E suite") {
+			t.Fatalf("expected active Test worker line in menu spec: %+v", spec.Items)
+		}
+		if !hasMenuTitleContaining(spec, "Design: 1 · Implement: 1 · Test: 2 · Verify: 1 · Done: 1 · Blocked: 0") {
+			t.Fatalf("expected 5-column summary line in menu spec: %+v", spec.Items)
+		}
+	})
+
+	t.Run("mixed_3_and_5_column_multi_project_aggregate", func(t *testing.T) {
+		st3 := menubar.ProjectSnapshot(pipeline.Snapshot{
+			RepoRoot: "/work/alpha",
+			Pipeline: pipeline.PipelineOn,
+			Columns:  cols3,
+			Tasks: []pipeline.Task{
+				{IssueNumber: 1, State: pipeline.StateReady, Stage: pipeline.StageImplement},
+				{IssueNumber: 2, State: pipeline.StateInProgress, Stage: pipeline.StageVerify},
+			},
+		}, menubar.ProjectMeta{PID: 10, Now: now})
+		st5 := menubar.ProjectSnapshot(pipeline.Snapshot{
+			RepoRoot: "/work/beta",
+			Pipeline: pipeline.PipelineOn,
+			Columns:  cols5,
+			Tasks: []pipeline.Task{
+				{IssueNumber: 3, State: pipeline.StateReady, Stage: pipeline.StageDesign},
+				{IssueNumber: 4, State: pipeline.StateReady, Stage: stageTest},
+				{IssueNumber: 5, State: pipeline.StateInProgress, Stage: pipeline.StageVerify},
+			},
+		}, menubar.ProjectMeta{PID: 20, Now: now})
+
+		agg := menubar.AggregateProjects(map[string]menubar.ProjectState{
+			st3.ProjectID: st3,
+			st5.ProjectID: st5,
+		})
+		if agg.StageTotal(pipeline.StageDesign) != 1 ||
+			agg.StageTotal(pipeline.StageImplement) != 1 ||
+			agg.StageTotal(stageTest) != 1 ||
+			agg.StageTotal(pipeline.StageVerify) != 2 {
+			t.Fatalf("unexpected mixed aggregate StageTotals: %+v", agg.StageTotals)
+		}
+		spec := menubar.BuildMenuSpec(agg, now)
+		if spec.Title != "● 2◎" {
+			t.Fatalf("Title = %q, want %q", spec.Title, "● 2◎")
+		}
+		if !hasMenuTitleContaining(spec, "Implement: 1 · Verify: 1 · Done: 0 · Blocked: 0") ||
+			!hasMenuTitleContaining(spec, "Design: 1 · Implement: 0 · Test: 1 · Verify: 1 · Done: 0 · Blocked: 0") {
+			t.Fatalf("expected per-project dynamic summaries in multi-project menu: %+v", spec.Items)
+		}
+	})
+
+	t.Run("zero_hardcoded_stage_switch_in_menubar", func(t *testing.T) {
+		menubarDir := filepath.Join("..", "source", "ui", "menubar")
+		fset := token.NewFileSet()
+		for _, name := range []string{"menubar_state.go", "menubar_ipc.go"} {
+			path := filepath.Join(menubarDir, name)
+			file, err := parser.ParseFile(fset, path, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", path, err)
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				sw, ok := n.(*ast.SwitchStmt)
+				if !ok {
+					return true
+				}
+				ast.Inspect(sw, func(inner ast.Node) bool {
+					sel, ok := inner.(*ast.SelectorExpr)
+					if !ok || sel.Sel == nil {
+						return true
+					}
+					switch sel.Sel.Name {
+					case "StageDesign", "StageImplement", "StageVerify", "StageDone":
+						t.Errorf("%s contains hardcoded stage switch case referencing %s at %s", path, sel.Sel.Name, fset.Position(sel.Pos()))
+					}
+					return true
+				})
+				return true
+			})
+		}
+	})
 }

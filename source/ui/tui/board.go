@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,15 +43,8 @@ type Options struct {
 	ProgramOptions    []tea.ProgramOption
 }
 
-// Column index constants matching the 4-column Kanban pipeline (Left -> Right)
-// strictly 1:1 with pipeline.BoardColumns (Design | Implement | Verify | Done).
+// Layout width thresholds for switching between multi-column wide mode and vertical compact mode.
 const (
-	colDesign    = 0
-	colImplement = 1
-	colVerify    = 2
-	colDone      = 3
-	numColumns   = 4
-
 	compactWidthThreshold = 76
 	minCompactWidth       = 22
 )
@@ -98,7 +92,7 @@ type Model struct {
 	height        int
 	compactMode   bool
 	compactScroll int
-	colScroll     [numColumns]int
+	colScroll     []int
 
 	modalIssue  int
 	modalCol    int
@@ -145,7 +139,7 @@ func NewModel(ctx context.Context, ctrl Controller, opts Options) *Model {
 	return m
 }
 
-// Run launches the interactive 4-column Bubble Tea Kanban whiteboard observing ctrl.
+// Run launches the interactive N-column Bubble Tea Kanban whiteboard observing ctrl.
 func Run(ctx context.Context, ctrl Controller, opts Options) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -204,6 +198,7 @@ func (m *Model) syncFromController(snap pipeline.Snapshot) {
 	if !snap.RefreshedAt.IsZero() || len(snap.Tasks) > 0 {
 		m.hasSnapshot = true
 	}
+	m.ensureColScrollLen(len(m.columns()))
 	if m.ctrl != nil {
 		m.active = indexActiveWorkers(m.ctrl.ActiveWorkers())
 		m.statusNote = m.ctrl.StatusNote()
@@ -277,7 +272,8 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.hasSnapshot = true
 		m.syncFromController(msg.snap)
 		m.localNote = ""
-		m.clampScrolls(m.columnBuckets())
+		columns := m.columns()
+		m.clampScrolls(columns, m.columnBuckets(columns))
 		return m, waitForSnapshotCmd(m.ctx, m.subCh)
 
 	case subClosedMsg:
@@ -468,40 +464,77 @@ func (m *Model) quitCmd() tea.Cmd {
 	}
 }
 
-func stageColumnIndex(stage pipeline.StageID) int {
-	switch stage {
-	case pipeline.StageDesign:
-		return colDesign
-	case pipeline.StageImplement:
-		return colImplement
-	case pipeline.StageVerify:
-		return colVerify
-	case pipeline.StageDone:
-		return colDone
-	default:
-		return colDesign
+func (m *Model) columns() []pipeline.ColumnSpec {
+	if len(m.snapshot.Columns) > 0 {
+		return m.snapshot.Columns
+	}
+	return pipeline.DefaultPipeline().Columns()
+}
+
+func columnTitle(col pipeline.ColumnSpec) string {
+	if title := strings.TrimSpace(col.Title); title != "" {
+		return title
+	}
+	if title := col.ID.Title(); title != "" {
+		return title
+	}
+	return string(col.ID)
+}
+
+func stageColumnIndex(columns []pipeline.ColumnSpec, stage pipeline.StageID) int {
+	for i, c := range columns {
+		if c.ID == stage {
+			return i
+		}
+	}
+	return 0
+}
+
+func taskColumnID(columns []pipeline.ColumnSpec, t pipeline.Task) pipeline.StageID {
+	if len(columns) == 0 {
+		return t.BoardColumn()
+	}
+	return columns[stageColumnIndex(columns, t.Stage)].ID
+}
+
+func (m *Model) ensureColScrollLen(n int) {
+	if n < 0 {
+		n = 0
+	}
+	if len(m.colScroll) < n {
+		grown := make([]int, n)
+		copy(grown, m.colScroll)
+		m.colScroll = grown
+	} else if len(m.colScroll) > n {
+		m.colScroll = m.colScroll[:n]
+	}
+	if m.modalCol < 0 || m.modalCol >= n {
+		m.modalCol = 0
 	}
 }
 
-// columnBuckets partitions Snapshot tasks strictly 1:1 with Task.BoardColumn()
-// across Design | Implement | Verify | Done (falling back malformed stage-less tasks to Design).
-func (m *Model) columnBuckets() [numColumns][]pipeline.Task {
-	var cols [numColumns][]pipeline.Task
+// columnBuckets partitions Snapshot tasks strictly 1:1 against the active pipeline columns
+// (falling back malformed/unmatched stage tasks to column 0).
+func (m *Model) columnBuckets(columns []pipeline.ColumnSpec) [][]pipeline.Task {
+	cols := make([][]pipeline.Task, len(columns))
 	for _, t := range m.snapshot.Tasks {
-		idx := stageColumnIndex(t.BoardColumn())
-		cols[idx] = append(cols[idx], t)
+		idx := stageColumnIndex(columns, t.Stage)
+		if idx >= 0 && idx < len(cols) {
+			cols[idx] = append(cols[idx], t)
+		}
 	}
 	return cols
 }
 
-func (m *Model) clampScrolls(cols [numColumns][]pipeline.Task) {
+func (m *Model) clampScrolls(columns []pipeline.ColumnSpec, cols [][]pipeline.Task) {
+	m.ensureColScrollLen(len(columns))
 	if m.isCompactLayout() {
-		l := m.computeCompactLayout(cols)
-		m.clampCompactScroll(cols, l)
+		l := m.computeCompactLayout(columns, cols)
+		m.clampCompactScroll(columns, cols, l)
 		return
 	}
 	panelInnerH := maxInt(10, maxInt(20, m.height)-4)
-	for c := 0; c < numColumns; c++ {
+	for c := range columns {
 		maxVisible := m.maxVisibleCards(len(cols[c]), panelInnerH)
 		maxStart := len(cols[c]) - maxVisible
 		if maxStart < 0 {
