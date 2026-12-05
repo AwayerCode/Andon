@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -65,6 +66,7 @@ type CreateIssueOptions struct {
 	Title    string
 	BodyFile string
 	Labels   []string
+	Design   bool
 	DryRun   bool
 	JSONOut  bool
 	Stdin    io.Reader
@@ -72,7 +74,8 @@ type CreateIssueOptions struct {
 	Stderr   io.Writer
 }
 
-// CreateIssue validates the Issue YAML contract and creates the issue on GitHub.
+// CreateIssue validates the Issue YAML contract (unless exempt or --design) and creates the issue on GitHub
+// with canonical state:*/stage:* pipeline labels.
 func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
@@ -94,24 +97,47 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 
 	normalizedLabels := shared.SplitLabels(opts.Labels)
 	exempt := cfg.IsIssueExempt(normalizedLabels)
+	var targetState, targetStage string
 	if !exempt {
 		if _, err := shared.ValidateYAMLContract(body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
-			return fmt.Errorf("[andon-issue] %w (run `andon guide design` to inspect the design specification)", err)
+			if !opts.Design {
+				return fmt.Errorf("[andon-issue] %w (run `andon guide design` to inspect the design specification, or pass --design to create a raw design-stage issue)", err)
+			}
+			targetState = LabelStateReady
+			targetStage = LabelStageDesign
+		} else {
+			targetState = LabelStateReady
+			targetStage = LabelStageImplement
 		}
 	}
 
+	finalLabels := mergeCreateIssueLabels(normalizedLabels, targetState, targetStage)
+	parsedLabels := ParsePipelineLabels(finalLabels)
+
 	createArgs := []string{"issue", "create", "--title", title, "--body-file", bodyArg}
-	for _, l := range normalizedLabels {
+	for _, l := range finalLabels {
 		createArgs = append(createArgs, "--label", l)
 	}
 
 	if opts.DryRun {
-		return shared.WriteJSON(outW, map[string]any{
+		payload := map[string]any{
 			"dryRun":   true,
 			"action":   "create",
 			"exempt":   exempt,
+			"labels":   finalLabels,
 			"commands": [][]string{append([]string{"gh"}, createArgs...)},
-		})
+		}
+		if parsedLabels.State != "" {
+			payload["state"] = parsedLabels.State
+		}
+		if parsedLabels.Stage != "" {
+			payload["stage"] = parsedLabels.Stage
+		}
+		return shared.WriteJSON(outW, payload)
+	}
+
+	if err := EnsurePipelineLabels(ctx, cfg.RepoRoot, finalLabels); err != nil {
+		return fmt.Errorf("[andon-issue] %w", err)
 	}
 
 	var out string
@@ -130,18 +156,26 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 	issueNum, _ := strconv.Atoi(issueNumStr)
 
 	if opts.JSONOut {
-		return shared.WriteJSON(outW, map[string]any{
+		payload := map[string]any{
 			"action": "create",
 			"issue":  issueNum,
 			"url":    issueURL,
 			"exempt": exempt,
-		})
+			"labels": finalLabels,
+		}
+		if parsedLabels.State != "" {
+			payload["state"] = parsedLabels.State
+		}
+		if parsedLabels.Stage != "" {
+			payload["stage"] = parsedLabels.Stage
+		}
+		return shared.WriteJSON(outW, payload)
 	}
 	if exempt {
 		_, _ = fmt.Fprintf(outW, "[andon-issue] Created exempt Issue: %s\n", issueURL)
 		return nil
 	}
-	_, _ = fmt.Fprintf(outW, "[andon-issue] Created Issue: %s\n", issueURL)
+	_, _ = fmt.Fprintf(outW, "[andon-issue] Created Issue: %s (%s, %s)\n", issueURL, targetState, targetStage)
 	return nil
 }
 
@@ -156,7 +190,8 @@ type UpdateIssueOptions struct {
 	Stderr   io.Writer
 }
 
-// UpdateIssue validates the Issue YAML contract and updates an existing Issue body.
+// UpdateIssue validates the Issue YAML contract, updates an existing Issue body,
+// and advances stage:design issues to stage:implement once converged.
 func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
@@ -180,21 +215,45 @@ func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	if err != nil {
 		return fmt.Errorf("[andon-issue] %w", err)
 	}
-	if !cfg.IsIssueExempt(extractLabelNames(info.Labels)) {
+	currentLabels := extractLabelNames(info.Labels)
+	exempt := cfg.IsIssueExempt(currentLabels)
+	if !exempt {
 		if _, err := shared.ValidateYAMLContract(body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
 			return fmt.Errorf("[andon-issue] %w (run `andon guide design` to inspect the design specification)", err)
 		}
 	}
 
+	var labelPlan LabelTransitionPlan
+	if !exempt {
+		parsed := ParsePipelineLabels(currentLabels)
+		if parsed.Stage == LabelStageDesign {
+			targetState := LabelStateInProgress
+			if slices.Contains(parsed.States, LabelStateBlocked) {
+				targetState = LabelStateBlocked
+			}
+			labelPlan, err = PlanIssueLabelTransition(info.Number, currentLabels, targetState, LabelStageImplement)
+			if err != nil {
+				return fmt.Errorf("[andon-issue] %w", err)
+			}
+		}
+	}
+
 	editArgs := []string{"issue", "edit", strconv.Itoa(info.Number), "--body-file", bodyArg}
+	commands := [][]string{append([]string{"gh"}, editArgs...)}
+	if !labelPlan.IsNoop() {
+		commands = append(commands, append([]string{"gh"}, labelPlan.EditArgs()...))
+	}
 	if opts.DryRun {
-		return shared.WriteJSON(outW, map[string]any{
+		payload := map[string]any{
 			"dryRun":   true,
 			"action":   "update",
 			"issue":    info.Number,
 			"url":      info.URL,
-			"commands": [][]string{append([]string{"gh"}, editArgs...)},
-		})
+			"exempt":   exempt,
+			"commands": commands,
+		}
+		attachLabelTransitionJSON(payload, labelPlan)
+		return shared.WriteJSON(outW, payload)
 	}
 
 	if fromStdin {
@@ -205,12 +264,24 @@ func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	if err != nil {
 		return fmt.Errorf("[andon-issue] %w", err)
 	}
+	if !labelPlan.IsNoop() {
+		if err := applyLabelTransitionPlan(ctx, cfg.RepoRoot, labelPlan); err != nil {
+			return fmt.Errorf("[andon-issue] %w", err)
+		}
+	}
 	if opts.JSONOut {
-		return shared.WriteJSON(outW, map[string]any{
+		payload := map[string]any{
 			"action": "update",
 			"issue":  info.Number,
 			"url":    info.URL,
-		})
+			"exempt": exempt,
+		}
+		attachLabelTransitionJSON(payload, labelPlan)
+		return shared.WriteJSON(outW, payload)
+	}
+	if !labelPlan.IsNoop() {
+		_, _ = fmt.Fprintf(outW, "[andon-issue] Updated Issue #%d body (%s, %s): %s\n", info.Number, labelPlan.State, labelPlan.Stage, info.URL)
+		return nil
 	}
 	_, _ = fmt.Fprintf(outW, "[andon-issue] Updated Issue #%d body: %s\n", info.Number, info.URL)
 	return nil
