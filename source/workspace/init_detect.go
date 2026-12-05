@@ -73,7 +73,12 @@ func runDetectToolCommand(ctx context.Context, name string, args ...string) (str
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	timeout := 5 * time.Second
+	if strings.EqualFold(strings.TrimSpace(name), "agy") {
+		// `agy models` queries remote model catalogs and commonly takes 3-6s; allow 15s.
+		timeout = 15 * time.Second
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(cmdCtx, name, args...)
@@ -247,11 +252,15 @@ func DetectAgentModels(ctx context.Context, agentName string, deps InitDetectDep
 	deps = normalizeInitDetectDeps(deps)
 	switch strings.ToLower(strings.TrimSpace(agentName)) {
 	case "agy":
-		out, err := deps.RunTool(ctx, "agy", "models")
-		if err != nil {
-			return nil
+		for attempt := 0; attempt < 2; attempt++ {
+			out, err := deps.RunTool(ctx, "agy", "models")
+			if err == nil {
+				if models := ParseAgyModelsOutput(out); len(models) > 0 {
+					return models
+				}
+			}
 		}
-		return ParseAgyModelsOutput(out)
+		return nil
 
 	case "codex":
 		// 1. Live `codex debug models`

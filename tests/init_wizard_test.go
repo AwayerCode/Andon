@@ -325,3 +325,74 @@ func TestInitWizard_FastConfirmAndSubViewEscBehavior(t *testing.T) {
 		t.Fatalf("Esc on hub should cancel wizard, got %+v", m.Result())
 	}
 }
+
+func TestInitWizard_AsyncModelLoadAndAgyRetry(t *testing.T) {
+	// 1. DetectAgentModels("agy") retries once on transient failure
+	calls := 0
+	models := workspace.DetectAgentModels(context.Background(), "agy", workspace.InitDetectDeps{
+		RunTool: func(_ context.Context, name string, args ...string) (string, error) {
+			calls++
+			if calls == 1 {
+				return "", errors.New("transient timeout")
+			}
+			return "gemini-4-neon-high\tGemini 4 Neon (High)\n", nil
+		},
+	})
+	if calls != 2 || len(models) != 1 || models[0].ID != "gemini-4-neon-high" {
+		t.Fatalf("expected agy retry on attempt 2, calls=%d models=%+v", calls, models)
+	}
+
+	// 2. Async wizard loading shows loading state, then failure + retry via `r`, then populates models live
+	fetchAttempt := 0
+	m := cli.NewInitWizardModel(cli.InitWizardInput{
+		Branches: workspace.BranchDetection{Branches: []string{"main", "dev"}, DefaultProd: "main", DefaultDev: "dev"},
+		Agents:   []workspace.AgentInfo{{Name: "agy", Installed: true}, {Name: "codex", Installed: false}},
+		FetchModels: func(agent string) []workspace.ModelOption {
+			fetchAttempt++
+			if fetchAttempt == 1 {
+				return nil
+			}
+			return []workspace.ModelOption{
+				{ID: "gemini-4-neon-high", DisplayName: "Gemini 4 Neon (High)", InferredEffort: "high"},
+			}
+		},
+	})
+
+	initCmd := m.Init()
+	if initCmd == nil {
+		t.Fatal("expected Init() to return async fetch command for installed agy")
+	}
+
+	// Open model picker while still loading -> shows loading hint
+	m = sendWizardKeys(m, "enter", "up", "up", "up", "enter") // Chinese -> hubConfirm -> hubDefault -> pick_model
+	if !strings.Contains(m.View(), "正在拉取 agy 模型列表") {
+		t.Fatalf("expected loading hint while agy models fetch is in flight, view:\n%s", m.View())
+	}
+
+	// Deliver first (empty/failed) batch message -> shows retry hint
+	batchMsg := initCmd()
+	if bm, ok := batchMsg.(tea.BatchMsg); ok {
+		for _, sub := range bm {
+			next, _ := m.Update(sub())
+			m = next.(cli.InitWizardModel)
+		}
+	} else {
+		next, _ := m.Update(batchMsg)
+		m = next.(cli.InitWizardModel)
+	}
+	if !strings.Contains(m.View(), "按 r 重试") {
+		t.Fatalf("expected retry hint after empty fetch, view:\n%s", m.View())
+	}
+
+	// Press 'r' -> retries fetch and populates model list live!
+	nextModel, retryCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("r")})
+	m = nextModel.(cli.InitWizardModel)
+	if retryCmd == nil {
+		t.Fatal("expected pressing 'r' to return reload command")
+	}
+	nextModel, _ = m.Update(retryCmd())
+	m = nextModel.(cli.InitWizardModel)
+	if !strings.Contains(m.View(), "Gemini 4 Neon (High)") {
+		t.Fatalf("expected live-populated agy model after retry, view:\n%s", m.View())
+	}
+}

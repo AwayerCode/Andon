@@ -55,14 +55,20 @@ type wizardChoice struct {
 
 // InitWizardInput supplies pre-detected repository branches, agents, and dynamic model catalogs.
 type InitWizardInput struct {
-	RepoRoot   string
-	Branches   workspace.BranchDetection
-	Agents     []workspace.AgentInfo
-	Models     map[string][]workspace.ModelOption // keyed by agent name ("agy", "codex")
-	Ignore     workspace.IgnoreMode
-	WithBoard  bool
-	BoardOwner string
-	NoSkills   bool
+	RepoRoot    string
+	Branches    workspace.BranchDetection
+	Agents      []workspace.AgentInfo
+	Models      map[string][]workspace.ModelOption // keyed by agent name ("agy", "codex")
+	FetchModels func(agentName string) []workspace.ModelOption
+	Ignore      workspace.IgnoreMode
+	WithBoard   bool
+	BoardOwner  string
+	NoSkills    bool
+}
+
+type wizardModelsLoadedMsg struct {
+	agent  string
+	models []workspace.ModelOption
 }
 
 // InitWizardResult captures the user's selections from the interactive `andon init` wizard.
@@ -98,6 +104,10 @@ type InitWizardModel struct {
 	auto       shared.AutoConfig
 	ignoreMode workspace.IgnoreMode
 
+	// Async model loading state
+	loadingAgents map[string]bool
+	failedAgents  map[string]bool
+
 	confirmed      bool
 	cancelled      bool
 	terminalHeight int
@@ -109,15 +119,32 @@ func NewInitWizardModel(input InitWizardInput) InitWizardModel {
 	if err != nil {
 		ignoreMode = workspace.IgnoreModeGitignore
 	}
+	models := make(map[string][]workspace.ModelOption, len(input.Models))
+	for k, v := range input.Models {
+		models[k] = v
+	}
+	input.Models = models
+
+	loading := make(map[string]bool)
+	if input.FetchModels != nil {
+		for _, a := range input.Agents {
+			if a.Installed && len(input.Models[a.Name]) == 0 {
+				loading[a.Name] = true
+			}
+		}
+	}
+
 	m := InitWizardModel{
-		input:      input,
-		lang:       langZH,
-		view:       viewLanguage,
-		hubCursor:  hubConfirm,
-		prodBranch: input.Branches.DefaultProd,
-		devBranch:  input.Branches.DefaultDev,
-		auto:       workspace.DefaultInitAutoConfig(),
-		ignoreMode: ignoreMode,
+		input:         input,
+		lang:          langZH,
+		view:          viewLanguage,
+		hubCursor:     hubConfirm,
+		prodBranch:    input.Branches.DefaultProd,
+		devBranch:     input.Branches.DefaultDev,
+		auto:          workspace.DefaultInitAutoConfig(),
+		ignoreMode:    ignoreMode,
+		loadingAgents: loading,
+		failedAgents:  make(map[string]bool),
 	}
 	if m.prodBranch == "" {
 		m.prodBranch = "main"
@@ -234,13 +261,49 @@ func (m InitWizardModel) slotRole(slot int) shared.AgentRoleConfig {
 }
 
 func (m InitWizardModel) Init() tea.Cmd {
-	return nil
+	if m.input.FetchModels == nil {
+		return nil
+	}
+	var cmds []tea.Cmd
+	for _, a := range m.input.Agents {
+		if m.loadingAgents[a.Name] {
+			cmds = append(cmds, fetchModelsCmd(a.Name, m.input.FetchModels))
+		}
+	}
+	if len(cmds) == 0 {
+		return nil
+	}
+	return tea.Batch(cmds...)
+}
+
+func fetchModelsCmd(agentName string, fetch func(string) []workspace.ModelOption) tea.Cmd {
+	return func() tea.Msg {
+		return wizardModelsLoadedMsg{
+			agent:  agentName,
+			models: fetch(agentName),
+		}
+	}
 }
 
 func (m InitWizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch v := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.terminalHeight = v.Height
+		return m, nil
+	case wizardModelsLoadedMsg:
+		delete(m.loadingAgents, v.agent)
+		if len(v.models) > 0 {
+			m.input.Models[v.agent] = v.models
+			delete(m.failedAgents, v.agent)
+		} else {
+			m.failedAgents[v.agent] = true
+		}
+		if m.view == viewPickModel && m.ActiveAgentTab() == v.agent {
+			choices := m.modelChoices()
+			if m.subCursor >= len(choices) {
+				m.subCursor = 0
+			}
+		}
 		return m, nil
 	case tea.KeyMsg:
 		key := v.String()
@@ -435,6 +498,13 @@ func (m InitWizardModel) updatePickModel(key string) (tea.Model, tea.Cmd) {
 	switch key {
 	case "esc", "backspace", "q":
 		m.view = viewHub
+	case "r":
+		active := m.ActiveAgentTab()
+		if m.input.FetchModels != nil && !m.loadingAgents[active] {
+			m.loadingAgents[active] = true
+			delete(m.failedAgents, active)
+			return m, fetchModelsCmd(active, m.input.FetchModels)
+		}
 	case "tab", "right", "l":
 		if len(agents) > 1 {
 			m.agentTab = (m.agentTab + 1) % len(agents)
@@ -824,8 +894,21 @@ func (m InitWizardModel) View() string {
 		}
 		b.WriteString("Agent: " + strings.Join(tabs, " ") + tabHint + "\n\n")
 
+		activeAgent := m.ActiveAgentTab()
+		if m.loadingAgents[activeAgent] {
+			b.WriteString(dimStyle.Render(m.tr(
+				fmt.Sprintf("正在拉取 %s 模型列表，请稍候...", activeAgent),
+				fmt.Sprintf("Fetching %s model list...", activeAgent),
+			)) + "\n\n")
+		} else if len(m.input.Models[activeAgent]) == 0 && m.failedAgents[activeAgent] {
+			b.WriteString(dimStyle.Render(m.tr(
+				fmt.Sprintf("未获取到 %s 模型列表（按 r 重试）", activeAgent),
+				fmt.Sprintf("Failed to fetch %s models (press r to retry)", activeAgent),
+			)) + "\n\n")
+		}
+
 		renderScrollableChoices(&b, m.modelChoices(), m.subCursor, m.terminalHeight, selectedStyle, dimStyle, m.lang)
-		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 选择模型 · Tab/←/→ 切换 Agent · Enter 确认 · Esc 返回总览", "↑/↓ select model · Tab/←/→ switch agent · Enter confirm · Esc back")) + "\n")
+		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 选择模型 · Tab/←/→ 切换 Agent · r 刷新列表 · Enter 确认 · Esc 返回总览", "↑/↓ select model · Tab/←/→ switch agent · r reload · Enter confirm · Esc back")) + "\n")
 		return b.String()
 
 	case viewPickEffort:

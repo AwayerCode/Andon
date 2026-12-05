@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"sync"
 
 	"github.com/spf13/cobra"
 
@@ -91,33 +90,15 @@ func NewInitCommand() *cobra.Command {
 func collectInitWizardInput(ctx context.Context, repoRoot string, opts workspace.OnboardOptions, boardOwner string) InitWizardInput {
 	branches := workspace.DetectBranches(ctx, repoRoot, opts.TargetBranch)
 	agents := workspace.DetectAgents(workspace.InitDetectDeps{})
-	models := make(map[string][]workspace.ModelOption, len(agents))
-
-	var (
-		mu sync.Mutex
-		wg sync.WaitGroup
-	)
-	for _, a := range agents {
-		if !a.Installed {
-			continue
-		}
-		agentName := a.Name
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			fetched := workspace.DetectAgentModels(ctx, agentName, workspace.InitDetectDeps{})
-			mu.Lock()
-			models[agentName] = fetched
-			mu.Unlock()
-		}()
-	}
-	wg.Wait()
 
 	return InitWizardInput{
-		RepoRoot:   repoRoot,
-		Branches:   branches,
-		Agents:     agents,
-		Models:     models,
+		RepoRoot: repoRoot,
+		Branches: branches,
+		Agents:   agents,
+		Models:   make(map[string][]workspace.ModelOption),
+		FetchModels: func(agentName string) []workspace.ModelOption {
+			return workspace.DetectAgentModels(ctx, agentName, workspace.InitDetectDeps{})
+		},
 		Ignore:     opts.Ignore,
 		WithBoard:  opts.WithBoard,
 		BoardOwner: boardOwner,
