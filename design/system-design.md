@@ -1,127 +1,132 @@
-# Andon System Design
+# Andon 系统设计（System Design）
 
-**Andon** (CLI command `andon`) is a pure-Go, completely stateless GitHub foundation CLI and automated verification gate for AI-native engineering pipelines, depending only on `git` and `gh`. The pure domain model (`Pipeline`, `Task`, `Stage`: `Design -> Implement ⇄ Verify -> Done`) is specified in [business-model.md](business-model.md).
+**Andon**（CLI 命令 `andon`）是一个纯 Go 实现、完全无状态的 GitHub 工程底座 CLI 与自动化验证门禁，仅依赖 `git` 与 `gh`。纯领域业务模型（`Pipeline`、`Task`、`Stage`：`Design -> Implement ⇄ Verify -> Done`）见 [business-model.md](business-model.md)。
 
-Andon sits at the engineering-pipeline layer above Agent Runtimes / Harnesses (such as Antigravity, Claude Code, or Codex), supporting seamless **semi-automatic** (human/IDE host sessions) and **fully-automatic** (`andon auto`) execution. GitHub Issues (sole authoritative spec + `state:*` / `stage:*` labels), Pull Requests, Reviews, CI Checks, and Git branches are the sole persistent source of truth; Andon writes no local state, cache, or lock files, maintains no separate GitHub Projects board state, and never touches domain business logic.
+Andon 位于单个 Agent Runtime / Harness（如 Antigravity、Claude Code、Codex）之上的工程流水线层，无缝支持**半自动**（人工 / IDE 宿主会话）与**全自动**（`andon auto`）两种执行模式。GitHub Issues（唯一权威规格 + `state:*` / `stage:*` 标签）、Pull Requests、Reviews、CI Checks 与 Git 分支是唯一的持久化真源；Andon 本地不写入任何状态、缓存或锁文件，不维护独立的 GitHub Projects 看板状态，也不介入具体业务域逻辑。
 
-## 4-Layer Architecture & Directory Structure
+## 四层架构与目录结构
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ Layer 4 · UI Observers (source/ui/{tui, menubar})                           │
-│   Renders 4-column board (Design | Implement | Verify | Done) & status bar  │
-│   Consumes immutable Snapshot & TaskLogs; sends idempotent Pipeline cmds    │
+│ Layer 4 · UI 观察层 (source/ui/{tui, menubar})                              │
+│   渲染四列看板 (Design | Implement | Verify | Done) 与状态栏                │
+│   消费不可变 Snapshot 与 TaskLogs；发送幂等 Pipeline 控制指令               │
 └────────────────────────────────────┬────────────────────────────────────────┘
                                      │ Subscribe(Snapshot) + Command API
                                      ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ Layer 3 · Pipeline Engine (source/pipeline — zero UI dependencies)          │
-│   Domain types (Pipeline / Task / Stage), read-only GitHub Scan & 3-tier    │
-│   scope locks, stage execution (Design / Implement / Verify), watchdogs,    │
-│   retries, label mutations, and single-goroutine Controller loop            │
+│ Layer 3 · 流水线引擎层 (source/pipeline — 零 UI 依赖)                       │
+│   领域类型 (Pipeline / Task / Stage)、只读 GitHub 扫描与三层 Scope 锁、     │
+│   三阶段执行 (Design / Implement / Verify)、看门狗、重试、标签写入与        │
+│   单协程 Controller 主循环                                                  │
 └────────────────────────────────────┬────────────────────────────────────────┘
-                                     │ Stateless atomic capabilities
+                                     │ 无状态原子能力
                                      ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ Layer 2 · Stateless Atomic Capabilities (source/{shared,github,task,hook,   │
-│   workspace}) — contract validation, Issue/PR/Label gates, task packets     │
-│   (design / implement / review), CoW worktree setup, PreToolUse gate        │
+│ Layer 2 · 无状态原子能力层 (source/{shared,github,task,hook,workspace})     │
+│   契约校验、Issue/PR/标签门禁、任务上下文包 (design / implement / review)、 │
+│   CoW Worktree 初始化、PreToolUse 权限门禁                                  │
 └────────────────────────────────────┬────────────────────────────────────────┘
-                                     │ Live Query / Mutation
+                                     │ 实时查询 / 变更
                                      ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ Layer 1 · Single Source of Truth (GitHub Issues/PRs/Reviews/CI + Local Git) │
+│ Layer 1 · 唯一持久化真源 (GitHub Issues/PRs/Reviews/CI + 本地 Git)          │
 └─────────────────────────────────────────────────────────────────────────────┘
 ```
 
 ```text
 Andon/
-├── .github/workflows/      # ci.yml (PR checks & 6-platform build check) / release.yml (v*.*.* static releases)
-├── design/                 # Core design specifications (business-model.md / system-design.md)
-├── source/                 # Pure-Go implementation (thin CLI + unidirectional domain packages)
-│   ├── main.go             # Minimal entrypoint (signal cancellation -> cli.Execute)
-│   ├── main_darwin.go      # macOS OS Thread 0 lock (runtime.LockOSThread) for AppKit menu bar host
-│   ├── cli/                # Cobra bindings (root / init / clear / doctor / update / auto / status / issue / pr / task / worktree / hook / skill)
+├── .github/workflows/      # ci.yml（PR 检查与 6 平台构建校验）/ release.yml（v*.*.* 静态发布）
+├── design/                 # 核心设计文档（business-model.md / system-design.md）
+├── source/                 # 纯 Go 实现（薄 CLI 入口 + 单向依赖领域包）
+│   ├── main.go             # 最小入口（信号取消 -> cli.Execute）
+│   ├── main_darwin.go      # macOS 锁定 OS 线程 0（runtime.LockOSThread）以承载 AppKit 菜单栏
+│   ├── cli/                # Cobra 命令绑定（root / init / clear / doctor / update / auto / status / issue / pr / task / worktree / hook / skill）
 │   ├── ui/
-│   │   ├── tui/            # Interactive Bubble Tea 4-column Kanban view (Design | Implement | Verify | Done)
-│   │   └── menubar/        # macOS purego NSStatusBar monitor & multi-project Unix socket IPC
-│   ├── pipeline/           # Core orchestration engine (zero bubbletea / lipgloss / purego imports)
-│   │   ├── model.go        #   Pipeline / Task / Stage types, dual-label parsing & 1-to-1 BoardColumn()
-│   │   ├── scan.go         #   Pure read-only GitHub scan -> consistency evaluation & 3-tier scope locks
-│   │   ├── stage.go        #   Stage execution (Design / Implement / Verify; injectable ExecFunc) & label transitions
-│   │   ├── controller.go   #   Single-goroutine Controller loop, private runtime map, Subscribe & TaskLogs
-│   │   ├── scope.go        #   Scope path normalization & prefix conflict detection
-│   │   ├── worktree.go     #   Isolated external worktree lifecycle & WIP telemetry
-│   │   ├── cleanup.go      #   PlanClear / ExecuteClear & branch inspection
-│   │   ├── stream.go       #   Headless agent JSONL streaming & process-group shutdown (proc_unix / proc_windows)
-│   │   └── demo.go         #   Offline simulated Scan & ExecFunc fixtures
-│   ├── github/             # GitHub platform domain: Issue CRUD & dual-label transitions, PR lifecycle, review/CI gates
-│   ├── task/               # Headless task context packet assembly (design.go / implement.go / review.go)
-│   ├── hook/               # PreToolUse anti-bypass and role-based privilege-escalation gate
-│   ├── workspace/          # Target repo governance: init, clear, doctor, self-update, skills, worktree CoW setup
-│   └── shared/             # Strict andon.yaml parsing, SemVer check, YAML contract validation, gh/git wrappers, 3-tier skill lookup
-├── tests/                  # Unit and regression tests
-├── skills/                 # 5 standalone declarative stage skills (andon-{manage,design,implement,ci,review})
-├── examples/               # Onboarding templates (andon.yaml / hooks.json)
-├── deploy/                 # SHA256-verified installers (install.sh / install.ps1)
-├── embed.go                # Root package exporting embedded SkillsFS and ExamplesFS (zero internal deps)
-├── go.mod                  # Minimal dependencies (cobra, yaml.v3, bubbletea, lipgloss, purego)
-└── Makefile                # install (CGO_ENABLED=0 + -ldflags) / uninstall / build / dist / clean / test / tidy
+│   │   ├── tui/            # Bubble Tea 交互式四列看板（Design | Implement | Verify | Done）
+│   │   └── menubar/        # macOS purego NSStatusBar 状态栏监控与多项目 Unix Socket IPC
+│   ├── pipeline/           # 核心编排引擎（编译期禁止引入 bubbletea / lipgloss / purego）
+│   │   ├── model.go        #   Pipeline / Task / Stage 类型、双标签解析与 1:1 BoardColumn()
+│   │   ├── scan.go         #   纯只读 GitHub 扫描 -> 一致性评估与三层 Scope 锁
+│   │   ├── stage.go        #   三阶段执行（Design / Implement / Verify；支持注入 ExecFunc）与标签流转
+│   │   ├── controller.go   #   单协程 Controller 循环、私有运行态表、Subscribe 与 TaskLogs
+│   │   ├── scope.go        #   Scope 路径归一化与前缀冲突检测
+│   │   ├── worktree.go     #   隔离外部 Worktree 生命周期与 WIP 状态检测
+│   │   ├── cleanup.go      #   PlanClear / ExecuteClear 与分支检查
+│   │   ├── stream.go       #   无头 Agent JSONL 流解析与进程组关闭（proc_unix / proc_windows）
+│   │   └── demo.go         #   离线模拟 Scan 与 ExecFunc 夹具
+│   ├── github/             # GitHub 平台领域：Issue 增改与双标签流转、PR 生命周期、Review/CI 门禁
+│   ├── task/               # 无头任务上下文包组装（design.go / implement.go / review.go）
+│   ├── hook/               # PreToolUse 防绕过与基于角色的权限防越权门禁
+│   ├── workspace/          # 目标仓库治理：init、clear、doctor、自更新、skills、worktree CoW 初始化
+│   └── shared/             # 严格 andon.yaml 解析、SemVer 校验、YAML 契约校验、gh/git 封装、三级 Skill 查找
+├── tests/                  # 单元测试与回归测试
+├── skills/                 # 5 个独立声明式阶段技能（andon-{manage,design,implement,ci,review}）
+├── examples/               # 接入模板（andon.yaml / hooks.json）
+├── deploy/                 # 带 SHA256 校验的安装脚本（install.sh / install.ps1）
+├── embed.go                # 根包，导出内嵌 SkillsFS 与 ExamplesFS（零内部依赖）
+├── go.mod                  # 极简依赖（cobra、yaml.v3、bubbletea、lipgloss、purego）
+└── Makefile                # install（CGO_ENABLED=0 + -ldflags）/ uninstall / build / dist / clean / test / tidy
 ```
 
-## Core Constraints
+## 核心工程约束
 
-- **Zero host coupling & statelessness**: `andon` depends only on `git` and `gh`, writing no local JSON registries, version locks, or caches. `issue`/`pr`/`task`/`status` query GitHub live (read-only `gh` calls retry up to 2 times on transient network/TLS errors); `skill install` checks drift via CRLF-normalized byte comparison; `worktree setup` discovers the main repository via `git worktree list --porcelain` (`EvalSymlinks`-normalized) and performs atomic CoW clones (macOS `cp -Rc` / Linux `cp -a --reflink=always`), cleaning `.andon-tmp.*` on failure with no symlinks.
-- **Single-binary embedded assets & 3-tier skill lookup**: `embed.go` embeds `skills/andon-*/SKILL.md` and `examples/*`. Skill management (`andon skill install [--force] [--dry-run]` / `uninstall [--dry-run]`) is strictly project-scoped to the 5 allowlisted `<repoRoot>/.agents/skills/andon-*` directories, never touching `~/.agents/skills/`. `shared.ReadRoleSkill` resolves `ANDON_SKILL_DIR` (strict, no fallback) -> `<repoRoot>/.agents/skills/andon-<role>/SKILL.md` -> embedded `SkillsFS`.
-- **Unified project configuration (`andon.yaml`)**: Project-local root config (child worktrees fall back to `<mainRepoRoot>/andon.yaml` via `git rev-parse --git-common-dir`, or zero-subprocess `.git` file parsing in `hook`), validated with `KnownFields(true)`. Core fields: `branches.{dev, prod}`, `auto.{parallel, interval, maxRounds, stageTimeout, idleTimeout, close, default, stages.{design, implement, verify}}` (`{agent, model, effort, timeout}`, retaining `stages.review` as a backwards-compatible alias for `stages.verify`), plus optional `minVersion` and `worktree.cloneDirs`.
-- **Unidirectional package DAG**: `embed.go` -> `shared` -> `{github, hook, workspace}`; `{shared, github}` -> `task`; `{shared, github, task}` -> `pipeline` -> `ui/{tui, menubar}` -> `cli` -> `main`. `pipeline` is enforced UI-free at compile time.
-- **Onboarding, cleanup & diagnostics**: `andon init` runs full preflight conflict checks before writing `andon.yaml`, managed `# >>> andon >>>` ignore rules, OS-native fail-open `.agents/hooks.json` (`andon-workflow-gate`), and `.agents/skills/andon-*` (offering an interactive Bubble Tea branch/agent/model wizard on TTY). `andon clear` symmetrically removes only Andon-managed entries/files. `andon doctor [--json]` is strictly read-only (`fail` exits non-zero; `warn` does not block).
-- **PreToolUse role & anti-bypass guardrail**: `andon hook pre-tool-use` supports both Antigravity (`toolCall` + `transcriptPath`) and Claude Code (`tool_name` + `tool_input` + `transcript_path`) wire formats, taking a zero-I/O Fast Path when commands lack `gh`, `andon`, or `git`, and failing open (`exit 0`) on malformed input. Stateless role detection (`coordinator` / `design` / `implement` / `review-isolated` / `review-readonly`, defaulting review to least-privilege `readonly`) enforces: (1) blocking raw `gh issue create`, body-mutating or unauthorized `state:*`/`stage:*` label-mutating `gh issue edit`, `gh pr create` (unless exempt), and `gh pr merge`; (2) keeping `RoleDesign` and `RoleReviewReadonly` strictly read-only against repository files and branches (blocking workspace write tools inside `RepoRoot`, `gh pr checkout`, `andon worktree setup`, and mutating `git` subcommands, while allowing `RoleDesign` to converge Issue contracts via `andon issue update` or switch state to `state:blocked`); (3) blocking `gh pr review` for `RoleDesign`/`RoleImplement` and `andon pr create` for `RoleDesign`/review roles; (4) blocking non-`RoleCoordinator` sessions from `andon pr close/merge`, `andon task *`, `andon auto` (except `--help`/`--dry-run`), and workspace-mutating admin commands (`andon clear`, `andon init`, `andon update`, `andon skill install|uninstall`); and (5) returning `force_ask` when `RoleCoordinator` invokes `andon pr close --force`.
-- **Verified static releases & self-update**: `release.yml` cross-compiles 6 `CGO_ENABLED=0` targets with `SHA256SUMS`. `deploy/install.sh`, `deploy/install.ps1`, and `andon update` verify `SHA256SUMS` before atomic single-binary replacement (`andon update` also delegates project skill sync to the new binary).
+- **零宿主耦合与无状态**：`andon` 仅依赖 `git` 与 `gh`，本地不写任何 JSON 注册表、版本锁或缓存。`issue` / `pr` / `task` / `status` 均实时查询 GitHub（只读 `gh` 调用遇瞬态网络/TLS 错误最多自动重试 2 次）；`skill install` 通过归一化 CRLF 后的字节比对检测漂移；`worktree setup` 通过 `git worktree list --porcelain`（经 `EvalSymlinks` 归一化）定位主仓库，执行原子 CoW 克隆（macOS `cp -Rc` / Linux `cp -a --reflink=always`），失败自动清理 `.andon-tmp.*` 且不使用符号链接。
+- **单二进制内嵌资产与三级 Skill 查找**：`embed.go` 内嵌 `skills/andon-*/SKILL.md` 与 `examples/*`。技能管理（`andon skill install [--force] [--dry-run]` / `uninstall [--dry-run]`）严格限定于目标仓库下白名单内的 5 个 `<repoRoot>/.agents/skills/andon-*` 目录，绝不修改 `~/.agents/skills/`。`shared.ReadRoleSkill` 按三级顺序解析：`ANDON_SKILL_DIR`（严格模式、不回退）-> `<repoRoot>/.agents/skills/andon-<role>/SKILL.md` -> 内嵌 `SkillsFS`。
+- **统一项目配置（`andon.yaml`）**：位于目标仓库根目录（子 worktree 通过 `git rev-parse --git-common-dir` 回退读取 `<mainRepoRoot>/andon.yaml`，`hook` 内则零子进程直接解析 `.git` 文件），开启 `KnownFields(true)` 严格校验。核心字段：`branches.{dev, prod}`、`auto.{parallel, interval, maxRounds, stageTimeout, idleTimeout, close, default, stages.{design, implement, verify}}`（每阶段支持 `{agent, model, effort, timeout}`，保留 `stages.review` 作为 `stages.verify` 的向后兼容别名），以及可选的 `minVersion` 和 `worktree.cloneDirs`。
+- **单向包依赖 DAG**：`embed.go` -> `shared` -> `{github, hook, workspace}`；`{shared, github}` -> `task`；`{shared, github, task}` -> `pipeline` -> `ui/{tui, menubar}` -> `cli` -> `main`。`pipeline` 包在编译期强制零 UI 依赖。
+- **初始化、清理与诊断**：`andon init` 先做全量冲突预检，再写入 `andon.yaml`、托管 `# >>> andon >>>` 忽略规则、原生 fail-open `.agents/hooks.json`（`andon-workflow-gate`）和 `.agents/skills/andon-*`（TTY 下提供 Bubble Tea 交互式分支/Agent/模型向导）。`andon clear` 对称移除仅由 Andon 托管的条目与文件。`andon doctor [--json]` 严格只读（`fail` 返回非零退出码，`warn` 不阻断）。
+- **PreToolUse 角色与防绕过护栏**：`andon hook pre-tool-use` 同时兼容 Antigravity（`toolCall` + `transcriptPath`）与 Claude Code（`tool_name` + `tool_input` + `transcript_path`）报文格式，命令不含 `gh` / `andon` / `git` 时走零 I/O 快路径，畸形输入 fail-open（`exit 0`）。无状态角色识别（`coordinator` / `design` / `implement` / `review-isolated` / `review-readonly`，审查默认最小权限 `readonly`）强制执行：
+  1. 拦截裸 `gh issue create`、修改正文或越权修改 `state:*`/`stage:*` 标签的 `gh issue edit`、`gh pr create`（豁免项除外）与 `gh pr merge`；
+  2. 保持 `RoleDesign` 与 `RoleReviewReadonly` 对仓库文件与分支严格只读（拦截 `RepoRoot` 内写文件工具、`gh pr checkout`、`andon worktree setup` 与变更型 `git` 子命令；允许 `RoleDesign` 通过 `andon issue update` 收敛 Issue 契约或将状态切至 `state:blocked`）；
+  3. 禁止 `RoleDesign` / `RoleImplement` 执行 `gh pr review`，禁止 `RoleDesign` / 审查角色执行 `andon pr create`；
+  4. 禁止非 `RoleCoordinator` 会话执行 `andon pr close/merge`、`andon task *`、`andon auto`（`--help`/`--dry-run` 除外）及修改工作区的管理命令（`andon clear` / `init` / `update` / `skill install|uninstall`）；
+  5. `RoleCoordinator` 调用 `andon pr close --force` 时返回 `force_ask` 要求二次确认。
+- **可校验静态发布与自更新**：`release.yml` 交叉编译 6 个 `CGO_ENABLED=0` 平台产物并生成 `SHA256SUMS`。`deploy/install.sh`、`deploy/install.ps1` 与 `andon update` 均先校验 `SHA256SUMS` 再原子替换单二进制（`andon update` 还会委托新二进制同步项目技能）。
 
-## GitHub Platform Mapping & Label Contract
+## GitHub 平台映射与双标签契约
 
-The domain model in [business-model.md](business-model.md) maps directly onto GitHub Issues, PRs, Reviews, and CI:
+[business-model.md](business-model.md) 中的业务模型直接映射到 GitHub Issues、PRs、Reviews 与 CI：
 
-| Domain Concept | GitHub Realization |
+| 业务概念 | GitHub 实现映射 |
 | :--- | :--- |
-| **`Task`** | Anchored by GitHub `IssueNumber`; never persisted to local disk. |
-| **`Issue` (Authoritative Spec)** | GitHub **Issue** body + validated YAML contract (`Scope`, acceptance criteria). |
-| **`PR` (Artifact)** | Bound GitHub **Pull Request** (`OpenPRCount` in `0..1`; `> 1` triggers `state:blocked`). |
-| **`Task.state`** | Mutually exclusive Issue label: `state:ready` / `state:in-progress` / `state:blocked` / `state:done`. |
-| **`Task.stage`** | Mutually exclusive Issue label: `stage:design` / `stage:implement` / `stage:verify` / `stage:done`. |
+| **`Task`** | 以 GitHub `IssueNumber` 为外部锚点，本地零落盘 |
+| **`Issue`（唯一权威内容）** | GitHub **Issue** 正文 + 通过校验的 YAML 契约（含 `Scope` 与验收标准） |
+| **`PR`（交付产物）** | 绑定的 GitHub **Pull Request**（正常 `OpenPRCount` 为 `0..1`；`> 1` 触发 `state:blocked`） |
+| **`Task.state`** | 组内互斥的 Issue 标签：`state:ready` / `state:in-progress` / `state:blocked` / `state:done` |
+| **`Task.stage`** | 组内互斥的 Issue 标签：`stage:design` / `stage:implement` / `stage:verify` / `stage:done` |
 
-- **Admission & label integrity**: Issues carrying neither `state:*` nor `stage:*` labels are ignored as out-of-pipeline. Admitted issues missing either dimension, carrying duplicate labels in the same dimension, or having mismatched terminal labels (`state:done` without `stage:done` or vice versa) are invalid -> flagged for `state:blocked`.
-- **Read-only `Scan` vs mutating `Controller` / CLI**:
-  - `pipeline.Scan` is **strictly read-only** (zero GitHub writes), so `andon status` and `Pipeline == Off` observation never mutate live labels. `Scan` evaluates label-vs-fact consistency, scope locks, and in-memory scheduler state (`Idle` / `Waiting(reason)` / `Running`), emitting recommended transitions for `Controller`.
-  - Label mutations occur **only** via: (1) `Controller` when `Pipeline == On` (or persisting verified outcomes of already-running workers finishing during `Pause`), (2) semi-automatic CLI commands below, or (3) direct human edits on GitHub.
-- **Semi-automatic CLI label synchronization** (keeping manual/IDE sessions isomorphic with `andon auto`):
-  - `andon issue create`: initializes `state:ready` + `stage:design` (raw issue) or `state:ready` + `stage:implement` (valid YAML contract).
-  - `andon issue update`: when a `stage:design` issue converges to a valid YAML contract, advances `stage:design` -> `stage:implement` (and `state:ready` -> `state:in-progress`).
-  - `andon pr create`: upon creating a non-Draft bound PR from `stage:implement`, advances `stage:implement` -> `stage:verify` (and ensures `state:in-progress`).
-  - `andon pr close`: upon merging PR and closing Issue from `stage:verify`, switches labels to `state:done` + `stage:done`.
-- **Strict label-vs-fact consistency gate** (never auto-rewriting drifted labels; any mismatch transitions `state:*` -> `state:blocked`, preserving `stage:*` for diagnosis):
-  - **`stage:design`**: requires `OpenPRCount == 0` and no valid YAML contract yet.
-  - **`stage:implement`**: requires valid Issue contract and `OpenPRCount <= 1`; if `OpenPRCount == 1`, bound PR contract must be valid and require work (Draft, merge conflict, failing CI, or current `HEAD` `REQUEST_CHANGES` within rework limit). Scope conflict or Draft PR holds scheduler in `Waiting`.
-  - **`stage:verify`**: requires `OpenPRCount == 1`, valid Issue/PR contracts, and non-Draft PR. CI `pending` (or `APPROVE` + green CI with auto-close disabled) holds scheduler in `Waiting`; CI failure, merge conflict, or current `HEAD` `REQUEST_CHANGES` routes stage label back to `stage:implement` (or `state:blocked` if at rework limit).
-  - **`stage:done`**: requires `state:done` with `OpenPRCount == 0` and closed Issue; any open Issue/PR carrying `state:done` or `stage:done` is flagged as inconsistent (`state:blocked`).
+- **入线与标签完整性**：既不带 `state:*` 也不带 `stage:*` 标签的普通 Issue 视为非产线任务、直接忽略。已入线 Issue 若缺失任一维度标签、同维度存在多个互斥标签，或终态不匹配（有 `state:done` 无 `stage:done`，或反向），一律判为非法并标记为 `state:blocked`。
+- **只读 `Scan` 与写入边界**：
+  - `pipeline.Scan` **严格只读**（零 GitHub 写操作），确保 `andon status` 与 `Pipeline == Off` 观察模式绝不修改线上标签。`Scan` 负责评估标签与事实一致性、计算三层 Scope 锁及进程内调度态（`Idle` / `Waiting(reason)` / `Running`），并向 `Controller` 输出待执行的流转建议。
+  - 标签写入**仅发生在**：(1) `Controller` 在 `Pipeline == On` 时（或 `Pause` 期间等待已运行任务完成并落盘已核验的结果）；(2) 下述半自动 CLI 命令；(3) 人工直接在 GitHub 修改。
+- **半自动 CLI 双标签同步**（确保人工 / IDE 会话与 `andon auto` 同构）：
+  - `andon issue create`：无合法 YAML 契约时初始化 `state:ready` + `stage:design`，已含合法契约时初始化 `state:ready` + `stage:implement`。
+  - `andon issue update`：当 `stage:design` 的 Issue 收敛为合法 YAML 契约时，推进 `stage:design` -> `stage:implement`（并将 `state:ready` -> `state:in-progress`）。
+  - `andon pr create`：在 `stage:implement` 创建非 Draft 绑定 PR 后，推进 `stage:implement` -> `stage:verify`（并确保为 `state:in-progress`）。
+  - `andon pr close`：在 `stage:verify` 合并 PR 并关闭 Issue 后，将标签切换为 `state:done` + `stage:done`。
+- **严格标签与事实一致性门禁**（绝不自动猜解回写漂移标签；凡不符直接将 `state:*` 切为 `state:blocked`，保留 `stage:*` 便于定位现场）：
+  - **`stage:design`**：须满足 `OpenPRCount == 0` 且尚无合法 YAML 契约。
+  - **`stage:implement`**：须满足 Issue 契约合法且 `OpenPRCount <= 1`；若 `OpenPRCount == 1`，绑定 PR 契约须合法且存在待处理项（Draft、合并冲突、CI 失败、或当前 `HEAD` 被 `REQUEST_CHANGES` 且未超返工上限）。Scope 冲突或 Draft PR 使调度态保持 `Waiting`。
+  - **`stage:verify`**：须满足 `OpenPRCount == 1`、Issue/PR 契约均合法且非 Draft。CI `pending`（或已获 `APPROVE` + 绿 CI 但关闭自动收口门禁）使调度态保持 `Waiting`；CI 失败、合并冲突或当前 `HEAD` 被 `REQUEST_CHANGES` 时将阶段标签打回 `stage:implement`（若已达返工上限则切为 `state:blocked`）。
+  - **`stage:done`**：须与 `state:done` 同时存在，且满足 `OpenPRCount == 0` 与 Issue 已关闭；任何未关闭的 Issue 或打开的 PR 携带 `state:done` / `stage:done` 均视为不一致并切为 `state:blocked`。
 
-## Pipeline Engine & Live Observers (`andon auto` / `andon status`)
+## 流水线引擎与实时观察层（`andon auto` / `andon status`）
 
 ```text
 andon auto [--agent "<cmd>"] [--parallel 2] [--interval 60s] [--max-rounds 3] [--stage-timeout <dur>] [--idle-timeout 5m] [--close] [--menubar] [--dry-run] [--demo] [--compact]
 andon status [--max-rounds 3] [--json]
 ```
 
-- **Controller & observation contract (`source/pipeline`)**: Single-goroutine `Controller` owns `PipelineState` (`Off` / `Pause` / `On`, starting safely in `Off` and requiring `branches.dev` checkout on `On`) and a private per-issue runtime map (active worker handles, transient retries, rework attempts + `lastAgentHeadOID`, and `doneScanSeq`). On `Pause`, no new workers start, while already-running workers finish naturally and persist their verified label transitions; on `Off`, running workers are terminated gracefully (`<= 3s`). `Controller` exposes idempotent commands (`SetPipelineState`, `SwitchToDevAndStart`, `Refresh`, `PlanClear`, `ExecuteClear`, `Close`), immutable `Snapshot()` / `Subscribe() (<-chan Snapshot, func())` with latest-frame coalescing, and per-issue thread-safe `TaskLogs(issueNum)`. `andon status [--json]` calls read-only `pipeline.Scan` directly, rendering `STATE` and `STAGE`.
-- **3-stage execution (`Design` / `Implement` / `Verify`)**: Dispatch strictly follows pull-based priority (`Verify` closeout > `Verify` review > `Implement` rework > `Implement` initial > `Design`) without a Coordinator LLM wrapper. Before launching a worker on a `state:ready` task (including after human `state:blocked` -> `state:ready` recovery), `Controller` switches `state:ready` -> `state:in-progress`:
-  - **`Design`** (`stage:design`): Runs in `RepoRoot` (`RoleDesign`, `# Task: Design Issue #<N>` packet inlining `andon-design`), inspecting repository code read-only and converging the YAML contract via `andon issue update <issue#>` (advancing `stage:design` -> `stage:implement` on verified contract, or switching to `state:blocked` on ambiguity/failure).
-  - **`Implement`** (`stage:implement`): Unifies initial coding and rework inside `<tmp>/andon-worktrees/issue-<N>-impl` (`RoleImplement`, `# Task: Implement Issue #<N>` packet inlining `andon-implement`, syncing gitignored hook configs and running `worktree setup` when `cloneDirs` is set) — creating `feat/issue-<N>` and opening a non-Draft PR (`OpenPRCount == 0`), or attaching `PRHeadRef` to resolve merge conflicts, failing CI, or `REQUEST_CHANGES` blockers and pushing a new `HeadOID` (`OpenPRCount == 1`), then advancing `stage:implement` -> `stage:verify`.
-  - **`Verify`** (`stage:verify`): Implemented as two lines of defense — **1st line: mechanical CI** (`skills/andon-ci`, holds in `Waiting` while `pending`, routes back to `stage:implement` on failure/conflict) and **2nd line: independent adversarial Review** (`skills/andon-review`, `task/review.go`, `RoleReviewReadonly`, `# Task: Review PR #<M>` in `RepoRoot`) once CI is green. On `REQUEST_CHANGES`, routes back to `stage:implement`; once current `HEAD` has `APPROVE` + green CI, executes deterministic closeout (`RemoveWorktreeForBranch` + `github.ClosePR` -> `state:done` + `stage:done`; or holds in `Waiting` when `--close=false` / `auto.close: false`).
-- **Watchdogs & runtime guardrails**:
-  - **Timeouts & retries**: Guarded by an activity/idle-stall watchdog (`--idle-timeout`, default `5m`, min `30s`) and per-stage wall-clock ceilings (`design: 10m`, `implement: 25m` initial / `15m` rework, `verify: 10m` review / `5m` closeout; `15s` `SIGTERM` -> `SIGKILL` grace on timeout vs `<= 3s` on manual `Off`). Transient startup/transport failures within `45s` (or sub-`15s` zero-tool exits) auto-retry twice (`5s`, `15s`); `Implement` failures surface preserved worktree WIP (`InspectIssueWorktreeWIP`).
-  - **Deliverable verification**: Exit code `0` alone never advances a stage; post-exit scan must confirm stage-specific progress (`Design`: valid Issue contract or `state:blocked`; `Implement`: new non-Draft bound PR or new `HeadOID`; `Verify`: review bound to `StartHeadOID` or merged PR + closed Issue, letting concurrent external pushes naturally flow on the new `HeadOID`) before mutating labels, else switch to `state:blocked`.
-  - **3-tier scope locks**: (1) **Open-PR strong lock** (`OpenPRCount > 0`, including `state:blocked`) locks `Scope` until merged/closed; (2) **Concurrent write lock** prevents overlapping `Scope` among running `stage:implement` tasks; (3) **Pending order lock** orders non-blocked `stage:implement (OpenPRCount == 0)` candidates by ascending `IssueNumber` (released immediately if an earlier candidate enters `state:blocked` before creating a PR).
-  - **Dual rework limit**: Enforces both cumulative GitHub `REQUEST_CHANGES` rounds and in-memory `Implement` rework pushes (exceeding either switches to `state:blocked`); in-memory counter resets on closeout, human `state:blocked` -> `state:ready` recovery, manual external push to a new `HeadOID`, clear, or `Off -> On` (`Off -> On` never unblocks persisted `state:blocked` labels).
-  - **Session `Done` archival**: Tasks transitioning to `state:done` + `stage:done` remain in the `Done` column until manually cleared, ignoring stale pre-closeout scans and post-merge list lag; non-`Done`, non-running tasks disappear once absent from the open list.
-- **Peer UI observers (`source/ui/{tui, menubar}`)**: `ui/tui` renders the 4-column monochrome Kanban board (**Design** | **Implement** | **Verify** | **Done**, strictly 1-to-1 with `Task.stage`, falling back malformed stage-less `state:blocked` tasks to the `Design` column, auto-switching to compact vertical layout below 76 cols) with 3-signal pills and inspection/branch/clear modals. On `darwin`, `ui/menubar` (enabled by default via `--menubar`; no-op on other OSes) runs AppKit `NSStatusBar` (`NSApplicationActivationPolicyAccessory`) on OS Thread 0 while `Controller` and `ui/tui` run on child goroutines; multiple `andon auto` processes coordinate over `os.TempDir()/andon-menubar-<uid>.sock` via atomic Host/Client election and automatic failover.
+- **Controller 与观察契约（`source/pipeline`）**：单协程 `Controller` 持有 `PipelineState`（`Off` / `Pause` / `On`，默认安全启动于 `Off`，切 `On` 前校验当前检出 `branches.dev`）及按 Issue 索引的私有运行态表（在跑 worker 句柄、瞬态重试次数、返工次数 + `lastAgentHeadOID`、`doneScanSeq`）。`Pause` 时不再启动新任务，允许运行中任务自然完成并落盘已核验的标签变更；`Off` 时优雅终止运行中任务（`<= 3s`）。对外暴露幂等控制指令（`SetPipelineState`、`SwitchToDevAndStart`、`Refresh`、`PlanClear`、`ExecuteClear`、`Close`）、不可变 `Snapshot()` / `Subscribe() (<-chan Snapshot, func())`（最新帧合并防堆积）及按 Issue 线程安全读取的 `TaskLogs(issueNum)`。`andon status [--json]` 直接调用只读 `pipeline.Scan`，输出 `STATE` 与 `STAGE`。
+- **三阶段执行（`Design` / `Implement` / `Verify`）**：按拉动优先级直接派发（`Verify` 收口 > `Verify` 审查 > `Implement` 返工 > `Implement` 首次 > `Design`），无需外层 Coordinator LLM 包装。每次启动 `state:ready` 任务（含人工将 `state:blocked` 恢复为 `state:ready` 后）前，`Controller` 先将 `state:ready` 切为 `state:in-progress`：
+  - **`Design`（`stage:design`）**：在 `RepoRoot` 中运行（`RoleDesign`，内联 `andon-design` 的 `# Task: Design Issue #<N>` 任务包），只读调研代码并通过 `andon issue update <issue#>` 收敛合法 YAML 契约（核验通过后推进 `stage:design` -> `stage:implement`，需求冲突或失败则切为 `state:blocked`）。
+  - **`Implement`（`stage:implement`）**：在隔离目录 `<tmp>/andon-worktrees/issue-<N>-impl` 中统一承担首次实现与返工修复（`RoleImplement`，内联 `andon-implement` 的 `# Task: Implement Issue #<N>` 任务包，同步 gitignore 中的 hook 配置并在配置 `cloneDirs` 时执行 `worktree setup`）——`OpenPRCount == 0` 时创建 `feat/issue-<N>` 分支并打开非 Draft PR；`OpenPRCount == 1` 时挂载 `PRHeadRef` 解决合并冲突、CI 失败或 `REQUEST_CHANGES` 阻塞项并推送新 `HeadOID`，随后推进 `stage:implement` -> `stage:verify`。
+  - **`Verify`（`stage:verify`）**：拆为两道防线实现——**第一道防线：机械 CI**（`skills/andon-ci`，CI `pending` 时保持 `Waiting`，失败或冲突打回 `stage:implement`）；**第二道防线：独立对抗 Review**（CI 全绿后在 `RepoRoot` 以 `RoleReviewReadonly` 派发 `skills/andon-review` / `task/review.go` 的 `# Task: Review PR #<M>`）。收到 `REQUEST_CHANGES` 打回 `stage:implement`；当前 `HEAD` 获 `APPROVE` 且 CI 全绿时执行确定性收口（`RemoveWorktreeForBranch` + `github.ClosePR` -> 切换为 `state:done` + `stage:done`；若 `--close=false` 或 `auto.close: false` 则保持 `Waiting`）。
+- **看门狗与运行时护栏**：
+  - **超时与重试**：由空闲卡死看门狗（`--idle-timeout`，默认 `5m`，下限 `30s`）和分阶段总时长上限（`design: 10m`、`implement`: 首次 `25m` / 返工 `15m`、`verify`: 审查 `10m` / 收口 `5m`；超时 `SIGTERM` -> `SIGKILL` 宽限 `15s`，手动 `Off` 为 `<= 3s`）保护。启动 `45s` 内瞬态传输/启动错误（或 `15s` 内零工具调用退出）自动重试 2 次（退避 `5s`、`15s`）；`Implement` 失败时检测并展示保留的 worktree WIP（`InspectIssueWorktreeWIP`）。
+  - **产出核验**：进程退出码为 `0` 不足以推进阶段；退出后扫描必须确认阶段专属产出（`Design`：合法 Issue 契约或 `state:blocked`；`Implement`：新非 Draft 绑定 PR 或新 `HeadOID`；`Verify`：绑定 `StartHeadOID` 的 Review 结论或 PR 已合并且 Issue 已关闭；若审查期间外部并发推送新 `HeadOID` 则自然流转至新提交）才写回推进标签，否则切为 `state:blocked`。
+  - **三层 Scope 互斥锁**：(1) **打开 PR 强锁**：凡 `OpenPRCount > 0`（含 `state:blocked`）持续锁定 `Scope` 直至 PR 合并或关闭；(2) **写工位并发互斥**：运行中的 `stage:implement` 任务之间 `Scope` 严禁重叠；(3) **待实现顺序锁**：非阻断的 `stage:implement (OpenPRCount == 0)` 候选按 `IssueNumber` 升序占有 `Scope`（靠前任务在建出 PR 前若进入 `state:blocked` 则立即释放）。
+  - **双维度返工上限**：同时限制 GitHub 累计 `REQUEST_CHANGES` 轮次与进程内 `Implement` 返工推送次数，任一超限即切为 `state:blocked`；收口、人工 `state:blocked` -> `state:ready` 恢复、人工外部推送新 `HeadOID`、清理或 `Off -> On` 时重置进程内计数（`Off -> On` 绝不越权解除持久化的 `state:blocked` 标签）。
+  - **会话 `Done` 归档一致性**：当次会话进入 `state:done` + `stage:done` 的任务保留在 `Done` 列直至手动清理，屏蔽收口前陈旧扫描与合并后的列表短暂延迟；非 `Done` 且非运行中的任务一旦从打开列表消失即移除。
+- **对等 UI 观察者（`source/ui/{tui, menubar}`）**：`ui/tui` 渲染极简单色四列看板（**Design** | **Implement** | **Verify** | **Done**，与 `Task.stage` 严格 1:1 映射，缺失合法 stage 标签的 `state:blocked` 异常卡片兜底归入 `Design` 列；终端宽度 `< 76` 列时自动切换紧凑纵向布局），支持三信号状态胶囊及详情/切分支/清理弹窗。在 `darwin` 平台，`ui/menubar`（通过 `--menubar` 默认启用，其他系统无操作）在 OS 线程 0 运行 AppKit `NSStatusBar`（`NSApplicationActivationPolicyAccessory`），`Controller` 与 `ui/tui` 运行于子协程；多个 `andon auto` 实例通过 `os.TempDir()/andon-menubar-<uid>.sock` 原子竞选 Host/Client 并支持自动故障转移。
