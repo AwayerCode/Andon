@@ -59,7 +59,7 @@ func watchFastShutdown(ctx context.Context, cmd *exec.Cmd, fastDelay time.Durati
 			return
 		case <-ctx.Done():
 		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(context.Cause(ctx), errIdleStall) {
 			return
 		}
 		timer := time.NewTimer(fastDelay)

@@ -9,6 +9,8 @@ branches:
 
 auto:
   parallel: 2
+  # idleTimeout: 5m    # Optional: worker idle-stall watchdog threshold (min 30s; default 5m)
+  # stageTimeout: 25m  # Optional: global fallback wall-clock ceiling (min 1m)
   default:
     agent: agy       # agy | claude | codex (leave empty to auto-detect: agy -> claude -> codex)
     model: ""        # Optional: model override (empty uses agent default)
@@ -18,10 +20,12 @@ auto:
       agent: ""
       model: ""
       effort: ""
+      # timeout: 25m # Optional: per-stage ceiling override (min 1m; defaults: implement=25m, fix=15m)
     review:
       agent: ""
       model: ""
       effort: ""
+      # timeout: 10m # Optional: per-stage ceiling override (min 1m; default: review=10m)
 
 # Optional: GitHub Projects board sync configuration; omit this block when not using a board
 board:

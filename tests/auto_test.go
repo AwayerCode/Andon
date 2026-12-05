@@ -24,6 +24,7 @@ import (
 	"github.com/AwayerCode/Andon/source/cli"
 	"github.com/AwayerCode/Andon/source/hook"
 	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/task"
 )
 
 func TestAuto_ScopeNormalizationAndConflicts(t *testing.T) {
@@ -510,6 +511,11 @@ func TestAuto_ExecuteItemSubprocessCancelAndStageCloseIsolation(t *testing.T) {
 	}
 	defer func() { _ = os.Chdir(origWD) }()
 
+	validIssueBody := "```yaml\\nscope: [source/auto]\\ninvariants: [keep]\\nnon_goals: [none]\\nacceptance: [pass]\\n```\\nDetails"
+	validPRBody := func(issue string) string {
+		return "```yaml\\nissue: \\\"#" + issue + "\\\"\\ndeviations: none\\nevidence:\\n  - \\\"ok\\\"\\n```"
+	}
+
 	// 1. StageClose routes all ClosePR output into LogBuffer and writes zero bytes to os.Stdout.
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
 		cmdStr := name + " " + strings.Join(args, " ")
@@ -518,8 +524,16 @@ func TestAuto_ExecuteItemSubprocessCancelAndStageCloseIsolation(t *testing.T) {
 			return repoRoot, "", nil
 		case strings.HasPrefix(cmdStr, "gh issue view 10 "):
 			return `{"number":10,"url":"https://github.com/o/r/issues/10","state":"OPEN","labels":[]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh issue view 14 "):
+			return `{"number":14,"title":"Stream test","body":"` + validIssueBody + `","url":"https://github.com/o/r/issues/14","state":"OPEN","labels":[]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh issue view 15 "):
+			return `{"number":15,"title":"Cancel grandchild test","body":"` + validIssueBody + `","url":"https://github.com/o/r/issues/15","state":"OPEN","labels":[]}`, "", nil
 		case strings.HasPrefix(cmdStr, "gh pr view 31 "):
-			return `{"number":31,"url":"https://github.com/o/r/pull/31","body":"` + "```yaml\\nissue: \\\"#10\\\"\\ndeviations: none\\nevidence:\\n  - \\\"ok\\\"\\n```" + `","state":"OPEN","isDraft":false,"isCrossRepository":false,"baseRefName":"dev","headRefName":"feat/10","headRefOid":"abc1234","reviewDecision":"APPROVED","reviews":[{"state":"COMMENTED","body":"## Verdict: APPROVE","commit":{"oid":"abc1234"},"submittedAt":"2026-01-01T00:00:00Z"}],"comments":[],"statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}`, "", nil
+			return `{"number":31,"url":"https://github.com/o/r/pull/31","body":"` + validPRBody("10") + `","state":"OPEN","isDraft":false,"isCrossRepository":false,"baseRefName":"dev","headRefName":"feat/10","headRefOid":"abc1234","reviewDecision":"APPROVED","reviews":[{"state":"COMMENTED","body":"## Verdict: APPROVE","commit":{"oid":"abc1234"},"submittedAt":"2026-01-01T00:00:00Z"}],"comments":[],"statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh pr view 41 "):
+			return `{"number":41,"title":"Stream review","body":"` + validPRBody("14") + `","url":"https://github.com/o/r/pull/41","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/issue-14","headRefOid":"rev1414","reviews":[],"comments":[],"statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh pr view 42 "):
+			return `{"number":42,"title":"Cancel review","body":"` + validPRBody("15") + `","url":"https://github.com/o/r/pull/42","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/issue-15","headRefOid":"rev1515","reviews":[],"comments":[],"statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}`, "", nil
 		case strings.HasPrefix(cmdStr, "gh project view "):
 			return `{"id":"PVT_1"}`, "", nil
 		case strings.HasPrefix(cmdStr, "gh project field-list "):
@@ -563,23 +577,24 @@ func TestAuto_ExecuteItemSubprocessCancelAndStageCloseIsolation(t *testing.T) {
 		t.Fatalf("expected ClosePR output captured in LogBuffer, got:\n%s", joinedCloseLogs)
 	}
 
-	// 2. Real subprocess execution streams stdout/stderr and kills grandchild process group on cancel without hanging.
+	// 2. Real subprocess execution (StageReview direct in repoRoot) streams stdout/stderr and kills grandchild process group on cancel without hanging.
 	if runtime.GOOS != "windows" {
 		streamLogs := &auto.LogBuffer{}
 		err := auto.ExecuteItem(context.Background(), cfg, auto.AgentSpec{
 			Name: "sh",
-			Args: []string{"-c", "echo stdout-line; echo stderr-line >&2"},
+			Args: []string{"-c", "head -n 1; echo stdout-line; echo stderr-line >&2"},
 		}, auto.BoardItem{
 			IssueNumber: 14,
+			PRNumber:    41,
 			IssueTitle:  "Stream test",
-			Stage:       auto.StageImplement,
+			Stage:       auto.StageReview,
 		}, false, streamLogs)
 		if err != nil {
 			t.Fatalf("ExecuteItem stream subprocess failed: %v", err)
 		}
 		gotStream := strings.Join(streamLogs.Lines(), "\n")
-		if !strings.Contains(gotStream, "stdout-line") || !strings.Contains(gotStream, "stderr-line") {
-			t.Fatalf("expected both stdout and stderr lines in LogBuffer, got:\n%s", gotStream)
+		if !strings.Contains(gotStream, "# Task: Review PR #41 for Issue #14") || !strings.Contains(gotStream, "stdout-line") || !strings.Contains(gotStream, "stderr-line") {
+			t.Fatalf("expected direct review header plus stdout and stderr lines in LogBuffer, got:\n%s", gotStream)
 		}
 
 		cancelCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -591,8 +606,9 @@ func TestAuto_ExecuteItemSubprocessCancelAndStageCloseIsolation(t *testing.T) {
 			Args: []string{"-c", "sleep 30 & echo spawned; wait"},
 		}, auto.BoardItem{
 			IssueNumber: 15,
+			PRNumber:    42,
 			IssueTitle:  "Cancel grandchild test",
-			Stage:       auto.StageImplement,
+			Stage:       auto.StageReview,
 		}, false, cancelLogs)
 		elapsed := time.Since(start)
 		if cancelErr == nil {
@@ -1042,13 +1058,22 @@ func TestAuto_LiveConsoleStreamParsingSubagentAndLogCapacity(t *testing.T) {
 	}
 
 	// 3. End-to-end ExecuteItem stream-json processing: text_delta accumulation + subagent UUID tracking + timestamps.
-	repoRoot, cfg := setupTestRepo(t)
-	if err := os.MkdirAll(filepath.Join(repoRoot, "skills", "andon-manage"), 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repoRoot, "skills", "andon-manage", "SKILL.md"), []byte("# manage"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	_, cfg := setupTestRepo(t)
+	validIssueBody := "```yaml\\nscope: [source/auto]\\ninvariants: [keep]\\nnon_goals: [none]\\nacceptance: [pass]\\n```\\nDetails"
+	validPRBody := "```yaml\\nissue: \\\"#39\\\"\\ndeviations: none\\nevidence: [ok]\\n```"
+	restoreStream := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		cmdStr := name + " " + strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(cmdStr, "gh issue view 39 "):
+			return `{"number":39,"title":"Live console","body":"` + validIssueBody + `","url":"https://github.com/o/r/issues/39","state":"OPEN","labels":[]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh pr view 139 "):
+			return `{"number":139,"title":"Live console PR","body":"` + validPRBody + `","url":"https://github.com/o/r/pull/139","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/issue-39","headRefOid":"cafe1234","reviews":[],"comments":[],"statusCheckRollup":[]}`, "", nil
+		default:
+			return "", "", errors.New("unexpected command: " + cmdStr)
+		}
+	})
+	defer restoreStream()
+
 	streamScript := strings.Join([]string{
 		`printf '%s\n' '{"event":"init","init":{"model":"gemini-4-hydrogen-medium"}}'`,
 		`printf '%s\n' '{"event":"step_update","step_update":{"step_type":"agent_response","state":"ACTIVE","text_delta":"Hello "}}'`,
@@ -1065,8 +1090,9 @@ func TestAuto_LiveConsoleStreamParsingSubagentAndLogCapacity(t *testing.T) {
 		PromptFlag: "-s",
 	}, auto.BoardItem{
 		IssueNumber: 39,
+		PRNumber:    139,
 		IssueTitle:  "Live console",
-		Stage:       auto.StageImplement,
+		Stage:       auto.StageReview,
 	}, false, execLogs)
 	if err != nil {
 		t.Fatalf("ExecuteItem failed: %v", err)
@@ -1736,7 +1762,7 @@ func TestAuto_StageWatchdogTimeoutAndManualOffCancel(t *testing.T) {
 	// Open modal for #101 (first card in Todo/col 0, x=15, y=5) to verify [watchdog] log line.
 	_, _ = m.Update(tea.MouseMsg{X: 15, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
 	modalView := stripANSIForTest(m.View())
-	if !strings.Contains(modalView, "[watchdog] stage implement timed out after 40ms; worker terminated") {
+	if !strings.Contains(modalView, "[watchdog] stage implement reached wall-clock limit 40ms; worker terminated") {
 		t.Fatalf("expected [watchdog] log entry in modal for #101:\n%s", modalView)
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -2111,12 +2137,1191 @@ func TestAuto_VerticalCompactModeAndNarrowModals(t *testing.T) {
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 }
 
+func writeTranscriptForRoleTest(t *testing.T, prompt string) string {
+	t.Helper()
+	tp := filepath.Join(t.TempDir(), "transcript.jsonl")
+	line, err := json.Marshal(map[string]any{
+		"step_index": 0,
+		"type":       "USER_INPUT",
+		"content":    "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tp, append(line, '\n'), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return tp
+}
+
+func TestAuto_DirectStagePacketsAndHookRoleIsolation(t *testing.T) {
+	_, cfg := setupTestRepo(t)
+	validIssueBody := "```yaml\\nscope: [source/auto]\\ninvariants: [stateless]\\nnon_goals: [none]\\nacceptance: [make test]\\n```\\n\\n## Goal\\nDirect worker dispatch"
+	validPRBody := "```yaml\\nissue: \\\"#42\\\"\\ndeviations: none\\nevidence:\\n  - \\\"make test\\\"\\n```"
+
+	var boardSynced atomic.Bool
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		cmdStr := name + " " + strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(cmdStr, "gh issue view 42 "):
+			return `{"number":42,"title":"Direct stage worker","body":"` + validIssueBody + `","url":"https://github.com/o/r/issues/42","state":"OPEN","labels":[]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh pr view 99 "):
+			return `{"number":99,"title":"feat: direct dispatch","body":"` + validPRBody + `","url":"https://github.com/o/r/pull/99","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/issue-42","headRefOid":"deadbeef1234","reviews":[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\nBlocker 1: missing nil check (compare against # Task: Review PR #99)","submittedAt":"2026-12-05T00:00:00Z","commit":{"oid":"aaaa1111"}}],"comments":[],"statusCheckRollup":[{"name":"ci-test","status":"COMPLETED","conclusion":"FAILURE"}]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh project view "):
+			return `{"id":"PVT_1"}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh project field-list "):
+			return `{"fields":[{"id":"F_1","name":"Status","options":[{"id":"OPT_PROG","name":"In Progress"}]}]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh project item-add "):
+			return `{"id":"ITEM_1"}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh project item-edit "):
+			boardSynced.Store(true)
+			return "", "", nil
+		default:
+			return "", "", errors.New("unexpected command: " + cmdStr)
+		}
+	})
+	defer restore()
+
+	// 1. Direct implement packet -> RoleImplement, blocks gh pr review & andon pr close.
+	implPacket, err := task.BuildImplementPacket(context.Background(), cfg, 42, true)
+	if err != nil {
+		t.Fatalf("BuildImplementPacket failed: %v", err)
+	}
+	if !strings.HasPrefix(implPacket, "# Task: Implement Issue #42\n") {
+		t.Fatalf("unexpected implement packet header:\n%s", implPacket)
+	}
+	if !strings.Contains(implPacket, "# Role implement") || !boardSynced.Load() {
+		t.Fatalf("expected implement skill inlined and board synced to In Progress")
+	}
+	implTP := writeTranscriptForRoleTest(t, implPacket)
+	if role := hook.DetectRole(hook.Payload{Cwd: auto.ImplWorktreePath(42), TranscriptPath: implTP}); role != hook.RoleImplement {
+		t.Fatalf("expected RoleImplement for direct implement packet, got %q", role)
+	}
+	if dec := hook.Evaluate(hook.Payload{
+		Cwd:            auto.ImplWorktreePath(42),
+		TranscriptPath: implTP,
+		ToolCall:       &hook.ToolCall{Name: "run_command", Args: map[string]any{"CommandLine": "gh pr review 99 --approve"}},
+	}, nil); dec.Decision != "deny" {
+		t.Fatalf("expected implement role to deny gh pr review, got %+v", dec)
+	}
+
+	// 2. Direct fix packet -> # Task: Implement Issue #42, inlines PR metadata + REQUEST_CHANGES + failing CI -> RoleImplement.
+	fixPacket, err := auto.BuildFixPacket(context.Background(), cfg, auto.BoardItem{
+		IssueNumber: 42,
+		IssueTitle:  "Direct stage worker",
+		PRNumber:    99,
+		PRHeadRef:   "feat/issue-42",
+		PRHeadOID:   "deadbeef1234",
+		Stage:       auto.StageFix,
+	})
+	if err != nil {
+		t.Fatalf("BuildFixPacket failed: %v", err)
+	}
+	if !strings.HasPrefix(fixPacket, "# Task: Implement Issue #42\n") {
+		t.Fatalf("expected fix packet to start with # Task: Implement Issue #42, got:\n%s", fixPacket)
+	}
+	for _, want := range []string{"PR #99", "feat/issue-42", "deadbeef1234", "ci-test(FAILURE)", "Blocker 1: missing nil check", "# Role implement"} {
+		if !strings.Contains(fixPacket, want) {
+			t.Fatalf("expected fix packet to contain %q, got:\n%s", want, fixPacket)
+		}
+	}
+	fixTP := writeTranscriptForRoleTest(t, fixPacket)
+	if role := hook.DetectRole(hook.Payload{Cwd: auto.ImplWorktreePath(42), TranscriptPath: fixTP}); role != hook.RoleImplement {
+		t.Fatalf("expected RoleImplement for direct fix packet, got %q", role)
+	}
+	if dec := hook.Evaluate(hook.Payload{
+		Cwd:            auto.ImplWorktreePath(42),
+		TranscriptPath: fixTP,
+		ToolCall:       &hook.ToolCall{Name: "run_command", Args: map[string]any{"CommandLine": "andon pr close 42 99"}},
+	}, nil); dec.Decision != "deny" {
+		t.Fatalf("expected fix role (RoleImplement) to deny andon pr close, got %+v", dec)
+	}
+
+	// 3. Direct readonly review packet -> RoleReviewReadonly, blocks edit_file and mutating git commands.
+	revReadonly, err := task.BuildReviewPacket(context.Background(), cfg, 42, 99, "readonly")
+	if err != nil {
+		t.Fatalf("BuildReviewPacket(readonly) failed: %v", err)
+	}
+	if !strings.HasPrefix(revReadonly, "# Task: Review PR #99 for Issue #42\n") || !strings.Contains(revReadonly, "- Workspace Mode: readonly") {
+		t.Fatalf("unexpected readonly review packet:\n%s", revReadonly)
+	}
+	revReadonlyTP := writeTranscriptForRoleTest(t, revReadonly)
+	if role := hook.DetectRole(hook.Payload{Cwd: cfg.RepoRoot, TranscriptPath: revReadonlyTP}); role != hook.RoleReviewReadonly {
+		t.Fatalf("expected RoleReviewReadonly, got %q", role)
+	}
+	if dec := hook.Evaluate(hook.Payload{
+		Cwd:            cfg.RepoRoot,
+		TranscriptPath: revReadonlyTP,
+		ToolCall:       &hook.ToolCall{Name: "edit_file", Args: map[string]any{"Path": "source/auto/engine.go"}},
+	}, nil); dec.Decision != "deny" {
+		t.Fatalf("expected RoleReviewReadonly to deny edit_file, got %+v", dec)
+	}
+	if dec := hook.Evaluate(hook.Payload{
+		Cwd:            cfg.RepoRoot,
+		TranscriptPath: revReadonlyTP,
+		ToolCall:       &hook.ToolCall{Name: "run_command", Args: map[string]any{"CommandLine": "git switch feat/issue-42"}},
+	}, nil); dec.Decision != "deny" {
+		t.Fatalf("expected RoleReviewReadonly to deny git switch, got %+v", dec)
+	}
+
+	// 4. Isolated review packet + worktree path -> RoleReviewIsolated.
+	revIsolated, err := task.BuildReviewPacket(context.Background(), cfg, 42, 99, "isolated")
+	if err != nil {
+		t.Fatalf("BuildReviewPacket(isolated) failed: %v", err)
+	}
+	revIsolatedTP := writeTranscriptForRoleTest(t, revIsolated)
+	if role := hook.DetectRole(hook.Payload{Cwd: auto.ReviewWorktreePath(42, 99), TranscriptPath: revIsolatedTP}); role != hook.RoleReviewIsolated {
+		t.Fatalf("expected RoleReviewIsolated, got %q", role)
+	}
+	if role := hook.DetectRole(hook.Payload{Cwd: auto.ReviewWorktreePath(42, 99)}); role != hook.RoleReviewIsolated {
+		t.Fatalf("expected RoleReviewIsolated via cwd fallback, got %q", role)
+	}
+}
+
+func runGitReal(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s in %s failed: %v\n%s", strings.Join(args, " "), dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func setupRealTempGitRepo(t *testing.T) (mainRepo string, bareOrigin string, cfg *shared.Config) {
+	t.Helper()
+	base := t.TempDir()
+	bareOrigin = filepath.Join(base, "origin.git")
+	if err := os.MkdirAll(bareOrigin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitReal(t, bareOrigin, "init", "--bare")
+
+	seedRepo := filepath.Join(base, "seed")
+	if err := os.MkdirAll(seedRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitReal(t, seedRepo, "init")
+	runGitReal(t, seedRepo, "config", "user.name", "Test User")
+	runGitReal(t, seedRepo, "config", "user.email", "test@example.com")
+	runGitReal(t, seedRepo, "checkout", "-B", "dev")
+	if err := os.WriteFile(filepath.Join(seedRepo, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitReal(t, seedRepo, "add", "README.md")
+	runGitReal(t, seedRepo, "commit", "-m", "init dev")
+	runGitReal(t, seedRepo, "remote", "add", "origin", bareOrigin)
+	runGitReal(t, seedRepo, "push", "-u", "origin", "dev")
+	runGitReal(t, bareOrigin, "symbolic-ref", "HEAD", "refs/heads/dev")
+
+	mainRepo = filepath.Join(base, "main")
+	runGitReal(t, base, "clone", "-b", "dev", bareOrigin, mainRepo)
+	runGitReal(t, mainRepo, "config", "user.name", "Test User")
+	runGitReal(t, mainRepo, "config", "user.email", "test@example.com")
+
+	for _, role := range []string{"implement", "review", "manage"} {
+		roleDir := filepath.Join(mainRepo, ".agents", "skills", "andon-"+role)
+		if err := os.MkdirAll(roleDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(roleDir, "SKILL.md"), []byte("# Role "+role+"\nGuide"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg = &shared.Config{
+		RepoRoot: mainRepo,
+		Branches: shared.BranchesConfig{Dev: "dev", Prod: "main"},
+		PR: shared.PRConfig{
+			TargetBranch: "dev",
+			RequiredKeys: append([]string(nil), shared.DefaultPRRequiredKeys...),
+		},
+		Issue: shared.IssueConfig{
+			RequiredKeys: append([]string(nil), shared.DefaultIssueRequiredKeys...),
+		},
+	}
+	return mainRepo, bareOrigin, cfg
+}
+
+func TestAuto_RealGitWorktreeLifecycleImplementFixAndClose(t *testing.T) {
+	mainRepo, bareOrigin, cfg := setupRealTempGitRepo(t)
+	ctx := context.Background()
+
+	const issueNum = 95301
+	const staleIssueNum = 95302
+	wtPath := auto.ImplWorktreePath(issueNum)
+	staleWTPath := auto.ImplWorktreePath(staleIssueNum)
+	t.Cleanup(func() {
+		_, _, _ = shared.RunCommand(context.Background(), mainRepo, "git", "worktree", "remove", "--force", wtPath)
+		_, _, _ = shared.RunCommand(context.Background(), mainRepo, "git", "worktree", "prune")
+		_ = os.RemoveAll(wtPath)
+		_ = os.RemoveAll(staleWTPath)
+	})
+
+	// 1. PrepareImplementWorktree creates external worktree on feat/issue-95301 without touching mainRepo.
+	logs := &auto.LogBuffer{}
+	gotWT, err := auto.PrepareImplementWorktree(ctx, cfg, issueNum, logs)
+	if err != nil {
+		t.Fatalf("PrepareImplementWorktree failed: %v", err)
+	}
+	if gotWT != wtPath {
+		t.Fatalf("PrepareImplementWorktree path = %q, want %q", gotWT, wtPath)
+	}
+	if cur := runGitReal(t, wtPath, "branch", "--show-current"); cur != "feat/issue-95301" {
+		t.Fatalf("expected worktree branch feat/issue-95301, got %q", cur)
+	}
+	if mainBranch := runGitReal(t, mainRepo, "branch", "--show-current"); mainBranch != "dev" {
+		t.Fatalf("mainRepo branch mutated! got %q, want dev", mainBranch)
+	}
+	if role := hook.DetectRole(hook.Payload{Cwd: wtPath}); role != hook.RoleImplement {
+		t.Fatalf("expected RoleImplement from worktree cwd, got %q", role)
+	}
+
+	// 2. Calling PrepareImplementWorktree again reuses the existing registered worktree cleanly.
+	reuseLogs := &auto.LogBuffer{}
+	gotWT2, err := auto.PrepareImplementWorktree(ctx, cfg, issueNum, reuseLogs)
+	if err != nil || gotWT2 != wtPath {
+		t.Fatalf("PrepareImplementWorktree reuse failed: path=%q err=%v", gotWT2, err)
+	}
+	if !strings.Contains(strings.Join(reuseLogs.Lines(), "\n"), "Reusing isolated worktree") {
+		t.Fatalf("expected reuse log entry, got:\n%s", strings.Join(reuseLogs.Lines(), "\n"))
+	}
+
+	// 3. Stale non-worktree directory blocking path returns actionable error without deleting sentinel file.
+	if err := os.MkdirAll(staleWTPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := filepath.Join(staleWTPath, "keep.txt")
+	if err := os.WriteFile(sentinel, []byte("preserve"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auto.PrepareImplementWorktree(ctx, cfg, staleIssueNum, logs); err == nil || !strings.Contains(err.Error(), "not a registered git worktree") {
+		t.Fatalf("expected non-worktree path conflict error, got: %v", err)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("expected stale directory sentinel file to remain untouched, got: %v", err)
+	}
+
+	// 4. StageFix: push a PR branch `fix/custom-95301` to origin and verify PrepareFixWorktree switches & fast-forwards.
+	pusher := filepath.Join(t.TempDir(), "pusher")
+	runGitReal(t, filepath.Dir(pusher), "clone", "-b", "dev", bareOrigin, pusher)
+	runGitReal(t, pusher, "config", "user.name", "Pusher")
+	runGitReal(t, pusher, "config", "user.email", "pusher@example.com")
+	runGitReal(t, pusher, "checkout", "-b", "fix/custom-95301")
+	if err := os.WriteFile(filepath.Join(pusher, "fix.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitReal(t, pusher, "add", "fix.txt")
+	runGitReal(t, pusher, "commit", "-m", "fix v1")
+	runGitReal(t, pusher, "push", "-u", "origin", "fix/custom-95301")
+	wantFixOID := runGitReal(t, pusher, "rev-parse", "HEAD")
+
+	fixLogs := &auto.LogBuffer{}
+	fixWT, err := auto.PrepareFixWorktree(ctx, cfg, auto.BoardItem{
+		IssueNumber: issueNum,
+		PRNumber:    501,
+		PRHeadRef:   "fix/custom-95301",
+		Stage:       auto.StageFix,
+	}, fixLogs)
+	if err != nil {
+		t.Fatalf("PrepareFixWorktree failed: %v", err)
+	}
+	if fixWT != wtPath {
+		t.Fatalf("PrepareFixWorktree path = %q, want %q", fixWT, wtPath)
+	}
+	if cur := runGitReal(t, wtPath, "branch", "--show-current"); cur != "fix/custom-95301" {
+		t.Fatalf("expected fix worktree on fix/custom-95301, got %q", cur)
+	}
+	if gotOID := runGitReal(t, wtPath, "rev-parse", "HEAD"); gotOID != wantFixOID {
+		t.Fatalf("expected fix worktree HEAD %s, got %s", wantFixOID, gotOID)
+	}
+	if mainBranch := runGitReal(t, mainRepo, "branch", "--show-current"); mainBranch != "dev" {
+		t.Fatalf("mainRepo branch mutated during StageFix! got %q", mainBranch)
+	}
+
+	// Push v2 to origin/fix/custom-95301 and verify PrepareFixWorktree fast-forwards existing clean worktree.
+	if err := os.WriteFile(filepath.Join(pusher, "fix.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitReal(t, pusher, "add", "fix.txt")
+	runGitReal(t, pusher, "commit", "-m", "fix v2")
+	runGitReal(t, pusher, "push", "origin", "fix/custom-95301")
+	wantFixOID2 := runGitReal(t, pusher, "rev-parse", "HEAD")
+
+	if _, err := auto.PrepareFixWorktree(ctx, cfg, auto.BoardItem{
+		IssueNumber: issueNum,
+		PRNumber:    501,
+		PRHeadRef:   "fix/custom-95301",
+		Stage:       auto.StageFix,
+	}, fixLogs); err != nil {
+		t.Fatalf("PrepareFixWorktree fast-forward failed: %v", err)
+	}
+	if gotOID2 := runGitReal(t, wtPath, "rev-parse", "HEAD"); gotOID2 != wantFixOID2 {
+		t.Fatalf("expected fast-forwarded HEAD %s, got %s", wantFixOID2, gotOID2)
+	}
+
+	// Dirty worktree refuses switching to a different branch without losing uncommitted edits.
+	if err := os.WriteFile(filepath.Join(wtPath, "dirty.txt"), []byte("uncommitted"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auto.PrepareFixWorktree(ctx, cfg, auto.BoardItem{
+		IssueNumber: issueNum,
+		PRNumber:    501,
+		PRHeadRef:   "feat/issue-95301",
+		Stage:       auto.StageFix,
+	}, fixLogs); err == nil || !strings.Contains(err.Error(), "uncommitted changes") {
+		t.Fatalf("expected dirty worktree switch guard error, got: %v", err)
+	}
+
+	// 5. StageClose cleanup removes the isolated worktree cleanly.
+	auto.RemoveWorktreeForBranch(ctx, cfg.RepoRoot, "fix/custom-95301")
+	if _, err := os.Stat(wtPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected RemoveWorktreeForBranch to remove %s, stat err=%v", wtPath, err)
+	}
+	if wtList := runGitReal(t, mainRepo, "worktree", "list", "--porcelain"); strings.Contains(wtList, "issue-95301-impl") {
+		t.Fatalf("expected pruned worktree list, still saw issue-95301-impl:\n%s", wtList)
+	}
+
+	// 6. Fresh PrepareFixWorktree when external worktree does not exist yet creates it from origin/<PRHeadRef>.
+	if _, err := auto.PrepareFixWorktree(ctx, cfg, auto.BoardItem{
+		IssueNumber: issueNum,
+		PRNumber:    501,
+		PRHeadRef:   "fix/custom-95301",
+		Stage:       auto.StageFix,
+	}, fixLogs); err != nil {
+		t.Fatalf("fresh PrepareFixWorktree failed: %v", err)
+	}
+	if gotOID := runGitReal(t, wtPath, "rev-parse", "HEAD"); gotOID != wantFixOID2 {
+		t.Fatalf("expected fresh fix worktree at %s, got %s", wantFixOID2, gotOID)
+	}
+}
+
+func TestAuto_DirectExecuteItemImplementFixAndWorktreeSetup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses POSIX sh agent stub")
+	}
+
+	mainRepo, _, cfg := setupRealTempGitRepo(t)
+	cfg.Worktree.CloneDirs = []string{"vendor_cache"}
+
+	const issueNum = 95303
+	wtPath := auto.ImplWorktreePath(issueNum)
+	t.Cleanup(func() {
+		_, _, _ = shared.RunCommand(context.Background(), mainRepo, "git", "worktree", "remove", "--force", wtPath)
+		_, _, _ = shared.RunCommand(context.Background(), mainRepo, "git", "worktree", "prune")
+		_ = os.RemoveAll(wtPath)
+	})
+
+	// Put a fake `andon` binary on PATH so maybeRunWorktreeSetup resolves and invokes it via shared.RunCommand.
+	binDir := t.TempDir()
+	fakeAndon := filepath.Join(binDir, "andon")
+	if err := os.WriteFile(fakeAndon, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	validIssueBody := "```yaml\\nscope: [source/auto]\\ninvariants: [stateless]\\nnon_goals: [none]\\nacceptance: [pass]\\n```\\nGoal details"
+	validPRBody := "```yaml\\nissue: \\\"#95303\\\"\\ndeviations: none\\nevidence: [make test]\\n```"
+
+	var setupCalls int
+	var setupDir string
+	restore := shared.SetCommandExecutor(func(ctx context.Context, dir, stdin, name string, args ...string) (string, string, error) {
+		if name == "git" {
+			cmd := exec.CommandContext(ctx, "git", args...)
+			if dir != "" {
+				cmd.Dir = dir
+			}
+			var stdoutBuf, stderrBuf bytes.Buffer
+			cmd.Stdout = &stdoutBuf
+			cmd.Stderr = &stderrBuf
+			err := cmd.Run()
+			return strings.TrimSpace(stdoutBuf.String()), strings.TrimSpace(stderrBuf.String()), err
+		}
+		if filepath.Base(name) == "andon" && len(args) >= 2 && args[0] == "worktree" && args[1] == "setup" {
+			setupCalls++
+			setupDir = dir
+			return "", "", nil
+		}
+		cmdStr := name + " " + strings.Join(args, " ")
+		switch {
+		case strings.HasPrefix(cmdStr, "gh issue view 95303 "):
+			return `{"number":95303,"title":"Direct execute test","body":"` + validIssueBody + `","url":"https://github.com/o/r/issues/95303","state":"OPEN","labels":[]}`, "", nil
+		case strings.HasPrefix(cmdStr, "gh pr view 777 "):
+			return `{"number":777,"title":"PR 777","body":"` + validPRBody + `","url":"https://github.com/o/r/pull/777","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/issue-95303","headRefOid":"feedbeef","reviews":[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\nFix blocker X","submittedAt":"2026-12-05T00:00:00Z","commit":{"oid":"1111aaaa"}}],"comments":[],"statusCheckRollup":[{"name":"go-test","status":"COMPLETED","conclusion":"FAILURE"}]}`, "", nil
+		default:
+			return "", "", errors.New("unexpected command: " + cmdStr)
+		}
+	})
+	defer restore()
+
+	captureDir := t.TempDir()
+	agentStub := auto.AgentSpec{
+		Name: "sh",
+		Args: []string{"-c", fmt.Sprintf(`pwd > %s/cwd.txt; cat > %s/prompt.txt`, captureDir, captureDir)},
+	}
+
+	// 1. ExecuteItem(StageImplement): creates worktree, runs `andon worktree setup`, spawns worker in worktree with # Task: Implement Issue #95303.
+	implLogs := &auto.LogBuffer{}
+	if err := auto.ExecuteItem(context.Background(), cfg, agentStub, auto.BoardItem{
+		IssueNumber: issueNum,
+		IssueTitle:  "Direct execute test",
+		Stage:       auto.StageImplement,
+	}, true, implLogs); err != nil {
+		t.Fatalf("ExecuteItem(StageImplement) failed: %v", err)
+	}
+	if setupCalls != 1 {
+		t.Fatalf("expected 1 worktree setup invocation, got %d", setupCalls)
+	}
+	if gotSetup, err := filepath.EvalSymlinks(setupDir); err != nil {
+		t.Fatal(err)
+	} else if wantWT, err := filepath.EvalSymlinks(wtPath); err != nil || gotSetup != wantWT {
+		t.Fatalf("worktree setup dir = %q, want %q", setupDir, wtPath)
+	}
+	cwdBytes, err := os.ReadFile(filepath.Join(captureDir, "cwd.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotCwd, _ := filepath.EvalSymlinks(strings.TrimSpace(string(cwdBytes)))
+	wantWT, _ := filepath.EvalSymlinks(wtPath)
+	if gotCwd != wantWT {
+		t.Fatalf("StageImplement worker cwd = %q, want %q", gotCwd, wantWT)
+	}
+	implPromptBytes, err := os.ReadFile(filepath.Join(captureDir, "prompt.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(string(implPromptBytes), "# Task: Implement Issue #95303\n") {
+		t.Fatalf("expected direct implement packet, got:\n%s", string(implPromptBytes))
+	}
+
+	// 2. ExecuteItem(StageFix): reuses/attaches PR branch in worktree and delivers fix packet with REQUEST_CHANGES + failing CI.
+	fixLogs := &auto.LogBuffer{}
+	if err := auto.ExecuteItem(context.Background(), cfg, agentStub, auto.BoardItem{
+		IssueNumber: issueNum,
+		IssueTitle:  "Direct execute test",
+		PRNumber:    777,
+		PRHeadRef:   "feat/issue-95303",
+		PRHeadOID:   "feedbeef",
+		Stage:       auto.StageFix,
+	}, true, fixLogs); err != nil {
+		t.Fatalf("ExecuteItem(StageFix) failed: %v", err)
+	}
+	fixPromptBytes, err := os.ReadFile(filepath.Join(captureDir, "prompt.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixPrompt := string(fixPromptBytes)
+	if !strings.HasPrefix(fixPrompt, "# Task: Implement Issue #95303\n") || !strings.Contains(fixPrompt, "Fix blocker X") || !strings.Contains(fixPrompt, "go-test(FAILURE)") {
+		t.Fatalf("unexpected fix prompt:\n%s", fixPrompt)
+	}
+
+	// 3. ExecuteItem(StageReview): runs directly in cfg.RepoRoot with # Task: Review PR #777 packet.
+	revLogs := &auto.LogBuffer{}
+	if err := auto.ExecuteItem(context.Background(), cfg, agentStub, auto.BoardItem{
+		IssueNumber: issueNum,
+		IssueTitle:  "Direct execute test",
+		PRNumber:    777,
+		PRHeadRef:   "feat/issue-95303",
+		PRHeadOID:   "feedbeef",
+		Stage:       auto.StageReview,
+	}, true, revLogs); err != nil {
+		t.Fatalf("ExecuteItem(StageReview) failed: %v", err)
+	}
+	revCwdBytes, err := os.ReadFile(filepath.Join(captureDir, "cwd.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRevCwd, _ := filepath.EvalSymlinks(strings.TrimSpace(string(revCwdBytes)))
+	wantRepo, _ := filepath.EvalSymlinks(mainRepo)
+	if gotRevCwd != wantRepo {
+		t.Fatalf("StageReview worker cwd = %q, want mainRepo %q", gotRevCwd, wantRepo)
+	}
+	revPromptBytes, err := os.ReadFile(filepath.Join(captureDir, "prompt.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	revPrompt := string(revPromptBytes)
+	if !strings.HasPrefix(revPrompt, "# Task: Review PR #777 for Issue #95303\n") || !strings.Contains(revPrompt, "- Workspace Mode: readonly") {
+		t.Fatalf("unexpected review prompt:\n%s", revPrompt)
+	}
+}
+
+func TestAuto_WorktreePropagatesGitignoredHookConfigsNoTrackAndSupersededFixPacket(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	mainRepo := filepath.Join(tmp, "repo")
+	worktreeTmp := filepath.Join(tmp, "wt-tmp")
+	if err := os.MkdirAll(worktreeTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", worktreeTmp)
+	t.Setenv("TMP", worktreeTmp)
+	t.Setenv("TEMP", worktreeTmp)
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Andon Test",
+			"GIT_AUTHOR_EMAIL=andon@example.com",
+			"GIT_COMMITTER_NAME=Andon Test",
+			"GIT_COMMITTER_EMAIL=andon@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit(tmp, "init", "--bare", originDir)
+	if err := os.MkdirAll(mainRepo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(mainRepo, "init", "-b", "dev")
+	runGit(mainRepo, "remote", "add", "origin", originDir)
+	if err := os.WriteFile(filepath.Join(mainRepo, ".gitignore"), []byte(".agents/hooks.json\n.claude/settings.local.json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(mainRepo, "add", ".gitignore", "README.md")
+	runGit(mainRepo, "commit", "-m", "initial")
+	runGit(mainRepo, "push", "-u", "origin", "dev")
+
+	// Create gitignored hook configs and one non-ignored hook config in main repo.
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".claude"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hooksV1 := `{"hooks":{"PreToolUse":[{"command":"andon hook pre-tool-use"}]}}`
+	claudeLocal := `{"hooks":{"PreToolUse":[]}}`
+	claudeUntracked := `{"unignored":true}`
+	if err := os.WriteFile(filepath.Join(mainRepo, ".agents", "hooks.json"), []byte(hooksV1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, ".claude", "settings.local.json"), []byte(claudeLocal), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, ".claude", "settings.json"), []byte(claudeUntracked), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &shared.Config{
+		RepoRoot: mainRepo,
+		Branches: shared.BranchesConfig{Dev: "dev", Prod: "main"},
+		PR:       shared.PRConfig{TargetBranch: "dev"},
+	}
+
+	// 1. PrepareImplementWorktree propagates gitignored hook configs, skips non-ignored ones,
+	//    keeps worktree git status clean, and creates branch with --no-track.
+	logs := &auto.LogBuffer{}
+	wtPath, err := auto.PrepareImplementWorktree(ctx, cfg, 95309, logs)
+	if err != nil {
+		t.Fatalf("PrepareImplementWorktree failed: %v", err)
+	}
+	defer auto.RemoveWorktreeForBranch(ctx, mainRepo, "feat/issue-95309")
+
+	gotHooks, err := os.ReadFile(filepath.Join(wtPath, ".agents", "hooks.json"))
+	if err != nil || string(gotHooks) != hooksV1 {
+		t.Fatalf("expected .agents/hooks.json propagated, got %q (err=%v)", string(gotHooks), err)
+	}
+	gotLocal, err := os.ReadFile(filepath.Join(wtPath, ".claude", "settings.local.json"))
+	if err != nil || string(gotLocal) != claudeLocal {
+		t.Fatalf("expected .claude/settings.local.json propagated, got %q (err=%v)", string(gotLocal), err)
+	}
+	if _, err := os.Stat(filepath.Join(wtPath, ".claude", "settings.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected non-ignored .claude/settings.json NOT to be copied, stat err=%v", err)
+	}
+	if status := runGit(wtPath, "status", "--porcelain"); status != "" {
+		t.Fatalf("expected clean worktree after hook config propagation, got:\n%s", status)
+	}
+	if !strings.Contains(strings.Join(logs.Lines(), "\n"), "not gitignored") {
+		t.Fatalf("expected warning for non-ignored .claude/settings.json, logs:\n%s", strings.Join(logs.Lines(), "\n"))
+	}
+	// Verify --no-track: new branch must not track origin/dev.
+	trackCmd := exec.Command("git", "config", "--get", "branch.feat/issue-95309.merge")
+	trackCmd.Dir = mainRepo
+	if out, err := trackCmd.CombinedOutput(); err == nil && strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("expected --no-track on new feature branch, but got tracking merge=%q", strings.TrimSpace(string(out)))
+	}
+
+	// 2. Reusing the worktree refreshes updated hook config contents cleanly.
+	hooksV2 := `{"hooks":{"PreToolUse":[{"command":"/usr/local/bin/andon hook pre-tool-use"}]}}`
+	if err := os.WriteFile(filepath.Join(mainRepo, ".agents", "hooks.json"), []byte(hooksV2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auto.PrepareImplementWorktree(ctx, cfg, 95309, logs); err != nil {
+		t.Fatalf("PrepareImplementWorktree reuse failed: %v", err)
+	}
+	gotHooks2, err := os.ReadFile(filepath.Join(wtPath, ".agents", "hooks.json"))
+	if err != nil || string(gotHooks2) != hooksV2 {
+		t.Fatalf("expected updated .agents/hooks.json on reuse, got %q (err=%v)", string(gotHooks2), err)
+	}
+
+	// 3. PrepareFixWorktree also propagates hook configs on a fresh worktree.
+	runGit(wtPath, "push", "-u", "origin", "feat/issue-95309")
+	auto.RemoveWorktreeForBranch(ctx, mainRepo, "feat/issue-95309")
+	fixLogs := &auto.LogBuffer{}
+	fixWT, err := auto.PrepareFixWorktree(ctx, cfg, auto.BoardItem{
+		IssueNumber: 95309,
+		PRNumber:    888,
+		PRHeadRef:   "feat/issue-95309",
+	}, fixLogs)
+	if err != nil {
+		t.Fatalf("PrepareFixWorktree failed: %v", err)
+	}
+	gotFixHooks, err := os.ReadFile(filepath.Join(fixWT, ".agents", "hooks.json"))
+	if err != nil || string(gotFixHooks) != hooksV2 {
+		t.Fatalf("expected .agents/hooks.json propagated in fix worktree, got %q (err=%v)", string(gotFixHooks), err)
+	}
+	if status := runGit(fixWT, "status", "--porcelain"); status != "" {
+		t.Fatalf("expected clean fix worktree after hook propagation, got:\n%s", status)
+	}
+
+	// 4. BuildFixPacket omits superseded REQUEST_CHANGES when latest verdict is APPROVE (CI-only failure).
+	issueJSON := `{"number":95309,"title":"Superseded test","body":"` + "```yaml\\nscope: [source/auto]\\ninvariants: [i]\\nnon_goals: [n]\\nacceptance: [a]\\n```" + `","url":"https://github.com/o/r/issues/95309","state":"OPEN","labels":[]}`
+	prJSON := `{"number":888,"title":"PR 888","body":"` + "```yaml\\nissue: \\\"#95309\\\"\\ndeviations: none\\nevidence: [ok]\\n```" + `","url":"https://github.com/o/r/pull/888","state":"OPEN","headRefName":"feat/issue-95309","headRefOid":"cccc3333","baseRefName":"dev","reviews":[{"body":"OLD BLOCKER\n\n## Verdict: ` + "`REQUEST_CHANGES`" + `","submittedAt":"2026-01-01T00:00:00Z","commit":{"oid":"aaaa1111"}},{"body":"LGTM\n\n## Verdict: ` + "`APPROVE`" + `","submittedAt":"2026-01-02T00:00:00Z","commit":{"oid":"cccc3333"}}],"comments":[],"statusCheckRollup":[{"name":"Vet & Test","status":"COMPLETED","conclusion":"FAILURE"}]}`
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		if name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "view" {
+			return issueJSON, "", nil
+		}
+		if name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "view" {
+			return prJSON, "", nil
+		}
+		return "", "", fmt.Errorf("unexpected mock command: %s %v", name, args)
+	})
+	defer restore()
+	fixPacket, err := auto.BuildFixPacket(ctx, cfg, auto.BoardItem{
+		IssueNumber: 95309,
+		PRNumber:    888,
+		PRHeadRef:   "feat/issue-95309",
+		PRHeadOID:   "cccc3333",
+	})
+	if err != nil {
+		t.Fatalf("BuildFixPacket failed: %v", err)
+	}
+	if strings.Contains(fixPacket, "OLD BLOCKER") || strings.Contains(fixPacket, "## Latest REQUEST_CHANGES Review") {
+		t.Fatalf("expected superseded REQUEST_CHANGES to be omitted when latest verdict is APPROVE:\n%s", fixPacket)
+	}
+	if !strings.Contains(fixPacket, "## Failing CI Checks") {
+		t.Fatalf("expected failing CI checks section in fix packet:\n%s", fixPacket)
+	}
+}
+
+func TestAuto_IdleStallWatchdogAndActivityRenewal(t *testing.T) {
+	cfg := &shared.Config{
+		RepoRoot: t.TempDir(),
+		Branches: shared.BranchesConfig{Dev: "dev"},
+		PR:       shared.PRConfig{TargetBranch: "dev"},
+	}
+
+	drainBoardCmds := func(m *auto.BoardModel, cmd tea.Cmd) []string {
+		var views []string
+		queue := []tea.Cmd{cmd}
+		for steps := 0; len(queue) > 0 && steps < 20; steps++ {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur == nil {
+				continue
+			}
+			ch := make(chan tea.Msg, 1)
+			go func(c tea.Cmd) { ch <- c() }(cur)
+			var msg tea.Msg
+			select {
+			case msg = <-ch:
+			case <-time.After(500 * time.Millisecond):
+				continue
+			}
+			if msg == nil {
+				continue
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				queue = append(queue, batch...)
+				continue
+			}
+			if strings.Contains(fmt.Sprintf("%T", msg), "TickMsg") {
+				continue
+			}
+			_, next := m.Update(msg)
+			views = append(views, stripANSIForTest(m.View()))
+			if next != nil {
+				queue = append(queue, next)
+			}
+		}
+		return views
+	}
+
+	initAndStart := func(opts auto.BoardOptions) (*auto.BoardModel, []string) {
+		opts.Config = cfg
+		opts.Agent = auto.AgentSpec{Name: "fake-agent"}
+		opts.MaxParallel = 1
+		opts.MaxRounds = 2
+		opts.CheckBranchFn = func(_ context.Context, _, _ string) auto.BranchCheck {
+			return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+		}
+		m := auto.NewBoardModel(context.Background(), opts)
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		views := drainBoardCmds(m, startCmd)
+		return m, views
+	}
+
+	t.Run("silent_worker_triggers_idle_stall", func(t *testing.T) {
+		var runs atomic.Int32
+		start := time.Now()
+		m, views := initAndStart(auto.BoardOptions{
+			StageTimeout: 5 * time.Second,
+			IdleTimeout:  45 * time.Millisecond,
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 101, IssueTitle: "Silent hung worker", Stage: auto.StageImplement, Scope: []string{"source/a"}},
+					},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+				runs.Add(1)
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+		elapsed := time.Since(start)
+		if elapsed > 2*time.Second {
+			t.Fatalf("expected idle stall watchdog to terminate promptly well before 5s ceiling, took %v", elapsed)
+		}
+		if runs.Load() != 1 {
+			t.Fatalf("expected worker to run once, got %d", runs.Load())
+		}
+		allViews := strings.Join(views, "\n")
+		if !strings.Contains(allViews, "stalled (no activity for 45ms)") {
+			t.Fatalf("expected distinct idle-stall error in board status view, got:\n%s", allViews)
+		}
+		if !strings.Contains(stripANSIForTest(m.View()), "blocked") {
+			t.Fatalf("expected #101 card to remain blocked:\n%s", stripANSIForTest(m.View()))
+		}
+		_, _ = m.Update(tea.MouseMsg{X: 15, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+		modalView := stripANSIForTest(m.View())
+		if !strings.Contains(modalView, "[watchdog] stage implement stalled with no output for 45ms; worker terminated") {
+			t.Fatalf("expected [watchdog] idle-stall log entry in modal:\n%s", modalView)
+		}
+	})
+
+	t.Run("streaming_worker_survives_past_idle_timeout", func(t *testing.T) {
+		var done atomic.Bool
+		m, _ := initAndStart(auto.BoardOptions{
+			StageTimeout: 2 * time.Second,
+			IdleTimeout:  55 * time.Millisecond,
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				if done.Load() {
+					return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+				}
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 102, IssueTitle: "Streaming worker", Stage: auto.StageImplement, Scope: []string{"source/b"}},
+					},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+				for i := 0; i < 8; i++ {
+					select {
+					case <-ctx.Done():
+						return fmt.Errorf("unexpected cancellation at step %d: %w", i, ctx.Err())
+					case <-time.After(20 * time.Millisecond):
+						if i%2 == 0 {
+							logs.Append(fmt.Sprintf("progress %d", i))
+						} else {
+							logs.TouchActivity()
+						}
+					}
+				}
+				done.Store(true)
+				return nil
+			},
+		})
+		if !done.Load() {
+			t.Fatalf("expected streaming worker to complete cleanly past idleTimeout; view:\n%s", stripANSIForTest(m.View()))
+		}
+		view := stripANSIForTest(m.View())
+		if strings.Contains(view, "stalled") || strings.Contains(view, "timed out") {
+			t.Fatalf("expected zero watchdog errors for actively streaming worker:\n%s", view)
+		}
+	})
+
+	t.Run("subagent_transcript_growth_renews_liveness", func(t *testing.T) {
+		brainRoot := t.TempDir()
+		convID := "12345678-1234-1234-1234-1234567890ab"
+		transcriptPath := filepath.Join(brainRoot, convID, ".system_generated", "logs", "transcript.jsonl")
+		if err := os.MkdirAll(filepath.Dir(transcriptPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(transcriptPath, []byte("{\"type\":\"USER_INPUT\"}\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		var done atomic.Bool
+		m, _ := initAndStart(auto.BoardOptions{
+			StageTimeout:      2 * time.Second,
+			IdleTimeout:       60 * time.Millisecond,
+			SubagentBrainRoot: brainRoot,
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				if done.Load() {
+					return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+				}
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 103, IssueTitle: "Subagent active worker", Stage: auto.StageImplement, Scope: []string{"source/c"}},
+					},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+				logs.AddSubagent(convID, "Implementer")
+				for i := 0; i < 8; i++ {
+					select {
+					case <-ctx.Done():
+						return fmt.Errorf("unexpected subagent idle cancellation at step %d: %w", i, ctx.Err())
+					case <-time.After(22 * time.Millisecond):
+						f, err := os.OpenFile(transcriptPath, os.O_APPEND|os.O_WRONLY, 0o644)
+						if err != nil {
+							return err
+						}
+						_, _ = fmt.Fprintf(f, "{\"type\":\"PLANNER_RESPONSE\",\"step\":%d}\n", i)
+						_ = f.Close()
+					}
+				}
+				done.Store(true)
+				return nil
+			},
+		})
+		if !done.Load() {
+			t.Fatalf("expected worker with active subagent transcript to survive past idleTimeout; view:\n%s", stripANSIForTest(m.View()))
+		}
+	})
+
+	t.Run("active_worker_bounded_by_wall_clock_ceiling", func(t *testing.T) {
+		var runs atomic.Int32
+		m, views := initAndStart(auto.BoardOptions{
+			StageTimeout: 90 * time.Millisecond,
+			IdleTimeout:  50 * time.Millisecond,
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 104, IssueTitle: "Runaway streaming worker", Stage: auto.StageImplement, Scope: []string{"source/d"}},
+					},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+				runs.Add(1)
+				ticker := time.NewTicker(15 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-ticker.C:
+						logs.Append("still working...")
+					}
+				}
+			},
+		})
+		if runs.Load() != 1 {
+			t.Fatalf("expected runaway worker to run once, got %d", runs.Load())
+		}
+		allViews := strings.Join(views, "\n")
+		if !strings.Contains(allViews, "stage implement timed out after 90ms") {
+			t.Fatalf("expected wall-clock timeout error for runaway active worker, got:\n%s", allViews)
+		}
+		_, _ = m.Update(tea.MouseMsg{X: 15, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+		modalView := stripANSIForTest(m.View())
+		if !strings.Contains(modalView, "[watchdog] stage implement reached wall-clock limit 90ms; worker terminated") {
+			t.Fatalf("expected [watchdog] wall-clock limit log entry in modal:\n%s", modalView)
+		}
+	})
+
+	t.Run("stage_close_skips_idle_watchdog", func(t *testing.T) {
+		var closed atomic.Bool
+		m, _ := initAndStart(auto.BoardOptions{
+			AutoClose:    true,
+			StageTimeout: 500 * time.Millisecond,
+			IdleTimeout:  30 * time.Millisecond,
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				if closed.Load() {
+					return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+				}
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 105, PRNumber: 205, IssueTitle: "Close item", Stage: auto.StageClose, Scope: []string{"source/e"}},
+					},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(75 * time.Millisecond):
+					closed.Store(true)
+					return nil
+				}
+			},
+		})
+		if !closed.Load() {
+			t.Fatalf("expected StageClose to ignore idle watchdog and finish cleanly; view:\n%s", stripANSIForTest(m.View()))
+		}
+	})
+
+	if runtime.GOOS != "windows" {
+		t.Run("subprocess_partial_stdout_renews_liveness", func(t *testing.T) {
+			var finished atomic.Bool
+			subCfg := &shared.Config{
+				RepoRoot: t.TempDir(),
+				Branches: shared.BranchesConfig{Dev: "dev"},
+				PR:       shared.PRConfig{TargetBranch: "dev"},
+			}
+			issueJSON := `{"number":106,"title":"Partial stdout subprocess","body":"` + "```yaml\\nscope: [source/f]\\ninvariants: [i]\\nnon_goals: [n]\\nacceptance: [a]\\n```" + `","url":"https://gh/i/106","state":"OPEN","labels":[]}`
+			prJSON := `{"number":206,"title":"PR 206","body":"` + "```yaml\\nissue: \\\"#106\\\"\\ndeviations: none\\nevidence: [ok]\\n```" + `","url":"https://gh/p/206","state":"OPEN","isDraft":false,"headRefName":"feat/issue-106","headRefOid":"aaaa1111","baseRefName":"dev","reviews":[],"comments":[],"statusCheckRollup":[]}`
+			restoreExec := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+				if name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "view" {
+					return issueJSON, "", nil
+				}
+				if name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "view" {
+					return prJSON, "", nil
+				}
+				return "", "", fmt.Errorf("unexpected mock command: %s %v", name, args)
+			})
+			defer restoreExec()
+			m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+				Config:        subCfg,
+				Agent:         auto.AgentSpec{Name: "sh", Args: []string{"-c", "cat >/dev/null; printf a; sleep 0.03; printf b; sleep 0.03; printf c; sleep 0.03; echo done"}},
+				ExplicitAgent: "sh",
+				MaxParallel:   1,
+				MaxRounds:     2,
+				StageTimeout:  2 * time.Second,
+				IdleTimeout:   70 * time.Millisecond,
+				CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+					return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+				},
+				ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+					if finished.Load() {
+						return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+					}
+					return &auto.Snapshot{
+						RefreshedAt: time.Now(),
+						Items: []auto.BoardItem{
+							{IssueNumber: 106, IssueTitle: "Partial stdout subprocess", PRNumber: 206, PRHeadRef: "feat/issue-106", PRHeadOID: "aaaa1111", Stage: auto.StageReview, Scope: []string{"source/f"}},
+						},
+					}, nil
+				},
+				ExecFn: func(ctx context.Context, c *shared.Config, a auto.AgentSpec, it auto.BoardItem, ac bool, l *auto.LogBuffer) error {
+					err := auto.ExecuteItem(ctx, c, a, it, ac, l)
+					if err == nil {
+						finished.Store(true)
+					}
+					return err
+				},
+			})
+			_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+			if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+				_, _ = m.Update(bm[0]())
+			}
+			_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+			drainBoardCmds(m, startCmd)
+			if !finished.Load() {
+				t.Fatalf("expected partial non-newline subprocess output to keep idle watchdog alive; view:\n%s", stripANSIForTest(m.View()))
+			}
+		})
+	}
+}
+
+func TestAuto_StageTimeoutPrecedenceAndCLIFlags(t *testing.T) {
+	// 1. Verify CLI flag registration and validation bounds.
+	cmd := cli.NewAutoCommand()
+	if f := cmd.Flags().Lookup("idle-timeout"); f == nil || f.DefValue != auto.DefaultIdleTimeout.String() {
+		t.Fatalf("expected --idle-timeout flag with default %s, got %+v", auto.DefaultIdleTimeout, f)
+	}
+	if f := cmd.Flags().Lookup("stage-timeout"); f == nil || f.DefValue != auto.DefaultStageTimeout.String() {
+		t.Fatalf("expected --stage-timeout flag with default %s, got %+v", auto.DefaultStageTimeout, f)
+	}
+
+	badIdle := cli.NewAutoCommand()
+	badIdle.SetArgs([]string{"--idle-timeout", "29s", "--demo"})
+	if err := badIdle.Execute(); err == nil || !strings.Contains(err.Error(), "--idle-timeout must be >= 30s") {
+		t.Fatalf("expected --idle-timeout 29s to fail validation, got %v", err)
+	}
+
+	badStage := cli.NewAutoCommand()
+	badStage.SetArgs([]string{"--stage-timeout", "59s", "--demo"})
+	if err := badStage.Execute(); err == nil || !strings.Contains(err.Error(), "--stage-timeout must be >= 1m") {
+		t.Fatalf("expected --stage-timeout 59s to fail validation, got %v", err)
+	}
+
+	// 2. Verify effectiveStageTimeout precedence across defaults, global stageTimeout,
+	//    per-stage config, and explicit CLI override via live ExecFn context deadlines.
+	captureDeadlines := func(t *testing.T, opts auto.BoardOptions, items []auto.BoardItem) map[auto.Stage]time.Duration {
+		t.Helper()
+		var mu sync.Mutex
+		got := make(map[auto.Stage]time.Duration)
+		var done atomic.Bool
+
+		opts.Agent = auto.AgentSpec{Name: "fake-agent"}
+		opts.MaxParallel = 4
+		opts.AutoClose = true
+		opts.CheckBranchFn = func(_ context.Context, _, _ string) auto.BranchCheck {
+			return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+		}
+		opts.ScanFn = func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			if done.Load() {
+				return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+			}
+			return &auto.Snapshot{RefreshedAt: time.Now(), Items: items}, nil
+		}
+		opts.ExecFn = func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+			dl, ok := ctx.Deadline()
+			if !ok {
+				return fmt.Errorf("missing deadline for stage %s", item.Stage)
+			}
+			mu.Lock()
+			got[item.Stage] = time.Until(dl)
+			if len(got) == len(items) {
+				done.Store(true)
+			}
+			mu.Unlock()
+			return nil
+		}
+
+		m := auto.NewBoardModel(context.Background(), opts)
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		runCmdMessages(t, m, startCmd)
+		return got
+	}
+
+	assertNear := func(t *testing.T, stage auto.Stage, got, want time.Duration) {
+		t.Helper()
+		diff := got - want
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 10*time.Second {
+			t.Fatalf("stage %s deadline=%v, want ~%v", stage, got, want)
+		}
+	}
+
+	allStages := []auto.BoardItem{
+		{IssueNumber: 1, IssueTitle: "Impl", Stage: auto.StageImplement, Scope: []string{"s/1"}},
+		{IssueNumber: 2, PRNumber: 12, IssueTitle: "Fix", Stage: auto.StageFix, Scope: []string{"s/2"}},
+		{IssueNumber: 3, PRNumber: 13, IssueTitle: "Review", Stage: auto.StageReview, Scope: []string{"s/3"}},
+		{IssueNumber: 4, PRNumber: 14, IssueTitle: "Close", Stage: auto.StageClose, Scope: []string{"s/4"}},
+	}
+
+	t.Run("built_in_defaults", func(t *testing.T) {
+		cfg := &shared.Config{
+			RepoRoot: t.TempDir(),
+			Branches: shared.BranchesConfig{Dev: "dev"},
+			PR:       shared.PRConfig{TargetBranch: "dev"},
+		}
+		got := captureDeadlines(t, auto.BoardOptions{Config: cfg}, allStages)
+		assertNear(t, auto.StageImplement, got[auto.StageImplement], 25*time.Minute)
+		assertNear(t, auto.StageFix, got[auto.StageFix], 15*time.Minute)
+		assertNear(t, auto.StageReview, got[auto.StageReview], 10*time.Minute)
+		assertNear(t, auto.StageClose, got[auto.StageClose], 5*time.Minute)
+	})
+
+	t.Run("global_stageTimeout_config", func(t *testing.T) {
+		cfg := &shared.Config{
+			RepoRoot: t.TempDir(),
+			Branches: shared.BranchesConfig{Dev: "dev"},
+			PR:       shared.PRConfig{TargetBranch: "dev"},
+			Auto:     shared.AutoConfig{StageTimeout: "18m"},
+		}
+		got := captureDeadlines(t, auto.BoardOptions{Config: cfg}, allStages)
+		assertNear(t, auto.StageImplement, got[auto.StageImplement], 18*time.Minute)
+		assertNear(t, auto.StageFix, got[auto.StageFix], 18*time.Minute)
+		assertNear(t, auto.StageReview, got[auto.StageReview], 18*time.Minute)
+		assertNear(t, auto.StageClose, got[auto.StageClose], 5*time.Minute)
+	})
+
+	t.Run("per_stage_config_overrides_global", func(t *testing.T) {
+		cfg := &shared.Config{
+			RepoRoot: t.TempDir(),
+			Branches: shared.BranchesConfig{Dev: "dev"},
+			PR:       shared.PRConfig{TargetBranch: "dev"},
+			Auto: shared.AutoConfig{
+				StageTimeout: "18m",
+				Stages: shared.AutoStagesConfig{
+					Implement: shared.AgentRoleConfig{Timeout: "30m"},
+					Review:    shared.AgentRoleConfig{Timeout: "12m"},
+				},
+			},
+		}
+		got := captureDeadlines(t, auto.BoardOptions{Config: cfg}, allStages)
+		assertNear(t, auto.StageImplement, got[auto.StageImplement], 30*time.Minute)
+		assertNear(t, auto.StageFix, got[auto.StageFix], 30*time.Minute)
+		assertNear(t, auto.StageReview, got[auto.StageReview], 12*time.Minute)
+		assertNear(t, auto.StageClose, got[auto.StageClose], 5*time.Minute)
+	})
+
+	t.Run("explicit_cli_overrides_per_stage_config", func(t *testing.T) {
+		cfg := &shared.Config{
+			RepoRoot: t.TempDir(),
+			Branches: shared.BranchesConfig{Dev: "dev"},
+			PR:       shared.PRConfig{TargetBranch: "dev"},
+			Auto: shared.AutoConfig{
+				StageTimeout: "18m",
+				Stages: shared.AutoStagesConfig{
+					Implement: shared.AgentRoleConfig{Timeout: "30m"},
+					Review:    shared.AgentRoleConfig{Timeout: "12m"},
+				},
+			},
+		}
+		got := captureDeadlines(t, auto.BoardOptions{
+			Config:               cfg,
+			StageTimeout:         7 * time.Minute,
+			StageTimeoutExplicit: true,
+		}, allStages)
+		assertNear(t, auto.StageImplement, got[auto.StageImplement], 7*time.Minute)
+		assertNear(t, auto.StageFix, got[auto.StageFix], 7*time.Minute)
+		assertNear(t, auto.StageReview, got[auto.StageReview], 7*time.Minute)
+		assertNear(t, auto.StageClose, got[auto.StageClose], 5*time.Minute)
+	})
+}
+
 func TestAuto_GracefulTimeoutSIGTERMAndFastManualOff(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX SIGTERM/SIGKILL process-group semantics test")
 	}
 
 	_, cfg := setupTestRepo(t)
+	restoreExec := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		if name == "gh" && len(args) >= 3 && args[0] == "issue" && args[1] == "view" {
+			return fmt.Sprintf(`{"number":%s,"title":"SIGTERM test","body":"`+"```yaml\\nscope: [source/auto]\\ninvariants: [i]\\nnon_goals: [n]\\nacceptance: [a]\\n```"+`","url":"https://gh/i/%s","state":"OPEN","labels":[]}`, args[2], args[2]), "", nil
+		}
+		if name == "gh" && len(args) >= 3 && args[0] == "pr" && args[1] == "view" {
+			issueRef := "5401"
+			if args[2] == "6402" {
+				issueRef = "5402"
+			}
+			return fmt.Sprintf(`{"number":%s,"title":"PR %s","body":"`+"```yaml\\nissue: \\\"#%s\\\"\\ndeviations: none\\nevidence: [ok]\\n```"+`","url":"https://gh/p/%s","state":"OPEN","isDraft":false,"headRefName":"feat/issue-%s","headRefOid":"aaaa1111","baseRefName":"dev","reviews":[],"comments":[],"statusCheckRollup":[]}`, args[2], args[2], issueRef, args[2], issueRef), "", nil
+		}
+		return "", "", fmt.Errorf("unexpected mock command: %s %v", name, args)
+	})
+	defer restoreExec()
 
 	// 1. Watchdog timeout gives trapped SIGTERM process >3s (up to 15s default WaitDelay) to flush and exit cleanly.
 	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
@@ -2129,7 +3334,10 @@ func TestAuto_GracefulTimeoutSIGTERMAndFastManualOff(t *testing.T) {
 	}, auto.BoardItem{
 		IssueNumber: 5401,
 		IssueTitle:  "Graceful SIGTERM flush",
-		Stage:       auto.StageImplement,
+		PRNumber:    6401,
+		PRHeadRef:   "feat/issue-5401",
+		PRHeadOID:   "aaaa1111",
+		Stage:       auto.StageReview,
 	}, false, timeoutLogs)
 	timeoutElapsed := time.Since(startTimeout)
 	if timeoutErr == nil {
@@ -2156,7 +3364,10 @@ func TestAuto_GracefulTimeoutSIGTERMAndFastManualOff(t *testing.T) {
 		}, auto.BoardItem{
 			IssueNumber: 5402,
 			IssueTitle:  "Manual fast cancel",
-			Stage:       auto.StageImplement,
+			PRNumber:    6402,
+			PRHeadRef:   "feat/issue-5402",
+			PRHeadOID:   "aaaa1111",
+			Stage:       auto.StageReview,
 		}, false, manualLogs)
 	}()
 

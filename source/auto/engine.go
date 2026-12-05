@@ -13,15 +13,20 @@ import (
 
 	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/task"
 )
 
 const (
-	BlockedLabel        = "andon:blocked"
-	DefaultMaxRounds    = 3
-	DefaultInterval     = 60 * time.Second
-	DefaultParallel     = 2
-	DefaultStageTimeout = 10 * time.Minute
-	DefaultCloseTimeout = 5 * time.Minute
+	BlockedLabel            = "andon:blocked"
+	DefaultMaxRounds        = 3
+	DefaultInterval         = 60 * time.Second
+	DefaultParallel         = 2
+	DefaultImplementTimeout = 25 * time.Minute
+	DefaultFixTimeout       = 15 * time.Minute
+	DefaultReviewTimeout    = 10 * time.Minute
+	DefaultCloseTimeout     = 5 * time.Minute
+	DefaultIdleTimeout      = 5 * time.Minute
+	DefaultStageTimeout     = DefaultImplementTimeout
 
 	DefaultTimeoutGraceDelay = 15 * time.Second
 	DefaultManualGraceDelay  = 3 * time.Second
@@ -406,7 +411,7 @@ func PlanDispatch(items []BoardItem, activeIssues map[int]bool, activeWriteScope
 	return batch
 }
 
-// AgentSpec describes the local headless Agent CLI command used to execute coordinator prompts.
+// AgentSpec describes the local headless Agent CLI command used to execute stage worker prompts.
 type AgentSpec struct {
 	Name       string
 	Args       []string
@@ -596,8 +601,8 @@ func splitCommandLine(s string) []string {
 	return out
 }
 
-// BuildCoordinatorPrompt constructs the prompt handed to the Coordinator Agent
-// so it executes the exact same `andon-manage` workflow as in manual mode.
+// BuildCoordinatorPrompt constructs the prompt handed to a Coordinator Agent (`andon-manage`).
+// Retained for compatibility; `ExecuteItem` dispatches stage-specific workers directly.
 // Its header (`# Coordinate Issue #<N>`) keeps PreToolUse role detection at `coordinator`.
 func BuildCoordinatorPrompt(cfg *shared.Config, item BoardItem, autoClose bool) (string, error) {
 	manageSkill, err := shared.ReadRoleSkill(cfg.RepoRoot, "manage")
@@ -652,11 +657,189 @@ func BuildCoordinatorPrompt(cfg *shared.Config, item BoardItem, autoClose bool) 
 	return strings.Join(lines, "\n"), nil
 }
 
-// ExecuteItem dispatches one board item:
-//   - StageClose runs `github.ClosePR` directly (deterministic, zero LLM cost).
-//   - StageImplement / StageReview / StageFix launches the Coordinator Agent (`andon-manage`)
-//     in the repository root so execution topology is 100% identical to manual mode.
+// BuildFixPacket fetches live Issue/PR state and constructs a direct fix task packet
+// anchored with `# Task: Implement Issue #<N>` (so PreToolUse classifies it as `RoleImplement`),
+// inlining the latest `REQUEST_CHANGES` review, failing CI checks, Issue snapshot, and `andon-implement` skill.
+func BuildFixPacket(ctx context.Context, cfg *shared.Config, item BoardItem) (string, error) {
+	if cfg == nil {
+		return "", fmt.Errorf("[andon-auto] config cannot be nil")
+	}
+	if item.IssueNumber <= 0 {
+		return "", fmt.Errorf("[andon-auto] issue number must be positive, got %d", item.IssueNumber)
+	}
+	if item.PRNumber <= 0 {
+		return "", fmt.Errorf("[andon-auto] PR number must be positive for fix stage, got %d", item.PRNumber)
+	}
+
+	type issueLabel struct {
+		Name string `json:"name"`
+	}
+	type issueData struct {
+		Number int          `json:"number"`
+		Title  string       `json:"title"`
+		Body   string       `json:"body"`
+		URL    string       `json:"url"`
+		State  string       `json:"state"`
+		Labels []issueLabel `json:"labels"`
+	}
+	type prData struct {
+		Number            int                        `json:"number"`
+		Title             string                     `json:"title"`
+		Body              string                     `json:"body"`
+		URL               string                     `json:"url"`
+		State             string                     `json:"state"`
+		HeadRefName       string                     `json:"headRefName"`
+		HeadRefOID        string                     `json:"headRefOid"`
+		BaseRefName       string                     `json:"baseRefName"`
+		Reviews           []github.ReviewRecord      `json:"reviews"`
+		Comments          []github.ReviewRecord      `json:"comments"`
+		StatusCheckRollup []github.StatusCheckRecord `json:"statusCheckRollup"`
+	}
+
+	var (
+		iss    issueData
+		prInfo prData
+		issErr error
+		prErr  error
+		wg     sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		iss, issErr = shared.RunJSON[issueData](ctx, cfg.RepoRoot, "gh",
+			"issue", "view", strconv.Itoa(item.IssueNumber), "--json", "number,title,body,url,state,labels")
+	}()
+	go func() {
+		defer wg.Done()
+		prInfo, prErr = shared.RunJSON[prData](ctx, cfg.RepoRoot, "gh",
+			"pr", "view", strconv.Itoa(item.PRNumber), "--json",
+			"number,title,body,url,state,headRefName,headRefOid,baseRefName,reviews,comments,statusCheckRollup")
+	}()
+	wg.Wait()
+
+	if issErr != nil {
+		return "", fmt.Errorf("[andon-auto] failed to view Issue #%d: %w", item.IssueNumber, issErr)
+	}
+	if prErr != nil {
+		return "", fmt.Errorf("[andon-auto] failed to view PR #%d: %w", item.PRNumber, prErr)
+	}
+	if strings.ToUpper(strings.TrimSpace(iss.State)) != "OPEN" {
+		return "", fmt.Errorf("[andon-auto] Issue #%d state is %q; only OPEN issues can be fixed", iss.Number, iss.State)
+	}
+	if prState := strings.ToUpper(strings.TrimSpace(prInfo.State)); prState != "" && prState != "OPEN" {
+		return "", fmt.Errorf("[andon-auto] PR #%d state is %q; only OPEN PRs can be fixed", prInfo.Number, prInfo.State)
+	}
+
+	labels := make([]string, 0, len(iss.Labels))
+	for _, l := range iss.Labels {
+		if name := strings.TrimSpace(l.Name); name != "" {
+			labels = append(labels, name)
+		}
+	}
+	if !cfg.IsIssueExempt(labels) {
+		if _, err := shared.ValidateYAMLContract(iss.Body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
+			return "", fmt.Errorf("[andon-auto] Issue #%d: %w", iss.Number, err)
+		}
+	}
+
+	skillContent, err := shared.ReadRoleSkill(cfg.RepoRoot, "implement")
+	if err != nil {
+		return "", fmt.Errorf("[andon-auto] %w", err)
+	}
+
+	issueURL := strings.TrimSpace(iss.URL)
+	if issueURL == "" {
+		issueURL = item.IssueURL
+	}
+	issueTitle := strings.TrimSpace(iss.Title)
+	if issueTitle == "" {
+		issueTitle = item.IssueTitle
+	}
+	prURL := strings.TrimSpace(prInfo.URL)
+	if prURL == "" {
+		prURL = item.PRURL
+	}
+	headRef := strings.TrimSpace(prInfo.HeadRefName)
+	if headRef == "" {
+		headRef = strings.TrimSpace(item.PRHeadRef)
+	}
+	headOID := strings.TrimSpace(prInfo.HeadRefOID)
+	if headOID == "" {
+		headOID = strings.TrimSpace(item.PRHeadOID)
+	}
+	baseRef := strings.TrimSpace(prInfo.BaseRefName)
+	if baseRef == "" {
+		baseRef = cfg.PR.TargetBranch
+	}
+
+	ci := github.EvaluateCIChecks(prInfo.StatusCheckRollup)
+	ciSummary := github.FormatCIChecksSummary(prInfo.StatusCheckRollup)
+	if len(prInfo.StatusCheckRollup) == 0 && strings.TrimSpace(item.CISummary) != "" {
+		ciSummary = item.CISummary
+	}
+
+	timeline := github.BuildReviewTimeline(prInfo.Reviews, prInfo.Comments)
+	var latestReq *github.ReviewTimelineEntry
+	if len(timeline) > 0 && timeline[len(timeline)-1].Verdict == "REQUEST_CHANGES" {
+		entry := timeline[len(timeline)-1]
+		latestReq = &entry
+	}
+
+	lines := []string{
+		fmt.Sprintf("# Task: Implement Issue #%d", item.IssueNumber),
+		"",
+		fmt.Sprintf("- Mode: fix (resolve review blockers / failing CI on PR #%d)", item.PRNumber),
+		fmt.Sprintf("- Target Issue: #%d (%s)", item.IssueNumber, issueURL),
+		fmt.Sprintf("- Issue Title: %s", issueTitle),
+		fmt.Sprintf("- Target PR: #%d (%s)", item.PRNumber, prURL),
+		fmt.Sprintf("- PR Branch: %s -> %s", headRef, baseRef),
+		fmt.Sprintf("- Current PR HEAD: %s", headOID),
+		fmt.Sprintf("- CI Checks Snapshot: %s", ciSummary),
+		"- Before taking any action, read `AGENTS.md` at the repository root and strictly respect the Issue `scope`, `invariants`, `non_goals`, and `acceptance` below.",
+		fmt.Sprintf("- You are in the isolated external worktree with branch `%s` checked out. Fix every blocker and failing CI check, add a regression test for each defect, run the full test/build suite, commit, and push new commit(s) to `origin %s`. Do NOT create a new PR and do NOT self-review or merge the PR.", headRef, headRef),
+	}
+
+	if len(ci.Failed) > 0 {
+		lines = append(lines, "", "## Failing CI Checks", "")
+		for _, failed := range ci.Failed {
+			lines = append(lines, "- "+failed)
+		}
+		lines = append(lines, fmt.Sprintf("- Run `gh pr checks %d` (and `gh run view <run-id> --log-failed` if needed) to inspect exact CI failure logs.", item.PRNumber))
+	}
+
+	if latestReq != nil {
+		lines = append(lines, "", "## Latest REQUEST_CHANGES Review", "")
+		if latestReq.CommitOID != "" {
+			lines = append(lines, fmt.Sprintf("- Reviewed Commit: %s", latestReq.CommitOID))
+		}
+		if latestReq.Body != "" {
+			lines = append(lines, "", latestReq.Body)
+		} else {
+			lines = append(lines, fmt.Sprintf("- Review body was empty; run `gh pr view %d --json reviews,comments` if inline review comments exist.", item.PRNumber))
+		}
+	}
+
+	lines = append(lines,
+		"",
+		"## Authoritative Issue Snapshot",
+		"",
+		strings.TrimSpace(iss.Body),
+		"",
+		"---",
+		"",
+		skillContent,
+		"",
+	)
+	return strings.Join(lines, "\n"), nil
+}
+
+// ExecuteItem dispatches one board item directly without a Coordinator LLM wrapper:
+//   - StageClose removes any attached isolated worktree and runs `github.ClosePR` (deterministic, zero LLM cost).
+//   - StageImplement builds the implement packet, prepares `<tmp>/andon-worktrees/issue-<N>-impl`, and spawns the implement worker directly.
+//   - StageFix builds the fix packet, attaches `PRHeadRef` in `<tmp>/andon-worktrees/issue-<N>-impl`, and spawns the implement worker directly.
+//   - StageReview builds the readonly review packet and spawns the review worker directly in `cfg.RepoRoot`.
 func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item BoardItem, autoClose bool, logs *LogBuffer) error {
+	_ = autoClose
 	if logs == nil {
 		logs = &LogBuffer{}
 	}
@@ -682,26 +865,62 @@ func ExecuteItem(ctx context.Context, cfg *shared.Config, agent AgentSpec, item 
 		logs.Append(fmt.Sprintf("Closed Issue #%d / PR #%d successfully.", item.IssueNumber, item.PRNumber))
 		return nil
 
-	case StageImplement, StageReview, StageFix:
-		effectiveAgent := agent
-		if effectiveAgent.Name == "" {
-			return fmt.Errorf("no headless coordinator agent configured (set auto.default.agent in andon.yaml or pass --agent)")
+	case StageImplement:
+		if agent.Name == "" {
+			return fmt.Errorf("no headless implement agent configured (set auto.default.agent / auto.stages.implement.agent in andon.yaml or pass --agent)")
 		}
-		logs.Append(fmt.Sprintf("Preparing coordinator directive for Issue #%d (stage: %s)...", item.IssueNumber, item.Stage))
-		prompt, err := BuildCoordinatorPrompt(cfg, item, autoClose)
+		logs.Append(fmt.Sprintf("Generating implement task packet for Issue #%d...", item.IssueNumber))
+		prompt, err := task.BuildImplementPacket(ctx, cfg, item.IssueNumber, true)
 		if err != nil {
 			logs.Append("ERROR: " + err.Error())
 			return err
 		}
-		return runAgentProcess(ctx, cfg.RepoRoot, effectiveAgent, prompt, logs)
+		worktreePath, err := PrepareImplementWorktree(ctx, cfg, item.IssueNumber, logs)
+		if err != nil {
+			logs.Append("ERROR: " + err.Error())
+			return err
+		}
+		return runAgentProcess(ctx, worktreePath, item.Stage, agent, prompt, logs)
+
+	case StageFix:
+		if agent.Name == "" {
+			return fmt.Errorf("no headless fix agent configured (set auto.default.agent / auto.stages.implement.agent in andon.yaml or pass --agent)")
+		}
+		logs.Append(fmt.Sprintf("Generating fix task packet for Issue #%d / PR #%d...", item.IssueNumber, item.PRNumber))
+		prompt, err := BuildFixPacket(ctx, cfg, item)
+		if err != nil {
+			logs.Append("ERROR: " + err.Error())
+			return err
+		}
+		worktreePath, err := PrepareFixWorktree(ctx, cfg, item, logs)
+		if err != nil {
+			logs.Append("ERROR: " + err.Error())
+			return err
+		}
+		return runAgentProcess(ctx, worktreePath, item.Stage, agent, prompt, logs)
+
+	case StageReview:
+		if agent.Name == "" {
+			return fmt.Errorf("no headless review agent configured (set auto.default.agent / auto.stages.review.agent in andon.yaml or pass --agent)")
+		}
+		if cfg == nil || strings.TrimSpace(cfg.RepoRoot) == "" {
+			return fmt.Errorf("repository config and RepoRoot are required")
+		}
+		logs.Append(fmt.Sprintf("Generating review task packet for Issue #%d / PR #%d (readonly)...", item.IssueNumber, item.PRNumber))
+		prompt, err := task.BuildReviewPacket(ctx, cfg, item.IssueNumber, item.PRNumber, "readonly")
+		if err != nil {
+			logs.Append("ERROR: " + err.Error())
+			return err
+		}
+		return runAgentProcess(ctx, cfg.RepoRoot, item.Stage, agent, prompt, logs)
 
 	default:
 		return fmt.Errorf("issue #%d in stage %q cannot be dispatched", item.IssueNumber, item.Stage)
 	}
 }
 
-func runAgentProcess(ctx context.Context, dir string, agent AgentSpec, prompt string, logs *LogBuffer) error {
-	logs.Append(fmt.Sprintf("Spawning coordinator (%s) in %s", agent.Display(), dir))
+func runAgentProcess(ctx context.Context, dir string, stage Stage, agent AgentSpec, prompt string, logs *LogBuffer) error {
+	logs.Append(fmt.Sprintf("Spawning %s worker (%s) in %s", stage, agent.Display(), dir))
 	cmdArgs := append([]string(nil), agent.Args...)
 	if agent.PromptFlag != "" {
 		cmdArgs = append(cmdArgs, agent.PromptFlag, prompt)
@@ -730,6 +949,6 @@ func runAgentProcess(ctx context.Context, dir string, agent AgentSpec, prompt st
 		logs.Append("EXIT ERROR: " + err.Error())
 		return err
 	}
-	logs.Append("Coordinator exited cleanly (code 0).")
+	logs.Append(fmt.Sprintf("Worker (%s) exited cleanly (code 0).", stage))
 	return nil
 }
