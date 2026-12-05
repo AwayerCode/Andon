@@ -15,8 +15,9 @@ Andon/
 │   └── system-design.md
 ├── source/                 # Pure-Go CLI implementation (thin CLI layer + cohesive domain packages)
 │   ├── main.go             # Minimal entrypoint (signal cancellation -> cli.Execute)
+│   ├── main_darwin.go      # macOS OS Thread 0 lock (runtime.LockOSThread) for AppKit menu bar host
 │   ├── cli/                # Cobra command bindings only (root / init / doctor / update / auto / issue / pr / task / worktree / hook / skill)
-│   ├── auto/               # Interactive Bubble Tea TUI live whiteboard, scope-disjoint scheduler, and coordinator dispatcher
+│   ├── auto/               # Interactive Bubble Tea TUI live whiteboard, scope-disjoint scheduler, coordinator dispatcher, and merged macOS menu bar monitor
 │   ├── github/             # GitHub platform domain: Issue CRUD, Project board sync, PR lifecycle, review/CI gates
 │   ├── task/               # Headless task context packet assembly (implement / review)
 │   ├── hook/               # PreToolUse bypass prevention and 4-role privilege-escalation gate (Fast Path, least-privilege default, fail-open)
@@ -29,7 +30,7 @@ Andon/
 │   ├── install.sh          # macOS / Linux POSIX sh installer (auto OS/Arch detection, mandatory SHA256 check, atomic single-binary replacement)
 │   └── install.ps1         # Windows PowerShell 5.1/7+ installer (mandatory SHA256 check, safe andon.exe replacement, deduplicated user PATH update)
 ├── embed.go                # Zero-dependency root package (package andon) exporting SkillsFS (skills/andon-*/SKILL.md) and ExamplesFS (examples/*)
-├── go.mod                  # Minimal dependencies (cobra, yaml.v3, bubbletea, lipgloss)
+├── go.mod                  # Minimal dependencies (cobra, yaml.v3, bubbletea, lipgloss, purego)
 ├── Makefile                # install (CGO_ENABLED=0 + -ldflags version injection) / uninstall / build / dist / clean / test / tidy
 └── README.md
 ```
@@ -50,10 +51,11 @@ Andon/
 Running `andon auto` opens an interactive **terminal TUI live whiteboard** (single pure-Go binary, zero daemon, zero `andon.yaml` schema changes, zero local state) that continuously reflects live GitHub Issues, PRs, Reviews, and CI checks. **The board itself is not an Agent** — it preserves the exact same Agent topology as manual mode (`Coordinator Agent (andon-manage)` -> `Implement / Review Sub-Agents`), replacing only human manual Issue selection with live board dispatch.
 
 ```text
-andon auto [--agent "<cmd>"] [--parallel 2] [--interval 30s] [--max-rounds 3] [--close] [--dry-run] [--demo]
+andon auto [--agent "<cmd>"] [--parallel 2] [--interval 30s] [--max-rounds 3] [--close] [--menubar] [--dry-run] [--demo]
 ```
 
 - **4-column live Kanban observation board**: Polls GitHub in the background (ignoring exempt Issues and Draft PRs) and renders a minimal horizontal 4-column Kanban board (**Todo** | **In progress** | **In review** | **Done**) with zero selection chrome, multi-line word-wrapped monochrome cards (`#N` + optional PR/timer + wrapped title), and card-border-only semantic status colors (gray = idle, amber = running/rework/conflict, green = approved/done, red = blocked/failed).
 - **3-state switch + `CLEAR` action & dev-branch gate**: Starts safely in `OFF`; toggle the pipeline via top-bar clicks or keys (`ON` [1]: continuous dispatch; `PAUSE` [2]: graceful drain with no new dispatches; `OFF` [3]: immediate graceful stop; `CLEAR` [4/c]: preview & confirm stopping active tasks, removing isolated Andon/agent worktrees and unused local task branches, and resetting board memory state while keeping remote GitHub Issues/PRs and main repo edits untouched). Activating `ON` requires the repository to be checked out on `branches.dev` (if not, a centered modal prompts to switch cleanly—blocking if uncommitted changes exist—and refuses to start until on `branches.dev`).
 - **Per-stage semantic routing & default auto-close**: Each `andon auto` turn executes strictly its current stage (`implement` -> open PR; `fix` -> push fixes; `review` -> post verdict) using that stage's configured `{agent, model, effort}` from `andon.yaml` (`auto.stages.<stage>` inheriting `auto.default`, auto-detecting `agy` -> `claude` -> `codex`, overridden by `--agent` / `ANDON_AGENT`), assembling verified headless + JSONL stream flags automatically and rendering live single-line logs in the TUI modal. Once a PR has a HEAD-bound `APPROVE` and green CI on `branches.dev`, `StageClose` automatically removes any attached isolated worktree and runs `andon pr close` (zero LLM cost, enabled by default; pass `--close=false` or `auto.close: false` to disable). PreToolUse guardrails apply automatically on Antigravity (`.agents/hooks.json`) and on Claude Code when wired in `.claude/settings.json`; hosts without PreToolUse hooks still enforce all hard gates at `andon` CLI entry points.
-- **Minimal footprint**: Thin `source/cli/auto.go` + compact `source/auto/` (`scope.go`, `engine.go`, `board.go`, `board_input.go`, `board_view.go`, `demo.go` using `bubbletea` + `lipgloss`), depending only on `shared` and `github`.
+- **Merged macOS menu bar companion (`--menubar`)**: Enabled by default on `darwin` (opt-out via `--menubar=false`; no-op on Linux/Windows) and implemented in pure Go (`CGO_ENABLED=0`) via `purego` + AppKit `NSStatusBar` (`NSApplicationActivationPolicyAccessory`, no Dock icon, OS Thread 0 locked in `source/main_darwin.go`). Multiple simultaneous `andon auto` terminals on the same machine coordinate over an ephemeral per-user Unix domain socket in `os.TempDir()` (`andon-menubar-<uid>.sock`, unlinked on exit with zero local state/daemon): one process elects itself Host to render a single notch-safe compact icon (`◎`, `● 2▶`, `● 2▶ 1◎`, `● 1! 2▶`) and dropdown menu with per-project & global `ON`/`PAUSE`/`OFF`/`Refresh` controls (status monitoring & line controls only, no browser URL opening), while peer Clients stream snapshots and receive commands; if the Host exits, a surviving Client automatically promotes to Host.
+- **Minimal footprint**: Thin `source/cli/auto.go` + compact `source/auto/` (`scope.go`, `engine.go`, `board.go`, `board_input.go`, `board_view.go`, `demo.go`, `menubar_state.go`, `menubar_ipc.go`, `menubar_darwin.go`, `menubar_other.go` using `bubbletea`, `lipgloss`, and `purego`), depending only on `shared` and `github`.
