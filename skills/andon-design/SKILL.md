@@ -5,7 +5,9 @@ description: "AI-native engineering pipeline design-stage workflow: gather evide
 
 # Task Design (Design)
 
-Focus on converging requirements into an **evidence-backed, sharply bounded, independently verifiable** authoritative Issue before handing off to `andon-manage` (`andon` CLI) for issue creation, board sync, and dispatch.
+Operate in the `Design` (`stage:design`) stage of the `Design -> Implement ⇄ Verify -> Done` pipeline. Focus on converging requirements into an **evidence-backed, sharply bounded, independently verifiable** authoritative Issue before advancing it to `stage:implement`.
+
+> **Read-only workspace boundary**: During `stage:design`, stay strictly read-only on repository files and git branches — never modify or create files inside the repository, never switch branches, and never open PRs or post PR reviews. Write temporary Issue body files outside the repository (e.g., under `/tmp`) or pipe via `--body-file -`.
 
 ## 1. Pre-Design Verification
 1. Check project core goals and red lines first to confirm task boundaries and real value.
@@ -20,7 +22,7 @@ Focus on converging requirements into an **evidence-backed, sharply bounded, ind
    - Unrelated cleanups or refactors bundled alongside new feature work.
 3. **Vertical & scope-disjoint slicing**:
    - Every child Issue must deliver a standalone, buildable, unit-tested vertical slice (never leave half-wired broken trunk code).
-   - Verify `scope` disjointness across sibling Issues so `andon auto` can dispatch them in parallel; when strict ordering is required, state the prerequisite Issue clearly in `Execution Plan`.
+   - Verify `scope` disjointness across sibling Issues so `andon auto` or parallel implementers can dispatch them concurrently; when strict ordering is required, state the prerequisite Issue clearly in `Execution Plan`.
 
 ## 3. Author the Issue Contract
 Every executable Issue must start with a minimal `yaml` block (required keys are defined solely by `issue.contract` in repository-root `andon.yaml`), followed by a four-section body:
@@ -43,6 +45,8 @@ Include these four sections below the YAML block:
 
 > The Issue body is the single authoritative snapshot and must be self-contained for a **completely stateless implementer with zero prior context**. Any later design change or relaxed trade-off must be written back directly into the Issue body — never layered in comments.
 
-## 4. Hand Off to Orchestration
-1. Write the body to a file and hand off to `andon-manage` (`andon issue create`) for contract validation, issue creation, and board sync; write subsequent design updates back via `andon issue update`.
-2. Before creating or dispatching sibling tasks in parallel, verify that their `scope` boundaries are completely disjoint; compact or refresh long sessions between phases to prevent context drift.
+## 4. Converge, Hand Off, or Block (`stage:design` -> `stage:implement` / `state:blocked`)
+1. **New Issue creation**: Write the body to a file outside the repository (or pipe via stdin) and create via `andon issue create --title <title> --body-file <path>`. A valid YAML contract initializes `state:ready` + `stage:implement`; raw unrefined intake uses `--design` to initialize `state:ready` + `stage:design`.
+2. **Existing `stage:design` convergence**: When refining an existing Issue (e.g., via `andon task design <issue#>` or `andon auto`), write the converged four-section specification back via `andon issue update <issue#> --body-file <path>`. This validates the YAML contract and automatically advances `stage:design` -> `stage:implement` (and `state:ready` -> `state:in-progress`). Never mutate `stage:*` labels directly via raw `gh issue edit`.
+3. **Ambiguity or premise conflict (`state:blocked`)**: If requirements are ambiguous, underspecified, or contradict existing code or invariants, **do not guess** — post a clear comment explaining the blocker and transition the Issue state to `state:blocked` via `gh issue edit <issue#> --add-label state:blocked --remove-label state:in-progress` (or removing `state:ready` if present, while preserving `stage:design` so a human owner can resolve and restore `state:ready`).
+4. **Disjointness check**: Before creating or dispatching sibling tasks in parallel, verify that their `scope` boundaries are completely disjoint; compact or refresh long sessions between phases to prevent context drift.

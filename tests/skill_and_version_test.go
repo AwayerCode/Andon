@@ -12,6 +12,7 @@ import (
 	"strings"
 	"testing"
 
+	andon "github.com/AwayerCode/Andon"
 	"github.com/AwayerCode/Andon/source/cli"
 	"github.com/AwayerCode/Andon/source/shared"
 	"github.com/AwayerCode/Andon/source/workspace"
@@ -412,5 +413,149 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 	}
 	if !dryInstall.DryRun || len(dryInstall.Items) != 5 {
 		t.Fatalf("unexpected install --dry-run JSON: %+v", dryInstall)
+	}
+}
+
+func TestSkillEmbedded_DualLabelAlignmentAndZeroLegacyDrift(t *testing.T) {
+	repoRoot, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Build forbidden legacy strings dynamically so repository-wide grep gates do not self-match test literals.
+	forbiddenSkillPatterns := []string{
+		"andon" + ":blocked",
+		"andon issue " + "board",
+		"--with-" + "board",
+		"andon issue " + "status",
+		"github projects",
+		"project board",
+		"board sync",
+		"board-free",
+		"andon.yaml.board",
+	}
+
+	requiredTokensByRole := map[string][]string{
+		"manage": {
+			"state:ready",
+			"state:in-progress",
+			"state:blocked",
+			"state:done",
+			"stage:design",
+			"stage:implement",
+			"stage:verify",
+			"stage:done",
+			"andon task design",
+			"andon task implement",
+			"andon task review",
+			"andon status",
+			"andon issue create",
+			"andon issue update",
+			"andon pr create",
+			"andon pr close",
+			"Design -> Implement",
+			"Verify -> Done",
+		},
+		"design": {
+			"stage:design",
+			"stage:implement",
+			"state:blocked",
+			"andon issue create",
+			"andon issue update",
+			"scope",
+			"invariants",
+			"non_goals",
+			"acceptance",
+		},
+		"implement": {
+			"stage:implement",
+			"stage:verify",
+			"state:blocked",
+			"andon pr create",
+		},
+		"ci": {
+			"stage:verify",
+			"stage:implement",
+			"state:done",
+			"stage:done",
+			"andon pr close",
+		},
+		"review": {
+			"stage:verify",
+			"stage:implement",
+			"state:done",
+			"stage:done",
+			"REQUEST_CHANGES",
+			"APPROVE",
+			"andon pr close",
+		},
+	}
+
+	for _, role := range shared.ManagedSkillRoles {
+		embeddedRaw, err := shared.ReadEmbeddedRoleSkill(role)
+		if err != nil {
+			t.Fatalf("ReadEmbeddedRoleSkill(%q) failed: %v", role, err)
+		}
+		diskPath := filepath.Join(repoRoot, "skills", "andon-"+role, "SKILL.md")
+		diskRaw, err := os.ReadFile(diskPath)
+		if err != nil {
+			t.Fatalf("ReadFile(%s) failed: %v", diskPath, err)
+		}
+		if !bytes.Equal(shared.NormalizeLF(embeddedRaw), shared.NormalizeLF(diskRaw)) {
+			t.Fatalf("embedded skill %q diverges from disk %s", role, diskPath)
+		}
+
+		content := string(shared.NormalizeLF(embeddedRaw))
+		lower := strings.ToLower(content)
+		for _, forbidden := range forbiddenSkillPatterns {
+			if strings.Contains(lower, forbidden) {
+				t.Errorf("skills/andon-%s/SKILL.md contains obsolete legacy reference %q", role, forbidden)
+			}
+		}
+		for _, want := range requiredTokensByRole[role] {
+			if !strings.Contains(content, want) {
+				t.Errorf("skills/andon-%s/SKILL.md missing required dual-label pipeline token %q", role, want)
+			}
+		}
+	}
+
+	// Verify examples/andon.yaml (disk & embedded ExamplesFS) matches auto.stages.{design, implement, verify} with zero board config.
+	exampleDiskPath := filepath.Join(repoRoot, "examples", "andon.yaml")
+	exampleDiskRaw, err := os.ReadFile(exampleDiskPath)
+	if err != nil {
+		t.Fatalf("failed reading %s: %v", exampleDiskPath, err)
+	}
+	exampleEmbeddedRaw, err := andon.ExamplesFS.ReadFile("examples/andon.yaml")
+	if err != nil {
+		t.Fatalf("failed reading embedded examples/andon.yaml: %v", err)
+	}
+	if !bytes.Equal(shared.NormalizeLF(exampleDiskRaw), shared.NormalizeLF(exampleEmbeddedRaw)) {
+		t.Fatal("embedded examples/andon.yaml diverges from disk")
+	}
+
+	exampleLower := strings.ToLower(string(exampleDiskRaw))
+	for _, forbidden := range []string{"\nboard:", "projectnumber", "--with-" + "board", "andon" + ":blocked"} {
+		if strings.Contains(exampleLower, forbidden) {
+			t.Errorf("examples/andon.yaml contains obsolete legacy token %q", forbidden)
+		}
+	}
+	for _, want := range []string{"design:", "implement:", "verify:"} {
+		if !strings.Contains(exampleLower, want) {
+			t.Errorf("examples/andon.yaml missing stage key %q", want)
+		}
+	}
+
+	cfg, err := shared.LoadConfigFromFile(repoRoot, exampleDiskPath)
+	if err != nil {
+		t.Fatalf("examples/andon.yaml failed strict LoadConfigFromFile: %v", err)
+	}
+	if cfg.Branches.Dev != "dev" || cfg.Branches.Prod != "main" {
+		t.Fatalf("unexpected branches in examples/andon.yaml: %+v", cfg.Branches)
+	}
+	for _, stage := range []string{"design", "implement", "verify"} {
+		eff := cfg.Auto.EffectiveStageAgent(stage)
+		if eff.Agent != "agy" {
+			t.Fatalf("expected EffectiveStageAgent(%q) to inherit default agy, got %+v", stage, eff)
+		}
 	}
 }

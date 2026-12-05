@@ -9,12 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/AwayerCode/Andon/source/cli"
 	"github.com/AwayerCode/Andon/source/github"
+	"github.com/AwayerCode/Andon/source/hook"
 	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/workspace"
 )
 
 func setupTestRepo(t *testing.T) (string, *shared.Config) {
@@ -774,4 +778,368 @@ func TestTaskReview_AllowsExemptIssueWithoutContract(t *testing.T) {
 	if !strings.Contains(stdout, `"issue": 60`) || !strings.Contains(stdout, `"pr": 61`) {
 		t.Fatalf("unexpected task review output:\n%s", stdout)
 	}
+}
+
+func TestOrchestration_DualLabelFullLifecycleAndHookInvariants(t *testing.T) {
+	// Set up an isolated repo using the real embedded skills installed via `workspace.InstallSkills`
+	// and an andon.yaml matching the finalized design/implement/verify config (zero board block).
+	repoRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repoRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := `branches:
+  dev: dev
+  prod: main
+auto:
+  parallel: 2
+  default:
+    agent: agy
+  stages:
+    design:
+      agent: ""
+    implement:
+      agent: ""
+    verify:
+      agent: ""
+`
+	if err := os.WriteFile(filepath.Join(repoRoot, "andon.yaml"), []byte(cfgYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := workspace.InstallSkills(repoRoot, false, false); err != nil {
+		t.Fatalf("InstallSkills failed: %v", err)
+	}
+
+	origWD, _ := os.Getwd()
+	if err := os.Chdir(repoRoot); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	// Stateful in-memory GitHub Issue + PR store exercising the full
+	// Design -> Implement ⇄ Verify -> Done dual-label pipeline.
+	var (
+		mu          sync.Mutex
+		issueTitle  = "feat: dual-label pipeline"
+		issueBody   string
+		issueState  = "OPEN"
+		issueLabels []string
+
+		prCreated   bool
+		prTitle     string
+		prBody      string
+		prState     = "OPEN"
+		prHeadOID   = "aaaa1111"
+		prReviews   = "[]"
+		prCIStatus  = `[{"__typename":"CheckRun","name":"CI","status":"COMPLETED","conclusion":"SUCCESS"}]`
+		ensuredLbls = map[string]bool{}
+	)
+
+	applyLabelFlags := func(args []string) {
+		for i := 0; i < len(args); i++ {
+			switch args[i] {
+			case "--remove-label":
+				if i+1 < len(args) {
+					rm := strings.ToLower(strings.TrimSpace(args[i+1]))
+					filtered := issueLabels[:0]
+					for _, cur := range issueLabels {
+						if strings.ToLower(strings.TrimSpace(cur)) != rm {
+							filtered = append(filtered, cur)
+						}
+					}
+					issueLabels = filtered
+					i++
+				}
+			case "--add-label", "--label":
+				if i+1 < len(args) {
+					add := strings.TrimSpace(args[i+1])
+					if add != "" && !slices.Contains(issueLabels, add) {
+						issueLabels = append(issueLabels, add)
+					}
+					i++
+				}
+			}
+		}
+	}
+
+	encodeLabelsJSON := func(labels []string) string {
+		items := make([]map[string]string, 0, len(labels))
+		for _, l := range labels {
+			items = append(items, map[string]string{"name": l})
+		}
+		b, _ := json.Marshal(items)
+		return string(b)
+	}
+
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, stdin, name string, args ...string) (string, string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		cmdStr := name + " " + strings.Join(args, " ")
+		if name == "gh" && len(args) > 0 && args[0] == "project" {
+			t.Fatalf("pipeline must never invoke GitHub Projects commands: %s", cmdStr)
+		}
+		switch {
+		case cmdStr == "git rev-parse --show-toplevel":
+			return repoRoot, "", nil
+		case name == "git" && len(args) >= 2 && args[0] == "push" && args[1] == "origin":
+			return "", "", nil
+		case name == "git" && len(args) >= 2 && args[0] == "show-ref":
+			return "", "", errors.New("not found")
+		case name == "gh" && len(args) >= 3 && args[0] == "label" && args[1] == "create":
+			ensuredLbls[args[2]] = true
+			return "", "", nil
+		case name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "create":
+			for i := 0; i < len(args); i++ {
+				if args[i] == "--title" && i+1 < len(args) {
+					issueTitle = args[i+1]
+				}
+				if args[i] == "--body-file" && i+1 < len(args) {
+					if args[i+1] == "-" {
+						issueBody = stdin
+					} else if raw, err := os.ReadFile(args[i+1]); err == nil {
+						issueBody = string(raw)
+					}
+				}
+			}
+			issueLabels = nil
+			applyLabelFlags(args)
+			issueState = "OPEN"
+			return "https://github.com/TestOwner/Repo/issues/72", "", nil
+		case name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "view":
+			bodyJSON, _ := json.Marshal(issueBody)
+			titleJSON, _ := json.Marshal(issueTitle)
+			return `{"number":72,"title":` + string(titleJSON) + `,"body":` + string(bodyJSON) + `,"url":"https://github.com/TestOwner/Repo/issues/72","state":"` + issueState + `","labels":` + encodeLabelsJSON(issueLabels) + `}`, "", nil
+		case name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "edit":
+			for i := 0; i < len(args); i++ {
+				if args[i] == "--body-file" && i+1 < len(args) {
+					if args[i+1] == "-" {
+						issueBody = stdin
+					} else if raw, err := os.ReadFile(args[i+1]); err == nil {
+						issueBody = string(raw)
+					}
+				}
+			}
+			applyLabelFlags(args)
+			return "", "", nil
+		case name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "close":
+			issueState = "CLOSED"
+			return "", "", nil
+		case name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "create":
+			prCreated = true
+			prState = "OPEN"
+			for i := 0; i < len(args); i++ {
+				if args[i] == "--title" && i+1 < len(args) {
+					prTitle = args[i+1]
+				}
+				if args[i] == "--body-file" && i+1 < len(args) {
+					if args[i+1] == "-" {
+						prBody = stdin
+					} else if raw, err := os.ReadFile(args[i+1]); err == nil {
+						prBody = string(raw)
+					}
+				}
+			}
+			return "https://github.com/TestOwner/Repo/pull/101", "", nil
+		case name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "view":
+			if !prCreated {
+				return "", "not found", errors.New("not found")
+			}
+			bodyJSON, _ := json.Marshal(prBody)
+			titleJSON, _ := json.Marshal(prTitle)
+			return `{"number":101,"title":` + string(titleJSON) + `,"body":` + string(bodyJSON) + `,"url":"https://github.com/TestOwner/Repo/pull/101","state":"` + prState + `","isDraft":false,"isCrossRepository":false,"baseRefName":"dev","headRefName":"feat/issue-72","headRefOid":"` + prHeadOID + `","reviewDecision":"","reviews":` + prReviews + `,"comments":[],"statusCheckRollup":` + prCIStatus + `}`, "", nil
+		case name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "merge":
+			prState = "MERGED"
+			return "", "", nil
+		default:
+			return "", "", errors.New("unexpected command: " + cmdStr)
+		}
+	})
+	defer restore()
+
+	assertDualLabels := func(wantState, wantStage string) {
+		t.Helper()
+		mu.Lock()
+		cur := append([]string(nil), issueLabels...)
+		mu.Unlock()
+		parsed := github.ParsePipelineLabels(cur)
+		if !parsed.Valid() {
+			t.Fatalf("invalid dual labels %v: %s", cur, parsed.ValidationError())
+		}
+		if parsed.State != wantState || parsed.Stage != wantStage {
+			t.Fatalf("labels=%v -> parsed=(%s, %s), want (%s, %s)", cur, parsed.State, parsed.Stage, wantState, wantStage)
+		}
+	}
+
+	// Stage 1: Raw Design intake via `andon issue create --design` -> (state:ready, stage:design)
+	tmpFiles := t.TempDir()
+	rawIdeaPath := filepath.Join(tmpFiles, "raw-idea.md")
+	if err := os.WriteFile(rawIdeaPath, []byte("Rough requirement: align dual-label pipeline.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var createOut bytes.Buffer
+	createCmd := cli.NewIssueCommand()
+	createCmd.SetOut(&createOut)
+	createCmd.SetArgs([]string{"create", "--design", "--title", "feat: dual-label pipeline", "--body-file", rawIdeaPath, "--json"})
+	if err := createCmd.Execute(); err != nil {
+		t.Fatalf("andon issue create --design failed: %v", err)
+	}
+	assertDualLabels(github.LabelStateReady, github.LabelStageDesign)
+
+	// Stage 1b: Generate Design task packet and verify embedded andon-design skill + RoleDesign hook guards
+	var designPkt bytes.Buffer
+	designCmd := cli.NewTaskCommand()
+	designCmd.SetOut(&designPkt)
+	designCmd.SetArgs([]string{"design", "72"})
+	if err := designCmd.Execute(); err != nil {
+		t.Fatalf("andon task design 72 failed: %v", err)
+	}
+	designPrompt := designPkt.String()
+	if !strings.HasPrefix(designPrompt, "# Task: Design Issue #72\n") || !strings.Contains(designPrompt, "stage:design") || !strings.Contains(designPrompt, "state:blocked") {
+		t.Fatalf("unexpected design task packet:\n%s", designPrompt)
+	}
+	designTranscript := writeTranscriptJSONL(t, tmpFiles, "design.jsonl", []string{userInputLine(t, designPrompt)})
+	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label state:blocked --remove-label state:ready", repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "allow" {
+		t.Fatalf("RoleDesign must be allowed to set state:blocked on bound issue, got %+v", d)
+	}
+	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label stage:implement", repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
+		t.Fatalf("RoleDesign must be denied direct stage:* edits, got %+v", d)
+	}
+	if d := hook.Evaluate(makeToolPayload("write_file", map[string]any{"Path": filepath.Join(repoRoot, "README.md")}, repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
+		t.Fatalf("RoleDesign must be denied repo writes, got %+v", d)
+	}
+
+	// Stage 1c: Converge Issue contract via `andon issue update` -> (state:in-progress, stage:implement)
+	convergedPath := filepath.Join(tmpFiles, "converged-issue.md")
+	convergedBody := "```yaml\nscope:\n  - skills/\n  - tests/\ninvariants:\n  - \"dual labels stay mutually exclusive\"\nnon_goals:\n  - \"no board\"\nacceptance:\n  - \"full lifecycle passes\"\n```\n\n## 1. Goal\nAlign pipeline.\n"
+	if err := os.WriteFile(convergedPath, []byte(convergedBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var updateOut bytes.Buffer
+	updateCmd := cli.NewIssueCommand()
+	updateCmd.SetOut(&updateOut)
+	updateCmd.SetArgs([]string{"update", "72", "--body-file", convergedPath, "--json"})
+	if err := updateCmd.Execute(); err != nil {
+		t.Fatalf("andon issue update 72 failed: %v", err)
+	}
+	assertDualLabels(github.LabelStateInProgress, github.LabelStageImplement)
+
+	// Stage 2: Implement dispatch via `andon task implement` + RoleImplement hook guards
+	var implPkt bytes.Buffer
+	implCmd := cli.NewTaskCommand()
+	implCmd.SetOut(&implPkt)
+	implCmd.SetArgs([]string{"implement", "72"})
+	if err := implCmd.Execute(); err != nil {
+		t.Fatalf("andon task implement 72 failed: %v", err)
+	}
+	implPrompt := implPkt.String()
+	if !strings.HasPrefix(implPrompt, "# Task: Implement Issue #72\n") || !strings.Contains(implPrompt, "stage:verify") {
+		t.Fatalf("unexpected implement task packet:\n%s", implPrompt)
+	}
+	implTranscript := writeTranscriptJSONL(t, tmpFiles, "impl.jsonl", []string{userInputLine(t, implPrompt)})
+	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label state:blocked", repoRoot, implTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
+		t.Fatalf("RoleImplement must be denied raw pipeline label mutation, got %+v", d)
+	}
+	if d := hook.Evaluate(makeRoleRunCmd("andon pr close 72 101", repoRoot, implTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
+		t.Fatalf("RoleImplement must be denied andon pr close, got %+v", d)
+	}
+
+	// Stage 2b: Open PR via `andon pr create` -> (state:in-progress, stage:verify)
+	prBodyPath := filepath.Join(tmpFiles, "pr.md")
+	if err := os.WriteFile(prBodyPath, []byte("```yaml\nissue: \"#72\"\ndeviations: none\nevidence:\n  - \"make test passed\"\n```\n\nImplemented.\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var prCreateOut bytes.Buffer
+	prCreateCmd := cli.NewPRCommand()
+	prCreateCmd.SetOut(&prCreateOut)
+	prCreateCmd.SetArgs([]string{"create", "--title", "feat: implement #72", "--body-file", prBodyPath, "--json"})
+	if err := prCreateCmd.Execute(); err != nil {
+		t.Fatalf("andon pr create failed: %v", err)
+	}
+	assertDualLabels(github.LabelStateInProgress, github.LabelStageVerify)
+
+	// Stage 3: Verify loop — Round 1 full review, REQUEST_CHANGES -> rework push -> Round 2 incremental review
+	var rev1Pkt bytes.Buffer
+	rev1Cmd := cli.NewTaskCommand()
+	rev1Cmd.SetOut(&rev1Pkt)
+	rev1Cmd.SetArgs([]string{"review", "72", "101"})
+	if err := rev1Cmd.Execute(); err != nil {
+		t.Fatalf("andon task review round 1 failed: %v", err)
+	}
+	revPrompt := rev1Pkt.String()
+	if !strings.HasPrefix(revPrompt, "# Task: Review PR #101 for Issue #72\n") || !strings.Contains(revPrompt, "stage:done") {
+		t.Fatalf("unexpected review task packet:\n%s", revPrompt)
+	}
+	revTranscript := writeTranscriptJSONL(t, tmpFiles, "review.jsonl", []string{userInputLine(t, revPrompt)})
+	if d := hook.Evaluate(makeToolPayload("edit_file", map[string]any{"Path": filepath.Join(repoRoot, "README.md")}, repoRoot, revTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
+		t.Fatalf("RoleReviewReadonly must be denied repo edits, got %+v", d)
+	}
+	if d := hook.Evaluate(makeRoleRunCmd("andon pr close 72 101", repoRoot, revTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
+		t.Fatalf("RoleReviewReadonly must be denied andon pr close, got %+v", d)
+	}
+
+	// Simulate Verify REQUEST_CHANGES on aaaa1111, followed by rework commit bbbb2222
+	mu.Lock()
+	prReviews = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: ` + "`REQUEST_CHANGES`" + `\n- Blocker: add edge-case test","submittedAt":"2026-12-05T10:00:00Z","commit":{"oid":"aaaa1111"}}]`
+	prHeadOID = "bbbb2222"
+	mu.Unlock()
+
+	var rev2Out bytes.Buffer
+	rev2Cmd := cli.NewTaskCommand()
+	rev2Cmd.SetOut(&rev2Out)
+	rev2Cmd.SetArgs([]string{"review", "72", "101", "--json"})
+	if err := rev2Cmd.Execute(); err != nil {
+		t.Fatalf("andon task review round 2 failed: %v", err)
+	}
+	var rev2JSON struct {
+		ReviewRound                int    `json:"reviewRound"`
+		ReviewMode                 string `json:"reviewMode"`
+		SinceSHA                   string `json:"sinceSha"`
+		InlinedPriorRequestChanges bool   `json:"inlinedPriorRequestChanges"`
+	}
+	if err := json.Unmarshal(rev2Out.Bytes(), &rev2JSON); err != nil {
+		t.Fatalf("invalid round 2 JSON: %v\nraw=%s", err, rev2Out.String())
+	}
+	if rev2JSON.ReviewRound != 2 || rev2JSON.ReviewMode != "incremental" || rev2JSON.SinceSHA != "aaaa1111" || !rev2JSON.InlinedPriorRequestChanges {
+		t.Fatalf("unexpected round 2 incremental review payload: %+v", rev2JSON)
+	}
+
+	// Stage 4: Verify APPROVE on bbbb2222 + green CI -> `andon pr close` -> (state:done, stage:done)
+	mu.Lock()
+	prReviews = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: ` + "`REQUEST_CHANGES`" + `\n- Blocker: add edge-case test","submittedAt":"2026-12-05T10:00:00Z","commit":{"oid":"aaaa1111"}},{"state":"COMMENTED","body":"## Verdict: ` + "`APPROVE`" + `\nAll blockers resolved.","submittedAt":"2026-12-05T10:05:00Z","commit":{"oid":"bbbb2222"}}]`
+	mu.Unlock()
+
+	var closeOut bytes.Buffer
+	closeCmd := cli.NewPRCommand()
+	closeCmd.SetOut(&closeOut)
+	closeCmd.SetArgs([]string{"close", "72", "101", "--json"})
+	if err := closeCmd.Execute(); err != nil {
+		t.Fatalf("andon pr close 72 101 failed: %v", err)
+	}
+	assertDualLabels(github.LabelStateDone, github.LabelStageDone)
+
+	mu.Lock()
+	if issueState != "CLOSED" || prState != "MERGED" {
+		mu.Unlock()
+		t.Fatalf("expected CLOSED issue and MERGED PR after closeout, got issue=%s pr=%s", issueState, prState)
+	}
+	for _, lbl := range []string{github.LabelStateReady, github.LabelStageDesign, github.LabelStateInProgress, github.LabelStageImplement, github.LabelStageVerify, github.LabelStateDone, github.LabelStageDone} {
+		if !ensuredLbls[lbl] {
+			mu.Unlock()
+			t.Fatalf("expected canonical label %q to be ensured via gh label create --force", lbl)
+		}
+	}
+	mu.Unlock()
+
+	// Blocked preservation invariant: `andon issue update` must NOT silently clear state:blocked.
+	mu.Lock()
+	issueState = "OPEN"
+	issueLabels = []string{github.LabelStateBlocked, github.LabelStageDesign}
+	mu.Unlock()
+	var blockedUpdateOut bytes.Buffer
+	blockedUpdateCmd := cli.NewIssueCommand()
+	blockedUpdateCmd.SetOut(&blockedUpdateOut)
+	blockedUpdateCmd.SetArgs([]string{"update", "72", "--body-file", convergedPath, "--json"})
+	if err := blockedUpdateCmd.Execute(); err != nil {
+		t.Fatalf("andon issue update on blocked design issue failed: %v", err)
+	}
+	assertDualLabels(github.LabelStateBlocked, github.LabelStageImplement)
 }

@@ -3,9 +3,14 @@ name: andon-ci
 description: "AI-native engineering pipeline CI automated quality-gate specification: design, maintain, and troubleshoot the first-line mechanical verification pipeline (.github/workflows/ci.yml and offline checks/regression gates), and codify review or production lessons into deterministic CI checks."
 ---
 
-# CI Mechanical Quality Gate (CI)
+# CI Mechanical Quality Gate (CI · Verify Line 1)
 
-CI is the **first line of automated defense** before merge (deterministic mechanical verification in a clean cloud environment), complementing the second line of independent adversarial review (`review`). Routine PR CI runs automatically on GitHub Actions and is enforced by `andon pr close`; load this skill when **designing/editing CI, debugging red builds, or codifying new lessons into CI**.
+CI is the **first line of defense inside the `Verify` (`stage:verify`) stage** of the `Design -> Implement ⇄ Verify -> Done` pipeline (deterministic mechanical verification in a clean cloud environment), complementing the second line of independent adversarial review (`andon-review`). Routine PR CI runs automatically on GitHub Actions and is enforced by `andon pr close`:
+- While required CI checks are pending, the task waits in `stage:verify`.
+- When CI fails or merge conflicts appear, `Verify` routes the task back to `stage:implement` for root-cause fixes and regression tests (or transitions to `state:blocked` once rework limits are reached).
+- Only when both 1st-line CI is green **and** 2nd-line review approves current `HEAD` can `andon pr close` merge the PR, close the Issue, and advance labels to `state:done` + `stage:done`.
+
+Load this skill when **designing/editing CI, debugging red builds, or codifying new lessons into CI**.
 
 ## 1. Triggers & Quota Discipline
 1. **Avoid duplicate runs**: Trigger CI on `pull_request` (plus manual `workflow_dispatch` fallback), not duplicate identical checks on post-merge `push`; enable `cancel-in-progress: true` per branch/PR.
