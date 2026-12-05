@@ -29,12 +29,33 @@ const (
 type OnboardOptions struct {
 	RepoRoot       string
 	TargetBranch   string
+	ProdBranch     string
+	Auto           *shared.AutoConfig
 	WithBoard      bool
 	NoSkills       bool
 	Force          bool
 	DryRun         bool
 	HookOS         string
 	HookBinaryPath string
+}
+
+// ConfigRenderSpec specifies all configurable fields rendered into a generated andon.yaml.
+type ConfigRenderSpec struct {
+	DevBranch  string
+	ProdBranch string
+	Auto       shared.AutoConfig
+	WithBoard  bool
+	BoardOwner string
+}
+
+// DefaultInitAutoConfig returns the default auto pipeline configuration used by non-interactive `andon init`.
+func DefaultInitAutoConfig() shared.AutoConfig {
+	return shared.AutoConfig{
+		Parallel: 2,
+		Default: shared.AgentRoleConfig{
+			Agent: "agy",
+		},
+	}
 }
 
 // FileAction describes a planned or executed file operation for andon.yaml or .agents/hooks.json.
@@ -79,6 +100,17 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 	repoRoot = filepath.Clean(repoRoot)
 
 	targetBranch := detectTargetBranch(ctx, repoRoot, opts.TargetBranch)
+	prodBranch := strings.TrimSpace(opts.ProdBranch)
+	if prodBranch == "" {
+		prodBranch = defaultTargetBranch
+	}
+	autoCfg := DefaultInitAutoConfig()
+	if opts.Auto != nil {
+		autoCfg = *opts.Auto
+		if autoCfg.Parallel <= 0 {
+			autoCfg.Parallel = 2
+		}
+	}
 	var boardOwner string
 	if opts.WithBoard {
 		boardOwner = detectBoardOwner(ctx, repoRoot)
@@ -96,7 +128,13 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 
 	// 1. Plan andon.yaml (project-local pipeline configuration)
 	configPath := filepath.Join(repoRoot, "andon.yaml")
-	configContent := RenderConfigYAML(targetBranch, opts.WithBoard, boardOwner)
+	configContent := RenderConfigYAMLWithSpec(ConfigRenderSpec{
+		DevBranch:  targetBranch,
+		ProdBranch: prodBranch,
+		Auto:       autoCfg,
+		WithBoard:  opts.WithBoard,
+		BoardOwner: boardOwner,
+	})
 	configAction, err := planConfigFile(configPath, opts.Force)
 	if err != nil {
 		return nil, err
@@ -414,42 +452,52 @@ func marshalPrettyJSON(v any) ([]byte, error) {
 
 // RenderConfigYAML renders a minimal valid andon.yaml that passes shared.LoadConfigFromFile.
 func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) string {
-	branch := strings.TrimSpace(targetBranch)
-	if branch == "" {
-		branch = defaultTargetBranch
+	return RenderConfigYAMLWithSpec(ConfigRenderSpec{
+		DevBranch:  targetBranch,
+		ProdBranch: defaultTargetBranch,
+		Auto:       DefaultInitAutoConfig(),
+		WithBoard:  withBoard,
+		BoardOwner: boardOwner,
+	})
+}
+
+// RenderConfigYAMLWithSpec renders a valid andon.yaml from explicit branch, auto, and board settings.
+func RenderConfigYAMLWithSpec(spec ConfigRenderSpec) string {
+	devBranch := strings.TrimSpace(spec.DevBranch)
+	if devBranch == "" {
+		devBranch = defaultTargetBranch
 	}
-	owner := strings.TrimSpace(boardOwner)
+	prodBranch := strings.TrimSpace(spec.ProdBranch)
+	if prodBranch == "" {
+		prodBranch = defaultTargetBranch
+	}
+	owner := strings.TrimSpace(spec.BoardOwner)
 	if owner == "" {
 		owner = defaultBoardOwner
+	}
+	parallel := spec.Auto.Parallel
+	if parallel <= 0 {
+		parallel = 2
 	}
 
 	var b strings.Builder
 	b.WriteString("# Andon project pipeline configuration\n\n")
 	b.WriteString("branches:\n")
-	fmt.Fprintf(&b, "  dev: %s\n", formatYAMLScalar(branch))
-	b.WriteString("  prod: main\n\n")
+	fmt.Fprintf(&b, "  dev: %s\n", formatYAMLScalar(devBranch))
+	fmt.Fprintf(&b, "  prod: %s\n\n", formatYAMLScalar(prodBranch))
 
 	b.WriteString("auto:\n")
-	b.WriteString("  parallel: 2\n")
+	fmt.Fprintf(&b, "  parallel: %d\n", parallel)
 	b.WriteString("  default:\n")
-	b.WriteString("    agent: agy        # agy | claude | codex (empty = auto-detect, agy first)\n")
-	b.WriteString("    model: \"\"         # optional model override\n")
-	b.WriteString("    effort: \"\"        # optional thinking level: low | medium | high | xhigh | max\n")
+	fmt.Fprintf(&b, "    agent: %s\n", formatYAMLScalar(strings.TrimSpace(spec.Auto.Default.Agent)))
+	fmt.Fprintf(&b, "    model: %s\n", formatYAMLScalar(strings.TrimSpace(spec.Auto.Default.Model)))
+	fmt.Fprintf(&b, "    effort: %s\n", formatYAMLScalar(strings.TrimSpace(spec.Auto.Default.Effort)))
 	b.WriteString("  stages:\n")
-	b.WriteString("    implement:\n")
-	b.WriteString("      agent: \"\"\n")
-	b.WriteString("      model: \"\"\n")
-	b.WriteString("      effort: \"\"\n")
-	b.WriteString("    fix:\n")
-	b.WriteString("      agent: \"\"\n")
-	b.WriteString("      model: \"\"\n")
-	b.WriteString("      effort: \"\"\n")
-	b.WriteString("    review:\n")
-	b.WriteString("      agent: \"\"\n")
-	b.WriteString("      model: \"\"\n")
-	b.WriteString("      effort: \"\"\n")
+	writeStageRoleYAML(&b, "implement", spec.Auto.Stages.Implement)
+	writeStageRoleYAML(&b, "fix", spec.Auto.Stages.Fix)
+	writeStageRoleYAML(&b, "review", spec.Auto.Stages.Review)
 
-	if withBoard {
+	if spec.WithBoard {
 		b.WriteString("\nboard:\n")
 		fmt.Fprintf(&b, "  owner: %s\n", formatYAMLScalar(owner))
 		b.WriteString("  projectNumber: 1\n")
@@ -464,6 +512,13 @@ func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) st
 	b.WriteString("# worktree:\n")
 	b.WriteString("#   cloneDirs: [node_modules]\n")
 	return b.String()
+}
+
+func writeStageRoleYAML(b *strings.Builder, name string, role shared.AgentRoleConfig) {
+	fmt.Fprintf(b, "    %s:\n", name)
+	fmt.Fprintf(b, "      agent: %s\n", formatYAMLScalar(strings.TrimSpace(role.Agent)))
+	fmt.Fprintf(b, "      model: %s\n", formatYAMLScalar(strings.TrimSpace(role.Model)))
+	fmt.Fprintf(b, "      effort: %s\n", formatYAMLScalar(strings.TrimSpace(role.Effort)))
 }
 
 func formatYAMLScalar(s string) string {
