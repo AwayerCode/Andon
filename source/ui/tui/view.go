@@ -3,6 +3,7 @@ package tui
 import (
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -313,11 +314,18 @@ func cardStatusPillSpec(colIdx int, t pipeline.Task, w pipeline.ActiveWorkerInfo
 	switch {
 	case t.ConflictWith > 0:
 		return fmt.Sprintf("wait #%d", t.ConflictWith), stylePillWaiting, true
+	case len(t.UnsatisfiedDeps) > 0:
+		return formatDepWaitPill(t.UnsatisfiedDeps), stylePillWaiting, true
 	case t.PRIsDraft:
 		return "draft", stylePillWaiting, true
 	case t.SchedulerStatus == pipeline.SchedulerWaiting:
 		lower := strings.ToLower(t.WaitReason)
 		switch {
+		case strings.Contains(lower, "depends_on"):
+			if refs := parseIssueRefsFromText(t.WaitReason); len(refs) > 0 {
+				return formatDepWaitPill(refs), stylePillWaiting, true
+			}
+			return "wait dep", stylePillWaiting, true
 		case strings.Contains(lower, "ci") || strings.Contains(lower, "check") || strings.Contains(lower, "pending"):
 			return "wait ci", stylePillWaiting, true
 		case strings.Contains(lower, "retry"):
@@ -330,6 +338,45 @@ func cardStatusPillSpec(colIdx int, t pipeline.Task, w pipeline.ActiveWorkerInfo
 	default:
 		return "", lipgloss.Style{}, false
 	}
+}
+
+func formatDepWaitPill(deps []int) string {
+	if len(deps) == 0 {
+		return "wait dep"
+	}
+	if len(deps) == 1 {
+		return fmt.Sprintf("wait dep #%d", deps[0])
+	}
+	return fmt.Sprintf("wait dep #%d +%d", deps[0], len(deps)-1)
+}
+
+func parseIssueRefsFromText(s string) []int {
+	var out []int
+	for i := 0; i < len(s); i++ {
+		if s[i] != '#' {
+			continue
+		}
+		j := i + 1
+		if j >= len(s) || s[j] < '1' || s[j] > '9' {
+			continue
+		}
+		for j < len(s) && s[j] >= '0' && s[j] <= '9' {
+			j++
+		}
+		if n, err := strconv.Atoi(s[i+1 : j]); err == nil && n > 0 {
+			out = append(out, n)
+		}
+		i = j - 1
+	}
+	return out
+}
+
+func formatIssueRefs(nums []int) string {
+	parts := make([]string, len(nums))
+	for i, n := range nums {
+		parts[i] = fmt.Sprintf("#%d", n)
+	}
+	return strings.Join(parts, ", ")
 }
 
 func renderCardStatusPill(colIdx int, t pipeline.Task, w pipeline.ActiveWorkerInfo, running bool, now time.Time) string {
@@ -588,6 +635,9 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
 			}
 			if len(task.Scope) > 0 {
 				lines = append(lines, "Scope:  "+strings.Join(task.Scope, ", "))
+			}
+			if len(task.DependsOn) > 0 {
+				lines = append(lines, "Deps:   "+formatIssueRefs(task.DependsOn))
 			}
 			if task.PRURL != "" {
 				lines = append(lines, "PR:     "+task.PRURL)
