@@ -27,7 +27,30 @@ const (
 	DefaultCloseTimeout     = 5 * time.Minute
 	DefaultIdleTimeout      = 5 * time.Minute
 	DefaultStageTimeout     = DefaultImplementTimeout
+
+	DefaultTimeoutGraceDelay = 15 * time.Second
+	DefaultManualGraceDelay  = 3 * time.Second
 )
+
+type shutdownGraceKey struct{}
+
+// WithShutdownGrace returns a derived context overriding the graceful process shutdown
+// window (time allowed after SIGTERM before SIGKILL escalation on timeout).
+func WithShutdownGrace(ctx context.Context, grace time.Duration) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, shutdownGraceKey{}, grace)
+}
+
+func shutdownGraceFromContext(ctx context.Context) time.Duration {
+	if ctx != nil {
+		if d, ok := ctx.Value(shutdownGraceKey{}).(time.Duration); ok && d > 0 {
+			return d
+		}
+	}
+	return DefaultTimeoutGraceDelay
+}
 
 // Stage describes the live derived engineering stage for an open Issue.
 type Stage string
@@ -907,13 +930,20 @@ func runAgentProcess(ctx context.Context, dir string, stage Stage, agent AgentSp
 	if agent.PromptFlag == "" {
 		cmd.Stdin = strings.NewReader(prompt)
 	}
-	configureAgentCmd(cmd)
+	configureAgentCmd(cmd, shutdownGraceFromContext(ctx))
 
 	lw := &logLineWriter{logs: logs, parseStream: true}
 	cmd.Stdout = lw
 	cmd.Stderr = lw
 
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		lw.Flush()
+		logs.Append("EXIT ERROR: " + err.Error())
+		return err
+	}
+	stopFastShutdown := watchFastShutdown(ctx, cmd, DefaultManualGraceDelay)
+	err := cmd.Wait()
+	stopFastShutdown()
 	lw.Flush()
 	if err != nil {
 		logs.Append("EXIT ERROR: " + err.Error())

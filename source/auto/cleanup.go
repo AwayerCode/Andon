@@ -3,8 +3,10 @@ package auto
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/AwayerCode/Andon/source/shared"
@@ -23,6 +25,14 @@ type IsolatedWorktree struct {
 	Path   string
 	Branch string
 	Locked bool
+}
+
+// WorktreeWIP summarizes preserved uncommitted or unpushed work inside an isolated worktree.
+type WorktreeWIP struct {
+	Path            string
+	Branch          string
+	DirtyFiles      int // count of lines in `git status --porcelain`
+	UnpushedCommits int // count of commits ahead of upstream / origin/<dev> (best-effort)
 }
 
 // ClearPlan previews everything the CLEAR action will stop and remove.
@@ -265,4 +275,132 @@ func canonicalPath(p string) string {
 		cur = parent
 	}
 	return clean
+}
+
+// InspectIssueWorktreeWIP performs a strictly read-only live inspection of any Andon-managed
+// isolated worktree associated with issueNumber (by `issue-<N>-impl` basename or branch match).
+// Returns nil when no matching existing worktree is found; never mutates git or filesystem state.
+func InspectIssueWorktreeWIP(ctx context.Context, repoRoot string, issueNumber int, prBranch string) *WorktreeWIP {
+	if repoRoot == "" || issueNumber <= 0 {
+		return nil
+	}
+	matched, ok := findIssueWorktree(ctx, repoRoot, issueNumber, prBranch)
+	if !ok {
+		return nil
+	}
+
+	statusOut, _, err := shared.RunCommand(ctx, matched.Path, "git", "status", "--porcelain")
+	if err != nil {
+		return nil
+	}
+	dirtyFiles := 0
+	if strings.TrimSpace(statusOut) != "" {
+		for _, line := range strings.Split(strings.ReplaceAll(statusOut, "\r\n", "\n"), "\n") {
+			if strings.TrimSpace(line) != "" {
+				dirtyFiles++
+			}
+		}
+	}
+
+	return &WorktreeWIP{
+		Path:            matched.Path,
+		Branch:          matched.Branch,
+		DirtyFiles:      dirtyFiles,
+		UnpushedCommits: countUnpushedCommits(ctx, repoRoot, matched.Path, matched.Branch),
+	}
+}
+
+func findIssueWorktree(ctx context.Context, repoRoot string, issueNumber int, prBranch string) (IsolatedWorktree, bool) {
+	implBase := fmt.Sprintf("issue-%d-impl", issueNumber)
+	featBranch := fmt.Sprintf("feat/issue-%d", issueNumber)
+	fixBranch := fmt.Sprintf("fix/issue-%d", issueNumber)
+	prBranch = strings.TrimSpace(prBranch)
+
+	var branchMatch *IsolatedWorktree
+	for _, wt := range listRepoWorktrees(ctx, repoRoot) {
+		if !isAndonManagedWorktree(wt) {
+			continue
+		}
+		info, err := os.Stat(wt.Path)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		if filepath.Base(wt.Path) == implBase {
+			return wt, true
+		}
+		if branchMatch == nil && ((prBranch != "" && wt.Branch == prBranch) || wt.Branch == featBranch || wt.Branch == fixBranch) {
+			copyWT := wt
+			branchMatch = &copyWT
+		}
+	}
+	if branchMatch != nil {
+		return *branchMatch, true
+	}
+	return IsolatedWorktree{}, false
+}
+
+func countUnpushedCommits(ctx context.Context, repoRoot, wtPath, branch string) int {
+	if n, ok := revListCount(ctx, wtPath, "@{u}..HEAD"); ok {
+		return n
+	}
+	if branch != "" {
+		if n, ok := revListCount(ctx, wtPath, "origin/"+branch+"..HEAD"); ok {
+			return n
+		}
+	}
+
+	for _, ref := range candidateRemoteBaseRefs(ctx, repoRoot, wtPath, branch) {
+		if _, _, err := shared.RunCommand(ctx, wtPath, "git", "rev-parse", "--verify", "--quiet", ref); err == nil {
+			if n, ok := revListCount(ctx, wtPath, ref+"..HEAD"); ok {
+				return n
+			}
+		}
+	}
+	return 0
+}
+
+func candidateRemoteBaseRefs(ctx context.Context, repoRoot, wtPath, branch string) []string {
+	var refs []string
+	seen := make(map[string]bool)
+	addRef := func(ref string) {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || seen[ref] {
+			return
+		}
+		seen[ref] = true
+		refs = append(refs, ref)
+	}
+
+	cfgPath := filepath.Join(repoRoot, "andon.yaml")
+	if _, err := os.Stat(cfgPath); err == nil {
+		if cfg, loadErr := shared.LoadConfigFromFile(repoRoot, cfgPath); loadErr == nil && cfg != nil {
+			if dev := strings.TrimSpace(cfg.Branches.Dev); dev != "" {
+				addRef("origin/" + dev)
+			}
+			if tgt := strings.TrimSpace(cfg.PR.TargetBranch); tgt != "" {
+				addRef("origin/" + tgt)
+			}
+		}
+	}
+	if originHead, _, err := shared.RunCommand(ctx, wtPath, "git", "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"); err == nil {
+		addRef(originHead)
+	}
+	addRef("origin/dev")
+	addRef("origin/main")
+	if cur := strings.TrimSpace(shared.CurrentBranch(ctx, repoRoot)); cur != "" && cur != branch {
+		addRef("origin/" + cur)
+	}
+	return refs
+}
+
+func revListCount(ctx context.Context, dir, revRange string) (int, bool) {
+	out, _, err := shared.RunCommand(ctx, dir, "git", "rev-list", "--count", revRange)
+	if err != nil {
+		return 0, false
+	}
+	n, convErr := strconv.Atoi(strings.TrimSpace(out))
+	if convErr != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
