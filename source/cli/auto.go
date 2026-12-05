@@ -9,8 +9,9 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/Andon/source/auto"
+	"github.com/AwayerCode/Andon/source/pipeline"
 	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/ui/tui"
 )
 
 // NewAutoCommand creates the `andon auto` live TUI whiteboard command.
@@ -53,7 +54,7 @@ func NewAutoCommand() *cobra.Command {
 			}
 
 			if demo {
-				opts := auto.NewDemoBoardOptions(parallel, autoClose)
+				opts := pipeline.NewDemoControllerOptions(parallel, autoClose)
 				opts.Interval = interval
 				opts.MaxRounds = maxRounds
 				if stageTimeoutExplicit {
@@ -64,9 +65,14 @@ func NewAutoCommand() *cobra.Command {
 					opts.IdleTimeout = idleTimeout
 					opts.IdleTimeoutExplicit = true
 				}
-				opts.Compact = compact
-				opts.Menubar = menubar
-				return auto.RunBoard(cmd.Context(), opts)
+				// Keep --menubar accepted and compiling until source/ui/menubar migration completes.
+				_ = menubar
+				ctrl := pipeline.NewController(cmd.Context(), opts)
+				defer ctrl.Close()
+				return tui.Run(cmd.Context(), ctrl, tui.Options{
+					Compact:    compact,
+					AgentLabel: opts.Agent.ShortLabel(),
+				})
 			}
 
 			if !dryRun && !isInteractiveTerminal(cmd.InOrStdin(), cmd.OutOrStdout()) {
@@ -102,13 +108,17 @@ func NewAutoCommand() *cobra.Command {
 				effectiveIdleTimeout = idleTimeout
 			}
 
-			agent, agentErr := auto.ResolveStageAgent(cfg, agentCmd, "", nil, nil)
+			agent, agentErr := pipeline.ResolveStageAgent(cfg, agentCmd, "", nil, nil)
 			if dryRun {
-				snap, err := auto.Scan(cmd.Context(), cfg, maxRounds)
+				autoCloseCopy := autoClose
+				snap, err := pipeline.Scan(cmd.Context(), cfg, pipeline.ScanOptions{
+					MaxRounds: maxRounds,
+					AutoClose: &autoCloseCopy,
+				})
 				if err != nil {
 					return fmt.Errorf("[andon-auto] %w", err)
 				}
-				planned := auto.PlanDispatch(snap.Items, nil, nil, parallel, autoClose)
+				planned := pipeline.PlanDispatch(snap.Tasks, nil, nil, parallel, autoClose)
 				agentNote := agent.Display()
 				if agentErr != nil {
 					agentNote = agentErr.Error()
@@ -119,7 +129,7 @@ func NewAutoCommand() *cobra.Command {
 					"agent":        agentNote,
 					"maxParallel":  parallel,
 					"autoClose":    autoClose,
-					"items":        snap.Items,
+					"tasks":        snap.Tasks,
 					"planned":      planned,
 					"warnings":     snap.Warnings,
 				})
@@ -129,32 +139,38 @@ func NewAutoCommand() *cobra.Command {
 			if agentErr != nil {
 				agentErrMsg = agentErr.Error()
 			}
-			return auto.RunBoard(cmd.Context(), auto.BoardOptions{
+			// Keep --menubar accepted and compiling until source/ui/menubar migration completes.
+			_ = menubar
+			autoCloseCopy := autoClose
+			ctrl := pipeline.NewController(cmd.Context(), pipeline.ControllerOptions{
 				Config:               cfg,
 				Agent:                agent,
 				ExplicitAgent:        agentCmd,
-				AgentErr:             agentErrMsg,
 				MaxParallel:          parallel,
 				Interval:             interval,
-				AutoClose:            autoClose,
+				AutoClose:            &autoCloseCopy,
 				MaxRounds:            maxRounds,
 				StageTimeout:         effectiveStageTimeout,
 				StageTimeoutExplicit: stageTimeoutExplicit,
 				IdleTimeout:          effectiveIdleTimeout,
 				IdleTimeoutExplicit:  idleTimeoutExplicit,
-				StartAuto:            false,
-				Compact:              compact,
-				Menubar:              menubar,
+			})
+			defer ctrl.Close()
+
+			return tui.Run(cmd.Context(), ctrl, tui.Options{
+				Compact:    compact,
+				AgentLabel: agent.ShortLabel(),
+				AgentErr:   agentErrMsg,
 			})
 		},
 	}
 
-	cmd.Flags().StringVar(&agentCmd, "agent", "", "Headless agent CLI command receiving task packets on stdin (defaults to ANDON_AGENT or auto-detected claude/codex/agy)")
-	cmd.Flags().IntVar(&parallel, "parallel", auto.DefaultParallel, "Maximum concurrent workers")
-	cmd.Flags().DurationVar(&interval, "interval", auto.DefaultInterval, "GitHub live refresh interval")
-	cmd.Flags().IntVar(&maxRounds, "max-rounds", auto.DefaultMaxRounds, "Maximum review rework rounds before marking an Issue blocked")
-	cmd.Flags().DurationVar(&stageTimeout, "stage-timeout", auto.DefaultStageTimeout, "Per-stage wall-clock ceiling override (minimum 1m; defaults: implement=25m, fix=15m, review=10m, close=5m)")
-	cmd.Flags().DurationVar(&idleTimeout, "idle-timeout", auto.DefaultIdleTimeout, "Worker idle-stall watchdog threshold with no output activity (minimum 30s)")
+	cmd.Flags().StringVar(&agentCmd, "agent", "", "Headless agent CLI command receiving task packets on stdin (defaults to ANDON_AGENT or auto-detected agy/claude/codex)")
+	cmd.Flags().IntVar(&parallel, "parallel", pipeline.DefaultParallel, "Maximum concurrent workers")
+	cmd.Flags().DurationVar(&interval, "interval", pipeline.DefaultInterval, "GitHub live refresh interval")
+	cmd.Flags().IntVar(&maxRounds, "max-rounds", pipeline.DefaultMaxRounds, "Maximum review rework rounds before marking an Issue blocked")
+	cmd.Flags().DurationVar(&stageTimeout, "stage-timeout", pipeline.DefaultStageTimeout, "Per-stage wall-clock ceiling override (minimum 1m; defaults: design=10m, implement=25m, rework=15m, verify=10m, close=5m)")
+	cmd.Flags().DurationVar(&idleTimeout, "idle-timeout", pipeline.DefaultIdleTimeout, "Worker idle-stall watchdog threshold with no output activity (minimum 30s)")
 	cmd.Flags().BoolVar(&autoClose, "close", true, "Automatically run 'andon pr close' into the dev branch once APPROVE + CI green (pass --close=false to disable)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Scan live GitHub state and print the dispatch plan as JSON without opening the TUI")
 	cmd.Flags().BoolVar(&demo, "demo", false, "Launch the TUI whiteboard with offline simulated Issues/PRs and workers (zero GitHub/LLM calls)")

@@ -23,6 +23,7 @@ import (
 	"github.com/AwayerCode/Andon/source/auto"
 	"github.com/AwayerCode/Andon/source/cli"
 	"github.com/AwayerCode/Andon/source/hook"
+	"github.com/AwayerCode/Andon/source/pipeline"
 	"github.com/AwayerCode/Andon/source/shared"
 	"github.com/AwayerCode/Andon/source/task"
 )
@@ -205,7 +206,29 @@ func TestAuto_ScanAndPlanDispatch(t *testing.T) {
 		t.Fatalf("PlanDispatch(autoClose=true, maxParallel=2) got %+v", batchWithClose)
 	}
 
-	// CLI `--dry-run` returns valid JSON with items and planned batch.
+	// CLI `--dry-run` runs on source/pipeline.Scan + PlanDispatch and returns valid JSON with tasks and planned batch.
+	pipelineIssuesPayload, _ := json.Marshal([]map[string]any{
+		{"number": 1, "title": "Exempt meta issue", "body": "no yaml", "url": "https://gh/i/1", "state": "OPEN", "labels": []map[string]string{{"name": "agent:meta"}}},
+		{"number": 2, "title": "Stage-less blocked issue", "body": validIssueBody("source/a"), "url": "https://gh/i/2", "state": "OPEN", "labels": []map[string]string{{"name": "state:blocked"}}},
+		{"number": 9, "title": "Design draft", "body": "Needs contract", "url": "https://gh/i/9", "state": "OPEN", "labels": []map[string]string{{"name": "state:ready"}, {"name": "stage:design"}}},
+		{"number": 10, "title": "Ready to close", "body": validIssueBody("source/close"), "url": "https://gh/i/10", "state": "OPEN", "labels": []map[string]string{{"name": "state:in-progress"}, {"name": "stage:verify"}}},
+		{"number": 11, "title": "Ready for review", "body": validIssueBody("source/review"), "url": "https://gh/i/11", "state": "OPEN", "labels": []map[string]string{{"name": "state:in-progress"}, {"name": "stage:verify"}}},
+		{"number": 20, "title": "New implement A", "body": validIssueBody("source/featA"), "url": "https://gh/i/20", "state": "OPEN", "labels": []map[string]string{{"name": "state:ready"}, {"name": "stage:implement"}}},
+	})
+	restorePipeline := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		if name == "git" && len(args) >= 2 && args[0] == "rev-parse" {
+			return repoRoot, "", nil
+		}
+		if name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "list" {
+			return string(pipelineIssuesPayload), "", nil
+		}
+		if name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "list" {
+			return string(prsPayload), "", nil
+		}
+		return "", "", errors.New("unexpected command: " + name + " " + strings.Join(args, " "))
+	})
+	defer restorePipeline()
+
 	var dryOut bytes.Buffer
 	cmd := cli.NewAutoCommand()
 	cmd.SetOut(&dryOut)
@@ -214,15 +237,20 @@ func TestAuto_ScanAndPlanDispatch(t *testing.T) {
 		t.Fatalf("andon auto --dry-run failed: %v", err)
 	}
 	var parsed struct {
-		DryRun  bool             `json:"dryRun"`
-		Items   []auto.BoardItem `json:"items"`
-		Planned []auto.BoardItem `json:"planned"`
+		DryRun  bool            `json:"dryRun"`
+		Tasks   []pipeline.Task `json:"tasks"`
+		Planned []pipeline.Task `json:"planned"`
 	}
 	if err := json.Unmarshal(dryOut.Bytes(), &parsed); err != nil {
 		t.Fatalf("failed decoding dry-run JSON: %v\n%s", err, dryOut.String())
 	}
-	if !parsed.DryRun || len(parsed.Items) != 11 || len(parsed.Planned) != 2 || parsed.Planned[0].IssueNumber != 10 {
+	if !parsed.DryRun || len(parsed.Tasks) != 5 || len(parsed.Planned) != 2 || parsed.Planned[0].IssueNumber != 10 || parsed.Planned[1].IssueNumber != 11 {
 		t.Fatalf("unexpected dry-run payload: %+v", parsed)
+	}
+	for _, tk := range parsed.Tasks {
+		if tk.IssueNumber == 2 && tk.BoardColumn() != pipeline.StageDesign {
+			t.Fatalf("expected malformed stage-less blocked issue #2 to fall back to Design, got %q", tk.BoardColumn())
+		}
 	}
 }
 
