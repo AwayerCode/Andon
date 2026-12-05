@@ -246,5 +246,23 @@ func canonicalPath(p string) string {
 	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
 		return resolved
 	}
+	// Resolve the deepest existing ancestor so non-existent paths under symlinked roots
+	// (e.g. macOS /var -> /private/var) still match git worktree paths cleanly.
+	cur := clean
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		tail = append(tail, filepath.Base(cur))
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil && resolved != "" {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		cur = parent
+	}
 	return clean
 }
