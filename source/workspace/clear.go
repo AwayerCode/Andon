@@ -28,7 +28,8 @@ type ClearResult struct {
 }
 
 // Clear safely removes project-local Andon assets (`andon.yaml`, `andon-workflow-gate`
-// from `.agents/hooks.json`, and the 5 allowlisted `.agents/skills/andon-*` directories)
+// from `.agents/hooks.json`, and the 3 allowlisted `.agents/skills/andon-*` directories
+// plus any retired legacy skill directories)
 // without touching unrelated hooks, sibling skills, `.gitignore`, or global directories.
 func Clear(opts ClearOptions) (*ClearResult, error) {
 	repoRoot := strings.TrimSpace(opts.RepoRoot)
@@ -55,7 +56,7 @@ func Clear(opts ClearOptions) (*ClearResult, error) {
 		return nil, err
 	}
 
-	// 3. Plan 5 allowlisted project skills removal
+	// 3. Plan allowlisted project skills removal (plus any retired legacy skills)
 	skillPlan, err := UninstallSkills(repoRoot, true)
 	if err != nil {
 		return nil, err

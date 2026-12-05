@@ -214,12 +214,12 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 	}
 	if isWriteToolName(payload.ToolCall.Name) {
 		role := detectSession(payload).role
-		if role == RoleDesign || role == RoleReviewReadonly {
+		if role == RoleDesign || role == RoleVerifyReadonly {
 			if !isAllowedReadonlyWriteTarget(payload.Cwd, payload.ToolCall.Args) {
 				if role == RoleDesign {
 					return Deny("Design worker (design mode) is forbidden from calling " + payload.ToolCall.Name + " to modify or create files inside the repository; only temporary files outside the repository (e.g., under /tmp) are permitted.")
 				}
-				return Deny("Read-only review worker (readonly mode) is forbidden from calling " + payload.ToolCall.Name + " to modify or create workspace files.")
+				return Deny("Read-only verify worker (readonly mode) is forbidden from calling " + payload.ToolCall.Name + " to modify or create workspace files.")
 			}
 		}
 		return Allow()
@@ -301,7 +301,7 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 				continue
 			}
 			if sub1 == "pr" && sub2 == "create" {
-				if r := getRole(); r == RoleDesign || r == RoleReviewIsolated || r == RoleReviewReadonly {
+				if r := getRole(); r == RoleDesign || r == RoleVerifyIsolated || r == RoleVerifyReadonly {
 					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon pr create`.")
 				}
 				continue
@@ -331,7 +331,7 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 				continue
 			}
 			if sub1 == "worktree" && sub2 == "setup" {
-				if r := getRole(); r == RoleDesign || r == RoleReviewReadonly {
+				if r := getRole(); r == RoleDesign || r == RoleVerifyReadonly {
 					return Deny("Read-only worker (" + string(r) + ") is forbidden from calling `andon worktree setup` to mutate workspace directories.")
 				}
 				continue
@@ -339,11 +339,11 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			continue
 		}
 
-		// 2. Read-only workers (design / review-readonly) cannot run mutating git subcommands
+		// 2. Read-only workers (design / verify-readonly) cannot run mutating git subcommands
 		if cmd == "git" {
 			gitSub1, _ := extractTwoSubcommands(tokens, gitValueFlags)
 			if readonlyDeniedGitSubcmds[gitSub1] {
-				if r := getRole(); r == RoleDesign || r == RoleReviewReadonly {
+				if r := getRole(); r == RoleDesign || r == RoleVerifyReadonly {
 					return Deny("Read-only worker (" + string(r) + ") is forbidden from running `git " + gitSub1 + "` to mutate or switch the workspace; use read-only commands (`git fetch` / `git diff` / `git show`).")
 				}
 			}
@@ -380,7 +380,7 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 
 		// 5. Block raw `gh pr create` (except exempt labels for coordinator/implement); enforce `andon pr create`
 		if ghSub1 == "pr" && ghSub2 == "create" {
-			if r := getRole(); r == RoleDesign || r == RoleReviewIsolated || r == RoleReviewReadonly {
+			if r := getRole(); r == RoleDesign || r == RoleVerifyIsolated || r == RoleVerifyReadonly {
 				return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `gh pr create`.")
 			}
 			if hasExemptLabel(tokens, getExempt().PR) {
@@ -394,9 +394,9 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			return Deny("Direct `gh pr merge` is forbidden; use `andon pr close <issue#> <pr#>` for task PRs, or `andon pr merge <pr#>` for non-issue PRs.")
 		}
 
-		// 7. Block `gh pr checkout` for read-only workers (design / review-readonly)
+		// 7. Block `gh pr checkout` for read-only workers (design / verify-readonly)
 		if ghSub1 == "pr" && ghSub2 == "checkout" {
-			if r := getRole(); r == RoleDesign || r == RoleReviewReadonly {
+			if r := getRole(); r == RoleDesign || r == RoleVerifyReadonly {
 				return Deny("Read-only worker (" + string(r) + ") is forbidden from calling `gh pr checkout`; use `gh pr diff` / `git diff` / `git show` for read-only inspection.")
 			}
 		}

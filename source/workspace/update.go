@@ -68,7 +68,7 @@ type UpdateReport struct {
 }
 
 // RunUpdate updates the `andon` CLI binary (from GitHub Releases with SHA256 verification)
-// and synchronizes the 5 project-level `.agents/skills/andon-*` files in an onboarded repository.
+// and synchronizes the 3 project-level `.agents/skills/andon-*` files in an onboarded repository.
 func RunUpdate(ctx context.Context, opts UpdateOptions) (*UpdateReport, error) {
 	if opts.CLIOnly && opts.SkillsOnly {
 		return nil, fmt.Errorf("--cli-only and --skills-only cannot be used together")
@@ -179,7 +179,7 @@ func RunUpdate(ctx context.Context, opts UpdateOptions) (*UpdateReport, error) {
 			return report, fmt.Errorf("CLI updated to %s, but syncing project skills via new binary failed: %w", report.TargetVersion, err)
 		}
 		report.SkillsStatus = "updated"
-		report.SkillsDetail = "synced 5 project skills via updated andon binary"
+		report.SkillsDetail = fmt.Sprintf("synced %d project skills via updated andon binary", len(shared.ManagedSkillRoles))
 		report.SkillSyncOutput = strings.TrimSpace(out)
 		return report, nil
 	}
@@ -283,6 +283,12 @@ func isOnboardedRepo(repoRoot string) bool {
 		return true
 	}
 	for _, role := range shared.ManagedSkillRoles {
+		p := filepath.Join(repoRoot, ".agents", "skills", "andon-"+role, "SKILL.md")
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return true
+		}
+	}
+	for _, role := range shared.LegacyRetiredSkillRoles {
 		p := filepath.Join(repoRoot, ".agents", "skills", "andon-"+role, "SKILL.md")
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			return true

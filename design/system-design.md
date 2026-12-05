@@ -24,7 +24,7 @@ Andon 位于单个 Agent Runtime / Harness（如 Antigravity、Claude Code、Cod
                                      ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │ Layer 2 · 无状态原子能力层 (source/{shared,github,task,hook,workspace})     │
-│   契约校验、Issue/PR/标签门禁、任务上下文包 (design / implement / review)、 │
+│   契约校验、Issue/PR/标签门禁、任务上下文包 (design / implement / verify)、 │
 │   CoW Worktree 初始化、PreToolUse 权限门禁                                  │
 └────────────────────────────────────┬────────────────────────────────────────┘
                                      │ 实时查询 / 变更
@@ -56,12 +56,12 @@ Andon/
 │   │   ├── stream.go       #   无头 Agent JSONL 流解析与进程组关闭（proc_unix / proc_windows）
 │   │   └── demo.go         #   离线模拟 Scan 与 ExecFunc 夹具
 │   ├── github/             # GitHub 平台领域：Issue 增改与双标签流转、PR 生命周期、Review/CI 门禁
-│   ├── task/               # 无头任务上下文包组装（design.go / implement.go / review.go）
+│   ├── task/               # 无头任务上下文包组装（design.go / implement.go / verify.go）
 │   ├── hook/               # PreToolUse 防绕过与基于角色的权限防越权门禁
 │   ├── workspace/          # 目标仓库治理：init、clear、doctor、自更新、skills、worktree CoW 初始化
 │   └── shared/             # 严格 andon.yaml 解析、SemVer 校验、YAML 契约校验、gh/git 封装、三级 Skill 查找
 ├── tests/                  # 单元测试与回归测试
-├── skills/                 # 5 个独立声明式阶段技能（andon-{manage,design,implement,ci,review}）
+├── skills/                 # 3 个独立声明式阶段技能（andon-{design,implement,verify}）
 ├── examples/               # 接入模板（andon.yaml / hooks.json）
 ├── deploy/                 # 带 SHA256 校验的安装脚本（install.sh / install.ps1）
 ├── embed.go                # 根包，导出内嵌 SkillsFS 与 ExamplesFS（零内部依赖）
@@ -72,13 +72,13 @@ Andon/
 ## 核心工程约束
 
 - **零宿主耦合与无状态**：`andon` 仅依赖 `git` 与 `gh`，本地不写任何 JSON 注册表、版本锁或缓存。`issue` / `pr` / `task` / `status` 均实时查询 GitHub（只读 `gh` 调用遇瞬态网络/TLS 错误最多自动重试 2 次）；`skill install` 通过归一化 CRLF 后的字节比对检测漂移；`worktree setup` 通过 `git worktree list --porcelain`（经 `EvalSymlinks` 归一化）定位主仓库，执行原子 CoW 克隆（macOS `cp -Rc` / Linux `cp -a --reflink=always`），失败自动清理 `.andon-tmp.*` 且不使用符号链接。
-- **单二进制内嵌资产与三级 Skill 查找**：`embed.go` 内嵌 `skills/andon-*/SKILL.md` 与 `examples/*`。技能管理（`andon skill install [--force] [--dry-run]` / `uninstall [--dry-run]`）严格限定于目标仓库下白名单内的 5 个 `<repoRoot>/.agents/skills/andon-*` 目录，绝不修改 `~/.agents/skills/`。`shared.ReadRoleSkill` 按三级顺序解析：`ANDON_SKILL_DIR`（严格模式、不回退）-> `<repoRoot>/.agents/skills/andon-<role>/SKILL.md` -> 内嵌 `SkillsFS`。
+- **单二进制内嵌资产与三级 Skill 查找**：`embed.go` 内嵌 `skills/andon-*/SKILL.md` 与 `examples/*`。技能管理（`andon skill install [--force] [--dry-run]` / `uninstall [--dry-run]`）严格限定于目标仓库下白名单内的 3 个 `<repoRoot>/.agents/skills/andon-*` 目录（升级或卸载时可安全清理已退役旧版目录），绝不修改 `~/.agents/skills/`。`shared.ReadRoleSkill` 按三级顺序解析：`ANDON_SKILL_DIR`（严格模式、不回退）-> `<repoRoot>/.agents/skills/andon-<role>/SKILL.md` -> 内嵌 `SkillsFS`。
 - **统一项目配置（`andon.yaml`）**：位于目标仓库根目录（子 worktree 通过 `git rev-parse --git-common-dir` 回退读取 `<mainRepoRoot>/andon.yaml`，`hook` 内则零子进程直接解析 `.git` 文件），开启 `KnownFields(true)` 严格校验。核心字段：`branches.{dev, prod}`、`auto.{parallel, interval, maxRounds, stageTimeout, idleTimeout, close, default, stages.{design, implement, verify}}`（每阶段支持 `{agent, model, effort, timeout}`，保留 `stages.review` 作为 `stages.verify` 的向后兼容别名），以及可选的 `minVersion` 和 `worktree.cloneDirs`。
 - **单向包依赖 DAG**：`embed.go` -> `shared` -> `{github, hook, workspace}`；`{shared, github}` -> `task`；`{shared, github, task}` -> `pipeline` -> `ui/{tui, menubar}` -> `cli` -> `main`。`pipeline` 包在编译期强制零 UI 依赖。
 - **初始化、清理与诊断**：`andon init` 先做全量冲突预检，再写入 `andon.yaml`、托管 `# >>> andon >>>` 忽略规则、原生 fail-open `.agents/hooks.json`（`andon-workflow-gate`）和 `.agents/skills/andon-*`（TTY 下提供 Bubble Tea 交互式分支/Agent/模型向导）。`andon clear` 对称移除仅由 Andon 托管的条目与文件。`andon doctor [--json]` 严格只读（`fail` 返回非零退出码，`warn` 不阻断）。
-- **PreToolUse 角色与防绕过护栏**：`andon hook pre-tool-use` 同时兼容 Antigravity（`toolCall` + `transcriptPath`）与 Claude Code（`tool_name` + `tool_input` + `transcript_path`）报文格式，命令不含 `gh` / `andon` / `git` 时走零 I/O 快路径，畸形输入 fail-open（`exit 0`）。无状态角色识别（`coordinator` / `design` / `implement` / `review-isolated` / `review-readonly`，审查默认最小权限 `readonly`）强制执行：
+- **PreToolUse 角色与防绕过护栏**：`andon hook pre-tool-use` 同时兼容 Antigravity（`toolCall` + `transcriptPath`）与 Claude Code（`tool_name` + `tool_input` + `transcript_path`）报文格式，命令不含 `gh` / `andon` / `git` 时走零 I/O 快路径，畸形输入 fail-open（`exit 0`）。无状态角色识别（`coordinator` / `design` / `implement` / `verify-isolated` / `verify-readonly`，校验默认最小权限 `readonly`）强制执行：
   1. 拦截裸 `gh issue create`、修改正文或越权修改 `state:*`/`stage:*` 标签的 `gh issue edit`、`gh pr create`（豁免项除外）与 `gh pr merge`；
-  2. 保持 `RoleDesign` 与 `RoleReviewReadonly` 对仓库文件与分支严格只读（拦截 `RepoRoot` 内写文件工具、`gh pr checkout`、`andon worktree setup` 与变更型 `git` 子命令；允许 `RoleDesign` 通过 `andon issue update` 收敛 Issue 契约或将状态切至 `state:blocked`）；
+  2. 保持 `RoleDesign` 与 `RoleVerifyReadonly` 对仓库文件与分支严格只读（拦截 `RepoRoot` 内写文件工具、`gh pr checkout`、`andon worktree setup` 与变更型 `git` 子命令；允许 `RoleDesign` 通过 `andon issue update` 收敛 Issue 契约或将状态切至 `state:blocked`）；
   3. 禁止 `RoleDesign` / `RoleImplement` 执行 `gh pr review`，禁止 `RoleDesign` / 审查角色执行 `andon pr create`；
   4. 禁止非 `RoleCoordinator` 会话执行 `andon pr close/merge`、`andon task *`、`andon auto`（`--help`/`--dry-run` 除外）及修改工作区的管理命令（`andon clear` / `init` / `update` / `skill install|uninstall`）；
   5. `RoleCoordinator` 调用 `andon pr close --force` 时返回 `force_ask` 要求二次确认。
@@ -122,7 +122,7 @@ andon status [--max-rounds 3] [--json]
 - **三阶段执行（`Design` / `Implement` / `Verify`）**：按拉动优先级直接派发（`Verify` 收口 > `Verify` 审查 > `Implement` 返工 > `Implement` 首次 > `Design`），无需外层 Coordinator LLM 包装。每次启动 `state:ready` 任务（含人工将 `state:blocked` 恢复为 `state:ready` 后）前，`Controller` 先将 `state:ready` 切为 `state:in-progress`：
   - **`Design`（`stage:design`）**：在 `RepoRoot` 中运行（`RoleDesign`，内联 `andon-design` 的 `# Task: Design Issue #<N>` 任务包），只读调研代码并通过 `andon issue update <issue#>` 收敛合法 YAML 契约（核验通过后推进 `stage:design` -> `stage:implement`，需求冲突或失败则切为 `state:blocked`）。
   - **`Implement`（`stage:implement`）**：在隔离目录 `<tmp>/andon-worktrees/issue-<N>-impl` 中统一承担首次实现与返工修复（`RoleImplement`，内联 `andon-implement` 的 `# Task: Implement Issue #<N>` 任务包，同步 gitignore 中的 hook 配置并在配置 `cloneDirs` 时执行 `worktree setup`）——`OpenPRCount == 0` 时创建 `feat/issue-<N>` 分支并打开非 Draft PR；`OpenPRCount == 1` 时挂载 `PRHeadRef` 解决合并冲突、CI 失败或 `REQUEST_CHANGES` 阻塞项并推送新 `HeadOID`，随后推进 `stage:implement` -> `stage:verify`。
-  - **`Verify`（`stage:verify`）**：拆为两道防线实现——**第一道防线：机械 CI**（`skills/andon-ci`，CI `pending` 时保持 `Waiting`，失败或冲突打回 `stage:implement`）；**第二道防线：独立对抗 Review**（CI 全绿后在 `RepoRoot` 以 `RoleReviewReadonly` 派发 `skills/andon-review` / `task/review.go` 的 `# Task: Review PR #<M>`）。收到 `REQUEST_CHANGES` 打回 `stage:implement`；当前 `HEAD` 获 `APPROVE` 且 CI 全绿时执行确定性收口（`RemoveWorktreeForBranch` + `github.ClosePR` -> 切换为 `state:done` + `stage:done`；若 `--close=false` 或 `auto.close: false` 则保持 `Waiting`）。
+  - **`Verify`（`stage:verify`）**：由统一的 `skills/andon-verify` 定义两道防线——**第一道防线：机械 CI**（CI `pending` 时保持 `Waiting`，失败或冲突打回 `stage:implement`）；**第二道防线：独立对抗 Review**（CI 全绿后在 `RepoRoot` 以 `RoleVerifyReadonly` 派发 `task/verify.go` 的 `# Task: Verify PR #<M>`）。收到 `REQUEST_CHANGES` 打回 `stage:implement`；当前 `HEAD` 获 `APPROVE` 且 CI 全绿时执行确定性收口（`RemoveWorktreeForBranch` + `github.ClosePR` -> 切换为 `state:done` + `stage:done`；若 `--close=false` 或 `auto.close: false` 则保持 `Waiting`）。
 - **看门狗与运行时护栏**：
   - **超时与重试**：由空闲卡死看门狗（`--idle-timeout`，默认 `5m`，下限 `30s`）和分阶段总时长上限（`design: 10m`、`implement`: 首次 `25m` / 返工 `15m`、`verify`: 审查 `10m` / 收口 `5m`；超时 `SIGTERM` -> `SIGKILL` 宽限 `15s`，手动 `Off` 为 `<= 3s`）保护。启动 `45s` 内瞬态传输/启动错误（或 `15s` 内零工具调用退出）自动重试 2 次（退避 `5s`、`15s`）；`Implement` 失败时检测并展示保留的 worktree WIP（`InspectIssueWorktreeWIP`）。
   - **产出核验**：进程退出码为 `0` 不足以推进阶段；退出后扫描必须确认阶段专属产出（`Design`：合法 Issue 契约或 `state:blocked`；`Implement`：新非 Draft 绑定 PR 或新 `HeadOID`；`Verify`：绑定 `StartHeadOID` 的 Review 结论或 PR 已合并且 Issue 已关闭；若审查期间外部并发推送新 `HeadOID` 则自然流转至新提交）才写回推进标签，否则切为 `state:blocked`。

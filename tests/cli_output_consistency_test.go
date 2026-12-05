@@ -100,24 +100,24 @@ func TestCLI_TaskWriterIsolationAndSilenceUsage(t *testing.T) {
 		t.Fatalf("unexpected issue in JSON payload: %+v", implPayload)
 	}
 
-	// 3. Direct task.RunReview & CLI `andon task review --json` route strictly to injected writers
-	var revOut, revErr bytes.Buffer
-	revFile := filepath.Join(repoRoot, "review-packet.md")
-	err = task.RunReview(context.Background(), task.ReviewOptions{
+	// 3. Direct task.RunVerify & CLI `andon task verify --json` route strictly to injected writers
+	var verOut, verErr bytes.Buffer
+	verFile := filepath.Join(repoRoot, "verify-packet.md")
+	err = task.RunVerify(context.Background(), task.VerifyOptions{
 		IssueRef: "42",
 		PRRef:    "88",
-		OutPath:  revFile,
-		Stdout:   &revOut,
-		Stderr:   &revErr,
+		OutPath:  verFile,
+		Stdout:   &verOut,
+		Stderr:   &verErr,
 	})
 	if err != nil {
-		t.Fatalf("RunReview failed: %v", err)
+		t.Fatalf("RunVerify failed: %v", err)
 	}
-	if revOut.Len() != 0 {
-		t.Fatalf("expected empty stdout on RunReview --out, got: %q", revOut.String())
+	if verOut.Len() != 0 {
+		t.Fatalf("expected empty stdout on RunVerify --out, got: %q", verOut.String())
 	}
-	if !strings.Contains(revErr.String(), "Wrote review task packet") {
-		t.Fatalf("expected review file notice on injected stderr, got: %q", revErr.String())
+	if !strings.Contains(verErr.String(), "Wrote verify task packet") {
+		t.Fatalf("expected verify file notice on injected stderr, got: %q", verErr.String())
 	}
 
 	cliOut.Reset()
@@ -125,16 +125,16 @@ func TestCLI_TaskWriterIsolationAndSilenceUsage(t *testing.T) {
 	cmd = cli.NewTaskCommand()
 	cmd.SetOut(&cliOut)
 	cmd.SetErr(&cliErr)
-	cmd.SetArgs([]string{"review", "42", "88", "--json"})
+	cmd.SetArgs([]string{"verify", "42", "88", "--json"})
 	if err := cmd.Execute(); err != nil {
-		t.Fatalf("cli task review --json failed: %v", err)
+		t.Fatalf("cli task verify --json failed: %v", err)
 	}
-	var revPayload map[string]any
-	if err := json.Unmarshal(cliOut.Bytes(), &revPayload); err != nil {
-		t.Fatalf("expected valid JSON from task review --json, got %q: %v", cliOut.String(), err)
+	var verPayload map[string]any
+	if err := json.Unmarshal(cliOut.Bytes(), &verPayload); err != nil {
+		t.Fatalf("expected valid JSON from task verify --json, got %q: %v", cliOut.String(), err)
 	}
-	if int(revPayload["pr"].(float64)) != 88 {
-		t.Fatalf("unexpected pr in JSON payload: %+v", revPayload)
+	if int(verPayload["pr"].(float64)) != 88 {
+		t.Fatalf("unexpected pr in JSON payload: %+v", verPayload)
 	}
 }
 
@@ -257,7 +257,7 @@ func TestCLI_InitAndSkillJSONInNormalAndDryRunModes(t *testing.T) {
 	if err := json.Unmarshal(installOut.Bytes(), &installRes); err != nil {
 		t.Fatalf("expected valid JSON from skill install --json, got %q: %v", installOut.String(), err)
 	}
-	if installRes.DryRun || len(installRes.Items) != 5 {
+	if installRes.DryRun || len(installRes.Items) != 3 {
 		t.Fatalf("unexpected skill install --json result: %+v", installRes)
 	}
 
@@ -274,7 +274,7 @@ func TestCLI_InitAndSkillJSONInNormalAndDryRunModes(t *testing.T) {
 	if err := json.Unmarshal(uninstallOut.Bytes(), &uninstallRes); err != nil {
 		t.Fatalf("expected valid JSON from skill uninstall --json, got %q: %v", uninstallOut.String(), err)
 	}
-	if uninstallRes.DryRun || len(uninstallRes.Items) != 5 {
+	if uninstallRes.DryRun || len(uninstallRes.Items) != 3 {
 		t.Fatalf("unexpected skill uninstall --json result: %+v", uninstallRes)
 	}
 }
@@ -300,7 +300,7 @@ func TestCLI_SilenceUsageAndWorkspaceCompletion(t *testing.T) {
 		cmd  *cobra.Command
 		args []string
 	}{
-		{"task review", cli.NewTaskCommand(), []string{"review", "1", "2"}},
+		{"task verify", cli.NewTaskCommand(), []string{"verify", "1", "2"}},
 		{"init", cli.NewInitCommand(), []string{}},
 		{"skill install", cli.NewSkillCommand(), []string{"install"}},
 		{"worktree setup", cli.NewWorktreeCommand(), []string{"setup"}},
@@ -324,12 +324,12 @@ func TestCLI_SilenceUsageAndWorkspaceCompletion(t *testing.T) {
 		})
 	}
 
-	// Verify `--workspace` completion on `task review`
+	// Verify `--workspace` completion on `task verify`
 	var compOut bytes.Buffer
 	taskCmd := cli.NewTaskCommand()
 	taskCmd.SetOut(&compOut)
 	taskCmd.SetErr(&bytes.Buffer{})
-	taskCmd.SetArgs([]string{"__complete", "review", "--workspace", ""})
+	taskCmd.SetArgs([]string{"__complete", "verify", "--workspace", ""})
 	if err := taskCmd.Execute(); err != nil {
 		t.Fatalf("__complete failed: %v", err)
 	}
@@ -369,7 +369,7 @@ func TestCLI_DoctorAndUpdateNOCOLORAndSemanticColors(t *testing.T) {
 		CLIStatus:    "would-update",
 		CLIDetail:    "would download v1.0.0",
 		SkillsStatus: "unchanged",
-		SkillsDetail: "all 5 match",
+		SkillsDetail: "all 3 match",
 	}
 	plainUpd := upd.FormatText()
 	if strings.Contains(plainUpd, "\033[") {

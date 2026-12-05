@@ -71,6 +71,12 @@ func TestDetectRole_TranscriptPriorityAndFallbacks(t *testing.T) {
 	implQuotingReview := writeTranscriptJSONL(t, tmpDir, "impl-quote.jsonl", []string{
 		userInputLine(t, "=== TASK ===\n# Task: Implement Issue #289\n\n## Authoritative Issue Snapshot\n- Matches '# Task: Review PR #' with '- Workspace Mode: readonly'"),
 	})
+	verifyReadonly := writeTranscriptJSONL(t, tmpDir, "verify-readonly.jsonl", []string{
+		userInputLine(t, "=== TASK ===\n# Task: Verify PR #88 for Issue #54\n- Workspace Mode: readonly (read-only static/diff review)"),
+	})
+	verifyIsolated := writeTranscriptJSONL(t, tmpDir, "verify-isolated.jsonl", []string{
+		userInputLine(t, "=== TASK ===\n# Task: Verify PR #88 for Issue #289\n- Workspace Mode: isolated (dedicated isolated worktree)\n## Authoritative Issue Snapshot\n- Workspace Mode: readonly"),
+	})
 	reviewReadonly := writeTranscriptJSONL(t, tmpDir, "review-readonly.jsonl", []string{
 		userInputLine(t, "=== TASK ===\n# Task: Review PR #88 for Issue #54\n- Workspace Mode: readonly (read-only static/diff review)"),
 	})
@@ -177,26 +183,30 @@ func TestDetectRole_TranscriptPriorityAndFallbacks(t *testing.T) {
 	}{
 		{"implement via transcript", "/repo/main", implTranscript, hook.RoleImplement},
 		{"implement quoting review header stays implement", "/repo/issue-289-impl", implQuotingReview, hook.RoleImplement},
-		{"review readonly overrides issue-impl cwd", "/Users/dev/repo/issue-54-impl", reviewReadonly, hook.RoleReviewReadonly},
-		{"review legacy reuse-impl stays readonly", "/Users/dev/repo/issue-54-impl", reviewLegacyReuseImpl, hook.RoleReviewReadonly},
-		{"review legacy current in main repo", "/Users/dev/repo", reviewLegacyCurrent, hook.RoleReviewReadonly},
-		{"review isolated stays isolated even if issue body quotes readonly", "/Users/dev/repo/issue-289-pr-88-review", reviewIsolatedQuotingReadonly, hook.RoleReviewIsolated},
-		{"review legacy new-child stays isolated", "/Users/dev/repo/issue-289-pr-88-review", reviewLegacyNewChild, hook.RoleReviewIsolated},
-		{"review without workspace mode defaults to readonly (least privilege)", "/Users/dev/repo", reviewNoMode, hook.RoleReviewReadonly},
-		{"double-escaped USER_INPUT stops at first USER_INPUT", "/Users/dev/repo/issue-54-impl", doubleEscapedTranscript, hook.RoleReviewReadonly},
-		{"huge >64KB USER_INPUT line", "/Users/dev/repo/issue-54-impl", hugeTranscript, hook.RoleReviewReadonly},
-		{"truncated transcript.jsonl falls back to transcript_full.jsonl", "/Users/dev/repo/issue-54-impl", truncCompact, hook.RoleReviewReadonly},
+		{"verify readonly overrides issue-impl cwd", "/Users/dev/repo/issue-54-impl", verifyReadonly, hook.RoleVerifyReadonly},
+		{"verify isolated stays isolated even if issue body quotes readonly", "/Users/dev/repo/issue-289-pr-88-verify", verifyIsolated, hook.RoleVerifyIsolated},
+		{"legacy review readonly overrides issue-impl cwd", "/Users/dev/repo/issue-54-impl", reviewReadonly, hook.RoleVerifyReadonly},
+		{"review legacy reuse-impl stays readonly", "/Users/dev/repo/issue-54-impl", reviewLegacyReuseImpl, hook.RoleVerifyReadonly},
+		{"review legacy current in main repo", "/Users/dev/repo", reviewLegacyCurrent, hook.RoleVerifyReadonly},
+		{"review isolated stays isolated even if issue body quotes readonly", "/Users/dev/repo/issue-289-pr-88-review", reviewIsolatedQuotingReadonly, hook.RoleVerifyIsolated},
+		{"review legacy new-child stays isolated", "/Users/dev/repo/issue-289-pr-88-review", reviewLegacyNewChild, hook.RoleVerifyIsolated},
+		{"review without workspace mode defaults to readonly (least privilege)", "/Users/dev/repo", reviewNoMode, hook.RoleVerifyReadonly},
+		{"double-escaped USER_INPUT stops at first USER_INPUT", "/Users/dev/repo/issue-54-impl", doubleEscapedTranscript, hook.RoleVerifyReadonly},
+		{"huge >64KB USER_INPUT line", "/Users/dev/repo/issue-54-impl", hugeTranscript, hook.RoleVerifyReadonly},
+		{"truncated transcript.jsonl falls back to transcript_full.jsonl", "/Users/dev/repo/issue-54-impl", truncCompact, hook.RoleVerifyReadonly},
 		{"subagent step 0 SYSTEM_MESSAGE implement envelope", "/Users/dev/repo", sysImplTranscript, hook.RoleImplement},
-		{"subagent step 0 SYSTEM_MESSAGE review readonly envelope", "/Users/dev/repo", sysReviewReadonly, hook.RoleReviewReadonly},
-		{"subagent step 0 SYSTEM_MESSAGE review isolated envelope", "/Users/dev/repo", sysReviewIsolated, hook.RoleReviewIsolated},
-		{"subagent truncated SYSTEM_MESSAGE falls back to transcript_full.jsonl", "/Users/dev/repo", sysTruncCompact, hook.RoleReviewReadonly},
+		{"subagent step 0 SYSTEM_MESSAGE review readonly envelope", "/Users/dev/repo", sysReviewReadonly, hook.RoleVerifyReadonly},
+		{"subagent step 0 SYSTEM_MESSAGE review isolated envelope", "/Users/dev/repo", sysReviewIsolated, hook.RoleVerifyIsolated},
+		{"subagent truncated SYSTEM_MESSAGE falls back to transcript_full.jsonl", "/Users/dev/repo", sysTruncCompact, hook.RoleVerifyReadonly},
 		{"coordinator with later SYSTEM_MESSAGE stays coordinator", "/Users/dev/repo", coordWithLaterSysMsg, hook.RoleCoordinator},
 		{"non-zero step_index SYSTEM_MESSAGE stays coordinator", "/Users/dev/repo", nonZeroStepSysMsg, hook.RoleCoordinator},
 		{"cwd fallback issue-54-impl when transcript missing", "/Users/dev/repo/issue-54-impl", "", hook.RoleImplement},
 		{"cwd fallback nested subdir inside issue-54-impl", "/Users/dev/repo/issue-54-impl/andon/source", filepath.Join(tmpDir, "missing.jsonl"), hook.RoleImplement},
 		{"cwd fallback issue-54-impl when transcript has no task header", "/Users/dev/repo/issue-54-impl", normalChatTranscript, hook.RoleImplement},
-		{"cwd fallback review worktree", "/Users/dev/repo/issue-54-pr-88-review", "", hook.RoleReviewIsolated},
-		{"cwd fallback incremental review worktree", "/Users/dev/repo/issue-54-pr-88-review-r2", "", hook.RoleReviewIsolated},
+		{"cwd fallback verify worktree", "/Users/dev/repo/issue-54-pr-88-verify", "", hook.RoleVerifyIsolated},
+		{"cwd fallback incremental verify worktree", "/Users/dev/repo/issue-54-pr-88-verify-r2", "", hook.RoleVerifyIsolated},
+		{"cwd fallback legacy review worktree", "/Users/dev/repo/issue-54-pr-88-review", "", hook.RoleVerifyIsolated},
+		{"cwd fallback legacy incremental review worktree", "/Users/dev/repo/issue-54-pr-88-review-r2", "", hook.RoleVerifyIsolated},
 		{"invalid zero issue number falls back to coordinator", "/Users/dev/repo/issue-0-impl", "", hook.RoleCoordinator},
 		{"coordinator normal chat in main workspace", "/Users/dev/repo", normalChatTranscript, hook.RoleCoordinator},
 		{"empty payload defaults to coordinator", "", "", hook.RoleCoordinator},
@@ -221,14 +231,14 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 	implTranscript := writeTranscriptJSONL(t, tmpDir, "impl.jsonl", []string{
 		userInputLine(t, "# Task: Implement Issue #54"),
 	})
-	reviewReadonlyTranscript := writeTranscriptJSONL(t, tmpDir, "review-readonly.jsonl", []string{
-		userInputLine(t, "# Task: Review PR #88 for Issue #54\n- Workspace Mode: readonly"),
+	verifyReadonlyTranscript := writeTranscriptJSONL(t, tmpDir, "verify-readonly.jsonl", []string{
+		userInputLine(t, "# Task: Verify PR #88 for Issue #54\n- Workspace Mode: readonly"),
 	})
-	reviewNoModeTranscript := writeTranscriptJSONL(t, tmpDir, "review-nomode.jsonl", []string{
-		userInputLine(t, "# Task: Review PR #88 for Issue #54"),
+	verifyNoModeTranscript := writeTranscriptJSONL(t, tmpDir, "verify-nomode.jsonl", []string{
+		userInputLine(t, "# Task: Verify PR #88 for Issue #54"),
 	})
-	reviewIsolatedTranscript := writeTranscriptJSONL(t, tmpDir, "review-isolated.jsonl", []string{
-		userInputLine(t, "# Task: Review PR #88 for Issue #54\n- Workspace Mode: isolated"),
+	verifyIsolatedTranscript := writeTranscriptJSONL(t, tmpDir, "verify-isolated.jsonl", []string{
+		userInputLine(t, "# Task: Verify PR #88 for Issue #54\n- Workspace Mode: isolated"),
 	})
 	coordTranscript := writeTranscriptJSONL(t, tmpDir, "coord.jsonl", []string{
 		userInputLine(t, "Please help me dispatch the implementation task for Issue #54"),
@@ -270,7 +280,7 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 		{"deny andon pr close --force (deny beats force_ask)", "run_command", "andon pr close 54 88 --force", "deny"},
 		{"deny andon pr merge", "run_command", "andon pr merge 88", "deny"},
 		{"deny andon task implement", "run_command", "andon task implement 55", "deny"},
-		{"deny andon task review", "run_command", "andon task review 54 88", "deny"},
+		{"deny andon task verify", "run_command", "andon task verify 54 88", "deny"},
 		{"allow andon pr create", "run_command", "andon pr create --title feat --body-file /tmp/pr.md", "allow"},
 		{"allow andon worktree setup", "run_command", "andon worktree setup", "allow"},
 		{"allow edit_file", "edit_file", "", "allow"},
@@ -280,7 +290,7 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 	runMatrix(t, "implement_transcript", "/Users/dev/repo/issue-54-impl", implTranscript, implementCases)
 	runMatrix(t, "implement_cwd_fallback", "/Users/dev/repo/issue-54-impl", "", implementCases)
 
-	// 2. RoleReviewReadonly (explicit readonly AND undeclared mode default)
+	// 2. RoleVerifyReadonly (explicit readonly AND undeclared mode default)
 	readonlyCases := []checkCase{
 		{"deny edit_file", "edit_file", "", "deny"},
 		{"deny write_file", "write_file", "", "deny"},
@@ -301,7 +311,7 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 		{"deny andon pr merge", "run_command", "andon pr merge 88", "deny"},
 		{"deny andon pr create", "run_command", "andon pr create --title x --body-file /tmp/a.md", "deny"},
 		{"deny andon task implement", "run_command", "andon task implement 55", "deny"},
-		{"deny andon task review", "run_command", "andon task review 54 88", "deny"},
+		{"deny andon task verify", "run_command", "andon task verify 54 88", "deny"},
 		{"deny compound fetch then checkout", "run_command", "git fetch origin dev && git checkout dev", "deny"},
 		{"allow read_file", "read_file", "", "allow"},
 		{"allow git fetch", "run_command", "git fetch origin dev", "allow"},
@@ -311,31 +321,31 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 		{"allow gh pr review", "run_command", "gh pr review 88 --approve --body-file /tmp/r.md", "allow"},
 		{"allow tmp node adversarial script", "run_command", "node -e 'console.log(1)'", "allow"},
 	}
-	runMatrix(t, "review_readonly_explicit", "/Users/dev/repo", reviewReadonlyTranscript, readonlyCases)
-	runMatrix(t, "review_readonly_undeclared_default", "/Users/dev/repo", reviewNoModeTranscript, readonlyCases)
+	runMatrix(t, "verify_readonly_explicit", "/Users/dev/repo", verifyReadonlyTranscript, readonlyCases)
+	runMatrix(t, "verify_readonly_undeclared_default", "/Users/dev/repo", verifyNoModeTranscript, readonlyCases)
 
-	// 3. RoleReviewIsolated (isolated transcript AND cwd fallback)
+	// 3. RoleVerifyIsolated (isolated transcript AND cwd fallback)
 	isolatedCases := []checkCase{
 		{"deny andon pr close", "run_command", "andon pr close 54 88", "deny"},
 		{"deny andon pr merge", "run_command", "andon pr merge 88", "deny"},
 		{"deny andon pr create", "run_command", "andon pr create --title x --body-file /tmp/a.md", "deny"},
 		{"deny andon task implement", "run_command", "andon task implement 55", "deny"},
-		{"deny andon task review", "run_command", "andon task review 54 88", "deny"},
+		{"deny andon task verify", "run_command", "andon task verify 54 88", "deny"},
 		{"allow andon worktree setup", "run_command", "andon worktree setup", "allow"},
 		{"allow gh pr checkout", "run_command", "gh pr checkout 88", "allow"},
 		{"allow edit_file", "edit_file", "", "allow"},
 		{"allow write_file", "write_file", "", "allow"},
 		{"allow git checkout", "run_command", "git checkout -b probe", "allow"},
 	}
-	runMatrix(t, "review_isolated_explicit", "/Users/dev/repo/issue-54-pr-88-review", reviewIsolatedTranscript, isolatedCases)
-	runMatrix(t, "review_isolated_cwd_fallback", "/Users/dev/repo/issue-54-pr-88-review-r2", "", isolatedCases)
+	runMatrix(t, "verify_isolated_explicit", "/Users/dev/repo/issue-54-pr-88-verify", verifyIsolatedTranscript, isolatedCases)
+	runMatrix(t, "verify_isolated_cwd_fallback", "/Users/dev/repo/issue-54-pr-88-verify-r2", "", isolatedCases)
 
 	// 4. RoleCoordinator
 	coordinatorCases := []checkCase{
 		{"allow edit_file", "edit_file", "", "allow"},
 		{"allow write_file", "write_file", "", "allow"},
 		{"allow andon task implement", "run_command", "andon task implement 54", "allow"},
-		{"allow andon task review", "run_command", "andon task review 54 88", "allow"},
+		{"allow andon task verify", "run_command", "andon task verify 54 88", "allow"},
 		{"allow andon worktree setup", "run_command", "andon worktree setup", "allow"},
 		{"allow andon pr close", "run_command", "andon pr close 54 88", "allow"},
 		{"allow andon pr merge", "run_command", "andon pr merge 88", "allow"},
@@ -455,10 +465,10 @@ func TestHookRoleGuard_AdversarialReviewBlockers(t *testing.T) {
 
 	// Attached <USER_REQUEST> tag and zero ID guard
 	attachedTag := writeTranscriptJSONL(t, tmpDir, "attached-tag.jsonl", []string{
-		userInputLine(t, "<USER_REQUEST># Task: Review PR #88 for Issue #54\n- Workspace Mode: readonly"),
+		userInputLine(t, "<USER_REQUEST># Task: Verify PR #88 for Issue #54\n- Workspace Mode: readonly"),
 	})
-	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: attachedTag}); got != hook.RoleReviewReadonly {
-		t.Fatalf("attached <USER_REQUEST> review header: got %q, want %q", got, hook.RoleReviewReadonly)
+	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: attachedTag}); got != hook.RoleVerifyReadonly {
+		t.Fatalf("attached <USER_REQUEST> verify header: got %q, want %q", got, hook.RoleVerifyReadonly)
 	}
 	zeroID := writeTranscriptJSONL(t, tmpDir, "zero-id.jsonl", []string{
 		userInputLine(t, "# Task: Review PR #0\n- Workspace Mode: readonly"),
@@ -535,7 +545,7 @@ func TestHookEvaluate_SelfReviewEnvWrappersReadonlyGitAndClaudePayload(t *testin
 		}
 	}
 
-	// 3. Expanded mutating git subcommands are denied for RoleReviewReadonly.
+	// 3. Expanded mutating git subcommands are denied for RoleVerifyReadonly.
 	for _, gitCmd := range []string{
 		"git restore README.md",
 		"git apply /tmp/x.patch",

@@ -131,7 +131,7 @@ func TestUpdate_CLIAndSkillsFullFlowTarGzAndZip(t *testing.T) {
 			invokedBin = binaryPath
 			invokedRepo = root
 			invokedArgs = append([]string(nil), args...)
-			return "synced 5 skills", nil
+			return "synced 3 skills", nil
 		},
 	})
 	if err != nil {
@@ -184,7 +184,7 @@ func TestUpdate_CLIAndSkillsFullFlowTarGzAndZip(t *testing.T) {
 
 	// 3. Already up-to-date CLI skips archive download but still repairs drifted project skills in-process.
 	prevDownloads := archiveDownloads
-	driftedSkill := filepath.Join(repoRoot, ".agents", "skills", "andon-manage", "SKILL.md")
+	driftedSkill := filepath.Join(repoRoot, ".agents", "skills", "andon-verify", "SKILL.md")
 	if err := os.MkdirAll(filepath.Dir(driftedSkill), 0o755); err != nil {
 		t.Fatal(err)
 	}

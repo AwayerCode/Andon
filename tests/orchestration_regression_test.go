@@ -319,14 +319,14 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 
 	// 1. Guards: invalid --workspace, Draft, MERGED, wrong baseBranch
 	cmd := cli.NewTaskCommand()
-	cmd.SetArgs([]string{"review", "55", "88", "--workspace", "reuse-impl"})
+	cmd.SetArgs([]string{"verify", "55", "88", "--workspace", "reuse-impl"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "readonly | isolated") {
 		t.Fatalf("expected invalid --workspace error, got: %v", err)
 	}
 
 	prDraft = "true"
 	cmd = cli.NewTaskCommand()
-	cmd.SetArgs([]string{"review", "55", "88"})
+	cmd.SetArgs([]string{"verify", "55", "88"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "Draft") {
 		t.Fatalf("expected Draft PR rejection, got: %v", err)
 	}
@@ -334,7 +334,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 
 	prState = "MERGED"
 	cmd = cli.NewTaskCommand()
-	cmd.SetArgs([]string{"review", "55", "88"})
+	cmd.SetArgs([]string{"verify", "55", "88"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "MERGED") {
 		t.Fatalf("expected MERGED PR rejection, got: %v", err)
 	}
@@ -342,7 +342,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 
 	prBase = "main"
 	cmd = cli.NewTaskCommand()
-	cmd.SetArgs([]string{"review", "55", "88"})
+	cmd.SetArgs([]string{"verify", "55", "88"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "targetBranch") {
 		t.Fatalf("expected wrong baseRefName rejection, got: %v", err)
 	}
@@ -351,23 +351,26 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	// 2. Anti-spin guard: REQUEST_CHANGES on current headRefOid without --since
 	reviewsJSON = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\n- Blocker A","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"bbbbbbb2"}}]`
 	cmd = cli.NewTaskCommand()
-	cmd.SetArgs([]string{"review", "55", "88"})
+	cmd.SetArgs([]string{"verify", "55", "88"})
 	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "no new commits") {
 		t.Fatalf("expected anti-spin guard error, got: %v", err)
 	}
 
-	// 3. Default full review uses --workspace readonly with strong read_file warning
+	// 3. Default full verify uses --workspace readonly with strong read_file warning and inlines andon-verify
 	reviewsJSON = "[]"
 	stdout, _, err := captureOutputs(t, func() error {
 		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"review", "55", "88"})
+		c.SetArgs([]string{"verify", "55", "88"})
 		return c.Execute()
 	})
 	if err != nil {
-		t.Fatalf("full review failed: %v", err)
+		t.Fatalf("full verify failed: %v", err)
 	}
-	if !strings.HasPrefix(stdout, "# Task: Review PR #88 for Issue #55\n") {
-		t.Fatalf("unexpected review header: %q", stdout)
+	if !strings.HasPrefix(stdout, "# Task: Verify PR #88 for Issue #55\n") {
+		t.Fatalf("unexpected verify header: %q", stdout)
+	}
+	if !strings.Contains(stdout, "name: andon-verify") {
+		t.Fatalf("expected inlined andon-verify skill in prompt: %q", stdout)
 	}
 	if !strings.Contains(stdout, "- Workspace Mode: readonly") || !strings.Contains(stdout, "never rely on reading working-tree files directly to judge PR code") {
 		t.Fatalf("expected readonly mode and read_file warning in prompt: %q", stdout)
@@ -376,7 +379,7 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 		t.Fatalf("expected inlined CI snapshot in prompt: %q", stdout)
 	}
 
-	// 4. Auto incremental review after REQUEST_CHANGES on older commit inlines prior verbatim body
+	// 4. Auto incremental verify after REQUEST_CHANGES on older commit inlines prior verbatim body (also exercises legacy `review` alias)
 	reviewsJSON = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\n- Blocker 1: fix nil check","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"aaaaaaa1"}}]`
 	stdout, _, err = captureOutputs(t, func() error {
 		c := cli.NewTaskCommand()
@@ -406,14 +409,14 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	}
 
 	// 5. --json with --out omits duplicate prompt from stdout JSON and writes full prompt to file
-	revOut := filepath.Join(t.TempDir(), "rev-88.md")
+	revOut := filepath.Join(t.TempDir(), "verify-88.md")
 	stdout, _, err = captureOutputs(t, func() error {
 		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"review", "55", "88", "--json", "--out", revOut})
+		c.SetArgs([]string{"verify", "55", "88", "--json", "--out", revOut})
 		return c.Execute()
 	})
 	if err != nil {
-		t.Fatalf("review --json --out failed: %v", err)
+		t.Fatalf("verify --json --out failed: %v", err)
 	}
 	var revOutRes struct {
 		OutPath     string `json:"outPath"`
@@ -425,17 +428,17 @@ func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
 	}
 	revFileBytes, err := os.ReadFile(revOut)
 	if err != nil {
-		t.Fatalf("expected review --out file written: %v", err)
+		t.Fatalf("expected verify --out file written: %v", err)
 	}
 	if revOutRes.OutPath != revOut || revOutRes.PromptBytes != len(revFileBytes) || revOutRes.Prompt != "" {
-		t.Fatalf("expected review --json --out to omit duplicate prompt, got: %+v", revOutRes)
+		t.Fatalf("expected verify --json --out to omit duplicate prompt, got: %+v", revOutRes)
 	}
 
 	// 6. Explicit --since + --workspace isolated + --dry-run + --out (must not write file)
-	dryOut := filepath.Join(t.TempDir(), "rev-dry.md")
+	dryOut := filepath.Join(t.TempDir(), "verify-dry.md")
 	stdout, _, err = captureOutputs(t, func() error {
 		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"review", "55", "88", "--since", "1234567", "--workspace", "isolated", "--dry-run", "--out", dryOut})
+		c.SetArgs([]string{"verify", "55", "88", "--since", "1234567", "--workspace", "isolated", "--dry-run", "--out", dryOut})
 		return c.Execute()
 	})
 	if err != nil {
@@ -769,14 +772,14 @@ func TestTaskReview_AllowsExemptIssueWithoutContract(t *testing.T) {
 
 	stdout, _, err := captureOutputs(t, func() error {
 		cmd := cli.NewTaskCommand()
-		cmd.SetArgs([]string{"review", "60", "61", "--dry-run"})
+		cmd.SetArgs([]string{"verify", "60", "61", "--dry-run"})
 		return cmd.Execute()
 	})
 	if err != nil {
-		t.Fatalf("expected task review to allow exempt Issue without YAML contract, got: %v", err)
+		t.Fatalf("expected task verify to allow exempt Issue without YAML contract, got: %v", err)
 	}
 	if !strings.Contains(stdout, `"issue": 60`) || !strings.Contains(stdout, `"pr": 61`) {
-		t.Fatalf("unexpected task review output:\n%s", stdout)
+		t.Fatalf("unexpected task verify output:\n%s", stdout)
 	}
 }
 
@@ -1056,24 +1059,24 @@ auto:
 	}
 	assertDualLabels(github.LabelStateInProgress, github.LabelStageVerify)
 
-	// Stage 3: Verify loop — Round 1 full review, REQUEST_CHANGES -> rework push -> Round 2 incremental review
+	// Stage 3: Verify loop — Round 1 full verify, REQUEST_CHANGES -> rework push -> Round 2 incremental verify
 	var rev1Pkt bytes.Buffer
 	rev1Cmd := cli.NewTaskCommand()
 	rev1Cmd.SetOut(&rev1Pkt)
-	rev1Cmd.SetArgs([]string{"review", "72", "101"})
+	rev1Cmd.SetArgs([]string{"verify", "72", "101"})
 	if err := rev1Cmd.Execute(); err != nil {
-		t.Fatalf("andon task review round 1 failed: %v", err)
+		t.Fatalf("andon task verify round 1 failed: %v", err)
 	}
 	revPrompt := rev1Pkt.String()
-	if !strings.HasPrefix(revPrompt, "# Task: Review PR #101 for Issue #72\n") || !strings.Contains(revPrompt, "stage:done") {
-		t.Fatalf("unexpected review task packet:\n%s", revPrompt)
+	if !strings.HasPrefix(revPrompt, "# Task: Verify PR #101 for Issue #72\n") || !strings.Contains(revPrompt, "name: andon-verify") || !strings.Contains(revPrompt, "stage:done") {
+		t.Fatalf("unexpected verify task packet:\n%s", revPrompt)
 	}
-	revTranscript := writeTranscriptJSONL(t, tmpFiles, "review.jsonl", []string{userInputLine(t, revPrompt)})
+	revTranscript := writeTranscriptJSONL(t, tmpFiles, "verify.jsonl", []string{userInputLine(t, revPrompt)})
 	if d := hook.Evaluate(makeToolPayload("edit_file", map[string]any{"Path": filepath.Join(repoRoot, "README.md")}, repoRoot, revTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("RoleReviewReadonly must be denied repo edits, got %+v", d)
+		t.Fatalf("RoleVerifyReadonly must be denied repo edits, got %+v", d)
 	}
 	if d := hook.Evaluate(makeRoleRunCmd("andon pr close 72 101", repoRoot, revTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("RoleReviewReadonly must be denied andon pr close, got %+v", d)
+		t.Fatalf("RoleVerifyReadonly must be denied andon pr close, got %+v", d)
 	}
 
 	// Simulate Verify REQUEST_CHANGES on aaaa1111, followed by rework commit bbbb2222
@@ -1085,9 +1088,9 @@ auto:
 	var rev2Out bytes.Buffer
 	rev2Cmd := cli.NewTaskCommand()
 	rev2Cmd.SetOut(&rev2Out)
-	rev2Cmd.SetArgs([]string{"review", "72", "101", "--json"})
+	rev2Cmd.SetArgs([]string{"verify", "72", "101", "--json"})
 	if err := rev2Cmd.Execute(); err != nil {
-		t.Fatalf("andon task review round 2 failed: %v", err)
+		t.Fatalf("andon task verify round 2 failed: %v", err)
 	}
 	var rev2JSON struct {
 		ReviewRound                int    `json:"reviewRound"`

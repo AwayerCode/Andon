@@ -201,8 +201,8 @@ func TestHookEvaluate_WindowsRoleGuardsForGitAndAndon(t *testing.T) {
 	implTranscript := writeTranscriptJSONL(t, tmpDir, "impl.jsonl", []string{
 		userInputLine(t, "# Task: Implement Issue #20\n\n- Target Issue: #20"),
 	})
-	readonlyTranscript := writeTranscriptJSONL(t, tmpDir, "review-readonly.jsonl", []string{
-		userInputLine(t, "# Task: Review PR #21 for Issue #20\n- Workspace Mode: readonly"),
+	readonlyTranscript := writeTranscriptJSONL(t, tmpDir, "verify-readonly.jsonl", []string{
+		userInputLine(t, "# Task: Verify PR #21 for Issue #20\n- Workspace Mode: readonly"),
 	})
 
 	cases := []struct {

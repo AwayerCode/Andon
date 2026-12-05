@@ -309,15 +309,15 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 	}
 
 	writeSkill(filepath.Join(fakeHome, ".agents", "skills"), "implement", "GLOBAL_IMPLEMENT_SKILL")
-	writeSkill(filepath.Join(fakeHome, ".agents", "skills"), "review", "GLOBAL_REVIEW_SKILL")
+	writeSkill(filepath.Join(fakeHome, ".agents", "skills"), "verify", "GLOBAL_VERIFY_SKILL")
 	writeSkill(filepath.Join(fakeRepo, ".agents", "skills"), "implement", "PROJECT_IMPLEMENT_SKILL")
 	writeSkill(fakeEnvDir, "implement", "ENV_IMPLEMENT_SKILL")
 	// Legacy nested path under ANDON_SKILL_DIR must not be resolved anymore
-	legacyEnvReview := filepath.Join(fakeEnvDir, "review", "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(legacyEnvReview), 0o755); err != nil {
+	legacyEnvVerify := filepath.Join(fakeEnvDir, "verify", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(legacyEnvVerify), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(legacyEnvReview, []byte("LEGACY_ENV_REVIEW_SKILL"), 0o644); err != nil {
+	if err := os.WriteFile(legacyEnvVerify, []byte("LEGACY_ENV_VERIFY_SKILL"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -330,11 +330,11 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 	}
 	embeddedImplement := strings.TrimSpace(string(embeddedImplementRaw))
 
-	embeddedReviewRaw, err := shared.ReadEmbeddedRoleSkill("review")
+	embeddedVerifyRaw, err := shared.ReadEmbeddedRoleSkill("verify")
 	if err != nil {
-		t.Fatalf("failed reading embedded review skill: %v", err)
+		t.Fatalf("failed reading embedded verify skill: %v", err)
 	}
-	embeddedReview := strings.TrimSpace(string(embeddedReviewRaw))
+	embeddedVerify := strings.TrimSpace(string(embeddedVerifyRaw))
 
 	// 1. ANDON_SKILL_DIR takes strict priority when set (<ANDON_SKILL_DIR>/andon-<role>/SKILL.md)
 	t.Setenv("ANDON_SKILL_DIR", fakeEnvDir)
@@ -343,8 +343,8 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 		t.Fatalf("expected ANDON_SKILL_DIR skill, got %q err=%v", got, err)
 	}
 	// Missing andon-<role> under ANDON_SKILL_DIR must fail strictly without falling back to legacy path, project, or embedded
-	if _, err := shared.ReadRoleSkill(fakeRepo, "review"); err == nil {
-		t.Fatal("expected strict error when ANDON_SKILL_DIR is set and andon-review/SKILL.md is missing")
+	if _, err := shared.ReadRoleSkill(fakeRepo, "verify"); err == nil {
+		t.Fatal("expected strict error when ANDON_SKILL_DIR is set and andon-verify/SKILL.md is missing")
 	}
 
 	// 2. Unset ANDON_SKILL_DIR -> project skill takes priority over embedded skill (and ignores global ~/.agents/skills)
@@ -355,15 +355,15 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 	}
 
 	// 3. Project skill NotExist -> falls back to embedded SkillsFS and MUST NOT read global ~/.agents/skills/
-	got, err = shared.ReadRoleSkill(fakeRepo, "review")
+	got, err = shared.ReadRoleSkill(fakeRepo, "verify")
 	if err != nil {
 		t.Fatalf("expected embedded fallback when project skill missing, got err=%v", err)
 	}
-	if got == "GLOBAL_REVIEW_SKILL" {
+	if got == "GLOBAL_VERIFY_SKILL" {
 		t.Fatal("ReadRoleSkill must NOT read global ~/.agents/skills/")
 	}
-	if got != embeddedReview {
-		t.Fatalf("expected embedded review skill, got %q", got)
+	if got != embeddedVerify {
+		t.Fatalf("expected embedded verify skill, got %q", got)
 	}
 
 	// 4. Empty repoRoot (outside git repo) -> falls back to embedded SkillsFS and MUST NOT read global ~/.agents/skills/
@@ -379,20 +379,22 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 	}
 
 	// 5. Non-NotExist error on project skill (e.g. SKILL.md is a directory) must NOT fall back silently
-	badProjectSkillDir := filepath.Join(fakeRepo, ".agents", "skills", "andon-review", "SKILL.md")
+	badProjectSkillDir := filepath.Join(fakeRepo, ".agents", "skills", "andon-verify", "SKILL.md")
 	if err := os.MkdirAll(badProjectSkillDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := shared.ReadRoleSkill(fakeRepo, "review"); err == nil {
+	if _, err := shared.ReadRoleSkill(fakeRepo, "verify"); err == nil {
 		t.Fatal("expected non-NotExist read error on project skill not to fall back silently")
 	}
 
-	// 6. Unknown role fails
-	if _, err := shared.ReadRoleSkill(fakeRepo, "unknown"); err == nil {
-		t.Fatal("expected error for unknown role")
+	// 6. Unknown and retired legacy roles fail
+	for _, invalid := range []string{"unknown", "manage", "ci", "review"} {
+		if _, err := shared.ReadRoleSkill(fakeRepo, invalid); err == nil {
+			t.Fatalf("expected error for unsupported role %q", invalid)
+		}
 	}
 
-	// 7. Shipped repository skills/ contains exactly the 5 andon-* directories,
+	// 7. Shipped repository skills/ contains strictly the 3 andon-* stage directories,
 	//    each matching embedded SkillsFS and readable via ANDON_SKILL_DIR with frontmatter name matching directory name
 	realRepoRoot, err := filepath.Abs("..")
 	if err != nil {
@@ -411,7 +413,7 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 		gotDirs = append(gotDirs, entry.Name())
 	}
 	sort.Strings(gotDirs)
-	wantDirs := []string{"andon-ci", "andon-design", "andon-implement", "andon-manage", "andon-review"}
+	wantDirs := []string{"andon-design", "andon-implement", "andon-verify"}
 	if !reflect.DeepEqual(gotDirs, wantDirs) {
 		t.Fatalf("skills/ top-level directories mismatch: got %v, want %v", gotDirs, wantDirs)
 	}
