@@ -424,31 +424,96 @@ func downloadVerifyAndReplaceBinary(
 }
 
 func httpGetBytes(ctx context.Context, client *http.Client, url, accept string, limit int64) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("User-Agent", "andon-updater")
-	if accept != "" {
-		req.Header.Set("Accept", accept)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
+	const maxAttempts = 3
+	var lastErr error
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * 300 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "andon-updater")
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		if attempt > 0 {
+			// Force a fresh TCP/TLS connection on retry to avoid reusing a half-closed pooled socket.
+			req.Close = true
+		}
+
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			if isTransientHTTPNetError(err) && attempt+1 < maxAttempts {
+				continue
+			}
+			return nil, err
+		}
+
+		if resp.StatusCode != http.StatusOK {
+			_ = resp.Body.Close()
+			lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+			if isTransientHTTPStatus(resp.StatusCode) && attempt+1 < maxAttempts {
+				continue
+			}
+			return nil, lastErr
+		}
+
+		data, readErr := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			if isTransientHTTPNetError(readErr) && attempt+1 < maxAttempts {
+				continue
+			}
+			return nil, readErr
+		}
+		if int64(len(data)) > limit {
+			return nil, fmt.Errorf("response from %s exceeds size limit (%d bytes)", url, limit)
+		}
+		return data, nil
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
-	if err != nil {
-		return nil, err
+	return nil, lastErr
+}
+
+func isTransientHTTPStatus(code int) bool {
+	return code == http.StatusBadGateway || code == http.StatusServiceUnavailable || code == http.StatusGatewayTimeout
+}
+
+func isTransientHTTPNetError(err error) bool {
+	if err == nil {
+		return false
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("response from %s exceeds size limit (%d bytes)", url, limit)
+	if errors.Is(err, context.Canceled) {
+		return false
 	}
-	return data, nil
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"eof",
+		"connection reset",
+		"broken pipe",
+		"tls handshake",
+		"timeout",
+		"connection refused",
+		"http2: client connection lost",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseExpectedSHA256(sumsText, targetName string) (string, bool) {

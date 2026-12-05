@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -323,5 +324,48 @@ func TestUpdate_ChecksumMismatchDryRunSkillsOnlyAndEdgeGuards(t *testing.T) {
 	}
 	if parsed.CLIStatus != "skipped" || parsed.SkillsStatus != "updated" {
 		t.Fatalf("unexpected CLI JSON report: %+v", parsed)
+	}
+}
+
+type flakyEOFTransport struct {
+	failCount int
+	calls     int
+	base      http.RoundTripper
+}
+
+func (f *flakyEOFTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	f.calls++
+	if f.calls <= f.failCount {
+		return nil, io.EOF
+	}
+	return f.base.RoundTrip(req)
+}
+
+func TestUpdate_RetriesTransientEOFAndGatewayErrors(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/repos/AwayerCode/Andon/releases/latest" {
+			_, _ = w.Write([]byte(`{"tag_name":"v0.11.3"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	tr := &flakyEOFTransport{failCount: 2, base: srv.Client().Transport}
+	report, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		CurrentVersion: "v0.11.2",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     filepath.Join(t.TempDir(), "andon"),
+		CLIOnly:        true,
+		DryRun:         true,
+		APIBaseURL:     srv.URL,
+		HTTPClient:     &http.Client{Transport: tr},
+	})
+	if err != nil {
+		t.Fatalf("expected RunUpdate to recover after 2 transient EOF errors, got: %v", err)
+	}
+	if tr.calls != 3 || report.TargetVersion != "v0.11.3" || report.CLIStatus != "would-update" {
+		t.Fatalf("unexpected retry outcome calls=%d report=%+v", tr.calls, report)
 	}
 }
