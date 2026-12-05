@@ -19,8 +19,8 @@ const (
 	RoleCoordinator    Role = "coordinator"
 	RoleDesign         Role = "design"
 	RoleImplement      Role = "implement"
-	RoleReviewIsolated Role = "review-isolated"
-	RoleReviewReadonly Role = "review-readonly"
+	RoleVerifyIsolated Role = "verify-isolated"
+	RoleVerifyReadonly Role = "verify-readonly"
 )
 
 type sessionInfo struct {
@@ -37,10 +37,10 @@ const (
 
 var (
 	designTaskHeaderRe      = regexp.MustCompile(`^# Task: Design Issue #([1-9]\d*)(?:\b|$)`)
-	reviewTaskHeaderRe      = regexp.MustCompile(`^# Task: Review PR #[1-9]\d*(?:\b|$)`)
+	verifyTaskHeaderRe      = regexp.MustCompile(`^# Task: (?:Verify|Review) PR #[1-9]\d*(?:\b|$)`)
 	implementTaskHeaderRe   = regexp.MustCompile(`^# Task: Implement Issue #[1-9]\d*(?:\b|$)`)
 	messageEnvelopePrefixRe = regexp.MustCompile(`^\[Message\](?:\s+\S+)*\s+content=`)
-	reviewWorktreeSegmentRe = regexp.MustCompile(`^issue-[1-9]\d*-pr-[1-9]\d*-review(?:-r[1-9]\d*)?$`)
+	verifyWorktreeSegmentRe = regexp.MustCompile(`^issue-[1-9]\d*-pr-[1-9]\d*-(?:verify|review)(?:-r[1-9]\d*)?$`)
 	implWorktreeSegmentRe   = regexp.MustCompile(`^issue-[1-9]\d*-impl$`)
 )
 
@@ -218,8 +218,8 @@ func classifyUserInput(content string) (sessionInfo, bool) {
 			issueNum, _ := strconv.Atoi(m[1])
 			return sessionInfo{role: RoleDesign, boundIssue: issueNum}, true
 		}
-		if reviewTaskHeaderRe.MatchString(line) {
-			return sessionInfo{role: classifyReviewWorkspaceMode(lines[i+1:])}, true
+		if verifyTaskHeaderRe.MatchString(line) {
+			return sessionInfo{role: classifyVerifyWorkspaceMode(lines[i+1:])}, true
 		}
 		if implementTaskHeaderRe.MatchString(line) {
 			return sessionInfo{role: RoleImplement}, true
@@ -239,10 +239,10 @@ func matchesModePrefix(line, prefix string) bool {
 	return rest[0] == ' ' || rest[0] == '\t' || rest[0] == '('
 }
 
-func classifyReviewWorkspaceMode(lines []string) Role {
+func classifyVerifyWorkspaceMode(lines []string) Role {
 	// Least-privilege default: only explicit "isolated" or legacy "new-child"
-	// before "## Authoritative Issue Snapshot" elevates to RoleReviewIsolated;
-	// "readonly", legacy "reuse-impl"/"current", or missing mode stays RoleReviewReadonly.
+	// before "## Authoritative Issue Snapshot" elevates to RoleVerifyIsolated;
+	// "readonly", legacy "reuse-impl"/"current", or missing mode stays RoleVerifyReadonly.
 	for _, rawLine := range lines {
 		line := strings.TrimSpace(rawLine)
 		if line == "## Authoritative Issue Snapshot" {
@@ -250,12 +250,12 @@ func classifyReviewWorkspaceMode(lines []string) Role {
 		}
 		if strings.HasPrefix(line, workspaceModePrefix) {
 			if matchesModePrefix(line, workspaceModeIsolated) || matchesModePrefix(line, workspaceModeNewChild) {
-				return RoleReviewIsolated
+				return RoleVerifyIsolated
 			}
-			return RoleReviewReadonly
+			return RoleVerifyReadonly
 		}
 	}
-	return RoleReviewReadonly
+	return RoleVerifyReadonly
 }
 
 func detectRoleFromCwd(cwd string) (Role, bool) {
@@ -266,10 +266,10 @@ func detectRoleFromCwd(cwd string) (Role, bool) {
 	normalized := strings.ReplaceAll(trimmed, "\\", "/")
 	parts := strings.Split(normalized, "/")
 
-	// Check review worktree naming first, then implement worktree naming.
+	// Check verify/review worktree naming first, then implement worktree naming.
 	for i := len(parts) - 1; i >= 0; i-- {
-		if reviewWorktreeSegmentRe.MatchString(parts[i]) {
-			return RoleReviewIsolated, true
+		if verifyWorktreeSegmentRe.MatchString(parts[i]) {
+			return RoleVerifyIsolated, true
 		}
 	}
 	for i := len(parts) - 1; i >= 0; i-- {

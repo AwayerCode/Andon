@@ -69,8 +69,8 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	if res.Hooks.Status != workspace.StatusCreated {
 		t.Fatalf("expected hooks StatusCreated, got %+v", res.Hooks)
 	}
-	if res.Skills == nil || len(res.Skills.Items) != 5 {
-		t.Fatalf("expected 5 installed skills, got %+v", res.Skills)
+	if res.Skills == nil || len(res.Skills.Items) != 3 {
+		t.Fatalf("expected 3 installed skills, got %+v", res.Skills)
 	}
 	for _, item := range res.Skills.Items {
 		if item.Status != workspace.StatusCreated {
@@ -337,11 +337,11 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 	restoreSkillConflict := mockGitAndGH(t, repoSkillConflict, "refs/remotes/origin/main", "main", "")
 	defer restoreSkillConflict()
 
-	modSkill := filepath.Join(repoSkillConflict, ".agents", "skills", "andon-ci", "SKILL.md")
+	modSkill := filepath.Join(repoSkillConflict, ".agents", "skills", "andon-verify", "SKILL.md")
 	if err := os.MkdirAll(filepath.Dir(modSkill), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(modSkill, []byte("CUSTOM_CI_SKILL"), 0o644); err != nil {
+	if err := os.WriteFile(modSkill, []byte("CUSTOM_VERIFY_SKILL"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{}); err == nil || !strings.Contains(err.Error(), "--force") {
@@ -406,7 +406,7 @@ func TestInit_DryRunCLIAndOutsideGitRepo(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &plan); err != nil {
 		t.Fatalf("failed decoding init --dry-run JSON: %v\nraw=%s", err, out.String())
 	}
-	if !plan.DryRun || plan.Config.Status != workspace.StatusCreated || plan.Hooks.Status != workspace.StatusCreated || plan.Skills == nil || len(plan.Skills.Items) != 5 {
+	if !plan.DryRun || plan.Config.Status != workspace.StatusCreated || plan.Hooks.Status != workspace.StatusCreated || plan.Skills == nil || len(plan.Skills.Items) != 3 {
 		t.Fatalf("unexpected init --dry-run plan: %+v", plan)
 	}
 	if strings.Contains(out.String(), "withBoard") || strings.Contains(out.String(), "boardOwner") {
@@ -748,8 +748,8 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	repCRLF := workspace.Diagnose(context.Background(), baseDeps(""))
-	if c := findCheck(t, repCRLF, "skills"); c.Status != workspace.CheckOK {
-		t.Fatalf("CRLF-equivalent project skill must not warn as drift, got %+v", c)
+	if c := findCheck(t, repCRLF, "skills"); c.Status != workspace.CheckOK || !strings.Contains(c.Message, "(3/3)") {
+		t.Fatalf("CRLF-equivalent project skill must be ok (3/3) and not warn as drift, got %+v", c)
 	}
 
 	// 2. Modified project skill -> warn (non-blocking) with `andon skill install --force` hint
@@ -814,8 +814,27 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	repEnvOK := workspace.Diagnose(context.Background(), baseDeps(envSkillsDir))
-	if c := findCheck(t, repEnvOK, "skills"); c.Status != workspace.CheckOK || !strings.Contains(c.Message, "source=env") {
-		t.Fatalf("expected skills ok with source=env, got %+v", c)
+	if c := findCheck(t, repEnvOK, "skills"); c.Status != workspace.CheckOK || !strings.Contains(c.Message, "source=env") || !strings.Contains(c.Message, "(3/3)") {
+		t.Fatalf("expected skills ok (3/3) with source=env, got %+v", c)
+	}
+
+	// 4. Retired legacy project skills warn (read-only, never deleted) with install --force hint
+	retiredProjSkill := filepath.Join(repo, ".agents", "skills", "andon-review", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(retiredProjSkill), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(retiredProjSkill, []byte("RETIRED_PROJECT_SKILL"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repRetired := workspace.Diagnose(context.Background(), baseDeps(""))
+	if repRetired.HasFailures() {
+		t.Fatalf("retired legacy project skill must warn, not fail: %+v", repRetired.Summary)
+	}
+	if c := findCheck(t, repRetired, "skills"); c.Status != workspace.CheckWarn || !strings.Contains(c.Message, "retired legacy") || !strings.Contains(c.Hint, "andon skill install --force") {
+		t.Fatalf("expected retired legacy project skill warn, got %+v", c)
+	}
+	if string(mustReadFile(t, retiredProjSkill)) != "RETIRED_PROJECT_SKILL" {
+		t.Fatalf("doctor must remain read-only and never delete retired project skill")
 	}
 }
 

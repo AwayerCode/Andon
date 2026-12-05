@@ -555,7 +555,7 @@ func BuildReworkPacket(ctx context.Context, cfg *shared.Config, t Task) (string,
 //   - WorkDesign runs `andon task design` (`RoleDesign`) read-only in `cfg.RepoRoot`.
 //   - WorkImplementInitial builds the implement packet, prepares `<tmp>/andon-worktrees/issue-<N>-impl`, and runs `RoleImplement`.
 //   - WorkImplementRework builds the rework packet, attaches `PRHeadRef` in `<tmp>/andon-worktrees/issue-<N>-impl`, and runs `RoleImplement`.
-//   - WorkVerifyReview builds the readonly review packet (`RoleReviewReadonly`) and runs in `cfg.RepoRoot`.
+//   - WorkVerifyReview builds the readonly verify packet (`RoleVerifyReadonly`) and runs in `cfg.RepoRoot`.
 //   - WorkVerifyCloseout deterministically removes any isolated worktree for `PRHeadRef` and runs `github.ClosePR` (zero LLM cost).
 func ExecuteTask(ctx context.Context, cfg *shared.Config, agent AgentSpec, t Task, autoClose bool, logs *LogBuffer) error {
 	if logs == nil {
@@ -619,8 +619,8 @@ func ExecuteTask(ctx context.Context, cfg *shared.Config, agent AgentSpec, t Tas
 		if cfg == nil || strings.TrimSpace(cfg.RepoRoot) == "" {
 			return fmt.Errorf("repository config and RepoRoot are required")
 		}
-		logs.Append(fmt.Sprintf("Generating verify review task packet for Issue #%d / PR #%d (readonly)...", t.IssueNumber, t.PRNumber))
-		prompt, err := task.BuildReviewPacket(ctx, cfg, t.IssueNumber, t.PRNumber, "readonly")
+		logs.Append(fmt.Sprintf("Generating verify task packet for Issue #%d / PR #%d (readonly)...", t.IssueNumber, t.PRNumber))
+		prompt, err := task.BuildVerifyPacket(ctx, cfg, t.IssueNumber, t.PRNumber, "readonly")
 		if err != nil {
 			logs.Append("ERROR: " + err.Error())
 			return err

@@ -96,7 +96,7 @@ func writeJSON(w io.Writer, v any) error {
 
 func newGuideCmd() *cobra.Command {
 	return &cobra.Command{
-		Use:   "guide <design|implement|ci|review|manage>",
+		Use:   "guide <design|implement|verify>",
 		Short: "Print a stage skill specification (checks ANDON_SKILL_DIR, then .agents/skills/andon-<role>, then embedded SkillsFS)",
 		Args:  cobra.ExactArgs(1),
 		ValidArgsFunction: func(_ *cobra.Command, args []string, _ string) ([]string, cobra.ShellCompDirective) {

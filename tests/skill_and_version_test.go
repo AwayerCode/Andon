@@ -125,21 +125,21 @@ func TestCLI_VersionLdflagsAndNonGitGuide(t *testing.T) {
 		t.Fatalf("unexpected injected JSON version info: %+v", injInfo)
 	}
 
-	// 3. Running `andon guide manage` outside a git repo with empty HOME falls back to embedded SkillsFS
+	// 3. Running `andon guide verify` outside a git repo with empty HOME falls back to embedded SkillsFS
 	nonGitDir := t.TempDir()
-	guideCmd := exec.Command(defaultBin, "guide", "manage")
+	guideCmd := exec.Command(defaultBin, "guide", "verify")
 	guideCmd.Dir = nonGitDir
 	guideCmd.Env = append(os.Environ(), "HOME=", "USERPROFILE=", "ANDON_SKILL_DIR=")
 	guideOut, err := guideCmd.CombinedOutput()
 	if err != nil {
-		t.Fatalf("andon guide manage outside git repo failed: %v\n%s", err, guideOut)
+		t.Fatalf("andon guide verify outside git repo failed: %v\n%s", err, guideOut)
 	}
-	embeddedManage, err := shared.ReadEmbeddedRoleSkill("manage")
+	embeddedVerify, err := shared.ReadEmbeddedRoleSkill("verify")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.TrimSpace(string(guideOut)) != strings.TrimSpace(string(embeddedManage)) {
-		t.Fatalf("andon guide manage outside git repo did not match embedded skill")
+	if strings.TrimSpace(string(guideOut)) != strings.TrimSpace(string(embeddedVerify)) {
+		t.Fatalf("andon guide verify outside git repo did not match embedded skill")
 	}
 
 	// 4. Running `andon skill install` outside a git repo fails cleanly
@@ -161,12 +161,12 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Dry-run on fresh repo previews 5 created items without creating andon-* dirs
+	// Dry-run on fresh repo previews 3 created items without creating andon-* dirs
 	dryRes, err := workspace.InstallSkills(repo, false, true)
 	if err != nil {
 		t.Fatalf("dry-run install failed: %v", err)
 	}
-	if !dryRes.DryRun || len(dryRes.Items) != 5 {
+	if !dryRes.DryRun || len(dryRes.Items) != 3 {
 		t.Fatalf("unexpected dry-run result: %+v", dryRes)
 	}
 	for _, item := range dryRes.Items {
@@ -178,13 +178,13 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 		}
 	}
 
-	// Real install creates all 5 andon-* skills matching embedded SkillsFS
+	// Real install creates all 3 andon-* skills matching embedded SkillsFS
 	res, err := workspace.InstallSkills(repo, false, false)
 	if err != nil {
 		t.Fatalf("install failed: %v", err)
 	}
-	if len(res.Items) != 5 {
-		t.Fatalf("expected 5 items, got %d", len(res.Items))
+	if len(res.Items) != 3 {
+		t.Fatalf("expected 3 items, got %d", len(res.Items))
 	}
 	for i, role := range shared.ManagedSkillRoles {
 		if res.Items[i].Status != workspace.StatusCreated {
@@ -244,11 +244,26 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 
 	// 4. Manual modification without --force rejects overwrite AND leaves zero partial writes on fresh repo
 	partialRepo := t.TempDir()
-	modifiedReviewPath := filepath.Join(partialRepo, ".agents", "skills", "andon-review", "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(modifiedReviewPath), 0o755); err != nil {
+	modifiedVerifyPath := filepath.Join(partialRepo, ".agents", "skills", "andon-verify", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(modifiedVerifyPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(modifiedReviewPath, []byte("USER_CUSTOM_REVIEW"), 0o644); err != nil {
+	if err := os.WriteFile(modifiedVerifyPath, []byte("USER_CUSTOM_VERIFY"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Also plant retired legacy skill dir and unrelated sibling to verify --force cleans retired legacy dirs only
+	retiredDir := filepath.Join(partialRepo, ".agents", "skills", "andon-manage")
+	if err := os.MkdirAll(retiredDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(retiredDir, "SKILL.md"), []byte("RETIRED"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	keepSibling := filepath.Join(partialRepo, ".agents", "skills", "andon-custom", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(keepSibling), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keepSibling, []byte("KEEP_SIBLING"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -257,53 +272,59 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dry-run with conflict should return preview without error, got: %v", err)
 	}
-	if len(conflictDry.Conflicts) != 1 || conflictDry.Conflicts[0] != modifiedReviewPath {
-		t.Fatalf("expected conflict on %s in dry-run, got: %+v", modifiedReviewPath, conflictDry.Conflicts)
+	if len(conflictDry.Conflicts) != 1 || conflictDry.Conflicts[0] != modifiedVerifyPath {
+		t.Fatalf("expected conflict on %s in dry-run, got: %+v", modifiedVerifyPath, conflictDry.Conflicts)
 	}
 
-	// Non-dry-run fails with --force hint and writes ZERO of the other 4 skills
+	// Non-dry-run fails with --force hint and writes ZERO of the other 2 skills
 	_, err = workspace.InstallSkills(partialRepo, false, false)
 	if err == nil {
 		t.Fatal("expected conflict error when target skill was manually modified without --force")
 	}
-	if !strings.Contains(err.Error(), "--force") || !strings.Contains(err.Error(), "andon-review") {
-		t.Fatalf("expected error to mention --force and andon-review, got: %v", err)
+	if !strings.Contains(err.Error(), "--force") || !strings.Contains(err.Error(), "andon-verify") {
+		t.Fatalf("expected error to mention --force and andon-verify, got: %v", err)
 	}
-	for _, role := range []string{"manage", "design", "implement", "ci"} {
+	for _, role := range []string{"design", "implement"} {
 		p := filepath.Join(partialRepo, ".agents", "skills", "andon-"+role, "SKILL.md")
 		if _, statErr := os.Stat(p); !errors.Is(statErr, os.ErrNotExist) {
 			t.Fatalf("install conflict must not write partial files; found %s", p)
 		}
 	}
-	stillCustom, err := os.ReadFile(modifiedReviewPath)
-	if err != nil || string(stillCustom) != "USER_CUSTOM_REVIEW" {
+	stillCustom, err := os.ReadFile(modifiedVerifyPath)
+	if err != nil || string(stillCustom) != "USER_CUSTOM_VERIFY" {
 		t.Fatalf("modified file must remain untouched on conflict, got %q err=%v", string(stillCustom), err)
 	}
 
-	// 5. --force overwrites modified file and creates remaining skills
+	// 5. --force overwrites modified file, creates remaining skills, cleans retired legacy dirs, and preserves unrelated siblings
 	forceRes, err := workspace.InstallSkills(partialRepo, true, false)
 	if err != nil {
 		t.Fatalf("install --force failed: %v", err)
 	}
 	for _, item := range forceRes.Items {
-		if item.Name == "andon-review" {
+		if item.Name == "andon-verify" {
 			if item.Status != workspace.StatusUpdated {
-				t.Fatalf("expected StatusUpdated for andon-review with --force, got %s", item.Status)
+				t.Fatalf("expected StatusUpdated for andon-verify with --force, got %s", item.Status)
 			}
 		} else if item.Status != workspace.StatusCreated {
 			t.Fatalf("expected StatusCreated for %s with --force, got %s", item.Name, item.Status)
 		}
 	}
-	overwritten, err := os.ReadFile(modifiedReviewPath)
+	overwritten, err := os.ReadFile(modifiedVerifyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	embeddedReview, err := shared.ReadEmbeddedRoleSkill("review")
+	embeddedVerify, err := shared.ReadEmbeddedRoleSkill("verify")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(overwritten, embeddedReview) {
-		t.Fatal("andon-review/SKILL.md was not overwritten with embedded content on --force")
+	if !bytes.Equal(overwritten, embeddedVerify) {
+		t.Fatal("andon-verify/SKILL.md was not overwritten with embedded content on --force")
+	}
+	if _, err := os.Lstat(retiredDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("retired legacy skill dir %s should be cleaned up on install --force, err=%v", retiredDir, err)
+	}
+	if keepData, err := os.ReadFile(keepSibling); err != nil || string(keepData) != "KEEP_SIBLING" {
+		t.Fatalf("unrelated sibling skill %s must be preserved on install --force, got %q err=%v", keepSibling, string(keepData), err)
 	}
 
 	// Verify sibling unrelated skill in original repo is untouched
@@ -355,7 +376,7 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 	if err := json.Unmarshal(dryOut.Bytes(), &dryUninstall); err != nil {
 		t.Fatalf("failed decoding uninstall --dry-run JSON: %v\nraw=%s", err, dryOut.String())
 	}
-	if !dryUninstall.DryRun || len(dryUninstall.Items) != 5 {
+	if !dryUninstall.DryRun || len(dryUninstall.Items) != 3 {
 		t.Fatalf("unexpected uninstall --dry-run result: %+v", dryUninstall)
 	}
 	for _, item := range dryUninstall.Items {
@@ -411,8 +432,34 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 	if err := json.Unmarshal(installDryOut.Bytes(), &dryInstall); err != nil {
 		t.Fatalf("failed decoding install --dry-run JSON: %v\nraw=%s", err, installDryOut.String())
 	}
-	if !dryInstall.DryRun || len(dryInstall.Items) != 5 {
+	if !dryInstall.DryRun || len(dryInstall.Items) != 3 {
 		t.Fatalf("unexpected install --dry-run JSON: %+v", dryInstall)
+	}
+
+	// 5. Uninstall also removes retired legacy skill directories if present while preserving unrelated siblings
+	for _, legacyRole := range shared.LegacyRetiredSkillRoles {
+		legacySkill := filepath.Join(skillsDir, "andon-"+legacyRole, "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(legacySkill), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(legacySkill, []byte("RETIRED"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := workspace.UninstallSkills(repo, false); err != nil {
+		t.Fatalf("uninstall with retired legacy skills failed: %v", err)
+	}
+	for _, legacyRole := range shared.LegacyRetiredSkillRoles {
+		dir := filepath.Join(skillsDir, "andon-"+legacyRole)
+		if _, err := os.Lstat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected retired legacy skill dir %s to be removed, got err=%v", dir, err)
+		}
+	}
+	for _, keep := range []string{siblingA, siblingB} {
+		data, err := os.ReadFile(keep)
+		if err != nil || string(data) != "KEEP_ME" {
+			t.Fatalf("unrelated sibling skill %s must remain preserved, got %q err=%v", keep, string(data), err)
+		}
 	}
 }
 
@@ -436,26 +483,6 @@ func TestSkillEmbedded_DualLabelAlignmentAndZeroLegacyDrift(t *testing.T) {
 	}
 
 	requiredTokensByRole := map[string][]string{
-		"manage": {
-			"state:ready",
-			"state:in-progress",
-			"state:blocked",
-			"state:done",
-			"stage:design",
-			"stage:implement",
-			"stage:verify",
-			"stage:done",
-			"andon task design",
-			"andon task implement",
-			"andon task review",
-			"andon status",
-			"andon issue create",
-			"andon issue update",
-			"andon pr create",
-			"andon pr close",
-			"Design -> Implement",
-			"Verify -> Done",
-		},
 		"design": {
 			"stage:design",
 			"stage:implement",
@@ -473,22 +500,24 @@ func TestSkillEmbedded_DualLabelAlignmentAndZeroLegacyDrift(t *testing.T) {
 			"state:blocked",
 			"andon pr create",
 		},
-		"ci": {
-			"stage:verify",
-			"stage:implement",
-			"state:done",
-			"stage:done",
-			"andon pr close",
-		},
-		"review": {
+		"verify": {
 			"stage:verify",
 			"stage:implement",
 			"state:done",
 			"stage:done",
 			"REQUEST_CHANGES",
 			"APPROVE",
+			"andon task verify",
 			"andon pr close",
+			"continue-on-error",
 		},
+	}
+
+	// Verify retired 5-skill roles are rejected by NormalizeSkillRole and ReadEmbeddedRoleSkill.
+	for _, retired := range shared.LegacyRetiredSkillRoles {
+		if _, err := shared.ReadEmbeddedRoleSkill(retired); err == nil {
+			t.Fatalf("expected retired role %q to be rejected by ReadEmbeddedRoleSkill", retired)
+		}
 	}
 
 	for _, role := range shared.ManagedSkillRoles {

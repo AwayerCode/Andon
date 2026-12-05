@@ -13,8 +13,12 @@ import (
 	andon "github.com/AwayerCode/Andon"
 )
 
-// ManagedSkillRoles defines the exact whitelist of 5 andon-* phase skill roles.
-var ManagedSkillRoles = []string{"manage", "design", "implement", "ci", "review"}
+// ManagedSkillRoles defines the exact whitelist of 3 andon-* stage skill roles.
+var ManagedSkillRoles = []string{"design", "implement", "verify"}
+
+// LegacyRetiredSkillRoles lists retired 5-skill role names eligible for safe cleanup
+// during upgrades without touching unrelated sibling skills.
+var LegacyRetiredSkillRoles = []string{"manage", "ci", "review"}
 
 // ResolveBodyFilePath resolves a --body-file path relative to cwd first, then repoRoot.
 func ResolveBodyFilePath(repoRoot, rawPath string) string {
@@ -56,14 +60,14 @@ func NormalizeLF(b []byte) []byte {
 	return bytes.ReplaceAll(b, []byte("\r\n"), []byte("\n"))
 }
 
-// NormalizeSkillRole validates and normalizes a phase skill role name.
+// NormalizeSkillRole validates and normalizes a stage skill role name.
 func NormalizeSkillRole(role string) (string, error) {
 	normalized := strings.ToLower(strings.TrimSpace(role))
 	switch normalized {
-	case "design", "implement", "ci", "review", "manage":
+	case "design", "implement", "verify":
 		return normalized, nil
 	default:
-		return "", fmt.Errorf("unknown stage skill %q, supported values: design | implement | ci | review | manage", role)
+		return "", fmt.Errorf("unknown stage skill %q, supported values: design | implement | verify", role)
 	}
 }
 

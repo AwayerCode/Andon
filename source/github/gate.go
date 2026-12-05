@@ -244,7 +244,7 @@ func EvaluateReviewApproval(headRefOID, reviewDecision string, reviews, comments
 	}
 	timeline := BuildReviewTimeline(reviews, comments)
 	if len(timeline) == 0 {
-		return false, "no structured APPROVE verdict from independent review found (generate a review packet via `andon task review` and submit via `gh pr review`)"
+		return false, "no structured APPROVE verdict from independent review found (generate a verify packet via `andon task verify` and submit via `gh pr review`)"
 	}
 	latest := timeline[len(timeline)-1]
 	if latest.Verdict != "APPROVE" {

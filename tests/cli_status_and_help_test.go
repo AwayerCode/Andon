@@ -242,7 +242,7 @@ func TestCLI_VersionFlagsAndGroupedHelp(t *testing.T) {
 			t.Fatalf("completion[%d] = %q, want %q", i, completions[i], role)
 		}
 	}
-	if second, _ := guideCmd.ValidArgsFunction(guideCmd, []string{"manage"}, ""); len(second) != 0 {
+	if second, _ := guideCmd.ValidArgsFunction(guideCmd, []string{"verify"}, ""); len(second) != 0 {
 		t.Fatalf("expected no completions for second arg, got %v", second)
 	}
 }

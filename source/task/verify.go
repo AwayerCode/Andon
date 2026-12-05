@@ -13,8 +13,8 @@ import (
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
-// ReviewOptions configures `andon task review`.
-type ReviewOptions struct {
+// VerifyOptions configures `andon task verify`.
+type VerifyOptions struct {
 	IssueRef      string
 	PRRef         string
 	ExplicitSince string
@@ -27,7 +27,7 @@ type ReviewOptions struct {
 	Stderr        io.Writer
 }
 
-type reviewPacketResult struct {
+type verifyPacketResult struct {
 	issueNumber                int
 	prNumber                   int
 	round                      int
@@ -39,18 +39,18 @@ type reviewPacketResult struct {
 	prompt                     string
 }
 
-// BuildReviewPacket validates Issue/PR contracts, guards against redundant re-reviews,
-// and returns the full or incremental headless review task packet.
-func BuildReviewPacket(ctx context.Context, cfg *shared.Config, issueNum, prNum int, workspaceMode string) (string, error) {
-	res, err := prepareReviewPacket(ctx, cfg, issueNum, prNum, "", false, workspaceMode)
+// BuildVerifyPacket validates Issue/PR contracts, guards against redundant re-reviews,
+// and returns the full or incremental headless verify task packet.
+func BuildVerifyPacket(ctx context.Context, cfg *shared.Config, issueNum, prNum int, workspaceMode string) (string, error) {
+	res, err := prepareVerifyPacket(ctx, cfg, issueNum, prNum, "", false, workspaceMode)
 	if err != nil {
 		return "", err
 	}
 	return res.prompt, nil
 }
 
-func prepareReviewPacket(ctx context.Context, cfg *shared.Config, issueNum, prNum int, explicitSince string, sinceChanged bool, rawWorkspaceMode string) (reviewPacketResult, error) {
-	var zero reviewPacketResult
+func prepareVerifyPacket(ctx context.Context, cfg *shared.Config, issueNum, prNum int, explicitSince string, sinceChanged bool, rawWorkspaceMode string) (verifyPacketResult, error) {
+	var zero verifyPacketResult
 	if cfg == nil {
 		return zero, fmt.Errorf("[andon-task] config cannot be nil")
 	}
@@ -130,10 +130,10 @@ func prepareReviewPacket(ctx context.Context, cfg *shared.Config, issueNum, prNu
 		return zero, fmt.Errorf("[andon-task] %w", prErr)
 	}
 	if strings.ToUpper(strings.TrimSpace(prInfo.State)) != "OPEN" {
-		return zero, fmt.Errorf("[andon-task] PR #%d state is %q; only OPEN PRs can be reviewed", prInfo.Number, prInfo.State)
+		return zero, fmt.Errorf("[andon-task] PR #%d state is %q; only OPEN PRs can be verified", prInfo.Number, prInfo.State)
 	}
 	if prInfo.IsDraft {
-		return zero, fmt.Errorf("[andon-task] PR #%d is still a Draft; mark it Ready for review before requesting review", prInfo.Number)
+		return zero, fmt.Errorf("[andon-task] PR #%d is still a Draft; mark it Ready for review before requesting verification", prInfo.Number)
 	}
 	if prInfo.BaseRefName != cfg.PR.TargetBranch {
 		return zero, fmt.Errorf("[andon-task] PR #%d targets branch %q, expected configured targetBranch %q", prInfo.Number, prInfo.BaseRefName, cfg.PR.TargetBranch)
@@ -234,13 +234,13 @@ func prepareReviewPacket(ctx context.Context, cfg *shared.Config, issueNum, prNu
 			prInfo.BaseRefName, prInfo.BaseRefName, prInfo.HeadRefName, prInfo.Number, diffHint, prInfo.HeadRefOID)
 	}
 
-	reviewGuide, err := shared.ReadRoleSkill(cfg.RepoRoot, "review")
+	verifyGuide, err := shared.ReadRoleSkill(cfg.RepoRoot, "verify")
 	if err != nil {
 		return zero, fmt.Errorf("[andon-task] %w", err)
 	}
 
 	promptLines := []string{
-		fmt.Sprintf("# Task: Review PR #%d for Issue #%d", prInfo.Number, iss.Number),
+		fmt.Sprintf("# Task: Verify PR #%d for Issue #%d", prInfo.Number, iss.Number),
 		"",
 		fmt.Sprintf("- Target Issue: #%d (%s)", iss.Number, iss.URL),
 		fmt.Sprintf("- Target PR: #%d (%s)", prInfo.Number, prInfo.URL),
@@ -263,10 +263,10 @@ func prepareReviewPacket(ctx context.Context, cfg *shared.Config, issueNum, prNu
 	if shouldInlinePriorReq {
 		promptLines = append(promptLines, "", "## Prior REQUEST_CHANGES Review (Verbatim)", "", lastReqBody)
 	}
-	promptLines = append(promptLines, "", "---", "", reviewGuide, "")
+	promptLines = append(promptLines, "", "---", "", verifyGuide, "")
 	prompt := strings.Join(promptLines, "\n")
 
-	return reviewPacketResult{
+	return verifyPacketResult{
 		issueNumber:                iss.Number,
 		prNumber:                   prInfo.Number,
 		round:                      round,
@@ -279,9 +279,9 @@ func prepareReviewPacket(ctx context.Context, cfg *shared.Config, issueNum, prNu
 	}, nil
 }
 
-// RunReview validates Issue/PR contracts, guards against redundant re-reviews,
-// and emits a full or incremental headless review task packet.
-func RunReview(ctx context.Context, opts ReviewOptions) error {
+// RunVerify validates Issue/PR contracts, guards against redundant re-reviews,
+// and emits a full or incremental headless verify task packet.
+func RunVerify(ctx context.Context, opts VerifyOptions) error {
 	outW := opts.Stdout
 	if outW == nil {
 		outW = os.Stdout
@@ -303,7 +303,7 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 		return fmt.Errorf("[andon-task] %w", err)
 	}
 
-	res, err := prepareReviewPacket(ctx, cfg, issueNum, prNum, opts.ExplicitSince, opts.SinceChanged, opts.WorkspaceMode)
+	res, err := prepareVerifyPacket(ctx, cfg, issueNum, prNum, opts.ExplicitSince, opts.SinceChanged, opts.WorkspaceMode)
 	if err != nil {
 		return err
 	}
@@ -361,7 +361,7 @@ func RunReview(ctx context.Context, opts ReviewOptions) error {
 	}
 
 	if outPath != "" {
-		fmt.Fprintf(errW, "[andon-task] Wrote review task packet for PR #%d (Issue #%d) to %s (%d bytes)\n", res.prNumber, res.issueNumber, outPath, len(res.prompt))
+		fmt.Fprintf(errW, "[andon-task] Wrote verify task packet for PR #%d (Issue #%d) to %s (%d bytes)\n", res.prNumber, res.issueNumber, outPath, len(res.prompt))
 		return nil
 	}
 

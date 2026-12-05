@@ -36,11 +36,12 @@ type SkillUninstallResult struct {
 	Items     []SkillItem `json:"items"`
 }
 
-// InstallSkills extracts the 5 whitelisted embedded andon-* skills into <repoRoot>/.agents/skills/.
+// InstallSkills extracts the 3 whitelisted embedded andon-* stage skills into <repoRoot>/.agents/skills/.
 // Existing SKILL.md files are compared after CRLF normalization:
 //   - Equivalent content is skipped idempotently (StatusUnchanged).
-//   - Modified content refuses overwrite unless force is true; all 5 skills are scanned
+//   - Modified content refuses overwrite unless force is true; all 3 skills are scanned
 //     before any write so a conflict never leaves partial output on disk.
+//   - When force is true (and not dryRun), any retired legacy skill directories are also safely cleaned up.
 //   - When dryRun is true, no files or directories are created or modified.
 func InstallSkills(repoRoot string, force, dryRun bool) (*SkillInstallResult, error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
@@ -122,10 +123,22 @@ func InstallSkills(repoRoot string, force, dryRun bool) (*SkillInstallResult, er
 		}
 	}
 
+	if force {
+		for _, legacyRole := range shared.LegacyRetiredSkillRoles {
+			legacyDir := filepath.Join(skillsDir, "andon-"+legacyRole)
+			if _, statErr := os.Lstat(legacyDir); statErr == nil {
+				if err := os.RemoveAll(legacyDir); err != nil {
+					return nil, fmt.Errorf("failed to remove retired legacy skill directory %s: %w", legacyDir, err)
+				}
+			}
+		}
+	}
+
 	return result, nil
 }
 
-// UninstallSkills removes only the 5 whitelisted andon-* directories under <repoRoot>/.agents/skills/,
+// UninstallSkills removes only the 3 whitelisted andon-* stage skill directories
+// (plus any retired legacy andon-* directories if present) under <repoRoot>/.agents/skills/,
 // leaving sibling unrelated skills and the parent .agents/skills/ directory untouched.
 func UninstallSkills(repoRoot string, dryRun bool) (*SkillUninstallResult, error) {
 	trimmedRoot := strings.TrimSpace(repoRoot)
@@ -161,6 +174,22 @@ func UninstallSkills(repoRoot string, dryRun bool) (*SkillUninstallResult, error
 			Name:   name,
 			Path:   targetDir,
 			Status: status,
+		})
+	}
+	for _, legacyRole := range shared.LegacyRetiredSkillRoles {
+		name := "andon-" + legacyRole
+		targetDir := filepath.Join(skillsDir, name)
+		_, err := os.Lstat(targetDir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("failed to inspect retired legacy skill directory %s: %w", targetDir, err)
+		}
+		result.Items = append(result.Items, SkillItem{
+			Name:   name,
+			Path:   targetDir,
+			Status: StatusRemoved,
 		})
 	}
 

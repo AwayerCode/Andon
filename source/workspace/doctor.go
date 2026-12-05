@@ -573,6 +573,8 @@ func checkSkills(deps DoctorDeps, repoRoot string) CheckItem {
 	var messages []string
 	var hints []string
 
+	totalSkills := len(shared.ManagedSkillRoles)
+
 	envDir := strings.TrimSpace(deps.Getenv("ANDON_SKILL_DIR"))
 	if envDir != "" {
 		var envMissing []string
@@ -586,15 +588,15 @@ func checkSkills(deps DoctorDeps, repoRoot string) CheckItem {
 		if len(envMissing) > 0 {
 			status = CheckWarn
 			messages = append(messages, fmt.Sprintf("ANDON_SKILL_DIR=%s missing or unreadable: %s", envDir, strings.Join(envMissing, ", ")))
-			hints = append(hints, "Populate all 5 andon-* skills under ANDON_SKILL_DIR or unset ANDON_SKILL_DIR")
+			hints = append(hints, fmt.Sprintf("Populate all %d andon-* skills under ANDON_SKILL_DIR or unset ANDON_SKILL_DIR", totalSkills))
 		} else {
-			messages = append(messages, fmt.Sprintf("ANDON_SKILL_DIR=%s complete (5/5)", envDir))
+			messages = append(messages, fmt.Sprintf("ANDON_SKILL_DIR=%s complete (%d/%d)", envDir, totalSkills, totalSkills))
 		}
 	}
 
 	var effectiveSource string
 	if repoRoot != "" {
-		var missing, drifted, unreadable []string
+		var missing, drifted, unreadable, retired []string
 		presentCount := 0
 		for _, role := range shared.ManagedSkillRoles {
 			name := "andon-" + role
@@ -618,11 +620,18 @@ func checkSkills(deps DoctorDeps, repoRoot string) CheckItem {
 				drifted = append(drifted, name)
 			}
 		}
+		for _, legacyRole := range shared.LegacyRetiredSkillRoles {
+			name := "andon-" + legacyRole
+			p := filepath.Join(repoRoot, ".agents", "skills", name)
+			if _, statErr := os.Lstat(p); statErr == nil {
+				retired = append(retired, name)
+			}
+		}
 
 		switch {
 		case envDir != "":
 			effectiveSource = "env"
-		case presentCount == len(shared.ManagedSkillRoles):
+		case presentCount == totalSkills:
 			effectiveSource = "project"
 		case presentCount > 0:
 			effectiveSource = "project+embedded"
@@ -630,8 +639,8 @@ func checkSkills(deps DoctorDeps, repoRoot string) CheckItem {
 			effectiveSource = "embedded"
 		}
 
-		if len(missing) == 0 && len(drifted) == 0 && len(unreadable) == 0 {
-			messages = append(messages, fmt.Sprintf("Project .agents/skills/andon-* complete (5/5) and matches embedded version (source=%s)", effectiveSource))
+		if len(missing) == 0 && len(drifted) == 0 && len(unreadable) == 0 && len(retired) == 0 {
+			messages = append(messages, fmt.Sprintf("Project .agents/skills/andon-* complete (%d/%d) and matches embedded version (source=%s)", totalSkills, totalSkills, effectiveSource))
 		} else {
 			status = CheckWarn
 			var issues []string
@@ -644,15 +653,18 @@ func checkSkills(deps DoctorDeps, repoRoot string) CheckItem {
 			if len(unreadable) > 0 {
 				issues = append(issues, fmt.Sprintf("unreadable: %s", strings.Join(unreadable, ", ")))
 			}
+			if len(retired) > 0 {
+				issues = append(issues, fmt.Sprintf("retired legacy skills present: %s", strings.Join(retired, ", ")))
+			}
 			messages = append(messages, fmt.Sprintf("Project .agents/skills/andon-* issues (source=%s; %s)", effectiveSource, strings.Join(issues, "; ")))
-			hints = append(hints, "Run `andon skill install --force` to sync all 5 project-level andon-* skills")
+			hints = append(hints, fmt.Sprintf("Run `andon skill install --force` to sync all %d project-level andon-* skills", totalSkills))
 		}
 	} else {
 		if envDir != "" {
 			effectiveSource = "env"
 		} else {
 			effectiveSource = "embedded"
-			messages = append(messages, "Not inside a Git repository; falling back to embedded SkillsFS (5/5, source=embedded)")
+			messages = append(messages, fmt.Sprintf("Not inside a Git repository; falling back to embedded SkillsFS (%d/%d, source=embedded)", totalSkills, totalSkills))
 		}
 	}
 
@@ -664,6 +676,9 @@ func checkSkills(deps DoctorDeps, repoRoot string) CheckItem {
 		candidates := []string{"andon"}
 		if !sameAsProject {
 			for _, role := range shared.ManagedSkillRoles {
+				candidates = append(candidates, "andon-"+role)
+			}
+			for _, role := range shared.LegacyRetiredSkillRoles {
 				candidates = append(candidates, "andon-"+role)
 			}
 		}

@@ -10,11 +10,11 @@ import (
 func NewTaskCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:          "task",
-		Short:        "Generate headless task context packets (design / implement / review) to inject directly as a sub-agent's first prompt",
+		Short:        "Generate headless task context packets (design / implement / verify) to inject directly as a sub-agent's first prompt",
 		SilenceUsage: true,
-		Example:      "  andon task design 42 --dry-run\n  andon task implement 42 --json\n  andon task review 42 88 --workspace isolated",
+		Example:      "  andon task design 42 --dry-run\n  andon task implement 42 --json\n  andon task verify 42 88 --workspace isolated",
 	}
-	cmd.AddCommand(newTaskDesignCmd(), newTaskImplementCmd(), newTaskReviewCmd())
+	cmd.AddCommand(newTaskDesignCmd(), newTaskImplementCmd(), newTaskVerifyCmd())
 	return cmd
 }
 
@@ -60,25 +60,26 @@ func newTaskImplementCmd() *cobra.Command {
 	return cmd
 }
 
-func newTaskReviewCmd() *cobra.Command {
-	var opts task.ReviewOptions
+func newTaskVerifyCmd() *cobra.Command {
+	var opts task.VerifyOptions
 	cmd := &cobra.Command{
-		Use:          "review <issue#> <pr#>",
-		Short:        "Validate Issue/PR contracts and guard against redundant re-reviews, generating a full or incremental review packet (inject verbatim as the sub-agent's first prompt)",
+		Use:          "verify <issue#> <pr#>",
+		Aliases:      []string{"review"},
+		Short:        "Validate Issue/PR contracts and guard against redundant re-reviews, generating a full or incremental verify packet (inject verbatim as the sub-agent's first prompt)",
 		Args:         cobra.ExactArgs(2),
 		SilenceUsage: true,
-		Example:      "  andon task review 42 88\n  andon task review 42 88 --workspace isolated --json\n  andon task review 42 88 --since abc1234 --dry-run",
+		Example:      "  andon task verify 42 88\n  andon task verify 42 88 --workspace isolated --json\n  andon task verify 42 88 --since abc1234 --dry-run",
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.IssueRef = args[0]
 			opts.PRRef = args[1]
 			opts.SinceChanged = cmd.Flags().Changed("since")
 			opts.Stdout = cmd.OutOrStdout()
 			opts.Stderr = cmd.ErrOrStderr()
-			return task.RunReview(cmd.Context(), opts)
+			return task.RunVerify(cmd.Context(), opts)
 		},
 	}
 	cmd.Flags().StringVar(&opts.ExplicitSince, "since", "", "Explicit starting commit SHA for incremental re-review (7-40 hex chars)")
-	cmd.Flags().StringVar(&opts.WorkspaceMode, "workspace", "readonly", "Review workspace mode: readonly (default) | isolated")
+	cmd.Flags().StringVar(&opts.WorkspaceMode, "workspace", "readonly", "Verify workspace mode: readonly (default) | isolated")
 	cmd.Flags().StringVar(&opts.OutPath, "out", "", "Write task packet to file (still inject its verbatim content as the sub-agent's first prompt)")
 	cmd.Flags().BoolVar(&opts.JSONOut, "json", false, "Output task packet metadata and body as structured JSON")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Validate and preview task packet without writing --out")
