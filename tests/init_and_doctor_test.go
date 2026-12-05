@@ -78,14 +78,20 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 		}
 	}
 
-	// Generated andon.yaml MUST pass strict shared.LoadConfigFromFile with HasBoard()==false
+	// Generated andon.yaml MUST pass strict shared.LoadConfigFromFile, include design/implement/verify stages, and omit board
 	cfgPath := filepath.Join(repo, "andon.yaml")
+	cfgRaw := string(mustReadFile(t, cfgPath))
+	if strings.Contains(cfgRaw, "board:") {
+		t.Fatalf("generated andon.yaml must not contain board config:\n%s", cfgRaw)
+	}
+	for _, stageKey := range []string{"design:", "implement:", "verify:"} {
+		if !strings.Contains(cfgRaw, stageKey) {
+			t.Fatalf("generated andon.yaml missing stage %q:\n%s", stageKey, cfgRaw)
+		}
+	}
 	cfg, err := shared.LoadConfigFromFile(repo, cfgPath)
 	if err != nil {
 		t.Fatalf("generated andon.yaml failed LoadConfigFromFile: %v", err)
-	}
-	if cfg.HasBoard() {
-		t.Fatal("default generated andon.yaml must have HasBoard() == false")
 	}
 	if cfg.PR.TargetBranch != "develop" {
 		t.Fatalf("expected parsed pr.targetBranch=develop, got %q", cfg.PR.TargetBranch)
@@ -161,21 +167,20 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestInit_BranchFallbackWithBoardAndNoSkills(t *testing.T) {
-	// Case 1: origin/HEAD absent -> falls back to current branch; --with-board uses gh owner
+func TestInit_BranchFallbackAndNoSkills(t *testing.T) {
+	// Case 1: origin/HEAD absent -> falls back to current branch; --no-skills skips skills
 	repo1 := t.TempDir()
 	restore1 := mockGitAndGH(t, repo1, "", "trunk", "AcmeOrg")
 	defer restore1()
 
 	res1, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
-		WithBoard: true,
-		NoSkills:  true,
+		NoSkills: true,
 	})
 	if err != nil {
-		t.Fatalf("initcmd.Run --with-board --no-skills failed: %v", err)
+		t.Fatalf("initcmd.Run --no-skills failed: %v", err)
 	}
-	if res1.TargetBranch != "trunk" || res1.BoardOwner != "AcmeOrg" {
-		t.Fatalf("unexpected branch/owner detection: %+v", res1)
+	if res1.TargetBranch != "trunk" {
+		t.Fatalf("unexpected branch detection: %+v", res1)
 	}
 	if res1.Skills != nil {
 		t.Fatalf("expected nil skills with --no-skills, got %+v", res1.Skills)
@@ -185,32 +190,31 @@ func TestInit_BranchFallbackWithBoardAndNoSkills(t *testing.T) {
 	}
 	cfg1, err := shared.LoadConfigFromFile(repo1, filepath.Join(repo1, "andon.yaml"))
 	if err != nil {
-		t.Fatalf("--with-board andon.yaml failed LoadConfigFromFile: %v", err)
+		t.Fatalf("generated andon.yaml failed LoadConfigFromFile: %v", err)
 	}
-	if !cfg1.HasBoard() || cfg1.Board.Owner != "AcmeOrg" || cfg1.Board.ProjectNumber != 1 {
-		t.Fatalf("unexpected parsed board config: %+v", cfg1.Board)
+	if cfg1.PR.TargetBranch != "trunk" {
+		t.Fatalf("unexpected parsed config: %+v", cfg1)
 	}
 
-	// Case 2: both origin/HEAD and current branch empty -> falls back to "main"; gh fails -> "your-org-or-user"
+	// Case 2: both origin/HEAD and current branch empty -> falls back to "main"
 	repo2 := t.TempDir()
 	restore2 := mockGitAndGH(t, repo2, "", "", "")
 	defer restore2()
 
 	res2, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
-		WithBoard: true,
-		NoSkills:  true,
+		NoSkills: true,
 	})
 	if err != nil {
 		t.Fatalf("fallback init failed: %v", err)
 	}
-	if res2.TargetBranch != "main" || res2.BoardOwner != "your-org-or-user" {
-		t.Fatalf("expected main / your-org-or-user fallbacks, got branch=%q owner=%q", res2.TargetBranch, res2.BoardOwner)
+	if res2.TargetBranch != "main" {
+		t.Fatalf("expected main fallback, got branch=%q", res2.TargetBranch)
 	}
 	cfg2, err := shared.LoadConfigFromFile(repo2, filepath.Join(repo2, "andon.yaml"))
 	if err != nil {
-		t.Fatalf("fallback --with-board andon.yaml failed LoadConfigFromFile: %v", err)
+		t.Fatalf("fallback andon.yaml failed LoadConfigFromFile: %v", err)
 	}
-	if !cfg2.HasBoard() || cfg2.Board.Owner != "your-org-or-user" || cfg2.PR.TargetBranch != "main" {
+	if cfg2.PR.TargetBranch != "main" {
 		t.Fatalf("unexpected fallback parsed config: %+v", cfg2)
 	}
 }
@@ -405,6 +409,16 @@ func TestInit_DryRunCLIAndOutsideGitRepo(t *testing.T) {
 	if !plan.DryRun || plan.Config.Status != workspace.StatusCreated || plan.Hooks.Status != workspace.StatusCreated || plan.Skills == nil || len(plan.Skills.Items) != 5 {
 		t.Fatalf("unexpected init --dry-run plan: %+v", plan)
 	}
+	if strings.Contains(out.String(), "withBoard") || strings.Contains(out.String(), "boardOwner") {
+		t.Fatalf("init --dry-run JSON must not emit board fields, got: %s", out.String())
+	}
+
+	// Removed --with-board flag must be rejected
+	cmdBoardFlag := cli.NewInitCommand()
+	cmdBoardFlag.SetArgs([]string{"--with-board", "--dry-run"})
+	if err := cmdBoardFlag.Execute(); err == nil || !strings.Contains(err.Error(), "unknown flag: --with-board") {
+		t.Fatalf("expected unknown flag error for --with-board, got: %v", err)
+	}
 
 	// Zero disk writes
 	entries, err := os.ReadDir(repo)
@@ -435,22 +449,21 @@ func findCheck(t *testing.T, r *workspace.DoctorReport, name string) workspace.C
 	return workspace.CheckItem{}
 }
 
-func makeHealthyRepo(t *testing.T, withBoard bool) string {
+func makeHealthyRepo(t *testing.T) string {
 	t.Helper()
 	repo := t.TempDir()
 	restore := mockGitAndGH(t, repo, "refs/remotes/origin/main", "main", "TestOrg")
 	defer restore()
-	if _, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{WithBoard: withBoard}); err != nil {
+	if _, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{}); err != nil {
 		t.Fatalf("failed preparing repo via initcmd: %v", err)
 	}
 	return repo
 }
 
-func TestDoctor_HealthyBoardlessAndWithBoard(t *testing.T) {
+func TestDoctor_HealthyRepoNoBoardCheck(t *testing.T) {
 	home := t.TempDir()
 
-	// 1. Healthy boardless repo
-	repoBoardless := makeHealthyRepo(t, false)
+	repo := makeHealthyRepo(t)
 	restore1 := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
 		if name == "gh" && len(args) >= 2 && args[0] == "auth" && args[1] == "status" {
 			return "Logged in to github.com", "", nil
@@ -462,46 +475,20 @@ func TestDoctor_HealthyBoardlessAndWithBoard(t *testing.T) {
 	deps1 := workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 		HomeDir:  func() (string, error) { return home, nil },
-		RepoRoot: func() (string, error) { return repoBoardless, nil },
+		RepoRoot: func() (string, error) { return repo, nil },
 		Getenv:   func(string) string { return "" },
 	}
 	rep1 := workspace.Diagnose(context.Background(), deps1)
-	if rep1.HasFailures() || rep1.Summary.Warn != 0 || rep1.Summary.OK != 5 || rep1.Summary.Skip != 1 {
-		t.Fatalf("expected 5 ok, 1 skip, 0 warn, 0 fail; got summary=%+v checks=%+v", rep1.Summary, rep1.Checks)
+	if rep1.HasFailures() || rep1.Summary.Warn != 0 || rep1.Summary.OK != 5 || rep1.Summary.Skip != 0 {
+		t.Fatalf("expected 5 ok, 0 skip, 0 warn, 0 fail; got summary=%+v checks=%+v", rep1.Summary, rep1.Checks)
 	}
-	if c := findCheck(t, rep1, "board"); c.Status != workspace.CheckSkip {
-		t.Fatalf("expected board skip in boardless mode, got %+v", c)
-	}
-
-	// 2. Healthy repo WITH board connected
-	repoBoard := makeHealthyRepo(t, true)
-	restore2 := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
-		cmdStr := name + " " + strings.Join(args, " ")
-		switch {
-		case cmdStr == "gh auth status":
-			return "Logged in", "", nil
-		case strings.HasPrefix(cmdStr, "gh project view "):
-			return `{"id":"PVT_123"}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project field-list "):
-			return `{"fields":[{"id":"FLD_1","name":"Status","options":[{"id":"O1","name":"Todo"},{"id":"O2","name":"In Progress"},{"id":"O3","name":"Done"}]}]}`, "", nil
-		default:
-			return "", "", errors.New("unexpected command: " + cmdStr)
+	for _, c := range rep1.Checks {
+		if c.Name == "board" {
+			t.Fatalf("andon doctor must not emit a board check, got: %+v", c)
 		}
-	})
-	defer restore2()
-
-	deps2 := workspace.DoctorDeps{
-		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
-		HomeDir:  func() (string, error) { return home, nil },
-		RepoRoot: func() (string, error) { return repoBoard, nil },
-		Getenv:   func(string) string { return "" },
 	}
-	rep2 := workspace.Diagnose(context.Background(), deps2)
-	if rep2.HasFailures() || rep2.Summary.Warn != 0 || rep2.Summary.OK != 6 {
-		t.Fatalf("expected all 6 ok with connected board; got summary=%+v checks=%+v", rep2.Summary, rep2.Checks)
-	}
-	if c := findCheck(t, rep2, "board"); c.Status != workspace.CheckOK {
-		t.Fatalf("expected board ok, got %+v", c)
+	if c := findCheck(t, rep1, "config"); strings.Contains(c.Message, "board=") {
+		t.Fatalf("config check must not mention board=, got: %+v", c)
 	}
 }
 
@@ -524,9 +511,14 @@ func TestDoctor_NonGitDirectorySkipsCleanly(t *testing.T) {
 	if rep.HasFailures() || rep.Summary.Warn != 0 {
 		t.Fatalf("non-git directory should not fail or warn when git/gh ok: summary=%+v checks=%+v", rep.Summary, rep.Checks)
 	}
-	for _, name := range []string{"config", "board", "hooks"} {
+	for _, name := range []string{"config", "hooks"} {
 		if c := findCheck(t, rep, name); c.Status != workspace.CheckSkip {
 			t.Fatalf("expected %s to be skip outside git repo, got %+v", name, c)
+		}
+	}
+	for _, c := range rep.Checks {
+		if c.Name == "board" {
+			t.Fatalf("doctor must not emit board check outside git repo, got %+v", c)
 		}
 	}
 	if c := findCheck(t, rep, "skills"); c.Status != workspace.CheckOK || !strings.Contains(c.Message, "embedded") {
@@ -596,25 +588,19 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 		t.Fatalf("expected config fail for invalid andon.yaml, got %+v", c)
 	}
 
-	// 4. Board connectivity failure -> board fail with projectNumber / gh auth refresh hint
-	repoBoardFail := makeHealthyRepo(t, true)
-	restoreBoardFail := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
-		cmdStr := name + " " + strings.Join(args, " ")
-		if cmdStr == "gh auth status" {
-			return "ok", "", nil
-		}
-		return "", "missing scope project", errors.New("missing scope project")
-	})
-	defer restoreBoardFail()
-
-	repBoardFail := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
+	// 4. Legacy board: block in andon.yaml -> config fail (strict unknown-field error)
+	repoLegacyBoard := makeHealthyRepo(t)
+	if err := os.WriteFile(filepath.Join(repoLegacyBoard, "andon.yaml"), []byte("branches:\n  dev: dev\n  prod: main\nboard:\n  owner: Acme\n  projectNumber: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repLegacyBoard := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
 		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
 		HomeDir:  func() (string, error) { return home, nil },
-		RepoRoot: func() (string, error) { return repoBoardFail, nil },
+		RepoRoot: func() (string, error) { return repoLegacyBoard, nil },
 		Getenv:   func(string) string { return "" },
 	})
-	if c := findCheck(t, repBoardFail, "board"); c.Status != workspace.CheckFail || !strings.Contains(c.Hint, "gh auth refresh -s project") {
-		t.Fatalf("expected board fail with refresh hint, got %+v", c)
+	if c := findCheck(t, repLegacyBoard, "config"); c.Status != workspace.CheckFail || !strings.Contains(c.Message, "field board not found") {
+		t.Fatalf("expected config fail for legacy board field, got %+v", c)
 	}
 }
 
@@ -663,7 +649,7 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 	defer restore()
 
 	// Windows andon.exe path inside hooks.json -> ok
-	repoWinHook := makeHealthyRepo(t, false)
+	repoWinHook := makeHealthyRepo(t)
 	winHooksJSON := `{
   "andon-workflow-gate": {
     "PreToolUse": [
@@ -727,7 +713,7 @@ func TestDoctor_HooksMatchingCrossPlatformAndBrokenJSON(t *testing.T) {
 
 func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 	home := t.TempDir()
-	repo := makeHealthyRepo(t, false)
+	repo := makeHealthyRepo(t)
 
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
 		if name == "gh" && len(args) >= 2 && args[0] == "auth" && args[1] == "status" {
@@ -834,8 +820,8 @@ func TestDoctor_SkillsCRLFDriftAndLegacyGlobalWarningReadOnly(t *testing.T) {
 }
 
 func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
-	// Use a clean temporary repo with valid andon.yaml (no board) + broken hooks.json to verify fail exit + valid JSON output
-	repo := makeHealthyRepo(t, false)
+	// Use a clean temporary repo with valid andon.yaml + broken hooks.json to verify fail exit + valid JSON output
+	repo := makeHealthyRepo(t)
 	fakeHome := t.TempDir()
 	t.Setenv("HOME", fakeHome)
 	t.Setenv("USERPROFILE", fakeHome)
@@ -882,7 +868,7 @@ func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
 	if err := json.Unmarshal(outOK.Bytes(), &parsedOK); err != nil {
 		t.Fatalf("invalid JSON from andon doctor --json: %v\nraw=%s", err, outOK.String())
 	}
-	if parsedOK.HasFailures() || parsedOK.Summary.OK != 5 || parsedOK.Summary.Skip != 1 {
+	if parsedOK.HasFailures() || parsedOK.Summary.OK != 5 || parsedOK.Summary.Skip != 0 {
 		t.Fatalf("unexpected JSON report: %+v", parsedOK)
 	}
 

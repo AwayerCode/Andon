@@ -8,9 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 
-	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -37,35 +35,29 @@ type ImplementOptions struct {
 }
 
 type implementPacketResult struct {
-	issueNumber       int
-	title             string
-	url               string
-	exempt            bool
-	statusSynced      bool
-	statusSyncPlanned bool
-	prompt            string
+	issueNumber int
+	title       string
+	url         string
+	exempt      bool
+	prompt      string
 }
 
-// BuildImplementPacket validates the Issue contract, optionally syncs the board to In Progress,
-// and returns the headless implementation task packet.
-func BuildImplementPacket(ctx context.Context, cfg *shared.Config, issueNum int, syncBoard bool) (string, error) {
-	res, err := prepareImplementPacket(ctx, cfg, issueNum, syncBoard, io.Discard)
+// BuildImplementPacket validates the Issue contract and returns the headless implementation task packet.
+func BuildImplementPacket(ctx context.Context, cfg *shared.Config, issueNum int, _ bool) (string, error) {
+	res, err := prepareImplementPacket(ctx, cfg, issueNum)
 	if err != nil {
 		return "", err
 	}
 	return res.prompt, nil
 }
 
-func prepareImplementPacket(ctx context.Context, cfg *shared.Config, issueNum int, syncBoard bool, errW io.Writer) (implementPacketResult, error) {
+func prepareImplementPacket(ctx context.Context, cfg *shared.Config, issueNum int) (implementPacketResult, error) {
 	var zero implementPacketResult
 	if cfg == nil {
 		return zero, fmt.Errorf("[andon-task] config cannot be nil")
 	}
 	if issueNum <= 0 {
 		return zero, fmt.Errorf("[andon-task] issue# must be a positive integer")
-	}
-	if errW == nil {
-		errW = io.Discard
 	}
 
 	type issueData struct {
@@ -79,30 +71,10 @@ func prepareImplementPacket(ctx context.Context, cfg *shared.Config, issueNum in
 		} `json:"labels"`
 	}
 
-	hasBoard := cfg.HasBoard()
-	var (
-		iss     issueData
-		issErr  error
-		meta    *github.ProjectMeta
-		metaErr error
-		wg      sync.WaitGroup
-	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		iss, issErr = shared.RunJSON[issueData](ctx, cfg.RepoRoot, "gh",
-			"issue", "view", strconv.Itoa(issueNum), "--json", "number,title,body,url,state,labels")
-	}()
-	if syncBoard && hasBoard {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			meta, metaErr = github.LoadProjectMeta(ctx, cfg)
-		}()
-	}
-	wg.Wait()
-	if issErr != nil {
-		return zero, fmt.Errorf("[andon-task] %w", issErr)
+	iss, err := shared.RunJSON[issueData](ctx, cfg.RepoRoot, "gh",
+		"issue", "view", strconv.Itoa(issueNum), "--json", "number,title,body,url,state,labels")
+	if err != nil {
+		return zero, fmt.Errorf("[andon-task] %w", err)
 	}
 	if strings.ToUpper(strings.TrimSpace(iss.State)) != "OPEN" {
 		return zero, fmt.Errorf("[andon-task] Issue #%d state is %q; only OPEN issues can generate task packets", iss.Number, iss.State)
@@ -142,31 +114,16 @@ func prepareImplementPacket(ctx context.Context, cfg *shared.Config, issueNum in
 		"",
 	}, "\n")
 
-	statusSynced := false
-	if syncBoard && hasBoard && !exempt {
-		if metaErr != nil {
-			fmt.Fprintf(errW, "[andon-task][warn] failed to fetch board metadata (continuing to generate task packet): %v\n", metaErr)
-		} else if err := github.AddAndSetStatus(ctx, cfg, iss.URL, "in-progress", meta); err != nil {
-			fmt.Fprintf(errW, "[andon-task][warn] failed to set Issue #%d to In Progress (continuing to generate task packet): %v\n", iss.Number, err)
-		} else {
-			statusSynced = true
-			fmt.Fprintf(errW, "[andon-issue] Synced Issue #%d to Project #%d (%s)\n", iss.Number, cfg.Board.ProjectNumber, cfg.Board.Statuses["in-progress"])
-		}
-	}
-
 	return implementPacketResult{
-		issueNumber:       iss.Number,
-		title:             iss.Title,
-		url:               iss.URL,
-		exempt:            exempt,
-		statusSynced:      statusSynced,
-		statusSyncPlanned: hasBoard && !exempt,
-		prompt:            prompt,
+		issueNumber: iss.Number,
+		title:       iss.Title,
+		url:         iss.URL,
+		exempt:      exempt,
+		prompt:      prompt,
 	}, nil
 }
 
-// RunImplement validates the Issue contract, optionally syncs the board to In Progress,
-// and emits the headless implementation task packet.
+// RunImplement validates the Issue contract and emits the headless implementation task packet.
 func RunImplement(ctx context.Context, opts ImplementOptions) error {
 	outW := opts.Stdout
 	if outW == nil {
@@ -185,7 +142,7 @@ func RunImplement(ctx context.Context, opts ImplementOptions) error {
 		return fmt.Errorf("[andon-task] %w", err)
 	}
 
-	res, err := prepareImplementPacket(ctx, cfg, issueNum, !opts.DryRun, errW)
+	res, err := prepareImplementPacket(ctx, cfg, issueNum)
 	if err != nil {
 		return err
 	}
@@ -193,14 +150,13 @@ func RunImplement(ctx context.Context, opts ImplementOptions) error {
 	outPath := strings.TrimSpace(opts.OutPath)
 	if opts.DryRun {
 		payload := map[string]any{
-			"dryRun":            true,
-			"issue":             res.issueNumber,
-			"title":             res.title,
-			"url":               res.url,
-			"exempt":            res.exempt,
-			"statusSyncPlanned": res.statusSyncPlanned,
-			"promptBytes":       len(res.prompt),
-			"prompt":            res.prompt,
+			"dryRun":      true,
+			"issue":       res.issueNumber,
+			"title":       res.title,
+			"url":         res.url,
+			"exempt":      res.exempt,
+			"promptBytes": len(res.prompt),
+			"prompt":      res.prompt,
 		}
 		if outPath != "" {
 			payload["outPath"] = outPath
@@ -216,12 +172,11 @@ func RunImplement(ctx context.Context, opts ImplementOptions) error {
 
 	if opts.JSONOut {
 		payload := map[string]any{
-			"issue":        res.issueNumber,
-			"title":        res.title,
-			"url":          res.url,
-			"exempt":       res.exempt,
-			"statusSynced": res.statusSynced,
-			"promptBytes":  len(res.prompt),
+			"issue":       res.issueNumber,
+			"title":       res.title,
+			"url":         res.url,
+			"exempt":      res.exempt,
+			"promptBytes": len(res.prompt),
 		}
 		if outPath != "" {
 			payload["outPath"] = outPath

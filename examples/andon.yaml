@@ -16,26 +16,21 @@ auto:
     model: ""        # Optional: model override (empty uses agent default)
     effort: ""       # Optional: thinking level (low | medium | high | xhigh | max)
   stages:            # Optional: per-stage overrides; empty fields inherit auto.default
+    design:
+      agent: ""
+      model: ""
+      effort: ""
+      # timeout: 15m # Optional: per-stage ceiling override (min 1m)
     implement:       # Used for both initial implementation and rework fixes
       agent: ""
       model: ""
       effort: ""
       # timeout: 25m # Optional: per-stage ceiling override (min 1m; defaults: implement=25m, fix=15m)
-    review:
+    verify:          # Legacy alias `review` is also accepted for backwards compatibility
       agent: ""
       model: ""
       effort: ""
-      # timeout: 10m # Optional: per-stage ceiling override (min 1m; default: review=10m)
-
-# Optional: GitHub Projects board sync configuration; omit this block when not using a board
-board:
-  owner: your-org-or-user
-  projectNumber: 1
-  statusField: Status
-  statuses:
-    todo: Todo
-    in-progress: In Progress
-    done: Done
+      # timeout: 10m # Optional: per-stage ceiling override (min 1m; default: verify=10m)
 
 # Optional: relative dependency directories to CoW-clone in parallel via `andon worktree setup`
 worktree:

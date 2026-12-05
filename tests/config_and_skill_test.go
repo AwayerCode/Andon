@@ -30,7 +30,7 @@ func TestLoadRepoConfigAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed loading examples/andon.yaml: %v", err)
 	}
-	if cfg.Board.ProjectNumber <= 0 || cfg.PR.TargetBranch == "" {
+	if cfg.PR.TargetBranch == "" || cfg.Branches.Dev == "" || cfg.Branches.Prod == "" {
 		t.Fatalf("unexpected config values: %+v", cfg)
 	}
 	if len(cfg.Worktree.CloneDirs) != 2 {
@@ -46,28 +46,30 @@ func TestLoadRepoConfigAndValidation(t *testing.T) {
 		return shared.LoadConfigFromFile(tmpDir, p)
 	}
 
-	const baseValid = `board:
-  owner: " A "
-  projectNumber: 1
-  statusField: " Status "
-  statuses: { todo: " Todo ", in-progress: " In Progress ", done: " Done " }
-issue:
+	const baseValid = `issue:
   contract: { scope: [a] }
 pr:
   targetBranch: dev
   contract: { issue: "#1" }
 `
 
-	// Valid config without worktree section and with trimmed board statuses
+	// Valid config without worktree section
 	trimmedCfg, err := writeAndLoad("trimmed.yaml", baseValid)
 	if err != nil {
-		t.Fatalf("unexpected error loading valid trimmed yaml: %v", err)
-	}
-	if trimmedCfg.Board.Statuses["todo"] != "Todo" || trimmedCfg.Board.Statuses["in-progress"] != "In Progress" {
-		t.Fatalf("expected trimmed status values, got: %+v", trimmedCfg.Board.Statuses)
+		t.Fatalf("unexpected error loading valid yaml: %v", err)
 	}
 	if len(trimmedCfg.Worktree.CloneDirs) != 0 {
 		t.Fatalf("expected empty cloneDirs when worktree omitted, got: %+v", trimmedCfg.Worktree.CloneDirs)
+	}
+
+	// Deprecated board section must fail fast (KnownFields(true))
+	if _, err := writeAndLoad("legacy-board.yaml", baseValid+`board:
+  owner: A
+  projectNumber: 1
+  statusField: Status
+  statuses: { todo: Todo, in-progress: In Progress, done: Done }
+`); err == nil || !strings.Contains(err.Error(), "field board not found") {
+		t.Fatalf("expected deprecated board section to fail strict YAML parsing, got: %v", err)
 	}
 
 	// Legacy agent section must fail fast (KnownFields(true))
@@ -201,10 +203,12 @@ pr:
 		})
 	}
 
-	// Valid per-stage timeout cases + EffectiveStageTimeout precedence
+	// Valid per-stage timeout cases + EffectiveStageTimeout precedence (design / implement / fix / verify / review)
 	cStage, err := writeAndLoad("good-per-stage-timeout.yaml", baseValid+`auto:
   stageTimeout: 18m
   stages:
+    design:
+      timeout: " 12m "
     implement:
       timeout: " 25m "
     review:
@@ -213,11 +217,17 @@ pr:
 	if err != nil {
 		t.Fatalf("expected valid per-stage timeouts to pass, got: %v", err)
 	}
+	if cStage.Auto.Stages.Design.Timeout != "12m" {
+		t.Fatalf("expected trimmed design timeout 12m, got %q", cStage.Auto.Stages.Design.Timeout)
+	}
 	if cStage.Auto.Stages.Implement.Timeout != "25m" {
 		t.Fatalf("expected trimmed implement timeout 25m, got %q", cStage.Auto.Stages.Implement.Timeout)
 	}
 	if cStage.Auto.Stages.Review.Timeout != "1m" {
 		t.Fatalf("expected review timeout 1m, got %q", cStage.Auto.Stages.Review.Timeout)
+	}
+	if got := cStage.Auto.EffectiveStageTimeout("design"); got != "12m" {
+		t.Fatalf("expected EffectiveStageTimeout(design)=12m, got %q", got)
 	}
 	if got := cStage.Auto.EffectiveStageTimeout("implement"); got != "25m" {
 		t.Fatalf("expected EffectiveStageTimeout(implement)=25m, got %q", got)
@@ -228,8 +238,30 @@ pr:
 	if got := cStage.Auto.EffectiveStageTimeout("review"); got != "1m" {
 		t.Fatalf("expected EffectiveStageTimeout(review)=1m, got %q", got)
 	}
+	if got := cStage.Auto.EffectiveStageTimeout("verify"); got != "1m" {
+		t.Fatalf("expected EffectiveStageTimeout(verify) fallback to legacy review=1m, got %q", got)
+	}
 	if got := cStage.Auto.EffectiveStageTimeout("close"); got != "18m" {
 		t.Fatalf("expected EffectiveStageTimeout(close) fallback to stageTimeout=18m, got %q", got)
+	}
+
+	// Verify precedence: stages.verify.timeout > stages.review.timeout > auto.stageTimeout
+	cVerifyPrec, err := writeAndLoad("verify-precedence-timeout.yaml", baseValid+`auto:
+  stageTimeout: 18m
+  stages:
+    verify:
+      timeout: " 9m "
+    review:
+      timeout: 5m
+`)
+	if err != nil {
+		t.Fatalf("expected verify+review timeouts to pass, got: %v", err)
+	}
+	if got := cVerifyPrec.Auto.EffectiveStageTimeout("verify"); got != "9m" {
+		t.Fatalf("expected EffectiveStageTimeout(verify)=9m (verify > review), got %q", got)
+	}
+	if got := cVerifyPrec.Auto.EffectiveStageTimeout("review"); got != "9m" {
+		t.Fatalf("expected EffectiveStageTimeout(review)=9m (verify > review), got %q", got)
 	}
 
 	// Invalid per-stage timeout and unknown key cases
@@ -237,11 +269,15 @@ pr:
 		name string
 		yaml string
 	}{
+		{"design_below_1m", "auto:\n  stages:\n    design:\n      timeout: 59s\n"},
+		{"design_unparseable", "auto:\n  stages:\n    design:\n      timeout: bad\n"},
 		{"implement_below_1m", "auto:\n  stages:\n    implement:\n      timeout: 59s\n"},
 		{"implement_zero", "auto:\n  stages:\n    implement:\n      timeout: 0s\n"},
 		{"implement_negative", "auto:\n  stages:\n    implement:\n      timeout: -2m\n"},
 		{"implement_unparseable", "auto:\n  stages:\n    implement:\n      timeout: bad\n"},
 		{"implement_whitespace", "auto:\n  stages:\n    implement:\n      timeout: \"   \"\n"},
+		{"verify_below_1m", "auto:\n  stages:\n    verify:\n      timeout: 30s\n"},
+		{"verify_unparseable", "auto:\n  stages:\n    verify:\n      timeout: nope\n"},
 		{"review_below_1m", "auto:\n  stages:\n    review:\n      timeout: 30s\n"},
 		{"review_unparseable", "auto:\n  stages:\n    review:\n      timeout: nope\n"},
 		{"unknown_stage_key", "auto:\n  stages:\n    fix:\n      timeout: 15m\n"},
@@ -549,6 +585,53 @@ auto:
 	revEff := cfg.Auto.EffectiveStageAgent("review")
 	if revEff.Agent != "codex" || revEff.Model != "o3" || revEff.Effort != "high" {
 		t.Fatalf("expected review stage override, got %+v", revEff)
+	}
+	verFallbackEff := cfg.Auto.EffectiveStageAgent("verify")
+	if verFallbackEff != revEff {
+		t.Fatalf("expected verify to fall back to legacy review stage %+v, got %+v", revEff, verFallbackEff)
+	}
+
+	// Verify design + verify > review precedence in EffectiveStageAgent
+	stagePrecedencePath := filepath.Join(mainDir, "stage-precedence.yaml")
+	stagePrecedenceYAML := `branches:
+  dev: dev
+  prod: main
+auto:
+  default:
+    agent: agy
+    model: gemini-2.5-pro
+    effort: medium
+  stages:
+    design:
+      agent: claude
+      model: opus
+      effort: max
+    implement:
+      effort: high
+    review:
+      agent: codex
+      model: o3
+      effort: low
+    verify:
+      model: o4-mini
+      effort: high
+`
+	if err := os.WriteFile(stagePrecedencePath, []byte(stagePrecedenceYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stagePrecCfg, err := shared.LoadConfigFromFile(mainDir, stagePrecedencePath)
+	if err != nil {
+		t.Fatalf("stage precedence config failed to load: %v", err)
+	}
+	if desEff := stagePrecCfg.Auto.EffectiveStageAgent("design"); desEff.Agent != "claude" || desEff.Model != "opus" || desEff.Effort != "max" {
+		t.Fatalf("expected design stage override, got %+v", desEff)
+	}
+	// verify overrides model/effort over review while inheriting agent from review (> default)
+	if verEff := stagePrecCfg.Auto.EffectiveStageAgent("verify"); verEff.Agent != "codex" || verEff.Model != "o4-mini" || verEff.Effort != "high" {
+		t.Fatalf("expected verify > review > default precedence, got %+v", verEff)
+	}
+	if revAliasEff := stagePrecCfg.Auto.EffectiveStageAgent("review"); revAliasEff.Agent != "codex" || revAliasEff.Model != "o4-mini" || revAliasEff.Effort != "high" {
+		t.Fatalf("expected review query to honor verify > review precedence, got %+v", revAliasEff)
 	}
 
 	// 2. Child worktree without local andon.yaml falls back to main repo andon.yaml in both shared.LoadConfig and hook.

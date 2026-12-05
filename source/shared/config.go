@@ -35,8 +35,10 @@ type AgentRoleConfig struct {
 }
 
 type AutoStagesConfig struct {
+	Design    AgentRoleConfig `yaml:"design"`
 	Implement AgentRoleConfig `yaml:"implement"`
-	Review    AgentRoleConfig `yaml:"review"`
+	Verify    AgentRoleConfig `yaml:"verify"`
+	Review    AgentRoleConfig `yaml:"review"` // Legacy backwards-compatible alias for verify
 }
 
 type AutoConfig struct {
@@ -51,15 +53,22 @@ type AutoConfig struct {
 }
 
 // EffectiveStageTimeout resolves the configured wall-clock ceiling string for a stage.
-// Precedence: auto.stages.<implement|review>.timeout > auto.stageTimeout > auto.default.timeout.
-// Rework fixes ("fix") share stages.implement, matching EffectiveStageAgent.
+// Precedence: auto.stages.<design|implement|verify|review>.timeout > auto.stageTimeout > auto.default.timeout.
+// Rework fixes ("fix") share stages.implement, and "verify"/"review" resolve stages.verify > stages.review.
 func (a AutoConfig) EffectiveStageTimeout(stage string) string {
 	switch strings.ToLower(strings.TrimSpace(stage)) {
+	case "design":
+		if s := strings.TrimSpace(a.Stages.Design.Timeout); s != "" {
+			return s
+		}
 	case "implement", "fix":
 		if s := strings.TrimSpace(a.Stages.Implement.Timeout); s != "" {
 			return s
 		}
-	case "review":
+	case "verify", "review":
+		if s := strings.TrimSpace(a.Stages.Verify.Timeout); s != "" {
+			return s
+		}
 		if s := strings.TrimSpace(a.Stages.Review.Timeout); s != "" {
 			return s
 		}
@@ -78,34 +87,33 @@ func (a AutoConfig) AutoCloseEnabled() bool {
 	return *a.Close
 }
 
-// EffectiveStageAgent merges stage-specific overrides over auto.default.
-// Rework fixes ("fix") are part of the implementation stage and use stages.implement.
-func (a AutoConfig) EffectiveStageAgent(stage string) AgentRoleConfig {
-	out := a.Default
-	var over AgentRoleConfig
-	switch strings.ToLower(strings.TrimSpace(stage)) {
-	case "implement", "fix":
-		over = a.Stages.Implement
-	case "review":
-		over = a.Stages.Review
-	}
+func applyAgentRoleOverride(dst *AgentRoleConfig, over AgentRoleConfig) {
 	if s := strings.TrimSpace(over.Agent); s != "" {
-		out.Agent = s
+		dst.Agent = s
 	}
 	if s := strings.TrimSpace(over.Model); s != "" {
-		out.Model = s
+		dst.Model = s
 	}
 	if s := strings.TrimSpace(over.Effort); s != "" {
-		out.Effort = s
+		dst.Effort = s
 	}
-	return out
 }
 
-type BoardConfig struct {
-	Owner         string            `yaml:"owner"`
-	ProjectNumber int               `yaml:"projectNumber"`
-	StatusField   string            `yaml:"statusField"`
-	Statuses      map[string]string `yaml:"statuses"`
+// EffectiveStageAgent merges stage-specific overrides over auto.default.
+// Rework fixes ("fix") are part of the implementation stage and use stages.implement.
+// Verification stages ("verify" / legacy "review") resolve stages.verify > stages.review > auto.default.
+func (a AutoConfig) EffectiveStageAgent(stage string) AgentRoleConfig {
+	out := a.Default
+	switch strings.ToLower(strings.TrimSpace(stage)) {
+	case "design":
+		applyAgentRoleOverride(&out, a.Stages.Design)
+	case "implement", "fix":
+		applyAgentRoleOverride(&out, a.Stages.Implement)
+	case "verify", "review":
+		applyAgentRoleOverride(&out, a.Stages.Review)
+		applyAgentRoleOverride(&out, a.Stages.Verify)
+	}
+	return out
 }
 
 type IssueConfig struct {
@@ -131,7 +139,6 @@ type Config struct {
 	MinVersion string         `yaml:"minVersion,omitempty"`
 	Branches   BranchesConfig `yaml:"branches,omitempty"`
 	Auto       AutoConfig     `yaml:"auto,omitempty"`
-	Board      *BoardConfig   `yaml:"board,omitempty"`
 	Issue      IssueConfig    `yaml:"issue,omitempty"`
 	PR         PRConfig       `yaml:"pr,omitempty"`
 	Worktree   WorktreeConfig `yaml:"worktree,omitempty"`
@@ -147,11 +154,6 @@ func (c *Config) IsProtectedBranch(branch string) bool {
 		return true
 	}
 	return false
-}
-
-// HasBoard reports whether GitHub Project board synchronization is configured.
-func (c *Config) HasBoard() bool {
-	return c != nil && c.Board != nil
 }
 
 func (c *Config) IsIssueExempt(labels []string) bool {
@@ -208,9 +210,6 @@ func LoadConfigFromFile(repoRoot, configPath string) (*Config, error) {
 	if err := dec.Decode(&cfg); err != nil && err != io.EOF {
 		return nil, fmt.Errorf("[andon-config] failed to parse %s: %w", configPath, err)
 	}
-	if cfg.Board != nil && isEmptyBoardMapping(raw) {
-		cfg.Board = nil
-	}
 	cfg.RepoRoot = repoRoot
 	cfg.ConfigPath = configPath
 	if err := validateConfig(&cfg); err != nil {
@@ -219,58 +218,11 @@ func LoadConfigFromFile(repoRoot, configPath string) (*Config, error) {
 	return &cfg, nil
 }
 
-// isEmptyBoardMapping reports whether raw YAML sets top-level `board` to an explicit empty mapping `{}`.
-func isEmptyBoardMapping(raw []byte) bool {
-	var doc yaml.Node
-	if err := yaml.Unmarshal(raw, &doc); err != nil {
-		return false
-	}
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
-		return false
-	}
-	root := doc.Content[0]
-	if root.Kind != yaml.MappingNode {
-		return false
-	}
-	for i := 0; i+1 < len(root.Content); i += 2 {
-		if root.Content[i].Value == "board" {
-			val := root.Content[i+1]
-			for val.Kind == yaml.AliasNode && val.Alias != nil {
-				val = val.Alias
-			}
-			return val.Kind == yaml.MappingNode && len(val.Content) == 0
-		}
-	}
-	return false
-}
-
 func validateConfig(cfg *Config) error {
 	cfg.MinVersion = strings.TrimSpace(cfg.MinVersion)
 	if cfg.MinVersion != "" {
 		if err := CheckMinVersion(Version, cfg.MinVersion); err != nil {
 			return fmt.Errorf("[andon-config] %w", err)
-		}
-	}
-
-	if cfg.Board != nil {
-		cfg.Board.Owner = strings.TrimSpace(cfg.Board.Owner)
-		cfg.Board.StatusField = strings.TrimSpace(cfg.Board.StatusField)
-		if cfg.Board.Owner == "" {
-			return fmt.Errorf("[andon-config] andon.yaml is missing board.owner")
-		}
-		if cfg.Board.ProjectNumber <= 0 {
-			return fmt.Errorf("[andon-config] andon.yaml board.projectNumber must be a positive integer")
-		}
-		if cfg.Board.StatusField == "" {
-			return fmt.Errorf("[andon-config] andon.yaml is missing board.statusField")
-		}
-		for k, v := range cfg.Board.Statuses {
-			cfg.Board.Statuses[k] = strings.TrimSpace(v)
-		}
-		for _, k := range []string{"todo", "in-progress", "done"} {
-			if cfg.Board.Statuses[k] == "" {
-				return fmt.Errorf("[andon-config] andon.yaml is missing board.statuses.%s", k)
-			}
 		}
 	}
 
@@ -377,7 +329,13 @@ func validateConfig(cfg *Config) error {
 	if err := validateAgentRole("auto.default", &cfg.Auto.Default); err != nil {
 		return err
 	}
+	if err := validateAgentRole("auto.stages.design", &cfg.Auto.Stages.Design); err != nil {
+		return err
+	}
 	if err := validateAgentRole("auto.stages.implement", &cfg.Auto.Stages.Implement); err != nil {
+		return err
+	}
+	if err := validateAgentRole("auto.stages.verify", &cfg.Auto.Stages.Verify); err != nil {
 		return err
 	}
 	if err := validateAgentRole("auto.stages.review", &cfg.Auto.Stages.Review); err != nil {

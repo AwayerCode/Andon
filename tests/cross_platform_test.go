@@ -326,12 +326,7 @@ func TestHookEvaluate_FastPathUppercaseLazyLoad(t *testing.T) {
 
 func TestValidateCloneDirs_RejectsWindowsDrivePrefixCrossPlatform(t *testing.T) {
 	tmpDir := t.TempDir()
-	const baseValid = `board:
-  owner: "A"
-  projectNumber: 1
-  statusField: "Status"
-  statuses: { todo: "Todo", in-progress: "In Progress", done: "Done" }
-issue:
+	const baseValid = `issue:
   contract: { scope: [a] }
 pr:
   targetBranch: main

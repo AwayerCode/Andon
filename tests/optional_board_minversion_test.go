@@ -3,7 +3,6 @@ package tests
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/AwayerCode/Andon/source/cli"
-	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/hook"
 	"github.com/AwayerCode/Andon/source/shared"
 )
@@ -200,79 +198,29 @@ pr:
     issue: "#1"
 `
 
-	// 1. Omitted board, null board, and empty mapping board: {} all pass with HasBoard() == false
-	for _, tc := range []struct {
-		name string
-		yaml string
-	}{
-		{"omitted", coreValid},
-		{"null", "board: null\n" + coreValid},
-		{"empty_scalar", "board:\n" + coreValid},
-		{"empty_map", "board: {}\n" + coreValid},
-	} {
-		t.Run("boardless_"+tc.name, func(t *testing.T) {
-			cfg, err := writeAndLoad("boardless-"+tc.name+".yaml", tc.yaml)
-			if err != nil {
-				t.Fatalf("expected boardless config (%s) to pass, got: %v", tc.name, err)
-			}
-			if cfg.HasBoard() || cfg.Board != nil {
-				t.Fatalf("expected HasBoard()==false and Board==nil, got: %+v", cfg.Board)
-			}
-		})
+	// 1. Omitting board passes strict config validation
+	if _, err := writeAndLoad("valid-no-board.yaml", coreValid); err != nil {
+		t.Fatalf("expected board-free config to pass, got: %v", err)
 	}
 
-	// nil *Config HasBoard() safety
-	var nilCfg *shared.Config
-	if nilCfg.HasBoard() {
-		t.Fatal("nil *Config.HasBoard() must return false")
-	}
-
-	// 2. Partial board configs MUST all fail strict validation
-	partialCases := []struct {
-		name        string
-		boardYAML   string
-		wantErrPart string
+	// 2. Any `board:` block (empty, null, partial, or populated) MUST fail strict unknown-field YAML parsing
+	boardCases := []struct {
+		name      string
+		boardYAML string
 	}{
+		{"null", "board: null\n"},
+		{"empty_scalar", "board:\n"},
+		{"empty_map", "board: {}\n"},
+		{"partial", "board:\n  owner: MyOrg\n"},
 		{
-			name:        "only_projectNumber_zero",
-			boardYAML:   "board:\n  projectNumber: 0\n",
-			wantErrPart: "board.owner",
-		},
-		{
-			name:        "only_empty_owner",
-			boardYAML:   "board:\n  owner: \"\"\n",
-			wantErrPart: "board.owner",
-		},
-		{
-			name:        "only_owner",
-			boardYAML:   "board:\n  owner: MyOrg\n",
-			wantErrPart: "board.projectNumber",
-		},
-		{
-			name:        "owner_and_nonpositive_projectNumber",
-			boardYAML:   "board:\n  owner: MyOrg\n  projectNumber: 0\n",
-			wantErrPart: "board.projectNumber",
-		},
-		{
-			name:        "missing_statusField",
-			boardYAML:   "board:\n  owner: MyOrg\n  projectNumber: 3\n",
-			wantErrPart: "board.statusField",
-		},
-		{
-			name:        "missing_statuses_done",
-			boardYAML:   "board:\n  owner: MyOrg\n  projectNumber: 3\n  statusField: Status\n  statuses:\n    todo: Todo\n    in-progress: In Progress\n",
-			wantErrPart: "board.statuses.done",
-		},
-		{
-			name:        "unknown_field_inside_board",
-			boardYAML:   "board:\n  unknownBoardKey: 123\n",
-			wantErrPart: "unknownBoardKey",
+			"full_legacy",
+			"board:\n  owner: MyOrg\n  projectNumber: 3\n  statusField: Status\n  statuses:\n    todo: Todo\n    in-progress: In Progress\n    done: Done\n",
 		},
 	}
-	for _, tc := range partialCases {
-		t.Run("partial_board_"+tc.name, func(t *testing.T) {
-			if _, err := writeAndLoad("partial-"+tc.name+".yaml", tc.boardYAML+coreValid); err == nil || !strings.Contains(err.Error(), tc.wantErrPart) {
-				t.Fatalf("expected error containing %q, got: %v", tc.wantErrPart, err)
+	for _, tc := range boardCases {
+		t.Run("reject_board_"+tc.name, func(t *testing.T) {
+			if _, err := writeAndLoad("board-"+tc.name+".yaml", tc.boardYAML+coreValid); err == nil || !strings.Contains(err.Error(), "field board not found") {
+				t.Fatalf("expected strict unknown-field error for board (%s), got: %v", tc.name, err)
 			}
 		})
 	}
@@ -340,32 +288,7 @@ pr:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.HasBoard() {
-		t.Fatal("setupBoardlessTestRepo expected HasBoard() == false")
-	}
 	return repoRoot, cfg
-}
-
-func TestBoardHelpers_DefensiveNilBoardGuard(t *testing.T) {
-	_, cfg := setupBoardlessTestRepo(t)
-	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
-		t.Fatalf("unexpected external command when board is unconfigured: %s %v", name, args)
-		return "", "", errors.New("unexpected")
-	})
-	defer restore()
-
-	if _, err := github.LoadProjectMeta(context.Background(), cfg); err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
-		t.Fatalf("LoadProjectMeta expected clear board error, got: %v", err)
-	}
-	if err := github.AddAndSetStatus(context.Background(), cfg, "https://github.com/o/r/issues/1", "todo", nil); err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
-		t.Fatalf("AddAndSetStatus expected clear board error, got: %v", err)
-	}
-	if _, err := github.LoadProjectMeta(context.Background(), nil); err == nil {
-		t.Fatal("LoadProjectMeta(nil) expected error")
-	}
-	if err := github.AddAndSetStatus(context.Background(), nil, "https://github.com/o/r/issues/1", "todo", nil); err == nil {
-		t.Fatal("AddAndSetStatus(nil) expected error")
-	}
 }
 
 func TestBoardlessMode_IssueCommands(t *testing.T) {
@@ -411,7 +334,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 		t.Fatalf("expected invalid contract to fail in boardless mode, got: %v", err)
 	}
 
-	// 2. issue create --dry-run skips board, has status: null, no gh project commands
+	// 2. issue create --dry-run emits no gh project commands
 	stdout, stderr, err := captureOutputs(t, func() error {
 		c := cli.NewIssueCommand()
 		c.SetArgs([]string{"create", "--title", "Boardless Dry", "--body-file", bodyPath, "--dry-run"})
@@ -421,20 +344,19 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 		t.Fatalf("issue create --dry-run failed: %v", err)
 	}
 	if stderr != "" {
-		t.Fatalf("expected empty stderr when --status not explicitly set, got: %q", stderr)
+		t.Fatalf("expected empty stderr, got: %q", stderr)
 	}
 	var dryPayload struct {
 		DryRun   bool       `json:"dryRun"`
 		Action   string     `json:"action"`
 		Exempt   bool       `json:"exempt"`
-		Status   any        `json:"status"`
 		Commands [][]string `json:"commands"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &dryPayload); err != nil {
 		t.Fatalf("invalid dry-run JSON %q: %v", stdout, err)
 	}
-	if !dryPayload.DryRun || dryPayload.Status != nil || len(dryPayload.Commands) != 1 {
-		t.Fatalf("unexpected boardless dry-run payload: %+v", dryPayload)
+	if !dryPayload.DryRun || len(dryPayload.Commands) != 1 {
+		t.Fatalf("unexpected dry-run payload: %+v", dryPayload)
 	}
 	for _, cmd := range dryPayload.Commands {
 		if len(cmd) >= 2 && cmd[0] == "gh" && cmd[1] == "project" {
@@ -442,7 +364,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 		}
 	}
 
-	// 3. issue create real run skips board sync and prints clear message
+	// 3. issue create real run creates issue without any board references
 	stdout, stderr, err = captureOutputs(t, func() error {
 		c := cli.NewIssueCommand()
 		c.SetArgs([]string{"create", "--title", "Boardless Real", "--body-file", bodyPath})
@@ -451,65 +373,56 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("issue create failed: %v", err)
 	}
-	if !strings.Contains(stdout, "no board configured") || !strings.Contains(stdout, "issues/101") {
+	if !strings.Contains(stdout, "[andon-issue] Created Issue:") || !strings.Contains(stdout, "issues/101") || strings.Contains(stdout, "Project #") {
 		t.Fatalf("unexpected stdout: %q", stdout)
 	}
 	if stderr != "" {
 		t.Fatalf("unexpected stderr: %q", stderr)
 	}
 
-	// 4. issue create with explicit --status warns gently on stderr without blocking
-	stdout, stderr, err = captureOutputs(t, func() error {
-		c := cli.NewIssueCommand()
-		c.SetArgs([]string{"create", "--title", "Boardless Explicit Status", "--body-file", bodyPath, "--status", "done"})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("issue create with explicit --status should not fail in boardless mode, got: %v", err)
-	}
-	if !strings.Contains(stderr, "andon.yaml.board is not configured") {
-		t.Fatalf("expected gentle stderr warning for explicit --status, got: %q", stderr)
-	}
-	if !strings.Contains(stdout, "issues/101") {
-		t.Fatalf("unexpected stdout: %q", stdout)
+	// 4. issue create rejects removed --status flag
+	cStatusFlag := cli.NewIssueCommand()
+	cStatusFlag.SetArgs([]string{"create", "--title", "Removed Status Flag", "--body-file", bodyPath, "--status", "done"})
+	if err := cStatusFlag.Execute(); err == nil || !strings.Contains(err.Error(), "unknown flag: --status") {
+		t.Fatalf("expected unknown flag error for --status, got: %v", err)
 	}
 
-	// 5. issue create with exempt label does not panic or reference Project #0
+	// 5. issue create with exempt label creates cleanly without Project references
 	stdout, _, err = captureOutputs(t, func() error {
 		c := cli.NewIssueCommand()
 		c.SetArgs([]string{"create", "--title", "Boardless Exempt", "--body-file", badBodyPath, "--label", "exempt:trivial"})
 		return c.Execute()
 	})
 	if err != nil {
-		t.Fatalf("exempt issue create failed in boardless mode: %v", err)
+		t.Fatalf("exempt issue create failed: %v", err)
 	}
-	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "no board configured") {
-		t.Fatalf("unexpected exempt stdout in boardless mode: %q", stdout)
+	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "Created exempt Issue:") {
+		t.Fatalf("unexpected exempt stdout: %q", stdout)
 	}
 
-	// 6. issue update works cleanly in boardless mode
+	// 6. issue update works cleanly
 	stdout, _, err = captureOutputs(t, func() error {
 		c := cli.NewIssueCommand()
 		c.SetArgs([]string{"update", "101", "--body-file", bodyPath})
 		return c.Execute()
 	})
 	if err != nil {
-		t.Fatalf("issue update failed in boardless mode: %v", err)
+		t.Fatalf("issue update failed: %v", err)
 	}
 	if !strings.Contains(stdout, "Updated Issue #101") {
 		t.Fatalf("unexpected issue update stdout: %q", stdout)
 	}
 
-	// 7. issue status returns clear error without making any gh calls
+	// 7. removed `issue status` subcommand is rejected without calling gh
 	ghCallsBeforeStatus := len(ghCalls)
 	cStatus := cli.NewIssueCommand()
 	cStatus.SetArgs([]string{"status", "101", "done"})
 	err = cStatus.Execute()
-	if err == nil || !strings.Contains(err.Error(), "andon.yaml.board") {
-		t.Fatalf("issue status expected boardless error, got: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "unknown command") {
+		t.Fatalf("expected unknown command error for removed `issue status`, got: %v", err)
 	}
 	if len(ghCalls) != ghCallsBeforeStatus {
-		t.Fatalf("issue status must not call gh when board is unconfigured, calls=%v", ghCalls[ghCallsBeforeStatus:])
+		t.Fatalf("removed `issue status` must not call gh, calls=%v", ghCalls[ghCallsBeforeStatus:])
 	}
 }
 
@@ -575,7 +488,7 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 		}
 	}
 
-	// 2. pr close real run succeeds without board sync and prints adapted message
+	// 2. pr close real run succeeds without board sync and prints clean message
 	stdout, stderr, err := captureOutputs(t, func() error {
 		c := cli.NewPRCommand()
 		c.SetArgs([]string{"close", "77", "88"})
@@ -584,14 +497,14 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pr close failed: %v", err)
 	}
-	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "no board configured") {
+	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "Issue #77 closed.") {
 		t.Fatalf("unexpected pr close stdout: %q", stdout)
 	}
 	if stderr != "" {
 		t.Fatalf("unexpected pr close stderr: %q", stderr)
 	}
 
-	// 3. pr close with exempt issue in boardless mode also succeeds cleanly
+	// 3. pr close with exempt issue also succeeds cleanly
 	issueLabelsJSON = `[{"name":"exempt:trivial"}]`
 	stdout, _, err = captureOutputs(t, func() error {
 		c := cli.NewPRCommand()
@@ -602,11 +515,11 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("pr close exempt issue failed: %v", err)
 	}
-	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "exempt Issue #77") {
+	if strings.Contains(stdout, "Project #") || !strings.Contains(stdout, "exempt Issue #77 closed.") {
 		t.Fatalf("unexpected pr close exempt stdout: %q", stdout)
 	}
 
-	// 4. task implement --dry-run reports statusSyncPlanned=false
+	// 4. task implement --dry-run succeeds cleanly without board sync fields
 	stdout, stderr, err = captureOutputs(t, func() error {
 		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"implement", "77", "--dry-run"})
@@ -618,18 +531,18 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 	if stderr != "" {
 		t.Fatalf("unexpected task implement --dry-run stderr: %q", stderr)
 	}
-	var taskDry struct {
-		DryRun            bool `json:"dryRun"`
-		StatusSyncPlanned bool `json:"statusSyncPlanned"`
-	}
+	var taskDry map[string]any
 	if err := json.Unmarshal([]byte(stdout), &taskDry); err != nil {
 		t.Fatalf("invalid task dry-run JSON %q: %v", stdout, err)
 	}
-	if !taskDry.DryRun || taskDry.StatusSyncPlanned {
-		t.Fatalf("expected statusSyncPlanned=false in boardless mode, got: %+v", taskDry)
+	if taskDry["dryRun"] != true {
+		t.Fatalf("expected dryRun=true, got: %+v", taskDry)
+	}
+	if _, hasSync := taskDry["statusSyncPlanned"]; hasSync {
+		t.Fatalf("task implement --dry-run must not emit statusSyncPlanned, got: %+v", taskDry)
 	}
 
-	// 5. task implement --json reports statusSynced=false and prints zero warnings on stderr
+	// 5. task implement --json succeeds cleanly with zero stderr output
 	stdout, stderr, err = captureOutputs(t, func() error {
 		c := cli.NewTaskCommand()
 		c.SetArgs([]string{"implement", "77", "--json"})
@@ -639,17 +552,17 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 		t.Fatalf("task implement --json failed: %v", err)
 	}
 	if stderr != "" {
-		t.Fatalf("boardless task implement must not print board warnings to stderr, got: %q", stderr)
+		t.Fatalf("task implement must not print board warnings to stderr, got: %q", stderr)
 	}
-	var taskRes struct {
-		Issue        int  `json:"issue"`
-		StatusSynced bool `json:"statusSynced"`
-	}
+	var taskRes map[string]any
 	if err := json.Unmarshal([]byte(stdout), &taskRes); err != nil {
 		t.Fatalf("invalid task --json output %q: %v", stdout, err)
 	}
-	if taskRes.Issue != 77 || taskRes.StatusSynced {
-		t.Fatalf("expected issue=77 statusSynced=false, got: %+v", taskRes)
+	if taskRes["issue"] != float64(77) {
+		t.Fatalf("expected issue=77, got: %+v", taskRes)
+	}
+	if _, hasSync := taskRes["statusSynced"]; hasSync {
+		t.Fatalf("task implement --json must not emit statusSynced, got: %+v", taskRes)
 	}
 }
 

@@ -24,7 +24,7 @@ func NewInitCommand() *cobra.Command {
 		Short:        "Initialize Andon onboarding assets in the current repo (andon.yaml / .agents/hooks.json / .agents/skills/andon-*)",
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
-		Example:      "  andon init\n  andon init --yes\n  andon init --ignore=exclude --yes\n  andon init --with-board --target-branch dev --json\n  andon init --dry-run",
+		Example:      "  andon init\n  andon init --yes\n  andon init --ignore=exclude --yes\n  andon init --target-branch dev --json\n  andon init --dry-run",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			ignoreMode, err := workspace.ParseIgnoreMode(ignoreFlag)
 			if err != nil {
@@ -46,7 +46,7 @@ func NewInitCommand() *cobra.Command {
 					return fmt.Errorf("[andon-init] %w", conflictErr)
 				}
 				if plan.Config.Status == workspace.StatusCreated || plan.Config.Status == workspace.StatusUpdated {
-					wizardInput := collectInitWizardInput(cmd.Context(), plan.RepoRoot, opts, plan.BoardOwner)
+					wizardInput := collectInitWizardInput(cmd.Context(), plan.RepoRoot, opts)
 					wizRes, err := runInitWizard(cmd.InOrStdin(), cmd.OutOrStdout(), wizardInput)
 					if err != nil {
 						return fmt.Errorf("[andon-init] %w", err)
@@ -77,7 +77,6 @@ func NewInitCommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&opts.TargetBranch, "target-branch", "", "Set branches.dev / pr.targetBranch (auto-detects origin/HEAD, falling back to current branch or main)")
 	cmd.Flags().StringVar(&ignoreFlag, "ignore", string(workspace.IgnoreModeGitignore), "Where to write local Andon asset ignore rules: gitignore | exclude | none")
-	cmd.Flags().BoolVar(&opts.WithBoard, "with-board", false, "Enable the board configuration block in generated andon.yaml")
 	cmd.Flags().BoolVar(&opts.NoSkills, "no-skills", false, "Skip installing project-level .agents/skills/andon-* skills")
 	cmd.Flags().BoolVar(&opts.Force, "force", false, "Force overwrite existing andon.yaml, conflicting andon-workflow-gate, or modified skills")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Preview planned writes and merges as JSON without writing to disk")
@@ -87,7 +86,7 @@ func NewInitCommand() *cobra.Command {
 	return cmd
 }
 
-func collectInitWizardInput(ctx context.Context, repoRoot string, opts workspace.OnboardOptions, boardOwner string) InitWizardInput {
+func collectInitWizardInput(ctx context.Context, repoRoot string, opts workspace.OnboardOptions) InitWizardInput {
 	branches := workspace.DetectBranches(ctx, repoRoot, opts.TargetBranch)
 	agents := workspace.DetectAgents(workspace.InitDetectDeps{})
 
@@ -99,10 +98,8 @@ func collectInitWizardInput(ctx context.Context, repoRoot string, opts workspace
 		FetchModels: func(agentName string) []workspace.ModelOption {
 			return workspace.DetectAgentModels(ctx, agentName, workspace.InitDetectDeps{})
 		},
-		Ignore:     opts.Ignore,
-		WithBoard:  opts.WithBoard,
-		BoardOwner: boardOwner,
-		NoSkills:   opts.NoSkills,
+		Ignore:   opts.Ignore,
+		NoSkills: opts.NoSkills,
 	}
 }
 
