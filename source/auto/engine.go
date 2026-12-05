@@ -17,12 +17,16 @@ import (
 )
 
 const (
-	BlockedLabel        = "andon:blocked"
-	DefaultMaxRounds    = 3
-	DefaultInterval     = 60 * time.Second
-	DefaultParallel     = 2
-	DefaultStageTimeout = 10 * time.Minute
-	DefaultCloseTimeout = 5 * time.Minute
+	BlockedLabel            = "andon:blocked"
+	DefaultMaxRounds        = 3
+	DefaultInterval         = 60 * time.Second
+	DefaultParallel         = 2
+	DefaultImplementTimeout = 25 * time.Minute
+	DefaultFixTimeout       = 15 * time.Minute
+	DefaultReviewTimeout    = 10 * time.Minute
+	DefaultCloseTimeout     = 5 * time.Minute
+	DefaultIdleTimeout      = 5 * time.Minute
+	DefaultStageTimeout     = DefaultImplementTimeout
 )
 
 // Stage describes the live derived engineering stage for an open Issue.
@@ -753,12 +757,9 @@ func BuildFixPacket(ctx context.Context, cfg *shared.Config, item BoardItem) (st
 
 	timeline := github.BuildReviewTimeline(prInfo.Reviews, prInfo.Comments)
 	var latestReq *github.ReviewTimelineEntry
-	for i := len(timeline) - 1; i >= 0; i-- {
-		if timeline[i].Verdict == "REQUEST_CHANGES" {
-			entry := timeline[i]
-			latestReq = &entry
-			break
-		}
+	if len(timeline) > 0 && timeline[len(timeline)-1].Verdict == "REQUEST_CHANGES" {
+		entry := timeline[len(timeline)-1]
+		latestReq = &entry
 	}
 
 	lines := []string{

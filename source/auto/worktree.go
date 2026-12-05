@@ -1,6 +1,7 @@
 package auto
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -57,6 +58,7 @@ func PrepareImplementWorktree(ctx context.Context, cfg *shared.Config, issueNum 
 			return "", fmt.Errorf("existing worktree %s is on protected or detached branch %q; clean up before retrying", wtPath, registered.Branch)
 		}
 		appendWorktreeLog(logs, fmt.Sprintf("Reusing isolated worktree %s (branch: %s)", wtPath, registered.Branch))
+		syncProjectHookConfigs(ctx, cfg.RepoRoot, wtPath, logs)
 		maybeRunWorktreeSetup(ctx, cfg, wtPath, logs)
 		return wtPath, nil
 
@@ -89,12 +91,13 @@ func PrepareImplementWorktree(ctx context.Context, cfg *shared.Config, issueNum 
 		appendWorktreeLog(logs, fmt.Sprintf("Attached existing branch %s in isolated worktree %s", branch, wtPath))
 	} else {
 		startPoint := resolveImplementStartPoint(ctx, cfg.RepoRoot, dev)
-		if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "worktree", "add", "-b", branch, wtPath, startPoint); err != nil {
+		if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "worktree", "add", "--no-track", "-b", branch, wtPath, startPoint); err != nil {
 			return "", fmt.Errorf("failed to create worktree %s on branch %s from %s: %w", wtPath, branch, startPoint, err)
 		}
 		appendWorktreeLog(logs, fmt.Sprintf("Created isolated worktree %s on branch %s (from %s)", wtPath, branch, startPoint))
 	}
 
+	syncProjectHookConfigs(ctx, cfg.RepoRoot, wtPath, logs)
 	maybeRunWorktreeSetup(ctx, cfg, wtPath, logs)
 	return wtPath, nil
 }
@@ -156,6 +159,7 @@ func PrepareFixWorktree(ctx context.Context, cfg *shared.Config, item BoardItem,
 		}
 		fastForwardWorktreeIfClean(ctx, cfg.RepoRoot, wtPath, branch, logs)
 		appendWorktreeLog(logs, fmt.Sprintf("Prepared fix worktree %s on branch %s", wtPath, branch))
+		syncProjectHookConfigs(ctx, cfg.RepoRoot, wtPath, logs)
 		maybeRunWorktreeSetup(ctx, cfg, wtPath, logs)
 		return wtPath, nil
 
@@ -192,8 +196,66 @@ func PrepareFixWorktree(ctx context.Context, cfg *shared.Config, item BoardItem,
 		return "", fmt.Errorf("PR head branch %q does not exist locally or on origin", branch)
 	}
 
+	syncProjectHookConfigs(ctx, cfg.RepoRoot, wtPath, logs)
 	maybeRunWorktreeSetup(ctx, cfg, wtPath, logs)
 	return wtPath, nil
+}
+
+var projectHookConfigRelPaths = []string{
+	filepath.Join(".agents", "hooks.json"),
+	filepath.Join(".claude", "settings.json"),
+	filepath.Join(".claude", "settings.local.json"),
+}
+
+// syncProjectHookConfigs propagates untracked, gitignored project-local PreToolUse hook configs
+// from repoRoot into an external child worktree so directly spawned implement/fix agents retain
+// full PreToolUse guardrails while keeping `git status --porcelain` completely clean.
+func syncProjectHookConfigs(ctx context.Context, repoRoot, wtPath string, logs *LogBuffer) {
+	if strings.TrimSpace(repoRoot) == "" || strings.TrimSpace(wtPath) == "" {
+		return
+	}
+	if canonicalPath(repoRoot) == canonicalPath(wtPath) {
+		return
+	}
+	for _, rel := range projectHookConfigRelPaths {
+		src := filepath.Join(repoRoot, rel)
+		info, err := os.Stat(src)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		slashRel := filepath.ToSlash(rel)
+		// Never overwrite a git-tracked hook config checked out in the worktree.
+		if _, _, trackedErr := shared.RunCommand(ctx, wtPath, "git", "ls-files", "--error-unmatch", "--", slashRel); trackedErr == nil {
+			continue
+		}
+		// Copy only when gitignored in wtPath so `git status --porcelain` stays clean.
+		if _, _, ignErr := shared.RunCommand(ctx, wtPath, "git", "check-ignore", "-q", "--", slashRel); ignErr != nil {
+			appendWorktreeLog(logs, fmt.Sprintf("[worktree][warn] skipping hook config %s in %s: not gitignored (would dirty worktree)", slashRel, wtPath))
+			continue
+		}
+		data, readErr := os.ReadFile(src)
+		if readErr != nil {
+			appendWorktreeLog(logs, fmt.Sprintf("[worktree][warn] failed to read hook config %s: %v", slashRel, readErr))
+			continue
+		}
+		dst := filepath.Join(wtPath, rel)
+		if existing, existErr := os.ReadFile(dst); existErr == nil && bytes.Equal(existing, data) {
+			continue
+		}
+		if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil {
+			appendWorktreeLog(logs, fmt.Sprintf("[worktree][warn] failed to create hook config dir for %s: %v", slashRel, mkErr))
+			continue
+		}
+		mode := info.Mode().Perm()
+		if mode == 0 {
+			mode = 0o644
+		}
+		if writeErr := os.WriteFile(dst, data, mode); writeErr != nil {
+			appendWorktreeLog(logs, fmt.Sprintf("[worktree][warn] failed to propagate hook config %s into %s: %v", slashRel, wtPath, writeErr))
+			continue
+		}
+		appendWorktreeLog(logs, fmt.Sprintf("Propagated hook config %s into %s", slashRel, wtPath))
+	}
 }
 
 func configuredDevBranchForConfig(cfg *shared.Config) string {

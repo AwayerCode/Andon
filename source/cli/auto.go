@@ -21,6 +21,7 @@ func NewAutoCommand() *cobra.Command {
 		interval     time.Duration
 		maxRounds    int
 		stageTimeout time.Duration
+		idleTimeout  time.Duration
 		autoClose    bool
 		dryRun       bool
 		demo         bool
@@ -33,6 +34,8 @@ func NewAutoCommand() *cobra.Command {
 		Short: "Open the live Andon TUI task whiteboard with real-time GitHub refresh and manual/auto dispatch",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			stageTimeoutExplicit := cmd.Flags().Changed("stage-timeout")
+			idleTimeoutExplicit := cmd.Flags().Changed("idle-timeout")
 			if parallel <= 0 {
 				return fmt.Errorf("[andon-auto] --parallel must be >= 1, got %d", parallel)
 			}
@@ -45,12 +48,22 @@ func NewAutoCommand() *cobra.Command {
 			if stageTimeout < time.Minute {
 				return fmt.Errorf("[andon-auto] --stage-timeout must be >= 1m, got %s", stageTimeout)
 			}
+			if idleTimeout < 30*time.Second {
+				return fmt.Errorf("[andon-auto] --idle-timeout must be >= 30s, got %s", idleTimeout)
+			}
 
 			if demo {
 				opts := auto.NewDemoBoardOptions(parallel, autoClose)
 				opts.Interval = interval
 				opts.MaxRounds = maxRounds
-				opts.StageTimeout = stageTimeout
+				if stageTimeoutExplicit {
+					opts.StageTimeout = stageTimeout
+					opts.StageTimeoutExplicit = true
+				}
+				if idleTimeoutExplicit {
+					opts.IdleTimeout = idleTimeout
+					opts.IdleTimeoutExplicit = true
+				}
 				opts.Compact = compact
 				opts.Menubar = menubar
 				return auto.RunBoard(cmd.Context(), opts)
@@ -77,13 +90,16 @@ func NewAutoCommand() *cobra.Command {
 			if !cmd.Flags().Changed("max-rounds") && cfg.Auto.MaxRounds > 0 {
 				maxRounds = cfg.Auto.MaxRounds
 			}
-			if !cmd.Flags().Changed("stage-timeout") && cfg.Auto.StageTimeout != "" {
-				if d, parseErr := time.ParseDuration(cfg.Auto.StageTimeout); parseErr == nil && d >= time.Minute {
-					stageTimeout = d
-				}
-			}
 			if !cmd.Flags().Changed("close") {
 				autoClose = cfg.Auto.AutoCloseEnabled()
+			}
+			var effectiveStageTimeout time.Duration
+			if stageTimeoutExplicit {
+				effectiveStageTimeout = stageTimeout
+			}
+			var effectiveIdleTimeout time.Duration
+			if idleTimeoutExplicit {
+				effectiveIdleTimeout = idleTimeout
 			}
 
 			agent, agentErr := auto.ResolveStageAgent(cfg, agentCmd, "", nil, nil)
@@ -114,18 +130,21 @@ func NewAutoCommand() *cobra.Command {
 				agentErrMsg = agentErr.Error()
 			}
 			return auto.RunBoard(cmd.Context(), auto.BoardOptions{
-				Config:        cfg,
-				Agent:         agent,
-				ExplicitAgent: agentCmd,
-				AgentErr:      agentErrMsg,
-				MaxParallel:   parallel,
-				Interval:      interval,
-				AutoClose:     autoClose,
-				MaxRounds:     maxRounds,
-				StageTimeout:  stageTimeout,
-				StartAuto:     false,
-				Compact:       compact,
-				Menubar:       menubar,
+				Config:               cfg,
+				Agent:                agent,
+				ExplicitAgent:        agentCmd,
+				AgentErr:             agentErrMsg,
+				MaxParallel:          parallel,
+				Interval:             interval,
+				AutoClose:            autoClose,
+				MaxRounds:            maxRounds,
+				StageTimeout:         effectiveStageTimeout,
+				StageTimeoutExplicit: stageTimeoutExplicit,
+				IdleTimeout:          effectiveIdleTimeout,
+				IdleTimeoutExplicit:  idleTimeoutExplicit,
+				StartAuto:            false,
+				Compact:              compact,
+				Menubar:              menubar,
 			})
 		},
 	}
@@ -134,7 +153,8 @@ func NewAutoCommand() *cobra.Command {
 	cmd.Flags().IntVar(&parallel, "parallel", auto.DefaultParallel, "Maximum concurrent workers")
 	cmd.Flags().DurationVar(&interval, "interval", auto.DefaultInterval, "GitHub live refresh interval")
 	cmd.Flags().IntVar(&maxRounds, "max-rounds", auto.DefaultMaxRounds, "Maximum review rework rounds before marking an Issue blocked")
-	cmd.Flags().DurationVar(&stageTimeout, "stage-timeout", auto.DefaultStageTimeout, "Per-stage watchdog timeout circuit breaker (minimum 1m)")
+	cmd.Flags().DurationVar(&stageTimeout, "stage-timeout", auto.DefaultStageTimeout, "Per-stage wall-clock ceiling override (minimum 1m; defaults: implement=25m, fix=15m, review=10m, close=5m)")
+	cmd.Flags().DurationVar(&idleTimeout, "idle-timeout", auto.DefaultIdleTimeout, "Worker idle-stall watchdog threshold with no output activity (minimum 30s)")
 	cmd.Flags().BoolVar(&autoClose, "close", true, "Automatically run 'andon pr close' into the dev branch once APPROVE + CI green (pass --close=false to disable)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Scan live GitHub state and print the dispatch plan as JSON without opening the TUI")
 	cmd.Flags().BoolVar(&demo, "demo", false, "Launch the TUI whiteboard with offline simulated Issues/PRs and workers (zero GitHub/LLM calls)")
