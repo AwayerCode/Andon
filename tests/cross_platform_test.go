@@ -1,6 +1,8 @@
 package tests
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -8,6 +10,7 @@ import (
 
 	"github.com/AwayerCode/Andon/source/hook"
 	"github.com/AwayerCode/Andon/source/shared"
+	"github.com/AwayerCode/Andon/source/ui/menubar"
 	"github.com/AwayerCode/Andon/source/workspace"
 )
 
@@ -438,5 +441,31 @@ func TestSharedRepoRootNormalized(t *testing.T) {
 	want := filepath.Clean(filepath.FromSlash(root))
 	if root != want {
 		t.Fatalf("RepoRoot() = %q, expected normalized %q", root, want)
+	}
+}
+
+func TestCrossPlatform_MenubarDisabledNoopAndSocketPath(t *testing.T) {
+	wantSock := filepath.Join(os.TempDir(), fmt.Sprintf("andon-menubar-%d.sock", os.Getuid()))
+	if got := menubar.DefaultSocketPath(); got != wantSock {
+		t.Fatalf("DefaultSocketPath() = %q, want %q", got, wantSock)
+	}
+
+	sockPath := filepath.Join(t.TempDir(), "should-not-exist.sock")
+	fgCalled := false
+	err := menubar.Run(context.Background(), nil, menubar.Options{
+		Enabled:    false,
+		SocketPath: sockPath,
+	}, func(_ context.Context) error {
+		fgCalled = true
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("menubar.Run(Enabled=false) returned error: %v", err)
+	}
+	if !fgCalled {
+		t.Fatal("expected foreground callback to run when menubar is disabled")
+	}
+	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("disabled menubar must not create socket %s, stat err=%v", sockPath, err)
 	}
 }

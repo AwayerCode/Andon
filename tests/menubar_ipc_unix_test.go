@@ -13,7 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/AwayerCode/Andon/source/auto"
+	"github.com/AwayerCode/Andon/source/pipeline"
+	"github.com/AwayerCode/Andon/source/ui/menubar"
 )
 
 func shortTempSocketPath(t *testing.T) string {
@@ -57,20 +58,20 @@ func TestMenubar_IPC_ConcurrentElectionAndStaleSocketRecovery(t *testing.T) {
 	defer cancel()
 
 	var (
-		peers        = make([]*auto.MenubarPeer, totalPeers)
+		peers        = make([]*menubar.Peer, totalPeers)
 		promoteCount atomic.Int32
 		wg           sync.WaitGroup
 	)
 	for i := 0; i < totalPeers; i++ {
 		idx := i
-		peers[idx] = auto.NewMenubarPeer(auto.MenubarPeerConfig{
+		peers[idx] = menubar.NewPeer(menubar.PeerConfig{
 			SocketPath: sockPath,
-			Initial: auto.MenubarProjectState{
-				ProjectID: fmt.Sprintf("/work/repo-%d#%d", idx, 1000+idx),
-				RepoName:  fmt.Sprintf("repo-%d", idx),
-				RepoRoot:  fmt.Sprintf("/work/repo-%d", idx),
-				PID:       1000 + idx,
-				LineState: auto.LineOff,
+			Initial: menubar.ProjectState{
+				ProjectID:     fmt.Sprintf("/work/repo-%d#%d", idx, 1000+idx),
+				RepoName:      fmt.Sprintf("repo-%d", idx),
+				RepoRoot:      fmt.Sprintf("/work/repo-%d", idx),
+				PID:           1000 + idx,
+				PipelineState: pipeline.PipelineOff,
 			},
 			OnPromote: func() {
 				promoteCount.Add(1)
@@ -80,23 +81,23 @@ func TestMenubar_IPC_ConcurrentElectionAndStaleSocketRecovery(t *testing.T) {
 
 	for i := 0; i < totalPeers; i++ {
 		wg.Add(1)
-		go func(p *auto.MenubarPeer) {
+		go func(p *menubar.Peer) {
 			defer wg.Done()
 			p.Run(ctx)
 		}(peers[i])
 	}
 
-	var host *auto.MenubarPeer
+	var host *menubar.Peer
 	waitUntil(t, 5*time.Second, "exactly 1 host and all projects aggregated", func() bool {
 		hosts := 0
 		clients := 0
-		var h *auto.MenubarPeer
+		var h *menubar.Peer
 		for _, p := range peers {
 			switch p.Role() {
-			case auto.RoleHost:
+			case menubar.RoleHost:
 				hosts++
 				h = p
-			case auto.RoleClient:
+			case menubar.RoleClient:
 				clients++
 			}
 		}
@@ -132,28 +133,28 @@ func TestMenubar_IPC_AggregationRoutingDisconnectAndFailover(t *testing.T) {
 
 	var (
 		mu       sync.Mutex
-		actions  = make(map[string][]auto.MenubarAction)
-		lastAgg  auto.MenubarAggregate
+		actions  = make(map[string][]menubar.Action)
+		lastAgg  menubar.Aggregate
 		promotes = make(map[string]int)
 	)
-	recordAction := func(id string, a auto.MenubarAction) {
+	recordAction := func(id string, a menubar.Action) {
 		mu.Lock()
 		actions[id] = append(actions[id], a)
 		mu.Unlock()
 	}
 
-	makePeer := func(id, name string, pid int) *auto.MenubarPeer {
-		return auto.NewMenubarPeer(auto.MenubarPeerConfig{
+	makePeer := func(id, name string, pid int) *menubar.Peer {
+		return menubar.NewPeer(menubar.PeerConfig{
 			SocketPath: sockPath,
-			Initial: auto.MenubarProjectState{
-				ProjectID: id,
-				RepoName:  name,
-				RepoRoot:  "/work/" + name,
-				PID:       pid,
-				LineState: auto.LineOff,
-				DevBranch: "dev",
+			Initial: menubar.ProjectState{
+				ProjectID:     id,
+				RepoName:      name,
+				RepoRoot:      "/work/" + name,
+				PID:           pid,
+				PipelineState: pipeline.PipelineOff,
+				DevBranch:     "dev",
 			},
-			OnAction: func(a auto.MenubarAction) {
+			OnAction: func(a menubar.Action) {
 				recordAction(id, a)
 			},
 			OnPromote: func() {
@@ -161,7 +162,7 @@ func TestMenubar_IPC_AggregationRoutingDisconnectAndFailover(t *testing.T) {
 				promotes[id]++
 				mu.Unlock()
 			},
-			OnUpdate: func(agg auto.MenubarAggregate) {
+			OnUpdate: func(agg menubar.Aggregate) {
 				mu.Lock()
 				lastAgg = agg
 				mu.Unlock()
@@ -178,7 +179,7 @@ func TestMenubar_IPC_AggregationRoutingDisconnectAndFailover(t *testing.T) {
 		peerA.Run(ctx)
 	}()
 	waitUntil(t, 3*time.Second, "peerA elected host", func() bool {
-		return peerA.Role() == auto.RoleHost
+		return peerA.Role() == menubar.RoleHost
 	})
 
 	// Connect peerB and peerC as Clients.
@@ -190,32 +191,33 @@ func TestMenubar_IPC_AggregationRoutingDisconnectAndFailover(t *testing.T) {
 
 	waitUntil(t, 3*time.Second, "all 3 projects aggregated on peerA", func() bool {
 		return len(peerA.CurrentAggregate().Projects) == 3 &&
-			peerB.Role() == auto.RoleClient &&
-			peerC.Role() == auto.RoleClient
+			peerB.Role() == menubar.RoleClient &&
+			peerC.Role() == menubar.RoleClient
 	})
 
 	// Update peerB state and confirm Host sees live change.
-	peerB.PublishLocalState(auto.MenubarProjectState{
-		ProjectID: "/work/beta#102",
-		RepoName:  "beta",
-		RepoRoot:  "/work/beta",
-		PID:       102,
-		LineState: auto.LineOn,
-		DevBranch: "dev",
-		Active:    []auto.MenubarWorkerState{{IssueNumber: 55, Stage: auto.StageImplement, StartedAt: time.Now()}},
+	peerB.PublishLocalState(menubar.ProjectState{
+		ProjectID:      "/work/beta#102",
+		RepoName:       "beta",
+		RepoRoot:       "/work/beta",
+		PID:            102,
+		PipelineState:  pipeline.PipelineOn,
+		DevBranch:      "dev",
+		ImplementCount: 1,
+		Active:         []menubar.WorkerState{{IssueNumber: 55, Stage: pipeline.StageImplement, StartedAt: time.Now()}},
 	})
 	waitUntil(t, 2*time.Second, "host receives peerB live state", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return lastAgg.TotalActive == 1
+		return lastAgg.TotalActive == 1 && lastAgg.TotalImplement == 1
 	})
 
 	// Targeted command goes only to peerB.
-	peerA.DispatchAction("/work/beta#102", auto.MenubarActionPause)
+	peerA.DispatchAction("/work/beta#102", menubar.ActionPause)
 	waitUntil(t, 2*time.Second, "peerB receives targeted PAUSE", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
-		return len(actions["/work/beta#102"]) == 1 && actions["/work/beta#102"][0] == auto.MenubarActionPause
+		return len(actions["/work/beta#102"]) == 1 && actions["/work/beta#102"][0] == menubar.ActionPause
 	})
 	mu.Lock()
 	if len(actions["/work/alpha#101"]) != 0 || len(actions["/work/gamma#103"]) != 0 {
@@ -224,7 +226,7 @@ func TestMenubar_IPC_AggregationRoutingDisconnectAndFailover(t *testing.T) {
 	mu.Unlock()
 
 	// Global command goes to all 3 peers.
-	peerA.DispatchAction("", auto.MenubarActionRefresh)
+	peerA.DispatchAction("", menubar.ActionRefresh)
 	waitUntil(t, 2*time.Second, "all 3 peers receive global Refresh", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -244,22 +246,22 @@ func TestMenubar_IPC_AggregationRoutingDisconnectAndFailover(t *testing.T) {
 	wg.Add(1)
 	go func() { defer wg.Done(); peerD.Run(ctx) }()
 	waitUntil(t, 3*time.Second, "peerD joins host peerA", func() bool {
-		return len(peerA.CurrentAggregate().Projects) == 3 && peerD.Role() == auto.RoleClient
+		return len(peerA.CurrentAggregate().Projects) == 3 && peerD.Role() == menubar.RoleClient
 	})
 
 	// Exit Host peerA.
 	peerA.Close()
 
-	var newHost, survivingClient *auto.MenubarPeer
+	var newHost, survivingClient *menubar.Peer
 	waitUntil(t, 5*time.Second, "surviving client promotes to host and aggregates both projects", func() bool {
 		hosts := 0
 		clients := 0
-		for _, p := range []*auto.MenubarPeer{peerB, peerD} {
+		for _, p := range []*menubar.Peer{peerB, peerD} {
 			switch p.Role() {
-			case auto.RoleHost:
+			case menubar.RoleHost:
 				hosts++
 				newHost = p
-			case auto.RoleClient:
+			case menubar.RoleClient:
 				clients++
 				survivingClient = p
 			}
@@ -271,7 +273,7 @@ func TestMenubar_IPC_AggregationRoutingDisconnectAndFailover(t *testing.T) {
 	})
 
 	// Verify command routing still works after failover!
-	newHost.DispatchAction("", auto.MenubarActionOff)
+	newHost.DispatchAction("", menubar.ActionOff)
 	waitUntil(t, 2*time.Second, "failover host routes OFF to both surviving projects", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -297,20 +299,20 @@ func TestMenubar_IPC_ClosingReplacedListenerDoesNotUnlinkReplacementSocket(t *te
 	defer cancel()
 
 	var wg sync.WaitGroup
-	peerA := auto.NewMenubarPeer(auto.MenubarPeerConfig{
+	peerA := menubar.NewPeer(menubar.PeerConfig{
 		SocketPath: sockPath,
-		Initial: auto.MenubarProjectState{
-			ProjectID: "/work/alpha#101",
-			RepoName:  "alpha",
-			RepoRoot:  "/work/alpha",
-			PID:       101,
-			LineState: auto.LineOff,
+		Initial: menubar.ProjectState{
+			ProjectID:     "/work/alpha#101",
+			RepoName:      "alpha",
+			RepoRoot:      "/work/alpha",
+			PID:           101,
+			PipelineState: pipeline.PipelineOff,
 		},
 	})
 	wg.Add(1)
 	go func() { defer wg.Done(); peerA.Run(ctx) }()
 	waitUntil(t, 3*time.Second, "peerA elected host", func() bool {
-		return peerA.Role() == auto.RoleHost
+		return peerA.Role() == menubar.RoleHost
 	})
 	infoA, err := os.Stat(sockPath)
 	if err != nil {
@@ -321,20 +323,20 @@ func TestMenubar_IPC_ClosingReplacedListenerDoesNotUnlinkReplacementSocket(t *te
 	if err := os.Remove(sockPath); err != nil {
 		t.Fatalf("remove sockPath failed: %v", err)
 	}
-	peerB := auto.NewMenubarPeer(auto.MenubarPeerConfig{
+	peerB := menubar.NewPeer(menubar.PeerConfig{
 		SocketPath: sockPath,
-		Initial: auto.MenubarProjectState{
-			ProjectID: "/work/beta#102",
-			RepoName:  "beta",
-			RepoRoot:  "/work/beta",
-			PID:       102,
-			LineState: auto.LineOn,
+		Initial: menubar.ProjectState{
+			ProjectID:     "/work/beta#102",
+			RepoName:      "beta",
+			RepoRoot:      "/work/beta",
+			PID:           102,
+			PipelineState: pipeline.PipelineOn,
 		},
 	})
 	wg.Add(1)
 	go func() { defer wg.Done(); peerB.Run(ctx) }()
 	waitUntil(t, 3*time.Second, "peerB elected host on replacement socket", func() bool {
-		return peerB.Role() == auto.RoleHost
+		return peerB.Role() == menubar.RoleHost
 	})
 	infoB, err := os.Stat(sockPath)
 	if err != nil {
@@ -360,20 +362,20 @@ func TestMenubar_IPC_ClosingReplacedListenerDoesNotUnlinkReplacementSocket(t *te
 	}
 
 	// A new peerC must connect to peerB as Client rather than electing a split-brain second Host.
-	peerC := auto.NewMenubarPeer(auto.MenubarPeerConfig{
+	peerC := menubar.NewPeer(menubar.PeerConfig{
 		SocketPath: sockPath,
-		Initial: auto.MenubarProjectState{
-			ProjectID: "/work/gamma#103",
-			RepoName:  "gamma",
-			RepoRoot:  "/work/gamma",
-			PID:       103,
-			LineState: auto.LinePause,
+		Initial: menubar.ProjectState{
+			ProjectID:     "/work/gamma#103",
+			RepoName:      "gamma",
+			RepoRoot:      "/work/gamma",
+			PID:           103,
+			PipelineState: pipeline.PipelinePause,
 		},
 	})
 	wg.Add(1)
 	go func() { defer wg.Done(); peerC.Run(ctx) }()
 	waitUntil(t, 3*time.Second, "peerC attaches to peerB as client", func() bool {
-		return peerC.Role() == auto.RoleClient && len(peerB.CurrentAggregate().Projects) == 2
+		return peerC.Role() == menubar.RoleClient && len(peerB.CurrentAggregate().Projects) == 2
 	})
 
 	peerC.Close()
@@ -391,31 +393,31 @@ func TestMenubar_IPC_ClientInitialSnapshotOrdering(t *testing.T) {
 	defer cancel()
 
 	var wg sync.WaitGroup
-	host := auto.NewMenubarPeer(auto.MenubarPeerConfig{
+	host := menubar.NewPeer(menubar.PeerConfig{
 		SocketPath: sockPath,
-		Initial: auto.MenubarProjectState{
-			ProjectID: "/work/host#1",
-			RepoName:  "host",
-			RepoRoot:  "/work/host",
-			PID:       1,
-			LineState: auto.LineOff,
+		Initial: menubar.ProjectState{
+			ProjectID:     "/work/host#1",
+			RepoName:      "host",
+			RepoRoot:      "/work/host",
+			PID:           1,
+			PipelineState: pipeline.PipelineOff,
 		},
 	})
 	wg.Add(1)
 	go func() { defer wg.Done(); host.Run(ctx) }()
 	waitUntil(t, 3*time.Second, "host ready", func() bool {
-		return host.Role() == auto.RoleHost
+		return host.Role() == menubar.RoleHost
 	})
 
-	client := auto.NewMenubarPeer(auto.MenubarPeerConfig{
+	client := menubar.NewPeer(menubar.PeerConfig{
 		SocketPath: sockPath,
-		Initial: auto.MenubarProjectState{
-			ProjectID: "/work/client#2",
-			RepoName:  "client",
-			RepoRoot:  "/work/client",
-			PID:       2,
-			LineState: auto.LineOff,
-			TodoCount: 1,
+		Initial: menubar.ProjectState{
+			ProjectID:      "/work/client#2",
+			RepoName:       "client",
+			RepoRoot:       "/work/client",
+			PID:            2,
+			PipelineState:  pipeline.PipelineOff,
+			ImplementCount: 1,
 		},
 	})
 
@@ -431,13 +433,13 @@ func TestMenubar_IPC_ClientInitialSnapshotOrdering(t *testing.T) {
 			case <-stopPub:
 				return
 			default:
-				client.PublishLocalState(auto.MenubarProjectState{
-					ProjectID: "/work/client#2",
-					RepoName:  "client",
-					RepoRoot:  "/work/client",
-					PID:       2,
-					LineState: auto.LineOn,
-					TodoCount: i,
+				client.PublishLocalState(menubar.ProjectState{
+					ProjectID:      "/work/client#2",
+					RepoName:       "client",
+					RepoRoot:       "/work/client",
+					PID:            2,
+					PipelineState:  pipeline.PipelineOn,
+					ImplementCount: i,
 				})
 				time.Sleep(time.Millisecond)
 			}
@@ -447,25 +449,25 @@ func TestMenubar_IPC_ClientInitialSnapshotOrdering(t *testing.T) {
 	wg.Add(1)
 	go func() { defer wg.Done(); client.Run(ctx) }()
 	waitUntil(t, 3*time.Second, "client connected", func() bool {
-		return client.Role() == auto.RoleClient && len(host.CurrentAggregate().Projects) == 2
+		return client.Role() == menubar.RoleClient && len(host.CurrentAggregate().Projects) == 2
 	})
 
 	close(stopPub)
 	pubWG.Wait()
 
-	finalState := auto.MenubarProjectState{
-		ProjectID: "/work/client#2",
-		RepoName:  "client",
-		RepoRoot:  "/work/client",
-		PID:       2,
-		LineState: auto.LineOn,
-		TodoCount: 999,
+	finalState := menubar.ProjectState{
+		ProjectID:      "/work/client#2",
+		RepoName:       "client",
+		RepoRoot:       "/work/client",
+		PID:            2,
+		PipelineState:  pipeline.PipelineOn,
+		ImplementCount: 999,
 	}
 	client.PublishLocalState(finalState)
 	waitUntil(t, 2*time.Second, "host reflects final state without stale initial overwrite", func() bool {
 		for _, p := range host.CurrentAggregate().Projects {
 			if p.ProjectID == "/work/client#2" {
-				return p.LineState == auto.LineOn && p.TodoCount == 999
+				return p.PipelineState == pipeline.PipelineOn && p.ImplementCount == 999
 			}
 		}
 		return false
