@@ -328,6 +328,19 @@ func TestReadRoleSkill_ThreeLevelPriority(t *testing.T) {
 		}
 	}
 
+	// Embedded design skill loads cleanly via ReadRoleSkill and retains contract + decomposition guardrails
+	t.Setenv("ANDON_SKILL_DIR", "")
+	designSkill, err := shared.ReadRoleSkill("", "design")
+	if err != nil {
+		t.Fatalf("failed loading embedded design skill via ReadRoleSkill: %v", err)
+	}
+	designLower := strings.ToLower(designSkill)
+	for _, want := range []string{"scope", "invariants", "non_goals", "acceptance", "vertical", "disjoint"} {
+		if !strings.Contains(designLower, want) {
+			t.Fatalf("embedded design skill missing expected guidance token %q", want)
+		}
+	}
+
 	// 8. Embedded ExamplesFS contains andon.yaml and hooks.json matching repository examples/
 	for _, name := range []string{"andon.yaml", "hooks.json"} {
 		diskRaw, err := os.ReadFile(filepath.Join(realRepoRoot, "examples", name))
