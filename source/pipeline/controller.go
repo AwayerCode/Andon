@@ -28,7 +28,7 @@ func (e *BranchMismatchError) Error() string {
 type ActiveWorkerInfo struct {
 	IssueNumber int
 	IssueTitle  string
-	Stage       Stage
+	Stage       StageID
 	WorkKind    WorkKind
 	Agent       AgentSpec
 	StartedAt   time.Time
@@ -38,6 +38,7 @@ type ActiveWorkerInfo struct {
 // ControllerOptions configures a single-goroutine pipeline Controller.
 type ControllerOptions struct {
 	Config               *shared.Config
+	Pipeline             *Pipeline // nil defaults to DefaultPipeline()
 	Agent                AgentSpec
 	ExplicitAgent        string // non-empty only when explicitly overridden via --agent / ANDON_AGENT
 	MaxParallel          int
@@ -67,7 +68,7 @@ type activeWorker struct {
 	RunID     uint64
 	StartTask Task
 	WorkKind  WorkKind
-	Stage     Stage
+	Stage     StageID
 	Agent     AgentSpec
 	StartedAt time.Time
 	Logs      *LogBuffer
@@ -132,7 +133,7 @@ type (
 	labelMutationDoneEvent struct {
 		issueNum   int
 		targetSt   TaskState
-		targetSg   Stage
+		targetSg   StageID
 		err        error
 		wip        *WorktreeWIP
 		fromVerify bool
@@ -189,6 +190,8 @@ type Controller struct {
 	rootCancel context.CancelFunc
 
 	cfg                  *shared.Config
+	pipeline             *Pipeline
+	customPipeline       bool
 	agent                AgentSpec
 	explicitAgent        string
 	customExec           bool
@@ -307,6 +310,12 @@ func NewController(ctx context.Context, opts ControllerOptions) *Controller {
 		manualGrace = DefaultManualGraceDelay
 	}
 
+	customPipeline := opts.Pipeline != nil
+	pipe := opts.Pipeline
+	if pipe == nil {
+		pipe = DefaultPipeline()
+	}
+
 	scanFn := opts.ScanFn
 	if scanFn == nil {
 		scanFn = Scan
@@ -314,7 +323,10 @@ func NewController(ctx context.Context, opts ControllerOptions) *Controller {
 	customExec := opts.ExecFn != nil
 	execFn := opts.ExecFn
 	if execFn == nil {
-		execFn = ExecuteTask
+		p := pipe
+		execFn = func(ctx context.Context, cfg *shared.Config, agent AgentSpec, t Task, autoClose bool, logs *LogBuffer) error {
+			return ExecuteTaskWithPipeline(ctx, p, cfg, agent, t, autoClose, logs)
+		}
 	}
 	mutator := opts.LabelMutator
 	if mutator == nil {
@@ -357,6 +369,8 @@ func NewController(ctx context.Context, opts ControllerOptions) *Controller {
 		rootCtx:              rootCtx,
 		rootCancel:           rootCancel,
 		cfg:                  opts.Config,
+		pipeline:             pipe,
+		customPipeline:       customPipeline,
 		agent:                opts.Agent,
 		explicitAgent:        strings.TrimSpace(opts.ExplicitAgent),
 		customExec:           customExec,
@@ -390,6 +404,7 @@ func NewController(ctx context.Context, opts ControllerOptions) *Controller {
 			RepoRoot:     repoRoot,
 			TargetBranch: targetBranch,
 			Pipeline:     PipelineOff,
+			Columns:      pipe.Columns(),
 			Tasks:        []Task{},
 		},
 		latestNote:  "Syncing GitHub...",
@@ -844,8 +859,14 @@ func (c *Controller) applySetPipelineState(ctx context.Context, target PipelineS
 
 	switch target {
 	case PipelineOn:
-		if !c.customExec && c.agent.Name == "" {
-			if _, err := ResolveStageAgent(c.cfg, c.explicitAgent, StageImplement, nil, nil); err != nil {
+		if !c.customExec && !c.customPipeline && c.agent.Name == "" {
+			probeStage := StageID("")
+			if _, ok := c.pipeline.Stage(StageImplement); ok {
+				probeStage = StageImplement
+			} else if stages := c.pipeline.Stages(); len(stages) > 0 {
+				probeStage = stages[0].Name()
+			}
+			if _, err := ResolveStageAgent(c.cfg, c.explicitAgent, probeStage, nil, nil); err != nil {
 				c.statusNote = "Cannot start pipeline: no headless agent configured"
 				c.publishSnapshot()
 				return fmt.Errorf("cannot start pipeline: %w", err), nil
@@ -975,6 +996,7 @@ func (c *Controller) startScan() {
 
 	autoClose := c.autoClose
 	opts := ScanOptions{
+		Pipeline:  c.pipeline,
 		MaxRounds: c.maxRounds,
 		AutoClose: &autoClose,
 		Running:   c.runningTasks(),
@@ -1046,7 +1068,7 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 		}
 		rt.pendingVerify = nil
 		postTask, found := byIssue[num]
-		outcome := VerifyStageOutcome(pv.WorkKind, pv.StartTask, postTask, found, c.maxRounds, rt.reworkAttempts)
+		outcome := VerifyStageOutcomeWithPipeline(c.pipeline, pv.WorkKind, pv.StartTask, postTask, found, c.maxRounds, rt.reworkAttempts)
 		if outcome.RecordRework {
 			rt.reworkAttempts++
 			rt.lastAgentHeadOID = outcome.NewHeadOID
@@ -1056,38 +1078,30 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 		}
 
 		switch outcome.Action {
-		case OutcomeAdvanceToImplement:
-			c.startLabelMutation(num, StateInProgress, StageImplement, outcome.Reason, false, true)
-		case OutcomeAdvanceToVerify:
-			c.startLabelMutation(num, StateInProgress, StageVerify, outcome.Reason, false, true)
-		case OutcomeRouteToImplement:
-			c.startLabelMutation(num, StateInProgress, StageImplement, outcome.Reason, false, true)
-		case OutcomeCompleteDone:
-			rt.reworkAttempts = 0
-			rt.lastAgentHeadOID = ""
-			rt.lastErr = ""
-			rt.wip = nil
-			c.clearIssueRetry(rt)
-			archived := pv.StartTask
-			if found {
-				archived = postTask
+		case OutcomeAdvance:
+			nextStage := outcome.TargetStage
+			if nextStage == "" {
+				nextStage = c.pipeline.NextStage(pv.StartTask.Stage)
 			}
-			archived.State = StateDone
-			archived.Stage = StageDone
-			archived.OpenPRCount = 0
-			archived.WorkKind = WorkNone
-			archived.SchedulerStatus = SchedulerIdle
-			archived.PendingAction = PendingActionNone
-			archived.WaitReason = ""
-			archived.BlockReason = ""
-			archived.ConflictWith = 0
-			archived.Detail = "done"
-			rt.done = true
-			rt.doneScanSeq = ev.seq
-			rt.doneTask = archived
-			if !found || postTask.State != StateDone || postTask.Stage != StageDone {
-				c.startLabelMutation(num, StateDone, StageDone, outcome.Reason, false, true)
+			if nextStage == StageDone || nextStage == "" {
+				c.completeDoneTask(num, rt, pv.StartTask, postTask, found, ev.seq, outcome.Reason)
+			} else {
+				c.startLabelMutation(num, StateInProgress, nextStage, outcome.Reason, false, true)
 			}
+		case OutcomeReject:
+			target := outcome.TargetStage
+			if target == "" {
+				reason := outcome.Reason
+				if reason == "" {
+					reason = fmt.Sprintf("stage %q rejected task without target stage", pv.StartTask.Stage)
+				}
+				rt.lastErr = reason
+				c.startLabelMutation(num, StateBlocked, "", reason, outcome.InspectWIP, true)
+			} else {
+				c.startLabelMutation(num, StateInProgress, target, outcome.Reason, false, true)
+			}
+		case OutcomeComplete:
+			c.completeDoneTask(num, rt, pv.StartTask, postTask, found, ev.seq, outcome.Reason)
 		case OutcomeBlock:
 			rt.lastErr = outcome.Reason
 			c.startLabelMutation(num, StateBlocked, "", outcome.Reason, outcome.InspectWIP, true)
@@ -1151,16 +1165,27 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 				rt.lastErr = reason
 				c.startLabelMutation(t.IssueNumber, StateBlocked, "", reason, false, false)
 
-			case t.PendingAction == PendingActionRouteToImplement:
-				if t.ReviewRounds >= c.maxRounds || rt.reworkAttempts >= c.maxRounds {
+			case t.PendingAction == PendingActionRoute || t.PendingAction == PendingActionRouteToImplement:
+				target := t.PendingRouteTarget
+				if target == "" && t.PendingAction == PendingActionRouteToImplement {
+					target = StageImplement
+				}
+				if target == "" {
+					reason := t.Detail
+					if reason == "" {
+						reason = fmt.Sprintf("stage %q requested route without target stage", t.Stage)
+					}
+					rt.lastErr = reason
+					c.startLabelMutation(t.IssueNumber, StateBlocked, "", reason, false, false)
+				} else if t.ReviewRounds >= c.maxRounds || rt.reworkAttempts >= c.maxRounds {
 					reason := formatDualReworkLimitReason(t.ReviewRounds, rt.reworkAttempts, c.maxRounds)
 					rt.lastErr = reason
 					c.startLabelMutation(t.IssueNumber, StateBlocked, "", reason, false, false)
 				} else {
-					c.startLabelMutation(t.IssueNumber, StateInProgress, StageImplement, t.Detail, false, false)
+					c.startLabelMutation(t.IssueNumber, StateInProgress, target, t.Detail, false, false)
 				}
 
-			case t.Stage == StageImplement && t.WorkKind == WorkImplementRework &&
+			case (t.IsRework || t.WorkKind == WorkImplementRework) &&
 				t.PendingAction == PendingActionNone && t.State != StateBlocked:
 				if rt.reworkAttempts >= c.maxRounds {
 					reason := formatDualReworkLimitReason(t.ReviewRounds, rt.reworkAttempts, c.maxRounds)
@@ -1188,6 +1213,35 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 	}
 }
 
+func (c *Controller) completeDoneTask(num int, rt *issueRuntime, startTask, postTask Task, found bool, scanSeq uint64, reason string) {
+	rt.reworkAttempts = 0
+	rt.lastAgentHeadOID = ""
+	rt.lastErr = ""
+	rt.wip = nil
+	c.clearIssueRetry(rt)
+	archived := startTask
+	if found {
+		archived = postTask
+	}
+	archived.State = StateDone
+	archived.Stage = StageDone
+	archived.OpenPRCount = 0
+	archived.WorkKind = WorkNone
+	archived.SchedulerStatus = SchedulerIdle
+	archived.PendingAction = PendingActionNone
+	archived.PendingRouteTarget = ""
+	archived.WaitReason = ""
+	archived.BlockReason = ""
+	archived.ConflictWith = 0
+	archived.Detail = "done"
+	rt.done = true
+	rt.doneScanSeq = scanSeq
+	rt.doneTask = archived
+	if !found || postTask.State != StateDone || postTask.Stage != StageDone {
+		c.startLabelMutation(num, StateDone, StageDone, reason, false, true)
+	}
+}
+
 func (c *Controller) dispatchEligible() {
 	if c.state != PipelineOn || c.lastScan == nil {
 		return
@@ -1199,7 +1253,7 @@ func (c *Controller) dispatchEligible() {
 	for num, rt := range c.runtime {
 		if rt.active != nil {
 			activeIssues[num] = true
-			if rt.active.StartTask.IsWriteWork() {
+			if c.pipeline.WritesCode(rt.active.Stage) {
 				activeWriteScopes = append(activeWriteScopes, rt.active.StartTask.Scope)
 			}
 		}
@@ -1216,7 +1270,7 @@ func (c *Controller) dispatchEligible() {
 			if rt.retries != nil && !rt.retries.retryAt.IsZero() && now.Before(rt.retries.retryAt) {
 				continue
 			}
-			if t.WorkKind == WorkImplementRework && rt.reworkAttempts >= c.maxRounds {
+			if (t.IsRework || t.WorkKind == WorkImplementRework) && rt.reworkAttempts >= c.maxRounds {
 				continue
 			}
 		}
@@ -1227,7 +1281,7 @@ func (c *Controller) dispatchEligible() {
 		candidates = append(candidates, t)
 	}
 
-	batch := PlanDispatch(candidates, activeIssues, activeWriteScopes, c.maxParallel, c.autoClose)
+	batch := PlanDispatchWithPipeline(c.pipeline, candidates, activeIssues, activeWriteScopes, c.maxParallel, c.autoClose)
 	for _, t := range batch {
 		c.launchWorker(t)
 	}
@@ -1245,7 +1299,7 @@ func (c *Controller) launchWorker(t Task) {
 			agent = stageAgent
 		}
 	}
-	if !c.customExec && t.WorkKind != WorkVerifyCloseout && agent.Name == "" {
+	if !c.customExec && !c.customPipeline && t.WorkKind != WorkVerifyCloseout && agent.Name == "" {
 		return
 	}
 
@@ -1293,6 +1347,7 @@ func (c *Controller) launchWorker(t Task) {
 	rt.lastErr = ""
 	rt.wip = nil
 
+	writesCode := c.pipeline.WritesCode(t.Stage)
 	cfg := c.cfg
 	autoClose := c.autoClose
 	execFn := c.execFn
@@ -1395,7 +1450,7 @@ func (c *Controller) launchWorker(t Task) {
 		}
 
 		var wip *WorktreeWIP
-		if err != nil && !errors.Is(context.Cause(wctx), errManualLineOff) && t.IsWriteWork() && inspectWIPFn != nil && rootCtx.Err() == nil {
+		if err != nil && !errors.Is(context.Cause(wctx), errManualLineOff) && writesCode && inspectWIPFn != nil && rootCtx.Err() == nil {
 			wipCtx, wipCancel := context.WithTimeout(rootCtx, 3*time.Second)
 			inspected := inspectWIPFn(wipCtx, repoRoot, t.IssueNumber, t.PRHeadRef)
 			wipCancel()
@@ -1501,7 +1556,7 @@ func (c *Controller) handleWorkerDone(ev workerDoneEvent) {
 	c.requestScan()
 }
 
-func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newStage Stage, reason string, inspectWIP bool, fromVerify bool) {
+func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newStage StageID, reason string, inspectWIP bool, fromVerify bool) {
 	rt := c.ensureRuntime(issueNum)
 	if rt.mutating {
 		return
@@ -1759,6 +1814,7 @@ func (c *Controller) buildPublishedSnapshot() (Snapshot, []ActiveWorkerInfo, map
 		RepoRoot:     repoRoot,
 		TargetBranch: targetBranch,
 		Pipeline:     c.state,
+		Columns:      c.pipeline.Columns(),
 		Tasks:        []Task{},
 	}
 	if c.lastScan != nil {
@@ -1843,7 +1899,7 @@ func (c *Controller) buildPublishedSnapshot() (Snapshot, []ActiveWorkerInfo, map
 	snap.Tasks = append(snap.Tasks, doneTasks...)
 
 	sort.SliceStable(snap.Tasks, func(i, j int) bool {
-		pi, pj := snap.Tasks[i].DispatchPriority(), snap.Tasks[j].DispatchPriority()
+		pi, pj := c.pipeline.TaskPriority(snap.Tasks[i]), c.pipeline.TaskPriority(snap.Tasks[j])
 		if pi != pj {
 			return pi < pj
 		}
@@ -1911,11 +1967,14 @@ func taskProgressSignature(t Task) string {
 func cloneTask(t Task) Task {
 	t.Labels = slices.Clone(t.Labels)
 	t.Scope = slices.Clone(t.Scope)
+	t.DependsOn = slices.Clone(t.DependsOn)
+	t.UnsatisfiedDeps = slices.Clone(t.UnsatisfiedDeps)
 	return t
 }
 
 func cloneSnapshot(s Snapshot) Snapshot {
 	out := s
+	out.Columns = slices.Clone(s.Columns)
 	out.Warnings = slices.Clone(s.Warnings)
 	if s.Tasks != nil {
 		out.Tasks = make([]Task, len(s.Tasks))

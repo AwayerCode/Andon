@@ -17,12 +17,13 @@ import (
 // can be evaluated without Scan retaining mutable state.
 type RunningTask struct {
 	IssueNumber int
-	Stage       Stage
+	Stage       StageID
 	Scope       []string
 }
 
 // ScanOptions configures a single read-only pipeline.Scan evaluation.
 type ScanOptions struct {
+	Pipeline  *Pipeline     // nil defaults to DefaultPipeline()
 	MaxRounds int           // <= 0 defaults to cfg.Auto.MaxRounds or DefaultMaxRounds
 	AutoClose *bool         // nil defaults to cfg.Auto.AutoCloseEnabled()
 	Running   []RunningTask // optional active workers for SchedulerRunning and Tier 2 write locks
@@ -75,6 +76,11 @@ func Scan(ctx context.Context, cfg *shared.Config, opts ScanOptions) (*Snapshot,
 // Issues and PRs using dual-label integrity checks, strict consistency gates, 3-tier scope locks,
 // and pull-based priority sorting.
 func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []github.PRSummary, opts ScanOptions) *Snapshot {
+	pipe := opts.Pipeline
+	if pipe == nil {
+		pipe = DefaultPipeline()
+	}
+
 	maxRounds := opts.MaxRounds
 	if maxRounds <= 0 {
 		if cfg != nil && cfg.Auto.MaxRounds > 0 {
@@ -138,6 +144,7 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 		RefreshedAt:  time.Now(),
 		RepoRoot:     repoRoot,
 		TargetBranch: targetBranch,
+		Columns:      pipe.Columns(),
 		Tasks:        []Task{},
 	}
 
@@ -217,17 +224,23 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			continue
 		}
 
-		// Gate 3: Strict label-vs-fact consistency across all 4 stages (never auto-rewrites drifted labels).
-		switch task.Stage {
-		case StageDesign:
-			evaluateDesignStage(&task, iss, issueContractErr, linkedPRs)
-		case StageImplement:
-			evaluateImplementStage(&task, cfg, prRequiredKeys, iss, issueContractErr, linkedPRs, targetBranch, maxRounds)
-		case StageVerify:
-			evaluateVerifyStage(&task, cfg, prRequiredKeys, iss, issueContractErr, linkedPRs, targetBranch, maxRounds, autoClose)
-		case StageDone:
+		// Gate 3: Strict label-vs-fact consistency delegated to registered Pipeline Stages.
+		if task.Stage == StageDone {
 			evaluateDoneStage(&task, iss, linkedPRs)
-		default:
+		} else if st, ok := pipe.Stage(task.Stage); ok {
+			res := st.Evaluate(StageEvalInput{
+				Task:             task,
+				Issue:            iss,
+				IssueContractErr: issueContractErr,
+				LinkedPRs:        linkedPRs,
+				Config:           cfg,
+				PRRequiredKeys:   prRequiredKeys,
+				TargetBranch:     targetBranch,
+				MaxRounds:        maxRounds,
+				AutoClose:        autoClose,
+			})
+			applyStageEvalResult(&task, res)
+		} else {
 			markBlocked(&task, fmt.Sprintf("unknown stage %q", task.Stage))
 		}
 
@@ -257,11 +270,11 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 	}
 
 	// Enforce 3-tier scope mutual-exclusion locks before final priority sorting.
-	ApplyScopeLocks(snap.Tasks, opts.Running)
+	pipe.ApplyScopeLocks(snap.Tasks, opts.Running)
 
 	// Sort deterministically by pull-based priority, then ascending IssueNumber.
 	sort.SliceStable(snap.Tasks, func(i, j int) bool {
-		pi, pj := snap.Tasks[i].DispatchPriority(), snap.Tasks[j].DispatchPriority()
+		pi, pj := pipe.TaskPriority(snap.Tasks[i]), pipe.TaskPriority(snap.Tasks[j])
 		if pi != pj {
 			return pi < pj
 		}
@@ -269,6 +282,33 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 	})
 
 	return snap
+}
+
+func applyStageEvalResult(task *Task, res StageEvalResult) {
+	if res.ReviewRounds != nil {
+		task.ReviewRounds = *res.ReviewRounds
+	}
+	if res.BlockReason != "" || res.PendingAction == PendingActionBlock {
+		reason := res.BlockReason
+		if reason == "" {
+			reason = res.Detail
+		}
+		if reason == "" {
+			reason = fmt.Sprintf("stage:%s blocked", task.Stage)
+		}
+		markBlocked(task, reason)
+		return
+	}
+	task.WorkKind = res.WorkKind
+	task.SubPriority = res.SubPriority
+	task.IsRework = res.IsRework
+	if res.SchedulerStatus != "" {
+		task.SchedulerStatus = res.SchedulerStatus
+	}
+	task.WaitReason = res.WaitReason
+	task.PendingAction = res.PendingAction
+	task.PendingRouteTarget = res.PendingRouteTarget
+	task.Detail = res.Detail
 }
 
 func markBlocked(task *Task, reason string) {
@@ -376,134 +416,6 @@ func formatDependsOnWaitReason(unsatisfied []int) string {
 		parts[i] = fmt.Sprintf("#%d", n)
 	}
 	return "waiting on depends_on: " + strings.Join(parts, ", ")
-}
-
-func evaluateDesignStage(task *Task, iss github.IssueSummary, issueContractErr error, linkedPRs []github.PRSummary) {
-	if len(linkedPRs) > 0 {
-		markBlocked(task, fmt.Sprintf("stage:design inconsistent: %d open PR(s) linked to Issue #%d", len(linkedPRs), iss.Number))
-		return
-	}
-	if issueContractErr == nil {
-		markBlocked(task, "stage:design inconsistent: Issue already has a valid YAML contract")
-		return
-	}
-	task.WorkKind = WorkDesign
-	task.Detail = "ready for design"
-}
-
-func evaluateImplementStage(task *Task, cfg *shared.Config, prRequiredKeys []string, iss github.IssueSummary, issueContractErr error, linkedPRs []github.PRSummary, targetBranch string, maxRounds int) {
-	if issueContractErr != nil {
-		markBlocked(task, fmt.Sprintf("stage:implement inconsistent: %v", issueContractErr))
-		return
-	}
-	if len(linkedPRs) > 1 {
-		markBlocked(task, fmt.Sprintf("stage:implement inconsistent: %d open PRs linked to Issue #%d", len(linkedPRs), iss.Number))
-		return
-	}
-	if len(linkedPRs) == 0 {
-		task.WorkKind = WorkImplementInitial
-		task.Detail = "ready to implement"
-		return
-	}
-
-	p := linkedPRs[0]
-	if !isPRExempt(cfg, p) {
-		if _, prContractErr := shared.ValidateYAMLContract(p.Body, prRequiredKeys, "PR"); prContractErr != nil {
-			markBlocked(task, fmt.Sprintf("stage:implement inconsistent: PR #%d contract invalid: %v", p.Number, prContractErr))
-			return
-		}
-	}
-
-	if p.IsDraft {
-		task.WorkKind = WorkNone
-		task.SchedulerStatus = SchedulerWaiting
-		task.WaitReason = fmt.Sprintf("PR #%d is Draft", p.Number)
-		task.Detail = task.WaitReason
-		return
-	}
-
-	facts := inspectPRFacts(p)
-	task.ReviewRounds = facts.rounds
-	if !facts.hasMergeConflict && !facts.ciFailed && !facts.requestChangesOnHead {
-		markBlocked(task, fmt.Sprintf("stage:implement inconsistent: PR #%d does not require implementation work", p.Number))
-		return
-	}
-	if facts.rounds >= maxRounds {
-		markBlocked(task, fmt.Sprintf("reached max review rounds (%d/%d)", facts.rounds, maxRounds))
-		return
-	}
-
-	task.WorkKind = WorkImplementRework
-	task.Detail = formatReworkDetail(facts, p, targetBranch, maxRounds)
-}
-
-func evaluateVerifyStage(task *Task, cfg *shared.Config, prRequiredKeys []string, iss github.IssueSummary, issueContractErr error, linkedPRs []github.PRSummary, targetBranch string, maxRounds int, autoClose bool) {
-	if issueContractErr != nil {
-		markBlocked(task, fmt.Sprintf("stage:verify inconsistent: %v", issueContractErr))
-		return
-	}
-	if len(linkedPRs) == 0 {
-		markBlocked(task, fmt.Sprintf("stage:verify inconsistent: Issue #%d has no open linked PR", iss.Number))
-		return
-	}
-	if len(linkedPRs) > 1 {
-		markBlocked(task, fmt.Sprintf("stage:verify inconsistent: %d open PRs linked to Issue #%d", len(linkedPRs), iss.Number))
-		return
-	}
-
-	p := linkedPRs[0]
-	if !isPRExempt(cfg, p) {
-		if _, prContractErr := shared.ValidateYAMLContract(p.Body, prRequiredKeys, "PR"); prContractErr != nil {
-			markBlocked(task, fmt.Sprintf("stage:verify inconsistent: PR #%d contract invalid: %v", p.Number, prContractErr))
-			return
-		}
-	}
-	if p.IsDraft {
-		markBlocked(task, fmt.Sprintf("stage:verify inconsistent: PR #%d is Draft", p.Number))
-		return
-	}
-
-	facts := inspectPRFacts(p)
-	task.ReviewRounds = facts.rounds
-
-	if !facts.hasMergeConflict && facts.approved && facts.ci.OK {
-		task.WorkKind = WorkVerifyCloseout
-		if autoClose {
-			task.Detail = "APPROVE + CI green"
-		} else {
-			task.SchedulerStatus = SchedulerWaiting
-			task.WaitReason = "APPROVE + CI green (auto-close disabled)"
-			task.Detail = task.WaitReason
-		}
-		return
-	}
-
-	if facts.hasMergeConflict || facts.ciFailed || facts.requestChangesOnHead {
-		if facts.rounds >= maxRounds {
-			markBlocked(task, fmt.Sprintf("reached max review rounds (%d/%d)", facts.rounds, maxRounds))
-			return
-		}
-		task.WorkKind = WorkNone
-		task.SchedulerStatus = SchedulerIdle
-		task.PendingAction = PendingActionRouteToImplement
-		task.Detail = formatReworkDetail(facts, p, targetBranch, maxRounds)
-		return
-	}
-
-	if len(facts.ci.Pending) > 0 {
-		task.WorkKind = WorkNone
-		task.SchedulerStatus = SchedulerWaiting
-		task.WaitReason = facts.ci.Reason
-		task.Detail = facts.ci.Reason
-		return
-	}
-
-	task.WorkKind = WorkVerifyReview
-	if facts.rounds > 0 {
-		task.Detail = fmt.Sprintf("ready for incremental re-review (round %d)", facts.rounds+1)
-	} else {
-		task.Detail = "ready for independent review"
-	}
 }
 
 func evaluateDoneStage(task *Task, iss github.IssueSummary, linkedPRs []github.PRSummary) {

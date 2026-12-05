@@ -44,7 +44,7 @@ type simIssue struct {
 type simLabelMutation struct {
 	IssueNum int
 	NewState pipeline.TaskState
-	NewStage pipeline.Stage
+	NewStage pipeline.StageID
 }
 
 func newSimGitHub() *simGitHub {
@@ -190,7 +190,7 @@ func (s *simGitHub) scanFn() pipeline.ScanFunc {
 }
 
 func (s *simGitHub) mutator() pipeline.LabelMutator {
-	return pipeline.LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.Stage) error {
+	return pipeline.LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.labelMutations = append(s.labelMutations, simLabelMutation{
@@ -1150,11 +1150,11 @@ func TestPipelineController_DemoOptionsFixtures(t *testing.T) {
 	if snap.Pipeline != pipeline.PipelineOff {
 		t.Fatalf("demo controller should start in PipelineOff, got %q", snap.Pipeline)
 	}
-	stagesSeen := make(map[pipeline.Stage]bool)
+	stagesSeen := make(map[pipeline.StageID]bool)
 	for _, tk := range snap.Tasks {
 		stagesSeen[tk.Stage] = true
 	}
-	for _, want := range []pipeline.Stage{pipeline.StageDesign, pipeline.StageImplement, pipeline.StageVerify} {
+	for _, want := range []pipeline.StageID{pipeline.StageDesign, pipeline.StageImplement, pipeline.StageVerify} {
 		if !stagesSeen[want] {
 			t.Fatalf("expected demo fixtures to include stage %q, saw %v", want, stagesSeen)
 		}

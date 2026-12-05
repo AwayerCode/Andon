@@ -100,52 +100,61 @@ func (s TaskState) Title() string {
 	}
 }
 
-// Stage represents the authoritative Task.stage dimension parsed strictly from GitHub stage:* labels.
-type Stage string
+// StageID represents the authoritative Task.stage identifier parsed from GitHub stage:* labels.
+type StageID string
 
 const (
-	StageDesign    Stage = "design"
-	StageImplement Stage = "implement"
-	StageVerify    Stage = "verify"
-	StageDone      Stage = "done"
+	StageDesign    StageID = "design"
+	StageImplement StageID = "implement"
+	StageVerify    StageID = "verify"
+	StageDone      StageID = "done"
 )
 
-// BoardColumns lists the four Kanban columns in strict 1:1 lifecycle order with Task.Stage.
-var BoardColumns = []Stage{
+// ColumnSpec describes a single Kanban column derived dynamically from a Pipeline.
+type ColumnSpec struct {
+	ID    StageID `json:"id"`
+	Title string  `json:"title"`
+}
+
+// BoardColumns lists the four default Kanban columns in strict 1:1 lifecycle order with Task.Stage.
+var BoardColumns = []StageID{
 	StageDesign,
 	StageImplement,
 	StageVerify,
 	StageDone,
 }
 
-// Valid reports whether s is a canonical Stage.
-func (s Stage) Valid() bool {
-	switch s {
-	case StageDesign, StageImplement, StageVerify, StageDone:
-		return true
-	default:
+func isValidStageID(raw string) bool {
+	if len(raw) == 0 {
 		return false
 	}
+	if raw[0] < 'a' || raw[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(raw); i++ {
+		c := raw[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// Valid reports whether s is a valid lowercase stage identifier matching ^[a-z][a-z0-9-]*$.
+func (s StageID) Valid() bool {
+	return isValidStageID(string(s))
 }
 
 // Label returns the canonical GitHub stage:* label for s, or "" if invalid.
-func (s Stage) Label() string {
-	switch s {
-	case StageDesign:
-		return github.LabelStageDesign
-	case StageImplement:
-		return github.LabelStageImplement
-	case StageVerify:
-		return github.LabelStageVerify
-	case StageDone:
-		return github.LabelStageDone
-	default:
+func (s StageID) Label() string {
+	if !s.Valid() {
 		return ""
 	}
+	return "stage:" + string(s)
 }
 
-// Title returns the domain display name for s (Design | Implement | Verify | Done).
-func (s Stage) Title() string {
+// Title returns the domain display name for s (e.g. Design | Implement | Verify | Done, or title-cased slug).
+func (s StageID) Title() string {
 	switch s {
 	case StageDesign:
 		return "Design"
@@ -156,7 +165,18 @@ func (s Stage) Title() string {
 	case StageDone:
 		return "Done"
 	default:
-		return ""
+		if !s.Valid() {
+			return ""
+		}
+		parts := strings.Split(string(s), "-")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p == "" {
+				continue
+			}
+			out = append(out, strings.ToUpper(p[:1])+p[1:])
+		}
+		return strings.Join(out, " ")
 	}
 }
 
@@ -176,6 +196,7 @@ type PendingAction string
 const (
 	PendingActionNone             PendingAction = ""
 	PendingActionBlock            PendingAction = "block"
+	PendingActionRoute            PendingAction = "route"
 	PendingActionRouteToImplement PendingAction = "route-to-implement"
 )
 
@@ -211,31 +232,24 @@ func ParseTaskState(label string) (TaskState, bool) {
 	}
 }
 
-// ParseStage converts a canonical GitHub stage:* label into a Stage.
-func ParseStage(label string) (Stage, bool) {
+// ParseStage converts a valid GitHub stage:<name> label into a StageID.
+func ParseStage(label string) (StageID, bool) {
 	canon, ok := github.CanonicalStageLabel(label)
 	if !ok {
 		return "", false
 	}
-	switch canon {
-	case github.LabelStageDesign:
-		return StageDesign, true
-	case github.LabelStageImplement:
-		return StageImplement, true
-	case github.LabelStageVerify:
-		return StageVerify, true
-	case github.LabelStageDone:
-		return StageDone, true
-	default:
+	id := StageID(strings.TrimPrefix(canon, "stage:"))
+	if !id.Valid() {
 		return "", false
 	}
+	return id, true
 }
 
 // ParsedLabels holds the result of parsing GitHub state:* and stage:* labels on an Issue.
 type ParsedLabels struct {
 	Enrolled      bool
 	State         TaskState
-	Stage         Stage
+	Stage         StageID
 	InvalidLabels []string
 	Err           string
 }
@@ -294,7 +308,7 @@ type Task struct {
 
 	// Authoritative GitHub label dimensions (never auto-rewritten by Scan).
 	State TaskState `json:"state"`
-	Stage Stage     `json:"stage"`
+	Stage StageID   `json:"stage"`
 
 	// Bound Pull Request facts (0..1 normally; >1 triggers inconsistency block).
 	OpenPRCount int    `json:"openPrCount,omitempty"`
@@ -310,19 +324,22 @@ type Task struct {
 	ReviewRounds int    `json:"reviewRounds,omitempty"`
 
 	// In-process scheduler state (non-domain; ephemeral).
-	WorkKind        WorkKind        `json:"workKind,omitempty"`
-	SchedulerStatus SchedulerStatus `json:"schedulerStatus"`
-	WaitReason      string          `json:"waitReason,omitempty"`
-	BlockReason     string          `json:"blockReason,omitempty"`
-	PendingAction   PendingAction   `json:"pendingAction,omitempty"`
-	ConflictWith    int             `json:"conflictWith,omitempty"`
-	Detail          string          `json:"detail,omitempty"`
+	WorkKind           WorkKind        `json:"workKind,omitempty"`
+	SchedulerStatus    SchedulerStatus `json:"schedulerStatus"`
+	WaitReason         string          `json:"waitReason,omitempty"`
+	BlockReason        string          `json:"blockReason,omitempty"`
+	PendingAction      PendingAction   `json:"pendingAction,omitempty"`
+	PendingRouteTarget StageID         `json:"pendingRouteTarget,omitempty"`
+	ConflictWith       int             `json:"conflictWith,omitempty"`
+	Detail             string          `json:"detail,omitempty"`
+	SubPriority        int             `json:"-"`
+	IsRework           bool            `json:"-"`
 }
 
-// BoardColumn maps Task.Stage strictly 1:1 to one of the four Kanban columns
-// (Design | Implement | Verify | Done), falling back malformed stage-less tasks to Design.
-func (t Task) BoardColumn() Stage {
-	if t.Stage.Valid() {
+// BoardColumn maps Task.Stage strictly 1:1 to one of the four default Kanban columns
+// (Design | Implement | Verify | Done), falling back malformed/unknown stage tasks to Design.
+func (t Task) BoardColumn() StageID {
+	if slices.Contains(BoardColumns, t.Stage) {
 		return t.Stage
 	}
 	return StageDesign
@@ -361,7 +378,7 @@ func (t Task) DispatchPriority() int {
 	if t.SchedulerStatus == SchedulerWaiting {
 		return 7
 	}
-	if t.PendingAction == PendingActionRouteToImplement {
+	if t.PendingAction == PendingActionRoute || t.PendingAction == PendingActionRouteToImplement {
 		return 6
 	}
 	switch t.WorkKind {
@@ -504,6 +521,7 @@ type Snapshot struct {
 	RepoRoot     string        `json:"repoRoot"`
 	TargetBranch string        `json:"targetBranch"`
 	Pipeline     PipelineState `json:"pipeline,omitempty"`
+	Columns      []ColumnSpec  `json:"columns,omitempty"`
 	Tasks        []Task        `json:"tasks"`
 	Warnings     []string      `json:"warnings,omitempty"`
 }

@@ -51,6 +51,8 @@ func TestIssueLabelConstantsAndParsing(t *testing.T) {
 		{[]string{"State:In-Progress", "STAGE:IMPLEMENT", "priority:p1"}, github.LabelStateInProgress, github.LabelStageImplement},
 		{[]string{"state:blocked", "stage:verify"}, github.LabelStateBlocked, github.LabelStageVerify},
 		{[]string{"state:done", "stage:done"}, github.LabelStateDone, github.LabelStageDone},
+		{[]string{"state:ready", "stage:test"}, github.LabelStateReady, "stage:test"},
+		{[]string{"state:in-progress", "STAGE:E2E-Check2"}, github.LabelStateInProgress, "stage:e2e-check2"},
 	}
 	for _, tc := range validCases {
 		parsed := github.ParsePipelineLabels(tc.labels)
@@ -72,8 +74,14 @@ func TestIssueLabelConstantsAndParsing(t *testing.T) {
 		{"missing_stage", []string{"state:ready"}, "missing stage:*"},
 		{"conflicting_states", []string{"state:ready", "state:in-progress", "stage:implement"}, "conflicting state:*"},
 		{"conflicting_stages", []string{"state:in-progress", "stage:implement", "stage:verify"}, "conflicting stage:*"},
-		{"unknown_pipeline_label", []string{"state:ready", "stage:review"}, "unknown pipeline label"},
+		{"conflicting_custom_stages", []string{"state:in-progress", "stage:implement", "stage:test"}, "conflicting stage:*"},
+		{"unknown_state_label", []string{"state:bogus", "stage:design"}, "unknown pipeline label"},
+		{"malformed_empty_stage_label", []string{"state:ready", "stage:"}, "unknown pipeline label"},
+		{"malformed_digit_prefix_stage", []string{"state:ready", "stage:123"}, "unknown pipeline label"},
+		{"malformed_underscore_stage", []string{"state:ready", "stage:qa_check"}, "unknown pipeline label"},
+		{"malformed_dash_prefix_stage", []string{"state:ready", "stage:-qa"}, "unknown pipeline label"},
 		{"done_state_non_done_stage", []string{"state:done", "stage:verify"}, "mismatched terminal"},
+		{"done_state_custom_stage", []string{"state:done", "stage:test"}, "mismatched terminal"},
 		{"non_done_state_done_stage", []string{"state:in-progress", "stage:done"}, "mismatched terminal"},
 	}
 	for _, tc := range invalidCases {
@@ -153,12 +161,31 @@ func TestIssueLabelPlanTransitionsAndMutualExclusion(t *testing.T) {
 		t.Fatalf("expected noop plan, got %+v", noopPlan)
 	}
 
-	// 5. Invalid state or stage rejected
+	// 5. Custom valid stage:* labels supported with mutual exclusion
+	customPlan, err := github.PlanIssueLabelTransition(42,
+		[]string{"state:in-progress", "stage:implement", "bug"},
+		"", "STAGE:QA-Test")
+	if err != nil {
+		t.Fatalf("custom stage transition failed: %v", err)
+	}
+	if !reflect.DeepEqual(customPlan.Remove, []string{"stage:implement"}) ||
+		!reflect.DeepEqual(customPlan.Add, []string{"stage:qa-test"}) ||
+		customPlan.Stage != "stage:qa-test" {
+		t.Fatalf("unexpected custom stage plan: %+v", customPlan)
+	}
+	spec, ok := github.PipelineLabelSpec("stage:qa-test")
+	if !ok || spec.Name != "stage:qa-test" || spec.Color == "" || spec.Description != "Andon pipeline stage: Qa Test" {
+		t.Fatalf("unexpected synthesized LabelSpec for custom stage: (%+v, %v)", spec, ok)
+	}
+
+	// 6. Invalid state or malformed stage rejected
 	if _, err := github.PlanIssueLabelTransition(42, nil, "state:unknown", ""); err == nil {
 		t.Fatal("expected invalid state label to return error")
 	}
-	if _, err := github.PlanIssueLabelTransition(42, nil, "", "stage:review"); err == nil {
-		t.Fatal("expected invalid stage label to return error")
+	for _, badStage := range []string{"stage:", "stage:123", "stage:bad_name", "stage:-lead", "notastage"} {
+		if _, err := github.PlanIssueLabelTransition(42, nil, "", badStage); err == nil {
+			t.Fatalf("expected malformed stage label %q to return error", badStage)
+		}
 	}
 }
 
@@ -257,7 +284,19 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 		t.Fatalf("expected zero gh calls for noop/invalid inputs, got: %v", calls)
 	}
 
-	// 5. Failure ensuring label aborts before calling gh issue edit
+	// 5. Custom stage:* label is synthesized and ensured before gh issue edit
+	calls = nil
+	currentLabelsJSON = `[{"name":"state:in-progress"},{"name":"stage:implement"}]`
+	plan, err = github.SetIssueLabels(context.Background(), cfg, 42, "", "stage:qa-check")
+	if err != nil {
+		t.Fatalf("custom stage SetIssueLabels failed: %v", err)
+	}
+	if len(calls) != 3 || !strings.Contains(calls[1], "gh label create stage:qa-check --force") ||
+		calls[2] != "gh issue edit 42 --remove-label stage:implement --add-label stage:qa-check" {
+		t.Fatalf("unexpected gh calls for custom stage: %v (plan=%+v)", calls, plan)
+	}
+
+	// 6. Failure ensuring label aborts before calling gh issue edit
 	calls = nil
 	failLabelCreate = true
 	currentLabelsJSON = `[{"name":"state:in-progress"},{"name":"stage:verify"}]`

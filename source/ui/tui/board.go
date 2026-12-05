@@ -468,7 +468,7 @@ func (m *Model) quitCmd() tea.Cmd {
 	}
 }
 
-func stageColumnIndex(stage pipeline.Stage) int {
+func stageColumnIndex(stage pipeline.StageID) int {
 	switch stage {
 	case pipeline.StageDesign:
 		return colDesign

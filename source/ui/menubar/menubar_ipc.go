@@ -295,7 +295,7 @@ func dispatchControllerAction(ctx context.Context, ctrl *pipeline.Controller, ac
 }
 
 type runningTrackKey struct {
-	stage    pipeline.Stage
+	stage    pipeline.StageID
 	workKind pipeline.WorkKind
 }
 
