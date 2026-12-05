@@ -461,6 +461,125 @@ func menubarStateEqual(a, b MenubarProjectState) bool {
 	return true
 }
 
+// MenubarActionBinding associates a menu item's monotonic tag with a target project and action.
+type MenubarActionBinding struct {
+	TargetID string
+	Action   MenubarAction
+}
+
+// MenubarMenuController manages open/close menu rebuild deferral and monotonic action tag
+// bindings so an in-flight AppKit click after menuDidClose: always resolves to its exact
+// original (TargetID, Action) even when projects connect or disconnect while the menu is open.
+type MenubarMenuController struct {
+	nextTag         int
+	curBindings     map[int]MenubarActionBinding
+	prevBindings    map[int]MenubarActionBinding
+	openBindings    map[int]MenubarActionBinding
+	menuOpen        bool
+	hasDeferred     bool
+	deferredSpec    MenubarMenuSpec
+	hasApplied      bool
+	lastAppliedSpec MenubarMenuSpec
+}
+
+// IsMenuOpen reports whether the dropdown menu is currently open.
+func (c *MenubarMenuController) IsMenuOpen() bool {
+	return c.menuOpen
+}
+
+// MenuWillOpen records that the menu is open and snapshots the currently visible tag bindings.
+func (c *MenubarMenuController) MenuWillOpen() {
+	c.menuOpen = true
+	c.openBindings = c.curBindings
+}
+
+// MenuDidClose marks the menu closed and reports whether a deferred spec is waiting to apply.
+func (c *MenubarMenuController) MenuDidClose() bool {
+	c.menuOpen = false
+	return c.hasDeferred
+}
+
+// TakeDeferred consumes and returns any pending deferred spec if the menu is currently closed.
+func (c *MenubarMenuController) TakeDeferred() (MenubarMenuSpec, bool) {
+	if c.menuOpen || !c.hasDeferred {
+		return MenubarMenuSpec{}, false
+	}
+	spec := c.deferredSpec
+	c.deferredSpec = MenubarMenuSpec{}
+	c.hasDeferred = false
+	return spec, true
+}
+
+// ShouldRebuild records spec as deferred when the menu is open, or reports whether the menu
+// items need rebuilding when the menu is closed.
+func (c *MenubarMenuController) ShouldRebuild(spec MenubarMenuSpec) bool {
+	if c.menuOpen {
+		c.deferredSpec = spec
+		c.hasDeferred = true
+		return false
+	}
+	// Any non-deferred update while closed supersedes older deferred specs.
+	c.deferredSpec = MenubarMenuSpec{}
+	c.hasDeferred = false
+	if c.hasApplied && menubarMenuSpecEqual(c.lastAppliedSpec, spec) {
+		return false
+	}
+	return true
+}
+
+// BeginRebuild rotates current tag bindings into prevBindings and prepares a fresh curBindings
+// map for populating spec's items.
+func (c *MenubarMenuController) BeginRebuild(spec MenubarMenuSpec) {
+	c.prevBindings = c.curBindings
+	c.curBindings = make(map[int]MenubarActionBinding)
+	c.lastAppliedSpec = spec
+	c.hasApplied = true
+}
+
+// BindAction allocates a new monotonically increasing positive tag ID for (targetID, action).
+func (c *MenubarMenuController) BindAction(targetID string, action MenubarAction) int {
+	c.nextTag++
+	if c.curBindings == nil {
+		c.curBindings = make(map[int]MenubarActionBinding)
+	}
+	c.curBindings[c.nextTag] = MenubarActionBinding{
+		TargetID: targetID,
+		Action:   action,
+	}
+	return c.nextTag
+}
+
+// ResolveTag resolves a clicked NSMenuItem tag against current, prior-rebuild, and last-opened
+// bindings.
+func (c *MenubarMenuController) ResolveTag(tag int) (MenubarActionBinding, bool) {
+	if tag <= 0 {
+		return MenubarActionBinding{}, false
+	}
+	if b, ok := c.curBindings[tag]; ok {
+		return b, true
+	}
+	if b, ok := c.prevBindings[tag]; ok {
+		return b, true
+	}
+	if b, ok := c.openBindings[tag]; ok {
+		return b, true
+	}
+	return MenubarActionBinding{}, false
+}
+
+// Reset clears active menu state and bindings during driver teardown while keeping nextTag
+// monotonic across restarts.
+func (c *MenubarMenuController) Reset() {
+	c.menuOpen = false
+	c.hasDeferred = false
+	c.deferredSpec = MenubarMenuSpec{}
+	c.hasApplied = false
+	c.lastAppliedSpec = MenubarMenuSpec{}
+	c.curBindings = nil
+	c.prevBindings = nil
+	c.openBindings = nil
+}
+
 func menubarMenuSpecEqual(a, b MenubarMenuSpec) bool {
 	if a.Title != b.Title || len(a.Items) != len(b.Items) {
 		return false

@@ -290,3 +290,188 @@ func TestMenubar_IPC_AggregationRoutingDisconnectAndFailover(t *testing.T) {
 		t.Fatalf("expected socket %s to be deleted when last peer exits, stat err=%v", sockPath, err)
 	}
 }
+
+func TestMenubar_IPC_ClosingReplacedListenerDoesNotUnlinkReplacementSocket(t *testing.T) {
+	sockPath := shortTempSocketPath(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	peerA := auto.NewMenubarPeer(auto.MenubarPeerConfig{
+		SocketPath: sockPath,
+		Initial: auto.MenubarProjectState{
+			ProjectID: "/work/alpha#101",
+			RepoName:  "alpha",
+			RepoRoot:  "/work/alpha",
+			PID:       101,
+			LineState: auto.LineOff,
+		},
+	})
+	wg.Add(1)
+	go func() { defer wg.Done(); peerA.Run(ctx) }()
+	waitUntil(t, 3*time.Second, "peerA elected host", func() bool {
+		return peerA.Role() == auto.RoleHost
+	})
+	infoA, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat peerA socket failed: %v", err)
+	}
+
+	// Simulate another peer replacing the socket path with a new live Host listener.
+	if err := os.Remove(sockPath); err != nil {
+		t.Fatalf("remove sockPath failed: %v", err)
+	}
+	peerB := auto.NewMenubarPeer(auto.MenubarPeerConfig{
+		SocketPath: sockPath,
+		Initial: auto.MenubarProjectState{
+			ProjectID: "/work/beta#102",
+			RepoName:  "beta",
+			RepoRoot:  "/work/beta",
+			PID:       102,
+			LineState: auto.LineOn,
+		},
+	})
+	wg.Add(1)
+	go func() { defer wg.Done(); peerB.Run(ctx) }()
+	waitUntil(t, 3*time.Second, "peerB elected host on replacement socket", func() bool {
+		return peerB.Role() == auto.RoleHost
+	})
+	infoB, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat peerB socket failed: %v", err)
+	}
+	if os.SameFile(infoA, infoB) {
+		t.Fatal("expected replacement socket inode to differ from peerA")
+	}
+
+	// Closing peerA closes its superseded UnixListener; SetUnlinkOnClose(false) +
+	// removeSocketIfSameFile must NOT unlink peerB's live socket.
+	peerA.Close()
+	waitUntil(t, 2*time.Second, "peerA role cleared after Close", func() bool {
+		return peerA.Role() == ""
+	})
+
+	curInfo, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("peerB socket was unlinked when peerA closed: %v", err)
+	}
+	if !os.SameFile(infoB, curInfo) {
+		t.Fatal("socket inode changed unexpectedly after peerA closed")
+	}
+
+	// A new peerC must connect to peerB as Client rather than electing a split-brain second Host.
+	peerC := auto.NewMenubarPeer(auto.MenubarPeerConfig{
+		SocketPath: sockPath,
+		Initial: auto.MenubarProjectState{
+			ProjectID: "/work/gamma#103",
+			RepoName:  "gamma",
+			RepoRoot:  "/work/gamma",
+			PID:       103,
+			LineState: auto.LinePause,
+		},
+	})
+	wg.Add(1)
+	go func() { defer wg.Done(); peerC.Run(ctx) }()
+	waitUntil(t, 3*time.Second, "peerC attaches to peerB as client", func() bool {
+		return peerC.Role() == auto.RoleClient && len(peerB.CurrentAggregate().Projects) == 2
+	})
+
+	peerC.Close()
+	peerB.Close()
+	wg.Wait()
+
+	if _, err := os.Stat(sockPath); !os.IsNotExist(err) {
+		t.Fatalf("expected peerB socket %s to be removed when peerB exits, stat err=%v", sockPath, err)
+	}
+}
+
+func TestMenubar_IPC_ClientInitialSnapshotOrdering(t *testing.T) {
+	sockPath := shortTempSocketPath(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	host := auto.NewMenubarPeer(auto.MenubarPeerConfig{
+		SocketPath: sockPath,
+		Initial: auto.MenubarProjectState{
+			ProjectID: "/work/host#1",
+			RepoName:  "host",
+			RepoRoot:  "/work/host",
+			PID:       1,
+			LineState: auto.LineOff,
+		},
+	})
+	wg.Add(1)
+	go func() { defer wg.Done(); host.Run(ctx) }()
+	waitUntil(t, 3*time.Second, "host ready", func() bool {
+		return host.Role() == auto.RoleHost
+	})
+
+	client := auto.NewMenubarPeer(auto.MenubarPeerConfig{
+		SocketPath: sockPath,
+		Initial: auto.MenubarProjectState{
+			ProjectID: "/work/client#2",
+			RepoName:  "client",
+			RepoRoot:  "/work/client",
+			PID:       2,
+			LineState: auto.LineOff,
+			TodoCount: 1,
+		},
+	})
+
+	// Concurrently publish newer state updates as the client connects so any race between
+	// serveClient's initial frame and PublishLocalState would surface under -race.
+	stopPub := make(chan struct{})
+	var pubWG sync.WaitGroup
+	pubWG.Add(1)
+	go func() {
+		defer pubWG.Done()
+		for i := 2; ; i++ {
+			select {
+			case <-stopPub:
+				return
+			default:
+				client.PublishLocalState(auto.MenubarProjectState{
+					ProjectID: "/work/client#2",
+					RepoName:  "client",
+					RepoRoot:  "/work/client",
+					PID:       2,
+					LineState: auto.LineOn,
+					TodoCount: i,
+				})
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() { defer wg.Done(); client.Run(ctx) }()
+	waitUntil(t, 3*time.Second, "client connected", func() bool {
+		return client.Role() == auto.RoleClient && len(host.CurrentAggregate().Projects) == 2
+	})
+
+	close(stopPub)
+	pubWG.Wait()
+
+	finalState := auto.MenubarProjectState{
+		ProjectID: "/work/client#2",
+		RepoName:  "client",
+		RepoRoot:  "/work/client",
+		PID:       2,
+		LineState: auto.LineOn,
+		TodoCount: 999,
+	}
+	client.PublishLocalState(finalState)
+	waitUntil(t, 2*time.Second, "host reflects final state without stale initial overwrite", func() bool {
+		for _, p := range host.CurrentAggregate().Projects {
+			if p.ProjectID == "/work/client#2" {
+				return p.LineState == auto.LineOn && p.TodoCount == 999
+			}
+		}
+		return false
+	})
+
+	client.Close()
+	host.Close()
+	wg.Wait()
+}

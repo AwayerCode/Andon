@@ -551,6 +551,184 @@ func TestMenubar_RunBoardWithMockDriver_LifecycleAndCleanup(t *testing.T) {
 	}
 }
 
+func TestMenubar_MenuController_MenuDidCloseAndClickOrdering(t *testing.T) {
+	now := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	buildAndPopulate := func(ctrl *auto.MenubarMenuController, spec auto.MenubarMenuSpec) map[string]int {
+		ctrl.BeginRebuild(spec)
+		tags := make(map[string]int)
+		var walk func(items []auto.MenubarMenuItem)
+		walk = func(items []auto.MenubarMenuItem) {
+			for _, it := range items {
+				switch it.Kind {
+				case auto.MenuItemAction:
+					tag := ctrl.BindAction(it.TargetID, it.Action)
+					tags[it.TargetID+"|"+string(it.Action)] = tag
+				case auto.MenuItemSubmenu:
+					walk(it.Subitems)
+				}
+			}
+		}
+		walk(spec.Items)
+		return tags
+	}
+
+	t.Run("project_added_while_open_does_not_misroute_old_tag", func(t *testing.T) {
+		var ctrl auto.MenubarMenuController
+		spec1 := auto.BuildMenubarMenuSpec(auto.AggregateMenubarProjects(map[string]auto.MenubarProjectState{
+			"/work/repoB#2": {
+				ProjectID: "/work/repoB#2",
+				RepoName:  "repoB",
+				RepoRoot:  "/work/repoB",
+				PID:       2,
+				LineState: auto.LineOn,
+			},
+		}), now)
+		if !ctrl.ShouldRebuild(spec1) {
+			t.Fatal("expected initial spec1 to rebuild")
+		}
+		tags1 := buildAndPopulate(&ctrl, spec1)
+		oldRepoBOffTag := tags1["/work/repoB#2|off"]
+		if oldRepoBOffTag <= 0 {
+			t.Fatalf("expected positive tag for repoB OFF, got %d", oldRepoBOffTag)
+		}
+
+		// User opens menu, then repoA connects before user clicks repoB's OFF.
+		ctrl.MenuWillOpen()
+		spec2 := auto.BuildMenubarMenuSpec(auto.AggregateMenubarProjects(map[string]auto.MenubarProjectState{
+			"/work/repoA#1": {
+				ProjectID: "/work/repoA#1",
+				RepoName:  "repoA",
+				RepoRoot:  "/work/repoA",
+				PID:       1,
+				LineState: auto.LineOn,
+			},
+			"/work/repoB#2": {
+				ProjectID: "/work/repoB#2",
+				RepoName:  "repoB",
+				RepoRoot:  "/work/repoB",
+				PID:       2,
+				LineState: auto.LineOn,
+			},
+		}), now)
+		if ctrl.ShouldRebuild(spec2) {
+			t.Fatal("expected spec2 rebuild to be deferred while menu is open")
+		}
+
+		// AppKit fires menuDidClose: BEFORE menuItemClicked:.
+		if !ctrl.MenuDidClose() {
+			t.Fatal("expected MenuDidClose to report pending deferred spec")
+		}
+
+		// Case A: deferred dispatch runs after click (normal runloop turn).
+		b, ok := ctrl.ResolveTag(oldRepoBOffTag)
+		if !ok || b.TargetID != "/work/repoB#2" || b.Action != auto.MenubarActionOff {
+			t.Fatalf("pre-rebuild ResolveTag(%d) = (%+v, %v), want repoB OFF", oldRepoBOffTag, b, ok)
+		}
+
+		// Case B: even if menu rebuilt first (e.g., synchronous rebuild), oldTag still resolves
+		// to repoB OFF (never colliding with repoA's new tags).
+		deferred, hasDeferred := ctrl.TakeDeferred()
+		if !hasDeferred {
+			t.Fatal("expected TakeDeferred to return spec2")
+		}
+		if !ctrl.ShouldRebuild(deferred) {
+			t.Fatal("expected deferred spec2 to rebuild after close")
+		}
+		tags2 := buildAndPopulate(&ctrl, deferred)
+		if newRepoAOffTag := tags2["/work/repoA#1|off"]; newRepoAOffTag == oldRepoBOffTag {
+			t.Fatalf("monotonic tags must not collide: old=%d new=%d", oldRepoBOffTag, newRepoAOffTag)
+		}
+		b, ok = ctrl.ResolveTag(oldRepoBOffTag)
+		if !ok || b.TargetID != "/work/repoB#2" || b.Action != auto.MenubarActionOff {
+			t.Fatalf("post-rebuild ResolveTag(%d) = (%+v, %v), want repoB OFF", oldRepoBOffTag, b, ok)
+		}
+	})
+
+	t.Run("project_removed_while_open_does_not_drop_all_off_or_removed_project_click", func(t *testing.T) {
+		var ctrl auto.MenubarMenuController
+		spec2 := auto.BuildMenubarMenuSpec(auto.AggregateMenubarProjects(map[string]auto.MenubarProjectState{
+			"/work/repoA#1": {
+				ProjectID: "/work/repoA#1",
+				RepoName:  "repoA",
+				RepoRoot:  "/work/repoA",
+				PID:       1,
+				LineState: auto.LineOn,
+			},
+			"/work/repoB#2": {
+				ProjectID: "/work/repoB#2",
+				RepoName:  "repoB",
+				RepoRoot:  "/work/repoB",
+				PID:       2,
+				LineState: auto.LineOn,
+			},
+		}), now)
+		if !ctrl.ShouldRebuild(spec2) {
+			t.Fatal("expected initial spec2 to rebuild")
+		}
+		tags2 := buildAndPopulate(&ctrl, spec2)
+		oldAllOffTag := tags2["|off"]
+		oldRepoBOffTag := tags2["/work/repoB#2|off"]
+
+		ctrl.MenuWillOpen()
+		spec1 := auto.BuildMenubarMenuSpec(auto.AggregateMenubarProjects(map[string]auto.MenubarProjectState{
+			"/work/repoA#1": {
+				ProjectID: "/work/repoA#1",
+				RepoName:  "repoA",
+				RepoRoot:  "/work/repoA",
+				PID:       1,
+				LineState: auto.LineOn,
+			},
+		}), now)
+		if ctrl.ShouldRebuild(spec1) {
+			t.Fatal("expected spec1 rebuild to be deferred while menu is open")
+		}
+		if !ctrl.MenuDidClose() {
+			t.Fatal("expected MenuDidClose to report deferred spec1")
+		}
+		deferred, ok := ctrl.TakeDeferred()
+		if !ok || !ctrl.ShouldRebuild(deferred) {
+			t.Fatal("expected deferred spec1 to trigger rebuild")
+		}
+		_ = buildAndPopulate(&ctrl, deferred)
+
+		if b, ok := ctrl.ResolveTag(oldAllOffTag); !ok || b.TargetID != "" || b.Action != auto.MenubarActionOff {
+			t.Fatalf("ResolveTag(oldAllOffTag=%d) = (%+v, %v), want global OFF", oldAllOffTag, b, ok)
+		}
+		if b, ok := ctrl.ResolveTag(oldRepoBOffTag); !ok || b.TargetID != "/work/repoB#2" || b.Action != auto.MenubarActionOff {
+			t.Fatalf("ResolveTag(oldRepoBOffTag=%d) = (%+v, %v), want repoB OFF", oldRepoBOffTag, b, ok)
+		}
+	})
+
+	t.Run("newer_spec_after_close_supersedes_stale_deferred_spec", func(t *testing.T) {
+		var ctrl auto.MenubarMenuController
+		spec1 := auto.BuildMenubarMenuSpec(auto.AggregateMenubarProjects(map[string]auto.MenubarProjectState{
+			"/work/repoA#1": {ProjectID: "/work/repoA#1", RepoName: "repoA", LineState: auto.LineOff},
+		}), now)
+		_ = ctrl.ShouldRebuild(spec1)
+		_ = buildAndPopulate(&ctrl, spec1)
+
+		ctrl.MenuWillOpen()
+		stale := auto.BuildMenubarMenuSpec(auto.AggregateMenubarProjects(map[string]auto.MenubarProjectState{
+			"/work/repoA#1": {ProjectID: "/work/repoA#1", RepoName: "repoA", LineState: auto.LinePause},
+		}), now)
+		_ = ctrl.ShouldRebuild(stale)
+		_ = ctrl.MenuDidClose()
+
+		newer := auto.BuildMenubarMenuSpec(auto.AggregateMenubarProjects(map[string]auto.MenubarProjectState{
+			"/work/repoA#1": {ProjectID: "/work/repoA#1", RepoName: "repoA", LineState: auto.LineOn},
+		}), now)
+		if !ctrl.ShouldRebuild(newer) {
+			t.Fatal("expected newer spec after close to rebuild immediately")
+		}
+		_ = buildAndPopulate(&ctrl, newer)
+
+		if _, ok := ctrl.TakeDeferred(); ok {
+			t.Fatal("stale deferred spec must be discarded once superseded by newer rebuild")
+		}
+	})
+}
+
 func runLeafCmdsCollector(cmd tea.Cmd, out chan<- tea.Msg) {
 	if cmd == nil {
 		return

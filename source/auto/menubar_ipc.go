@@ -50,13 +50,17 @@ type ipcClientConn struct {
 }
 
 func (c *ipcClientConn) writeFrame(msg ipcMessage) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return c.writeFrameLocked(msg)
+}
+
+func (c *ipcClientConn) writeFrameLocked(msg ipcMessage) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
 	_ = c.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
 	_, err = c.conn.Write(data)
 	return err
@@ -336,10 +340,25 @@ func (p *MenubarPeer) elect(ctx context.Context) (MenubarRole, net.Listener, os.
 			}
 			continue
 		}
+		// Disable Go's default path-based unlink on Close() so removeSocketIfSameFile
+		// (inode-verified) is the sole unlinker and closing a superseded listener
+		// never deletes a winning Host's live socket.
+		if ul, ok := ln.(*net.UnixListener); ok {
+			ul.SetUnlinkOnClose(false)
+		}
 
 		lnInfo, statErr := os.Stat(p.cfg.SocketPath)
 		if statErr != nil {
 			_ = ln.Close()
+			if !os.IsNotExist(statErr) {
+				if fi, err2 := os.Stat(p.cfg.SocketPath); err2 == nil && (fi.Mode()&os.ModeSocket) != 0 {
+					if conn, dErr := dialer.DialContext(ctx, "unix", p.cfg.SocketPath); dErr == nil {
+						return RoleClient, nil, nil, conn, nil
+					} else if isSocketDeadErr(dErr) {
+						removeSocketIfSameFile(p.cfg.SocketPath, fi)
+					}
+				}
+			}
 			continue
 		}
 		if removedStale {
@@ -494,9 +513,13 @@ func (p *MenubarPeer) removeHostClient(cc *ipcClientConn) {
 
 func (p *MenubarPeer) serveClient(ctx context.Context, conn net.Conn) {
 	cc := &ipcClientConn{conn: conn}
+	// Hold writeMu before publishing clientConn so the initial snapshot frame is always
+	// ordered before any concurrent PublishLocalState(newerState) write.
+	cc.writeMu.Lock()
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
+		cc.writeMu.Unlock()
 		_ = conn.Close()
 		return
 	}
@@ -533,10 +556,13 @@ func (p *MenubarPeer) serveClient(ctx context.Context, conn net.Conn) {
 		_ = conn.Close()
 	}()
 
+	var initialErr error
 	if initial.ProjectID != "" {
-		if err := cc.writeFrame(ipcMessage{Type: "state", State: &initial}); err != nil {
-			return
-		}
+		initialErr = cc.writeFrameLocked(ipcMessage{Type: "state", State: &initial})
+	}
+	cc.writeMu.Unlock()
+	if initialErr != nil {
+		return
 	}
 
 	scanner := bufio.NewScanner(conn)

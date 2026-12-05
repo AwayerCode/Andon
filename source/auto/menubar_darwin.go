@@ -27,11 +27,6 @@ type nsPoint struct {
 	X, Y float64
 }
 
-type menubarActionBinding struct {
-	targetID string
-	action   MenubarAction
-}
-
 var (
 	appkitInitOnce sync.Once
 	appkitInitErr  error
@@ -250,16 +245,11 @@ type darwinMenubarDriver struct {
 	stopped     atomic.Bool
 
 	// Main-thread-only AppKit handles & bindings
-	nsApp           objc.ID
-	statusItem      objc.ID
-	menu            objc.ID
-	targetObj       objc.ID
-	actionBindings  []menubarActionBinding
-	menuOpen        bool
-	hasDeferredSpec bool
-	deferredSpec    MenubarMenuSpec
-	lastAppliedSpec MenubarMenuSpec
-	hasApplied      bool
+	nsApp      objc.ID
+	statusItem objc.ID
+	menu       objc.ID
+	targetObj  objc.ID
+	ctrl       MenubarMenuController
 }
 
 func (d *darwinMenubarDriver) SetOnClick(fn func(targetID string, action MenubarAction)) {
@@ -381,24 +371,32 @@ func (d *darwinMenubarDriver) Stop() {
 		return
 	}
 	dispatchOnMain(func() {
+		app := d.nsApp
+		if app == 0 {
+			return
+		}
+		activeDriverMu.Lock()
+		isActive := activeDriver == d
+		activeDriverMu.Unlock()
 		d.cleanupOnMain()
-		if d.nsApp != 0 {
-			d.nsApp.Send(selStop, objc.ID(0))
-			ev := objc.ID(clsNSEvent).Send(
-				selOtherEventWithType,
-				nsEventTypeApplicationDefined,
-				nsPoint{},
-				uintptr(0),
-				float64(0),
-				uintptr(0),
-				objc.ID(0),
-				int16(0),
-				uintptr(0),
-				uintptr(0),
-			)
-			if ev != 0 {
-				d.nsApp.Send(selPostEventAtStart, ev, true)
-			}
+		if !isActive {
+			return
+		}
+		app.Send(selStop, objc.ID(0))
+		ev := objc.ID(clsNSEvent).Send(
+			selOtherEventWithType,
+			nsEventTypeApplicationDefined,
+			nsPoint{},
+			uintptr(0),
+			float64(0),
+			uintptr(0),
+			objc.ID(0),
+			int16(0),
+			uintptr(0),
+			uintptr(0),
+		)
+		if ev != 0 {
+			app.Send(selPostEventAtStart, ev, true)
 		}
 	})
 }
@@ -408,6 +406,8 @@ func (d *darwinMenubarDriver) cleanupOnMain() {
 	d.running = false
 	d.mu.Unlock()
 
+	d.nsApp = 0
+	d.ctrl.Reset()
 	if d.statusItem != 0 {
 		statusBar := objc.ID(clsNSStatusBar).Send(selSystemStatusBar)
 		statusBar.Send(selRemoveStatusItem, d.statusItem)
@@ -436,20 +436,13 @@ func (d *darwinMenubarDriver) applySpecOnMain(spec MenubarMenuSpec) {
 	if btn := d.statusItem.Send(selButton); btn != 0 {
 		btn.Send(selSetTitle, nsString(title))
 	}
-	if d.menuOpen {
-		d.deferredSpec = spec
-		d.hasDeferredSpec = true
-		return
-	}
-	if d.hasApplied && menubarMenuSpecEqual(d.lastAppliedSpec, spec) {
+	if !d.ctrl.ShouldRebuild(spec) {
 		return
 	}
 
 	d.menu.Send(selRemoveAllItems)
-	d.actionBindings = []menubarActionBinding{{}} // index 0 reserved
+	d.ctrl.BeginRebuild(spec)
 	d.populateMenuOnMain(d.menu, spec.Items)
-	d.lastAppliedSpec = spec
-	d.hasApplied = true
 }
 
 func (d *darwinMenubarDriver) populateMenuOnMain(menu objc.ID, items []MenubarMenuItem) {
@@ -476,11 +469,7 @@ func (d *darwinMenubarDriver) populateMenuOnMain(menu objc.ID, items []MenubarMe
 			mi.Send(selRelease)
 
 		case MenuItemAction:
-			tag := len(d.actionBindings)
-			d.actionBindings = append(d.actionBindings, menubarActionBinding{
-				targetID: it.TargetID,
-				action:   it.Action,
-			})
+			tag := d.ctrl.BindAction(it.TargetID, it.Action)
 			mi := objc.ID(clsNSMenuItem).Send(selAlloc).Send(
 				selInitMenuItem,
 				nsString(it.Title),
@@ -517,28 +506,35 @@ func (d *darwinMenubarDriver) handleClickOnMain(sender objc.ID) {
 		return
 	}
 	tag := int(sender.Send(selTag))
-	if tag <= 0 || tag >= len(d.actionBindings) {
+	binding, ok := d.ctrl.ResolveTag(tag)
+	if !ok {
 		return
 	}
-	binding := d.actionBindings[tag]
 
 	d.mu.Lock()
 	fn := d.onClick
 	d.mu.Unlock()
 	if fn != nil {
-		go fn(binding.targetID, binding.action)
+		go fn(binding.TargetID, binding.Action)
 	}
 }
 
 func (d *darwinMenubarDriver) handleMenuWillOpenOnMain() {
-	d.menuOpen = true
+	d.ctrl.MenuWillOpen()
 }
 
 func (d *darwinMenubarDriver) handleMenuDidCloseOnMain() {
-	d.menuOpen = false
-	if d.hasDeferredSpec {
-		spec := d.deferredSpec
-		d.hasDeferredSpec = false
-		d.applySpecOnMain(spec)
+	if !d.ctrl.MenuDidClose() {
+		return
 	}
+	// AppKit fires menuDidClose: before menuItemClicked:, so defer menu item
+	// reconstruction to the next main-queue turn after the pending click runs.
+	dispatchOnMain(func() {
+		if d.stopped.Load() || d.ctrl.IsMenuOpen() {
+			return
+		}
+		if spec, ok := d.ctrl.TakeDeferred(); ok {
+			d.applySpecOnMain(spec)
+		}
+	})
 }
