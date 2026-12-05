@@ -38,24 +38,38 @@ type BlockedItem struct {
 	Reason      string `json:"reason,omitempty"`
 }
 
+// StageCount holds the ordered task count for a single pipeline column.
+type StageCount struct {
+	ID    pipeline.StageID `json:"id"`
+	Title string           `json:"title"`
+	Count int              `json:"count"`
+}
+
 // ProjectState is the serialized live status snapshot published by one `andon auto` process.
 type ProjectState struct {
-	ProjectID      string                 `json:"projectId"`
-	RepoName       string                 `json:"repoName"`
-	RepoRoot       string                 `json:"repoRoot"`
-	PID            int                    `json:"pid"`
-	PipelineState  pipeline.PipelineState `json:"pipelineState"`
-	DevBranch      string                 `json:"devBranch,omitempty"`
-	Active         []WorkerState          `json:"active,omitempty"`
-	DesignCount    int                    `json:"designCount"`
-	ImplementCount int                    `json:"implementCount"`
-	VerifyCount    int                    `json:"verifyCount"`
-	DoneCount      int                    `json:"doneCount"`
-	BlockedCount   int                    `json:"blockedCount"`
-	BlockedItems   []BlockedItem          `json:"blockedItems,omitempty"`
-	StatusNote     string                 `json:"statusNote,omitempty"`
-	LastErr        string                 `json:"lastErr,omitempty"`
-	UpdatedAt      time.Time              `json:"updatedAt"`
+	ProjectID     string                 `json:"projectId"`
+	RepoName      string                 `json:"repoName"`
+	RepoRoot      string                 `json:"repoRoot"`
+	PID           int                    `json:"pid"`
+	PipelineState pipeline.PipelineState `json:"pipelineState"`
+	DevBranch     string                 `json:"devBranch,omitempty"`
+	Active        []WorkerState          `json:"active,omitempty"`
+	StageCounts   []StageCount           `json:"stageCounts,omitempty"`
+	BlockedCount  int                    `json:"blockedCount"`
+	BlockedItems  []BlockedItem          `json:"blockedItems,omitempty"`
+	StatusNote    string                 `json:"statusNote,omitempty"`
+	LastErr       string                 `json:"lastErr,omitempty"`
+	UpdatedAt     time.Time              `json:"updatedAt"`
+}
+
+// StageCount returns the projected task count for stage id, or 0 if not present.
+func (p ProjectState) StageCount(id pipeline.StageID) int {
+	for _, sc := range p.StageCounts {
+		if sc.ID == id {
+			return sc.Count
+		}
+	}
+	return 0
 }
 
 // ProjectMeta carries process identity and low-frequency status metadata alongside
@@ -120,6 +134,26 @@ func ProjectSnapshot(snap pipeline.Snapshot, meta ProjectMeta) ProjectState {
 		updatedAt = time.Now()
 	}
 
+	cols := snapshotColumns(snap)
+	stageCounts := make([]StageCount, len(cols))
+	stageIdx := make(map[pipeline.StageID]int, len(cols))
+	for i, c := range cols {
+		stageCounts[i] = StageCount{
+			ID:    c.ID,
+			Title: columnDisplayTitle(c),
+		}
+		if _, exists := stageIdx[c.ID]; !exists {
+			stageIdx[c.ID] = i
+		}
+	}
+
+	resolveIdx := func(stage pipeline.StageID) int {
+		if idx, ok := stageIdx[stage]; ok {
+			return idx
+		}
+		return 0
+	}
+
 	st := ProjectState{
 		ProjectID:     projectID,
 		RepoName:      repoName,
@@ -127,6 +161,7 @@ func ProjectSnapshot(snap pipeline.Snapshot, meta ProjectMeta) ProjectState {
 		PID:           pid,
 		PipelineState: pState,
 		DevBranch:     devBranch,
+		StageCounts:   stageCounts,
 		StatusNote:    meta.StatusNote,
 		LastErr:       meta.LastErr,
 		UpdatedAt:     updatedAt,
@@ -138,7 +173,8 @@ func ProjectSnapshot(snap pipeline.Snapshot, meta ProjectMeta) ProjectState {
 			if meta.StartedAt != nil {
 				started = meta.StartedAt[t.IssueNumber]
 			}
-			col := t.BoardColumn()
+			idx := resolveIdx(t.Stage)
+			col := st.StageCounts[idx].ID
 			st.Active = append(st.Active, WorkerState{
 				IssueNumber: t.IssueNumber,
 				IssueTitle:  t.IssueTitle,
@@ -146,7 +182,7 @@ func ProjectSnapshot(snap pipeline.Snapshot, meta ProjectMeta) ProjectState {
 				WorkKind:    t.WorkKind,
 				StartedAt:   started,
 			})
-			incrementStageCount(&st, col)
+			st.StageCounts[idx].Count++
 			continue
 		}
 
@@ -164,11 +200,15 @@ func ProjectSnapshot(snap pipeline.Snapshot, meta ProjectMeta) ProjectState {
 		}
 
 		if t.State == pipeline.StateDone || t.Stage == pipeline.StageDone {
-			st.DoneCount++
+			if doneIdx, ok := stageIdx[pipeline.StageDone]; ok {
+				st.StageCounts[doneIdx].Count++
+			} else {
+				st.StageCounts[resolveIdx(t.Stage)].Count++
+			}
 			continue
 		}
 
-		incrementStageCount(&st, t.BoardColumn())
+		st.StageCounts[resolveIdx(t.Stage)].Count++
 	}
 
 	sort.Slice(st.Active, func(i, j int) bool {
@@ -181,33 +221,54 @@ func ProjectSnapshot(snap pipeline.Snapshot, meta ProjectMeta) ProjectState {
 	return st
 }
 
-func incrementStageCount(st *ProjectState, stage pipeline.StageID) {
-	switch stage {
-	case pipeline.StageDesign:
-		st.DesignCount++
-	case pipeline.StageImplement:
-		st.ImplementCount++
-	case pipeline.StageVerify:
-		st.VerifyCount++
-	case pipeline.StageDone:
-		st.DoneCount++
-	default:
-		st.DesignCount++
+func snapshotColumns(snap pipeline.Snapshot) []pipeline.ColumnSpec {
+	if len(snap.Columns) > 0 {
+		return snap.Columns
 	}
+	return pipeline.DefaultPipeline().Columns()
+}
+
+func columnDisplayTitle(c pipeline.ColumnSpec) string {
+	if title := strings.TrimSpace(c.Title); title != "" {
+		return title
+	}
+	if title := c.ID.Title(); title != "" {
+		return title
+	}
+	return string(c.ID)
+}
+
+func resolveSnapshotStage(cols []pipeline.ColumnSpec, stage pipeline.StageID) pipeline.StageID {
+	for _, c := range cols {
+		if c.ID == stage {
+			return c.ID
+		}
+	}
+	if len(cols) > 0 {
+		return cols[0].ID
+	}
+	return stage
 }
 
 // Aggregate holds deterministically sorted project states and roll-up counters.
 type Aggregate struct {
-	Projects       []ProjectState
-	TotalActive    int
-	TotalDesign    int
-	TotalImplement int
-	TotalVerify    int
-	TotalDone      int
-	TotalBlocked   int
-	AnyOn          bool
-	AnyPause       bool
-	AnyErr         bool
+	Projects     []ProjectState
+	TotalActive  int
+	StageTotals  []StageCount
+	TotalBlocked int
+	AnyOn        bool
+	AnyPause     bool
+	AnyErr       bool
+}
+
+// StageTotal returns the aggregated count across all projects for stage id, or 0 if not present.
+func (a Aggregate) StageTotal(id pipeline.StageID) int {
+	for _, sc := range a.StageTotals {
+		if sc.ID == id {
+			return sc.Count
+		}
+	}
+	return 0
 }
 
 // ItemKind classifies items in the platform-agnostic dropdown menu specification.
@@ -260,12 +321,31 @@ func AggregateProjects(projects map[string]ProjectState) Aggregate {
 	})
 
 	agg := Aggregate{Projects: list}
+	stageTotalsIdx := make(map[pipeline.StageID]int)
 	for _, p := range list {
 		agg.TotalActive += len(p.Active)
-		agg.TotalDesign += p.DesignCount
-		agg.TotalImplement += p.ImplementCount
-		agg.TotalVerify += p.VerifyCount
-		agg.TotalDone += p.DoneCount
+		for _, sc := range p.StageCounts {
+			if idx, ok := stageTotalsIdx[sc.ID]; ok {
+				agg.StageTotals[idx].Count += sc.Count
+				if agg.StageTotals[idx].Title == "" && sc.Title != "" {
+					agg.StageTotals[idx].Title = sc.Title
+				}
+			} else {
+				title := strings.TrimSpace(sc.Title)
+				if title == "" {
+					title = sc.ID.Title()
+				}
+				if title == "" {
+					title = string(sc.ID)
+				}
+				stageTotalsIdx[sc.ID] = len(agg.StageTotals)
+				agg.StageTotals = append(agg.StageTotals, StageCount{
+					ID:    sc.ID,
+					Title: title,
+					Count: sc.Count,
+				})
+			}
+		}
 		agg.TotalBlocked += p.BlockedCount
 		if p.PipelineState == pipeline.PipelineOn {
 			agg.AnyOn = true
@@ -282,7 +362,7 @@ func AggregateProjects(projects map[string]ProjectState) Aggregate {
 
 // FormatTitle formats a notch-safe compact status string for the macOS top menu bar.
 func FormatTitle(agg Aggregate) string {
-	pendingVerify := agg.TotalVerify
+	pendingVerify := agg.StageTotal(pipeline.StageVerify)
 	if len(agg.Projects) > 0 {
 		pendingVerify = 0
 		for _, p := range agg.Projects {
@@ -292,7 +372,7 @@ func FormatTitle(agg Aggregate) string {
 					activeVerify++
 				}
 			}
-			if rem := p.VerifyCount - activeVerify; rem > 0 {
+			if rem := p.StageCount(pipeline.StageVerify) - activeVerify; rem > 0 {
 				pendingVerify += rem
 			}
 		}
@@ -514,11 +594,19 @@ func formatProjectHeaderTitle(prefix string, p ProjectState, repoName string) st
 
 func buildProjectStatusItems(p ProjectState, indent string, now time.Time) []MenuItem {
 	var items []MenuItem
-	for _, w := range p.Active {
-		stageLabel := w.Stage.Title()
-		if stageLabel == "" {
-			stageLabel = string(w.Stage)
+	stageTitleFor := func(id pipeline.StageID) string {
+		for _, sc := range p.StageCounts {
+			if sc.ID == id && strings.TrimSpace(sc.Title) != "" {
+				return sc.Title
+			}
 		}
+		if title := id.Title(); title != "" {
+			return title
+		}
+		return string(id)
+	}
+	for _, w := range p.Active {
+		stageLabel := stageTitleFor(w.Stage)
 		line := fmt.Sprintf("%s#%d %s", indent, w.IssueNumber, stageLabel)
 		if !w.StartedAt.IsZero() {
 			line += " " + formatElapsedMMSS(now, w.StartedAt)
@@ -532,10 +620,29 @@ func buildProjectStatusItems(p ProjectState, indent string, now time.Time) []Men
 			Enabled: false,
 		})
 	}
+	counts := p.StageCounts
+	if len(counts) == 0 {
+		defaultCols := pipeline.DefaultPipeline().Columns()
+		counts = make([]StageCount, len(defaultCols))
+		for i, c := range defaultCols {
+			counts[i] = StageCount{ID: c.ID, Title: columnDisplayTitle(c)}
+		}
+	}
+	summaryParts := make([]string, 0, len(counts)+1)
+	for _, sc := range counts {
+		title := strings.TrimSpace(sc.Title)
+		if title == "" {
+			title = sc.ID.Title()
+		}
+		if title == "" {
+			title = string(sc.ID)
+		}
+		summaryParts = append(summaryParts, fmt.Sprintf("%s: %d", title, sc.Count))
+	}
+	summaryParts = append(summaryParts, fmt.Sprintf("Blocked: %d", p.BlockedCount))
 	items = append(items, MenuItem{
-		Kind: ItemInfo,
-		Title: fmt.Sprintf("%sDesign: %d · Implement: %d · Verify: %d · Done: %d · Blocked: %d",
-			indent, p.DesignCount, p.ImplementCount, p.VerifyCount, p.DoneCount, p.BlockedCount),
+		Kind:    ItemInfo,
+		Title:   indent + strings.Join(summaryParts, " · "),
 		Enabled: false,
 	})
 	for _, b := range p.BlockedItems {
@@ -596,6 +703,20 @@ func truncateMenuText(s string, maxRunes int) string {
 	return string(runes[:maxRunes-1]) + "…"
 }
 
+func cloneProjectState(st ProjectState) ProjectState {
+	out := st
+	if len(st.Active) > 0 {
+		out.Active = append([]WorkerState(nil), st.Active...)
+	}
+	if len(st.StageCounts) > 0 {
+		out.StageCounts = append([]StageCount(nil), st.StageCounts...)
+	}
+	if len(st.BlockedItems) > 0 {
+		out.BlockedItems = append([]BlockedItem(nil), st.BlockedItems...)
+	}
+	return out
+}
+
 func projectStateEqual(a, b ProjectState) bool {
 	if a.ProjectID != b.ProjectID ||
 		a.RepoName != b.RepoName ||
@@ -603,14 +724,18 @@ func projectStateEqual(a, b ProjectState) bool {
 		a.PID != b.PID ||
 		a.PipelineState != b.PipelineState ||
 		a.DevBranch != b.DevBranch ||
-		a.DesignCount != b.DesignCount ||
-		a.ImplementCount != b.ImplementCount ||
-		a.VerifyCount != b.VerifyCount ||
-		a.DoneCount != b.DoneCount ||
 		a.BlockedCount != b.BlockedCount ||
 		a.StatusNote != b.StatusNote ||
 		a.LastErr != b.LastErr {
 		return false
+	}
+	if len(a.StageCounts) != len(b.StageCounts) {
+		return false
+	}
+	for i := range a.StageCounts {
+		if a.StageCounts[i] != b.StageCounts[i] {
+			return false
+		}
 	}
 	if len(a.Active) != len(b.Active) {
 		return false

@@ -34,8 +34,8 @@ func (m *Model) compactMetrics() (totalW, totalH, panelOuterW, bodyH int) {
 	return totalW, totalH, panelOuterW, bodyH
 }
 
-func (m *Model) clampCompactScroll(cols [numColumns][]pipeline.Task, l boardLayout) {
-	virtualLines, _ := m.buildCompactVirtualLines(cols, l.panelOuterW)
+func (m *Model) clampCompactScroll(columns []pipeline.ColumnSpec, cols [][]pipeline.Task, l boardLayout) {
+	virtualLines, _ := m.buildCompactVirtualLines(columns, cols, l.panelOuterW)
 	maxScroll := maxInt(0, len(virtualLines)-l.panelInnerH)
 	if m.compactScroll < 0 {
 		m.compactScroll = 0
@@ -46,7 +46,7 @@ func (m *Model) clampCompactScroll(cols [numColumns][]pipeline.Task, l boardLayo
 
 // computeCompactLayout computes pixel-exact hitboxes for the 3-line compact header
 // and vertically stacked, scrollable station item rows.
-func (m *Model) computeCompactLayout(cols [numColumns][]pipeline.Task) boardLayout {
+func (m *Model) computeCompactLayout(columns []pipeline.ColumnSpec, cols [][]pipeline.Task) boardLayout {
 	totalW, totalH, panelOuterW, bodyH := m.compactMetrics()
 	panelInnerW := maxInt(10, panelOuterW-2)
 
@@ -78,7 +78,7 @@ func (m *Model) computeCompactLayout(cols [numColumns][]pipeline.Task) boardLayo
 	clearW := lipgloss.Width(m.renderClearButton())
 	l.clearBtn = rect{x1: curX, y1: 2, x2: curX + clearW - 1, y2: 2}
 
-	virtualLines, virtualCards := m.buildCompactVirtualLines(cols, panelOuterW)
+	virtualLines, virtualCards := m.buildCompactVirtualLines(columns, cols, panelOuterW)
 	maxScroll := maxInt(0, len(virtualLines)-bodyH)
 	scroll := minInt(maxInt(0, m.compactScroll), maxScroll)
 	visStart := scroll
@@ -102,11 +102,11 @@ func (m *Model) computeCompactLayout(cols [numColumns][]pipeline.Task) boardLayo
 	return l
 }
 
-func (m *Model) renderCompactView(cols [numColumns][]pipeline.Task, l boardLayout) string {
+func (m *Model) renderCompactView(columns []pipeline.ColumnSpec, cols [][]pipeline.Task, l boardLayout) string {
 	var out []string
 	out = append(out, m.renderCompactHeaderLines(l.panelOuterW)...)
 
-	virtualLines, _ := m.buildCompactVirtualLines(cols, l.panelOuterW)
+	virtualLines, _ := m.buildCompactVirtualLines(columns, cols, l.panelOuterW)
 	maxScroll := maxInt(0, len(virtualLines)-l.panelInnerH)
 	scroll := minInt(maxInt(0, m.compactScroll), maxScroll)
 	m.compactScroll = scroll
@@ -161,13 +161,17 @@ func (m *Model) renderCompactFooterLine(panelOuterW int) string {
 	return " " + styleMuted.Render(leftStatus)
 }
 
-func (m *Model) buildCompactVirtualLines(cols [numColumns][]pipeline.Task, panelOuterW int) ([]string, []compactVirtualCard) {
+func (m *Model) buildCompactVirtualLines(columns []pipeline.ColumnSpec, cols [][]pipeline.Task, panelOuterW int) ([]string, []compactVirtualCard) {
 	var virtualLines []string
 	var virtualCards []compactVirtualCard
 
-	for c := 0; c < numColumns; c++ {
-		tasks := cols[c]
-		boxStr := m.renderCompactStation(c, columnTitles[c], tasks, panelOuterW)
+	for c, col := range columns {
+		var tasks []pipeline.Task
+		if c < len(cols) {
+			tasks = cols[c]
+		}
+		isDone := col.ID == pipeline.StageDone
+		boxStr := m.renderCompactStation(col, tasks, panelOuterW)
 		boxLines := strings.Split(boxStr, "\n")
 		boxStart := len(virtualLines)
 		virtualLines = append(virtualLines, boxLines...)
@@ -177,7 +181,7 @@ func (m *Model) buildCompactVirtualLines(cols [numColumns][]pipeline.Task, panel
 		}
 		for i, t := range tasks {
 			var startLine, endLine int
-			if c == colDone {
+			if isDone {
 				startLine = boxStart + 3 + i
 				endLine = startLine
 			} else {
@@ -196,19 +200,21 @@ func (m *Model) buildCompactVirtualLines(cols [numColumns][]pipeline.Task, panel
 	return virtualLines, virtualCards
 }
 
-func (m *Model) renderCompactStation(colIdx int, title string, tasks []pipeline.Task, panelOuterW int) string {
+func (m *Model) renderCompactStation(col pipeline.ColumnSpec, tasks []pipeline.Task, panelOuterW int) string {
 	panelInnerW := maxInt(10, panelOuterW-2)
 	dividerW := maxInt(1, panelInnerW-2)
-	titleStr := styleColTitle.Render(title)
 	badgeStr := styleCountBadge.Render(fmt.Sprintf("%d", len(tasks)))
+	maxTitleW := maxInt(1, dividerW-lipgloss.Width(badgeStr)-1)
+	titleStr := styleColTitle.Render(truncateText(columnTitle(col), maxTitleW))
 	headerGap := maxInt(1, dividerW-lipgloss.Width(titleStr)-lipgloss.Width(badgeStr))
 	header := " " + titleStr + strings.Repeat(" ", headerGap) + badgeStr
 
+	isDone := col.ID == pipeline.StageDone
 	bodyLines := []string{header}
 	if len(tasks) > 0 {
 		bodyLines = append(bodyLines, " "+styleMuted.Render(strings.Repeat("─", dividerW)))
 		for _, t := range tasks {
-			if colIdx == colDone {
+			if isDone {
 				idRaw := fmt.Sprintf("#%d", t.IssueNumber)
 				idW := lipgloss.Width(idRaw)
 				var row string
@@ -225,10 +231,10 @@ func (m *Model) renderCompactStation(colIdx int, title string, tasks []pipeline.
 			w, running := m.active[t.IssueNumber]
 			idRaw := fmt.Sprintf("#%d", t.IssueNumber)
 			metaLine := " " + styleCardID.Render(truncateText(idRaw, dividerW))
-			if pill := renderCardStatusPill(colIdx, t, w, running, m.now); pill != "" {
+			if pill := renderCardStatusPill(col.ID, t, w, running, m.now); pill != "" {
 				idW := lipgloss.Width(idRaw)
 				if dividerW-idW-lipgloss.Width(pill) < 1 {
-					if label, style, ok := cardStatusPillSpec(colIdx, t, w, running, m.now); ok {
+					if label, style, ok := cardStatusPillSpec(col.ID, t, w, running, m.now); ok {
 						pill = style.Padding(0, 0).Render(label)
 					}
 				}

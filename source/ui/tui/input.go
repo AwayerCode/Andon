@@ -38,7 +38,7 @@ type boardLayout struct {
 	panelOuterW int
 	panelInnerW int
 	panelInnerH int
-	colBoxes    [numColumns]rect
+	colBoxes    []rect
 	switches    []switchHit
 	refreshBtn  rect
 	clearBtn    rect
@@ -63,7 +63,9 @@ func (m *Model) maxVisibleCards(total int, panelInnerH int) int {
 
 func (m *Model) visibleWindow(colIdx int, total int, panelInnerH int) (start, end int) {
 	maxVisible := m.maxVisibleCards(total, panelInnerH)
-	start = m.colScroll[colIdx]
+	if colIdx >= 0 && colIdx < len(m.colScroll) {
+		start = m.colScroll[colIdx]
+	}
 	maxStart := total - maxVisible
 	if maxStart < 0 {
 		maxStart = 0
@@ -90,20 +92,28 @@ func cardLayoutWidth(panelInnerW int) (cardOuterW int, padX int) {
 
 // computeLayout computes exact coordinates for the top ON/PAUSE/OFF switch,
 // REFRESH/CLEAR buttons, column scroll hitboxes, and single-click card hitboxes.
-func (m *Model) computeLayout(cols [numColumns][]pipeline.Task) boardLayout {
+func (m *Model) computeLayout(columns []pipeline.ColumnSpec, cols [][]pipeline.Task) boardLayout {
 	if m.isCompactLayout() {
-		return m.computeCompactLayout(cols)
+		return m.computeCompactLayout(columns, cols)
 	}
-	return m.computeWideLayout(cols)
+	return m.computeWideLayout(columns, cols)
 }
 
-func (m *Model) computeWideLayout(cols [numColumns][]pipeline.Task) boardLayout {
+func (m *Model) computeWideLayout(columns []pipeline.ColumnSpec, cols [][]pipeline.Task) boardLayout {
+	if len(columns) == 0 {
+		columns = pipeline.DefaultPipeline().Columns()
+	}
+	n := len(columns)
 	totalW := maxInt(80, m.width)
 	totalH := maxInt(20, m.height)
 
 	const gap = 1
-	panelOuterW := maxInt(19, (totalW-gap*(numColumns-1))/numColumns)
-	boardOuterW := numColumns*panelOuterW + (numColumns-1)*gap
+	minPanelW := 16
+	if n <= 4 {
+		minPanelW = 19
+	}
+	panelOuterW := maxInt(minPanelW, (totalW-gap*(n-1))/n)
+	boardOuterW := n*panelOuterW + (n-1)*gap
 	panelInnerW := panelOuterW - 2
 	panelInnerH := maxInt(10, totalH-4) // top bar (1) + column borders (2) + footer (1)
 	panelOuterH := panelInnerH + 2
@@ -115,6 +125,7 @@ func (m *Model) computeWideLayout(cols [numColumns][]pipeline.Task) boardLayout 
 		panelOuterW: panelOuterW,
 		panelInnerW: panelInnerW,
 		panelInnerH: panelInnerH,
+		colBoxes:    make([]rect, n),
 	}
 
 	// Top bar ON / PAUSE / OFF switch segments + REFRESH + CLEAR action buttons on y = 0.
@@ -134,11 +145,14 @@ func (m *Model) computeWideLayout(cols [numColumns][]pipeline.Task) boardLayout 
 	clearW := lipgloss.Width(m.renderClearButton())
 	l.clearBtn = rect{x1: curX, y1: 0, x2: curX + clearW - 1, y2: 0}
 
-	for c := 0; c < numColumns; c++ {
+	for c := 0; c < n; c++ {
 		cx1 := c * (panelOuterW + gap)
 		cx2 := cx1 + panelOuterW - 1
 		l.colBoxes[c] = rect{x1: cx1, y1: 1, x2: cx2, y2: 1 + panelOuterH - 1}
 
+		if c >= len(cols) {
+			continue
+		}
 		tasks := cols[c]
 		if len(tasks) == 0 {
 			continue
@@ -163,7 +177,7 @@ func (m *Model) computeWideLayout(cols [numColumns][]pipeline.Task) boardLayout 
 }
 
 func (m *Model) columnAtX(l boardLayout, x int) int {
-	for c := 0; c < numColumns; c++ {
+	for c := range l.colBoxes {
 		if x >= l.colBoxes[c].x1 && x <= l.colBoxes[c].x2 {
 			return c
 		}
@@ -219,9 +233,10 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.modalIssue != 0 && m.modalScroll > 0 {
 			m.modalScroll--
 		} else if m.isCompactLayout() {
-			cols := m.columnBuckets()
+			columns := m.columns()
+			cols := m.columnBuckets(columns)
 			m.compactScroll++
-			m.clampCompactScroll(cols, m.computeCompactLayout(cols))
+			m.clampCompactScroll(columns, cols, m.computeCompactLayout(columns, cols))
 		}
 		return m, nil
 
@@ -263,9 +278,10 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
-	cols := m.columnBuckets()
-	m.clampScrolls(cols)
-	l := m.computeLayout(cols)
+	columns := m.columns()
+	cols := m.columnBuckets(columns)
+	m.clampScrolls(columns, cols)
+	l := m.computeLayout(columns, cols)
 
 	// Handle interactive branch-switch or clear confirmation modals first.
 	if m.branchModal != nil {
@@ -339,10 +355,11 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			} else if msg.Button == tea.MouseButtonWheelDown {
 				m.compactScroll++
 			}
-			m.clampCompactScroll(cols, l)
+			m.clampCompactScroll(columns, cols, l)
 			return m, nil
 		}
-		if c := m.columnAtX(l, msg.X); c >= 0 {
+		if c := m.columnAtX(l, msg.X); c >= 0 && c < len(cols) {
+			m.ensureColScrollLen(len(columns))
 			if msg.Button == tea.MouseButtonWheelUp && m.colScroll[c] > 0 {
 				m.colScroll[c]--
 			} else if msg.Button == tea.MouseButtonWheelDown {

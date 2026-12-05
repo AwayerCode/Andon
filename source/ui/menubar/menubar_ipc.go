@@ -314,6 +314,7 @@ func (rt *runningTracker) sync(snap pipeline.Snapshot, now time.Time) map[int]ti
 	if rt.entries == nil {
 		rt.entries = make(map[int]runningTrackEntry)
 	}
+	cols := snapshotColumns(snap)
 	activeSet := make(map[int]bool)
 	started := make(map[int]time.Time)
 	for _, t := range snap.Tasks {
@@ -321,7 +322,7 @@ func (rt *runningTracker) sync(snap pipeline.Snapshot, now time.Time) map[int]ti
 			continue
 		}
 		activeSet[t.IssueNumber] = true
-		k := runningTrackKey{stage: t.BoardColumn(), workKind: t.WorkKind}
+		k := runningTrackKey{stage: resolveSnapshotStage(cols, t.Stage), workKind: t.WorkKind}
 		if cur, ok := rt.entries[t.IssueNumber]; ok && cur.key == k {
 			started[t.IssueNumber] = cur.startedAt
 		} else {
@@ -405,7 +406,7 @@ func NewPeer(cfg PeerConfig) *Peer {
 	return &Peer{
 		cfg:    cfg,
 		stopCh: make(chan struct{}),
-		local:  cfg.Initial,
+		local:  cloneProjectState(cfg.Initial),
 	}
 }
 
@@ -512,15 +513,16 @@ func (p *Peer) Close() {
 // PublishLocalState records the latest local projected state and either updates the Host
 // menu bar immediately or sends a JSON state frame to the Host.
 func (p *Peer) PublishLocalState(st ProjectState) {
+	cloned := cloneProjectState(st)
 	p.mu.Lock()
-	p.local = st
+	p.local = cloned
 	role := p.role
 	cc := p.clientConn
-	if role == RoleHost && st.ProjectID != "" {
+	if role == RoleHost && cloned.ProjectID != "" {
 		if p.projects == nil {
 			p.projects = make(map[string]ProjectState)
 		}
-		p.projects[st.ProjectID] = st
+		p.projects[cloned.ProjectID] = cloned
 	}
 	p.mu.Unlock()
 
@@ -529,7 +531,7 @@ func (p *Peer) PublishLocalState(st ProjectState) {
 		return
 	}
 	if role == RoleClient && cc != nil {
-		_ = cc.writeFrame(ipcMessage{Type: "state", State: &st})
+		_ = cc.writeFrame(ipcMessage{Type: "state", State: &cloned})
 	}
 }
 
@@ -786,9 +788,10 @@ func (p *Peer) updateRemoteClientState(cc *ipcClientConn, st ProjectState) {
 			delete(p.projects, cc.projectID)
 		}
 	}
-	cc.projectID = st.ProjectID
-	p.clientsByProject[st.ProjectID] = cc
-	p.projects[st.ProjectID] = st
+	cloned := cloneProjectState(st)
+	cc.projectID = cloned.ProjectID
+	p.clientsByProject[cloned.ProjectID] = cc
+	p.projects[cloned.ProjectID] = cloned
 	p.mu.Unlock()
 
 	p.notifyUpdate()

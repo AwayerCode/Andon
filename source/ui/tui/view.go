@@ -25,20 +25,13 @@ var lineSwitchSegments = []lineSwitchSpec{
 	{state: pipeline.PipelineOff, label: "OFF"},
 }
 
-var columnTitles = [numColumns]string{
-	pipeline.StageDesign.Title(),
-	pipeline.StageImplement.Title(),
-	pipeline.StageVerify.Title(),
-	pipeline.StageDone.Title(),
-}
-
 // Strict Andon observation visual system:
 //   - Zero selection states (no focused column, no selected card).
 //   - All text is monochrome (white primary + muted gray secondary).
 //   - Uniform neutral card borders + 3-signal solid pill badges in card top-right (green/amber/red).
 //   - Top bar exposes the 3-state assembly-line switch: ON / PAUSE / OFF, REFRESH, and CLEAR.
 var (
-	colorSurfaceBorder = lipgloss.Color("238") // uniform calm border for all 4 columns & empty box
+	colorSurfaceBorder = lipgloss.Color("238") // uniform calm border for all columns & empty box
 	colorIdleBorder    = lipgloss.Color("240") // idle card border
 	colorModalBorder   = lipgloss.Color("248") // floating modal border
 	colorModalBg       = lipgloss.Color("235") // opaque backdrop for floating modal
@@ -145,18 +138,19 @@ func (m *Model) renderClearButton() string {
 	return styleSwitchDim.Render("CLEAR")
 }
 
-// View renders the 4-column Andon observation board (Design | Implement | Verify | Done)
+// View renders the dynamic N-column Andon observation board derived from Snapshot.Columns
 // or the isolated vertical compact mode when terminal width < 76 cols or toggled.
 func (m *Model) View() string {
-	cols := m.columnBuckets()
-	m.clampScrolls(cols)
-	l := m.computeLayout(cols)
+	columns := m.columns()
+	cols := m.columnBuckets(columns)
+	m.clampScrolls(columns, cols)
+	l := m.computeLayout(columns, cols)
 
 	var baseView string
 	if m.isCompactLayout() {
-		baseView = m.renderCompactView(cols, l)
+		baseView = m.renderCompactView(columns, cols, l)
 	} else {
-		baseView = m.renderWideView(cols, l)
+		baseView = m.renderWideView(columns, cols, l)
 	}
 
 	if m.branchModal != nil {
@@ -174,23 +168,25 @@ func (m *Model) View() string {
 	return baseView
 }
 
-func (m *Model) renderWideView(cols [numColumns][]pipeline.Task, l boardLayout) string {
+func (m *Model) renderWideView(columns []pipeline.ColumnSpec, cols [][]pipeline.Task, l boardLayout) string {
 	var b strings.Builder
 
 	// Single-line top bar (y = 0): <repo> (<branch>)  <version>   ON PAUSE OFF  REFRESH CLEAR.
 	b.WriteString(m.renderTopBar(l.boardOuterW) + "\n")
 
-	renderedCols := make([]string, numColumns)
-	for c := 0; c < numColumns; c++ {
-		renderedCols[c] = m.renderColumn(c, columnTitles[c], cols[c], l.panelInnerW, l.panelInnerH)
+	parts := make([]string, 0, maxInt(0, len(columns)*2-1))
+	for c, col := range columns {
+		if c > 0 {
+			parts = append(parts, " ")
+		}
+		var tasks []pipeline.Task
+		if c < len(cols) {
+			tasks = cols[c]
+		}
+		parts = append(parts, m.renderColumn(c, col, tasks, l.panelInnerW, l.panelInnerH))
 	}
 
-	boardRow := lipgloss.JoinHorizontal(lipgloss.Top,
-		renderedCols[0], " ",
-		renderedCols[1], " ",
-		renderedCols[2], " ",
-		renderedCols[3],
-	)
+	boardRow := lipgloss.JoinHorizontal(lipgloss.Top, parts...)
 	b.WriteString(boardRow + "\n")
 
 	// Single-line monochrome status + minimal key hints aligned to boardOuterW.
@@ -209,10 +205,11 @@ func (m *Model) renderWideView(cols [numColumns][]pipeline.Task, l boardLayout) 
 	return b.String()
 }
 
-func (m *Model) renderColumn(colIdx int, title string, tasks []pipeline.Task, innerW, innerH int) string {
+func (m *Model) renderColumn(colIdx int, col pipeline.ColumnSpec, tasks []pipeline.Task, innerW, innerH int) string {
 	dividerW := maxInt(1, innerW-2)
-	titleStr := styleColTitle.Render(title)
 	badgeStr := styleCountBadge.Render(fmt.Sprintf("%d", len(tasks)))
+	maxTitleW := maxInt(1, dividerW-lipgloss.Width(badgeStr)-1)
+	titleStr := styleColTitle.Render(truncateText(columnTitle(col), maxTitleW))
 	headerGap := maxInt(1, dividerW-lipgloss.Width(titleStr)-lipgloss.Width(badgeStr))
 	header := " " + titleStr + strings.Repeat(" ", headerGap) + badgeStr
 	divider := styleMuted.Render(strings.Repeat("─", dividerW))
@@ -223,7 +220,7 @@ func (m *Model) renderColumn(colIdx int, title string, tasks []pipeline.Task, in
 
 	if len(tasks) == 0 {
 		emptyText := "Empty"
-		if !m.hasSnapshot && colIdx == colDesign {
+		if !m.hasSnapshot && colIdx == 0 {
 			emptyText = "Loading..."
 		}
 		emptyBox := lipgloss.NewStyle().
@@ -241,7 +238,7 @@ func (m *Model) renderColumn(colIdx int, title string, tasks []pipeline.Task, in
 			bodyLines = append(bodyLines, styleMuted.Render(fmt.Sprintf("  ▲ %d more", start)))
 		}
 		for i := start; i < end; i++ {
-			bodyLines = append(bodyLines, indentBlock(m.renderCard(colIdx, tasks[i], cardW), padStr))
+			bodyLines = append(bodyLines, indentBlock(m.renderCard(col.ID, tasks[i], cardW), padStr))
 		}
 		if end < len(tasks) {
 			bodyLines = append(bodyLines, styleMuted.Render(fmt.Sprintf("  ▼ %d more", len(tasks)-end)))
@@ -257,17 +254,17 @@ func (m *Model) renderColumn(colIdx int, title string, tasks []pipeline.Task, in
 		Render(strings.Join(bodyLines, "\n"))
 }
 
-func (m *Model) renderCard(colIdx int, t pipeline.Task, cardOuterW int) string {
+func (m *Model) renderCard(stageID pipeline.StageID, t pipeline.Task, cardOuterW int) string {
 	textW := maxInt(10, cardOuterW-4)
 	w, running := m.active[t.IssueNumber]
 
 	// Line 1: monochrome issue ID on the left + 3-signal solid status pill on the right.
 	idRaw := fmt.Sprintf("#%d", t.IssueNumber)
 	metaLine := styleCardID.Render(truncateText(idRaw, textW))
-	if pill := renderCardStatusPill(colIdx, t, w, running, m.now); pill != "" {
+	if pill := renderCardStatusPill(stageID, t, w, running, m.now); pill != "" {
 		idW := lipgloss.Width(idRaw)
 		if textW-idW-lipgloss.Width(pill) < 1 {
-			if label, style, ok := cardStatusPillSpec(colIdx, t, w, running, m.now); ok {
+			if label, style, ok := cardStatusPillSpec(stageID, t, w, running, m.now); ok {
 				pill = style.Padding(0, 0).Render(label)
 			}
 		}
@@ -298,8 +295,8 @@ func (m *Model) renderCard(colIdx int, t pipeline.Task, cardOuterW int) string {
 		Render(strings.Join(cardLines, "\n"))
 }
 
-func cardStatusPillSpec(colIdx int, t pipeline.Task, w pipeline.ActiveWorkerInfo, running bool, now time.Time) (string, lipgloss.Style, bool) {
-	if colIdx == colDone || t.State == pipeline.StateDone {
+func cardStatusPillSpec(stageID pipeline.StageID, t pipeline.Task, w pipeline.ActiveWorkerInfo, running bool, now time.Time) (string, lipgloss.Style, bool) {
+	if stageID == pipeline.StageDone || t.State == pipeline.StateDone {
 		return "", lipgloss.Style{}, false
 	}
 	if t.State == pipeline.StateBlocked || t.PendingAction == pipeline.PendingActionBlock || t.BlockReason != "" {
@@ -379,8 +376,8 @@ func formatIssueRefs(nums []int) string {
 	return strings.Join(parts, ", ")
 }
 
-func renderCardStatusPill(colIdx int, t pipeline.Task, w pipeline.ActiveWorkerInfo, running bool, now time.Time) string {
-	label, style, ok := cardStatusPillSpec(colIdx, t, w, running, now)
+func renderCardStatusPill(stageID pipeline.StageID, t pipeline.Task, w pipeline.ActiveWorkerInfo, running bool, now time.Time) string {
+	label, style, ok := cardStatusPillSpec(stageID, t, w, running, now)
 	if !ok {
 		return ""
 	}
@@ -543,6 +540,8 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
 			}
 		}
 
+		columns := m.columns()
+		taskCol := taskColumnID(columns, task)
 		if running {
 			label := string(w.Stage)
 			if w.WorkKind != "" {
@@ -550,13 +549,13 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
 			}
 			metaParts = append(metaParts, "LIVE "+label)
 		} else if task.State == pipeline.StateBlocked || task.PendingAction == pipeline.PendingActionBlock || task.BlockReason != "" {
-			metaParts = append(metaParts, "BLOCKED "+string(task.BoardColumn()))
+			metaParts = append(metaParts, "BLOCKED "+string(taskCol))
 		} else if task.State == pipeline.StateDone {
 			metaParts = append(metaParts, "DONE")
 		} else if task.State != "" {
-			metaParts = append(metaParts, string(task.State)+" · "+string(task.BoardColumn()))
+			metaParts = append(metaParts, string(task.State)+" · "+string(taskCol))
 		} else {
-			metaParts = append(metaParts, string(task.BoardColumn()))
+			metaParts = append(metaParts, string(taskCol))
 		}
 
 		if wip != nil {
@@ -616,7 +615,11 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
 		} else {
 			stageStr := string(task.Stage)
 			if stageStr == "" {
-				stageStr = "(missing; shown in Design)"
+				firstTitle := "Design"
+				if len(columns) > 0 {
+					firstTitle = columnTitle(columns[0])
+				}
+				stageStr = fmt.Sprintf("(missing; shown in %s)", firstTitle)
 			}
 			stateStr := string(task.State)
 			if stateStr == "" {

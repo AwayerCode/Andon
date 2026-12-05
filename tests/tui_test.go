@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
@@ -824,4 +826,323 @@ func TestTUI_DependsOnWaitPillAndDetailModal(t *testing.T) {
 			t.Fatalf("expected %q in card detail modal:\n%s", want, modalPlain)
 		}
 	}
+}
+
+func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
+	now := time.Now()
+	const stageTest pipeline.StageID = "test"
+
+	cols3 := []pipeline.ColumnSpec{
+		{ID: pipeline.StageImplement, Title: "Implement"},
+		{ID: pipeline.StageVerify, Title: "Verify"},
+		{ID: pipeline.StageDone, Title: "Done"},
+	}
+	cols4 := pipeline.DefaultPipeline().Columns()
+	cols5 := []pipeline.ColumnSpec{
+		{ID: pipeline.StageDesign, Title: "Design"},
+		{ID: pipeline.StageImplement, Title: "Implement"},
+		{ID: stageTest, Title: "Test"},
+		{ID: pipeline.StageVerify, Title: "Verify"},
+		{ID: pipeline.StageDone, Title: "Done"},
+	}
+
+	t.Run("three_columns_design_removed_wide_compact_scroll_hitboxes", func(t *testing.T) {
+		snap := pipeline.Snapshot{
+			RefreshedAt:  now,
+			RepoRoot:     "/tmp/demo-repo",
+			TargetBranch: "dev",
+			Pipeline:     pipeline.PipelineOff,
+			Columns:      cols3,
+			Tasks: []pipeline.Task{
+				{IssueNumber: 101, IssueTitle: "Implement core", State: pipeline.StateReady, Stage: pipeline.StageImplement},
+				{IssueNumber: 102, IssueTitle: "Stage-less blocked card", State: pipeline.StateBlocked, Stage: "", BlockReason: "missing stage label"},
+				{IssueNumber: 103, IssueTitle: "Verify PR", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, SchedulerStatus: pipeline.SchedulerWaiting, WaitReason: "CI pending"},
+				{IssueNumber: 104, IssueTitle: "Done card one", State: pipeline.StateDone, Stage: pipeline.StageDone},
+				{IssueNumber: 105, IssueTitle: "Done card two", State: pipeline.StateDone, Stage: pipeline.StageDone},
+				{IssueNumber: 106, IssueTitle: "Done card three", State: pipeline.StateDone, Stage: pipeline.StageDone},
+				{IssueNumber: 107, IssueTitle: "Done card four", State: pipeline.StateDone, Stage: pipeline.StageDone},
+				{IssueNumber: 108, IssueTitle: "Done card five", State: pipeline.StateDone, Stage: pipeline.StageDone},
+			},
+		}
+		ctrl := newSpyTUIController(snap)
+		m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+
+		plain := ansi.Strip(m.View())
+		if strings.Contains(plain, "Design") {
+			t.Fatalf("3-column board must not render removed Design column:\n%s", plain)
+		}
+		for _, want := range []string{"Implement", "Verify", "Done", "#101", "#102", "blocked", "#103", "wait ci", "#104"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("expected %q in 3-column wide view:\n%s", want, plain)
+			}
+		}
+
+		// Verify column header counts: Implement=2 (#101 + malformed #102), Verify=1 (#103), Done=5.
+		var headerLine string
+		for _, line := range strings.Split(plain, "\n") {
+			if strings.Contains(line, "Implement") && strings.Contains(line, "Verify") && strings.Contains(line, "Done") {
+				headerLine = line
+				break
+			}
+		}
+		if headerLine == "" {
+			t.Fatalf("could not locate 3-column header line:\n%s", plain)
+		}
+		implSeg := headerLine[:strings.Index(headerLine, "Verify")]
+		verifySeg := headerLine[strings.Index(headerLine, "Verify"):strings.Index(headerLine, "Done")]
+		doneSeg := headerLine[strings.Index(headerLine, "Done"):]
+		if !strings.Contains(implSeg, "2") || !strings.Contains(verifySeg, "1") || !strings.Contains(doneSeg, "5") {
+			t.Fatalf("unexpected 3-column counts in header %q", headerLine)
+		}
+
+		// Width=120, 3 cols -> panelOuterW=(120-2)/3=39, col0 x=0..38, col1 x=40..78, col2 x=80..118.
+		// Mouse wheel down on Done column (col 2, x=95) scrolls vertically and reveals later Done cards.
+		if !strings.Contains(plain, "▼") {
+			t.Fatalf("expected vertical scroll indicator in overflowing Done column:\n%s", plain)
+		}
+		for i := 0; i < 4; i++ {
+			_, _ = m.Update(tea.MouseMsg{X: 95, Y: 8, Button: tea.MouseButtonWheelDown})
+		}
+		scrolled := ansi.Strip(m.View())
+		if !strings.Contains(scrolled, "#108") || !strings.Contains(scrolled, "▲") {
+			t.Fatalf("expected Done column scroll down to reveal #108 and ▲ indicator:\n%s", scrolled)
+		}
+		for i := 0; i < 4; i++ {
+			_, _ = m.Update(tea.MouseMsg{X: 95, Y: 8, Button: tea.MouseButtonWheelUp})
+		}
+
+		// Click malformed stage-less card #102 (second card in col 0: y=10..15) -> modal shows fallback to Implement.
+		_, _ = m.Update(tea.MouseMsg{X: 10, Y: 11, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		modal0 := ansi.Strip(m.View())
+		if !strings.Contains(modal0, "Issue #102") || !strings.Contains(modal0, "BLOCKED implement") || !strings.Contains(modal0, "(missing; shown in Implement)") {
+			t.Fatalf("expected malformed #102 modal to reference column 0 (Implement), got:\n%s", modal0)
+		}
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+		// Click card in col 1 (Verify #103) and col 2 (Done #104) to verify hitboxes across all 3 columns.
+		_, _ = m.Update(tea.MouseMsg{X: 50, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if !strings.Contains(ansi.Strip(m.View()), "Issue #103") {
+			t.Fatalf("expected click on col 1 to open #103 modal:\n%s", ansi.Strip(m.View()))
+		}
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+		_, _ = m.Update(tea.MouseMsg{X: 95, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if !strings.Contains(ansi.Strip(m.View()), "Issue #104") {
+			t.Fatalf("expected click on col 2 (Done) to open #104 modal:\n%s", ansi.Strip(m.View()))
+		}
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+		// Compact layout on 3 columns (< 76 cols): vertical stack, keyboard j/k scroll, no Design header.
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 48, Height: 18})
+		if !m.IsCompact() {
+			t.Fatal("expected compact mode at width 48")
+		}
+		compactTop := ansi.Strip(m.View())
+		if strings.Contains(compactTop, "Design") {
+			t.Fatalf("3-column compact view must not contain Design:\n%s", compactTop)
+		}
+		for i := 0; i < 12; i++ {
+			_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		}
+		compactScrolled := ansi.Strip(m.View())
+		if !strings.Contains(compactScrolled, "#108") {
+			t.Fatalf("expected compact 'j' scrolling to reach #108 in 3-column mode:\n%s", compactScrolled)
+		}
+	})
+
+	t.Run("five_columns_custom_test_stage_wide_compact_scroll_hitboxes_and_resize", func(t *testing.T) {
+		snap5 := pipeline.Snapshot{
+			RefreshedAt:  now,
+			RepoRoot:     "/tmp/demo-repo",
+			TargetBranch: "dev",
+			Pipeline:     pipeline.PipelineOn,
+			Columns:      cols5,
+			Tasks: []pipeline.Task{
+				{IssueNumber: 201, IssueTitle: "Design spec", State: pipeline.StateReady, Stage: pipeline.StageDesign},
+				{IssueNumber: 202, IssueTitle: "Stage-less blocked", State: pipeline.StateBlocked, Stage: "", BlockReason: "missing stage"},
+				{IssueNumber: 203, IssueTitle: "Implement parser", State: pipeline.StateReady, Stage: pipeline.StageImplement},
+				{IssueNumber: 204, IssueTitle: "Run integration suite", State: pipeline.StateInProgress, Stage: stageTest, SchedulerStatus: pipeline.SchedulerRunning},
+				{IssueNumber: 205, IssueTitle: "Verify PR", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, SchedulerStatus: pipeline.SchedulerWaiting, WaitReason: "CI pending"},
+				{IssueNumber: 206, IssueTitle: "Done card A", State: pipeline.StateDone, Stage: pipeline.StageDone},
+				{IssueNumber: 207, IssueTitle: "Done card B", State: pipeline.StateDone, Stage: pipeline.StageDone},
+				{IssueNumber: 208, IssueTitle: "Done card C", State: pipeline.StateDone, Stage: pipeline.StageDone},
+				{IssueNumber: 209, IssueTitle: "Done card D", State: pipeline.StateDone, Stage: pipeline.StageDone},
+			},
+		}
+		ctrl := newSpyTUIController(snap5)
+		ctrl.active = []pipeline.ActiveWorkerInfo{
+			{
+				IssueNumber: 204,
+				IssueTitle:  "Run integration suite",
+				Stage:       stageTest,
+				Agent:       pipeline.AgentSpec{Name: "codex"},
+				StartedAt:   now.Add(-25 * time.Second),
+			},
+		}
+		ctrl.logs[204] = []string{"[test] running integration suite", "[test] 14/14 passed"}
+
+		m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
+
+		plain := ansi.Strip(m.View())
+		var headerLine string
+		for _, line := range strings.Split(plain, "\n") {
+			if strings.Contains(line, "Design") && strings.Contains(line, "Implement") &&
+				strings.Contains(line, "Test") && strings.Contains(line, "Verify") && strings.Contains(line, "Done") {
+				headerLine = line
+				break
+			}
+		}
+		if headerLine == "" {
+			t.Fatalf("could not locate 5-column header line:\n%s", plain)
+		}
+		// Verify column order and counts: Design=2, Implement=1, Test=1, Verify=1, Done=4.
+		idxDesign := strings.Index(headerLine, "Design")
+		idxImpl := strings.Index(headerLine, "Implement")
+		idxTest := strings.Index(headerLine, "Test")
+		idxVerify := strings.Index(headerLine, "Verify")
+		idxDone := strings.Index(headerLine, "Done")
+		if !(idxDesign < idxImpl && idxImpl < idxTest && idxTest < idxVerify && idxVerify < idxDone) {
+			t.Fatalf("unexpected 5-column ordering in header %q", headerLine)
+		}
+		if !strings.Contains(headerLine[idxDesign:idxImpl], "2") ||
+			!strings.Contains(headerLine[idxImpl:idxTest], "1") ||
+			!strings.Contains(headerLine[idxTest:idxVerify], "1") ||
+			!strings.Contains(headerLine[idxVerify:idxDone], "1") ||
+			!strings.Contains(headerLine[idxDone:], "4") {
+			t.Fatalf("unexpected 5-column counts in header %q", headerLine)
+		}
+		for _, want := range []string{"#201", "#202", "blocked", "#203", "#204", "25s", "#205", "wait ci", "#206"} {
+			if !strings.Contains(plain, want) {
+				t.Fatalf("expected %q in 5-column wide view:\n%s", want, plain)
+			}
+		}
+
+		// Width=140, 5 cols -> panelOuterW=(140-4)/5=27, stride=28.
+		// Centers of columns 0..4: x = 13, 41, 69, 97, 125.
+		// Verify clicking the first card in EVERY column 0..4 opens the exact matching issue modal.
+		wantFirstIssues := []struct {
+			colX    int
+			wantSub string
+		}{
+			{13, "Issue #201"},
+			{41, "Issue #203"},
+			{69, "Issue #204"},
+			{97, "Issue #205"},
+			{125, "Issue #206"},
+		}
+		for idx, tc := range wantFirstIssues {
+			_, _ = m.Update(tea.MouseMsg{X: tc.colX, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+			modalView := ansi.Strip(m.View())
+			if !strings.Contains(modalView, tc.wantSub) {
+				t.Fatalf("col %d click (x=%d) did not open %s:\n%s", idx, tc.colX, tc.wantSub, modalView)
+			}
+			if idx == 2 && !strings.Contains(modalView, "LIVE test") {
+				t.Fatalf("expected custom Test stage live badge in modal:\n%s", modalView)
+			}
+			_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		}
+
+		// Scroll col 4 (Done, x=125) down via mouse wheel to verify 5th column scrolling.
+		for i := 0; i < 4; i++ {
+			_, _ = m.Update(tea.MouseMsg{X: 125, Y: 8, Button: tea.MouseButtonWheelDown})
+		}
+		if !strings.Contains(ansi.Strip(m.View()), "#209") {
+			t.Fatalf("expected 5th column (Done) scroll to reveal #209:\n%s", ansi.Strip(m.View()))
+		}
+
+		// Compact layout on 5 columns: vertical stack renders all 5 titles including custom "Test".
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 48, Height: 40})
+		compactPlain := ansi.Strip(m.View())
+		for _, want := range []string{"Design", "Implement", "Test", "Verify", "Done", "#204", "25s", "#206"} {
+			if !strings.Contains(compactPlain, want) {
+				t.Fatalf("expected %q in 5-column compact view:\n%s", want, compactPlain)
+			}
+		}
+		for _, line := range strings.Split(compactPlain, "\n") {
+			if strings.Contains(line, "Implement") && strings.Contains(line, "Test") {
+				t.Fatalf("5-column compact view should stack columns vertically, found on same line: %q", line)
+			}
+		}
+
+		// Transition live snapshot 5 cols -> 3 cols -> 4 cols while scrolled: must resize colScroll without panic.
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
+		ctrl.mu.Lock()
+		ctrl.snap = pipeline.Snapshot{
+			RefreshedAt: now.Add(time.Second),
+			Columns:     cols3,
+			Tasks: []pipeline.Task{
+				{IssueNumber: 301, IssueTitle: "Only implement", State: pipeline.StateReady, Stage: pipeline.StageImplement},
+			},
+		}
+		ctrl.mu.Unlock()
+		_, rCmd3 := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+		runTUICmd(m, rCmd3)
+		view3 := ansi.Strip(m.View())
+		if strings.Contains(view3, "Design") || strings.Contains(view3, "Test") || !strings.Contains(view3, "#301") {
+			t.Fatalf("expected live shrink to 3 columns without Design/Test:\n%s", view3)
+		}
+
+		// Expand back to default 4 columns cleanly (including empty Columns fallback -> DefaultPipeline().Columns()).
+		ctrl.mu.Lock()
+		ctrl.snap = pipeline.Snapshot{
+			RefreshedAt: now.Add(2 * time.Second),
+			Columns:     nil, // must fall back cleanly to 4 default columns
+			Tasks: []pipeline.Task{
+				{IssueNumber: 401, IssueTitle: "Back to 4 cols", State: pipeline.StateReady, Stage: pipeline.StageDesign},
+			},
+		}
+		ctrl.mu.Unlock()
+		_, rCmd4 := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+		runTUICmd(m, rCmd4)
+		view4 := ansi.Strip(m.View())
+		for _, want := range []string{"Design", "Implement", "Verify", "Done", "#401"} {
+			if !strings.Contains(view4, want) {
+				t.Fatalf("expected %q after expanding back to 4 columns:\n%s", want, view4)
+			}
+		}
+		// Verify explicit 4-column snapshot also renders identically.
+		ctrl.mu.Lock()
+		ctrl.snap.Columns = cols4
+		ctrl.mu.Unlock()
+		_, rCmd4Explicit := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+		runTUICmd(m, rCmd4Explicit)
+		if ansi.Strip(m.View()) != view4 {
+			t.Fatalf("expected nil-Columns fallback and explicit 4-column snapshot to render identically")
+		}
+	})
+
+	t.Run("zero_hardcoded_numColumns_or_fixed_4_arrays_in_tui", func(t *testing.T) {
+		tuiDir := filepath.Join("..", "source", "ui", "tui")
+		entries, err := os.ReadDir(tuiDir)
+		if err != nil {
+			t.Fatalf("read %s: %v", tuiDir, err)
+		}
+		fset := token.NewFileSet()
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+				continue
+			}
+			path := filepath.Join(tuiDir, e.Name())
+			file, parseErr := parser.ParseFile(fset, path, nil, 0)
+			if parseErr != nil {
+				t.Fatalf("parse %s: %v", path, parseErr)
+			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.Ident:
+					if node.Name == "numColumns" {
+						t.Errorf("%s still references hardcoded numColumns identifier", path)
+					}
+				case *ast.ArrayType:
+					if lit, ok := node.Len.(*ast.BasicLit); ok && lit.Value == "4" {
+						t.Errorf("%s uses fixed [4] array type at %s", path, fset.Position(node.Pos()))
+					}
+				}
+				return true
+			})
+		}
+		_ = fmt.Sprintf("checked %d files", len(entries))
+	})
 }
