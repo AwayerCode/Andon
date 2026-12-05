@@ -11,7 +11,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/Andon/source/auto"
+	"github.com/AwayerCode/Andon/source/pipeline"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -24,7 +24,7 @@ func NewStatusCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "status",
-		Short: "Show a read-only overview of open Issues, linked PRs, derived stages, and scope conflicts",
+		Short: "Show a read-only overview of open pipeline Issues, states, stages, linked PRs, and scope conflicts",
 		Example: strings.Trim(`
   andon status
   andon status --json
@@ -43,7 +43,9 @@ func NewStatusCommand() *cobra.Command {
 				maxRounds = cfg.Auto.MaxRounds
 			}
 
-			snap, err := auto.Scan(cmd.Context(), cfg, maxRounds)
+			snap, err := pipeline.Scan(cmd.Context(), cfg, pipeline.ScanOptions{
+				MaxRounds: maxRounds,
+			})
 			if err != nil {
 				return fmt.Errorf("[andon-status] %w", err)
 			}
@@ -60,13 +62,13 @@ func NewStatusCommand() *cobra.Command {
 		},
 	}
 
-	cmd.Flags().IntVar(&maxRounds, "max-rounds", auto.DefaultMaxRounds, "Maximum review rework rounds before marking an Issue blocked")
+	cmd.Flags().IntVar(&maxRounds, "max-rounds", pipeline.DefaultMaxRounds, "Maximum review rework rounds before marking an Issue blocked")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output status snapshot as structured JSON")
 
 	return cmd
 }
 
-func renderStatusTable(w io.Writer, snap *auto.Snapshot) {
+func renderStatusTable(w io.Writer, snap *pipeline.Snapshot) {
 	repoName := "Andon"
 	if snap.RepoRoot != "" {
 		repoName = filepath.Base(snap.RepoRoot)
@@ -77,7 +79,7 @@ func renderStatusTable(w io.Writer, snap *auto.Snapshot) {
 		fmt.Fprintf(w, "Andon Status · %s\n", repoName)
 	}
 
-	if len(snap.Items) == 0 {
+	if len(snap.Tasks) == 0 {
 		fmt.Fprintln(w, "No open task issues.")
 		renderStatusWarnings(w, snap.Warnings)
 		return
@@ -85,17 +87,20 @@ func renderStatusTable(w io.Writer, snap *auto.Snapshot) {
 
 	useColor := shouldColorizeOutput(w)
 	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "ISSUE\tSTAGE\tPR\tSCOPE\tDETAIL")
-	for _, item := range snap.Items {
-		issueCol := fmt.Sprintf("#%d %s", item.IssueNumber, truncateStatusField(item.IssueTitle, 36))
-		stageCol := formatStatusStage(item.Stage, useColor)
+	fmt.Fprintln(tw, "ISSUE\tSTATE\tSTAGE\tPR\tSCOPE\tDETAIL")
+	for _, task := range snap.Tasks {
+		issueCol := fmt.Sprintf("#%d %s", task.IssueNumber, truncateStatusField(task.IssueTitle, 36))
+		stateCol := formatStatusState(task, useColor)
+		stageCol := formatStatusStage(task.Stage, useColor)
 		prCol := "-"
-		if item.PRNumber > 0 {
-			prCol = fmt.Sprintf("#%d", item.PRNumber)
+		if task.PRNumber > 0 {
+			prCol = fmt.Sprintf("#%d", task.PRNumber)
+		} else if task.OpenPRCount > 1 {
+			prCol = fmt.Sprintf("%d PRs", task.OpenPRCount)
 		}
-		scopeCol := formatStatusScope(item)
-		detailCol := formatStatusDetail(item)
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", issueCol, stageCol, prCol, scopeCol, detailCol)
+		scopeCol := formatStatusScope(task)
+		detailCol := formatStatusDetail(task)
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", issueCol, stateCol, stageCol, prCol, scopeCol, detailCol)
 	}
 	_ = tw.Flush()
 
@@ -112,28 +117,44 @@ func renderStatusWarnings(w io.Writer, warnings []string) {
 	}
 }
 
-func formatStatusScope(item auto.BoardItem) string {
+func formatStatusScope(task pipeline.Task) string {
 	scope := "-"
-	if len(item.Scope) > 0 {
-		scope = truncateStatusField(strings.Join(item.Scope, ", "), 32)
+	if len(task.Scope) > 0 {
+		scope = truncateStatusField(strings.Join(task.Scope, ", "), 32)
 	}
-	if item.ConflictWith > 0 {
+	if task.ConflictWith > 0 {
 		if scope == "-" {
-			return fmt.Sprintf("conflict:#%d", item.ConflictWith)
+			return fmt.Sprintf("conflict:#%d", task.ConflictWith)
 		}
-		return fmt.Sprintf("%s (conflict:#%d)", scope, item.ConflictWith)
+		return fmt.Sprintf("%s (conflict:#%d)", scope, task.ConflictWith)
 	}
 	return scope
 }
 
-func formatStatusDetail(item auto.BoardItem) string {
-	detail := strings.TrimSpace(item.Detail)
-	ci := strings.TrimSpace(item.CISummary)
-	if ci != "" && ci != "no checks" && item.Stage != auto.StageWaitCI && !strings.Contains(detail, ci) {
+func formatStatusDetail(task pipeline.Task) string {
+	detail := strings.TrimSpace(task.Detail)
+	ci := strings.TrimSpace(task.CISummary)
+	isPendingCIWait := task.SchedulerStatus == pipeline.SchedulerWaiting && strings.HasPrefix(task.WaitReason, "pending CI check")
+	if ci != "" && ci != "no CI check records" && ci != "no checks" && !isPendingCIWait && !strings.Contains(detail, ci) {
 		if detail == "" {
-			return "CI: " + ci
+			detail = "CI: " + ci
+		} else {
+			detail = fmt.Sprintf("%s (CI: %s)", detail, ci)
 		}
-		return fmt.Sprintf("%s (CI: %s)", detail, ci)
+	}
+	switch task.PendingAction {
+	case pipeline.PendingActionBlock:
+		if detail == "" {
+			detail = "[-> state:blocked]"
+		} else {
+			detail = detail + " [-> state:blocked]"
+		}
+	case pipeline.PendingActionRouteToImplement:
+		if detail == "" {
+			detail = "[-> stage:implement]"
+		} else {
+			detail = detail + " [-> stage:implement]"
+		}
 	}
 	if detail == "" {
 		return "-"
@@ -141,29 +162,52 @@ func formatStatusDetail(item auto.BoardItem) string {
 	return detail
 }
 
-func formatStatusStage(stage auto.Stage, useColor bool) string {
+func formatStatusState(task pipeline.Task, useColor bool) string {
+	s := string(task.State)
+	if s == "" {
+		s = "invalid"
+	}
+	if !useColor {
+		return s
+	}
+	var color lipgloss.Color
+	if task.PendingAction == pipeline.PendingActionBlock || task.State == pipeline.StateBlocked || task.State == "" {
+		color = lipgloss.Color("196")
+	} else {
+		switch task.State {
+		case pipeline.StateReady:
+			color = lipgloss.Color("42")
+		case pipeline.StateInProgress:
+			color = lipgloss.Color("39")
+		case pipeline.StateDone:
+			color = lipgloss.Color("245")
+		default:
+			return s
+		}
+	}
+	return lipgloss.NewStyle().Foreground(color).Render(s)
+}
+
+func formatStatusStage(stage pipeline.Stage, useColor bool) string {
 	s := string(stage)
+	if s == "" {
+		s = "invalid"
+	}
 	if !useColor {
 		return s
 	}
 	var color lipgloss.Color
 	switch stage {
-	case auto.StageClose:
-		color = lipgloss.Color("42")
-	case auto.StageReview:
-		color = lipgloss.Color("39")
-	case auto.StageFix:
-		color = lipgloss.Color("214")
-	case auto.StageImplement:
-		color = lipgloss.Color("141")
-	case auto.StageWaitCI:
+	case pipeline.StageDesign:
 		color = lipgloss.Color("220")
-	case auto.StageDraft:
-		color = lipgloss.Color("245")
-	case auto.StageBlocked, auto.StageInvalid:
-		color = lipgloss.Color("196")
+	case pipeline.StageImplement:
+		color = lipgloss.Color("141")
+	case pipeline.StageVerify:
+		color = lipgloss.Color("39")
+	case pipeline.StageDone:
+		color = lipgloss.Color("42")
 	default:
-		return s
+		color = lipgloss.Color("196")
 	}
 	return lipgloss.NewStyle().Foreground(color).Render(s)
 }

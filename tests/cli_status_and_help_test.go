@@ -11,8 +11,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/AwayerCode/Andon/source/auto"
 	"github.com/AwayerCode/Andon/source/cli"
+	"github.com/AwayerCode/Andon/source/pipeline"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -27,7 +27,7 @@ func runRootCLI(args []string, stdin string) (string, string, error) {
 	return outBuf.String(), errBuf.String(), err
 }
 
-func TestCLI_StatusTextEmptyAndJSON(t *testing.T) {
+func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 	repoRoot, _ := setupTestRepo(t)
 	t.Chdir(repoRoot)
 
@@ -37,11 +37,20 @@ func TestCLI_StatusTextEmptyAndJSON(t *testing.T) {
 	prBody := func(issueNum string) string {
 		return "```yaml\nissue: \"#" + issueNum + "\"\ndeviations: none\nevidence: [make test]\n```\nPR body"
 	}
+	labelObjs := func(names ...string) []map[string]string {
+		out := make([]map[string]string, 0, len(names))
+		for _, n := range names {
+			out = append(out, map[string]string{"name": n})
+		}
+		return out
+	}
 
 	issuesJSON, _ := json.Marshal([]map[string]any{
-		{"number": 10, "title": "Close ready issue", "body": validIssueBody("source/close"), "url": "https://gh/i/10", "state": "OPEN", "labels": []map[string]string{}},
-		{"number": 20, "title": "Implement feature A", "body": validIssueBody("source/featA"), "url": "https://gh/i/20", "state": "OPEN", "labels": []map[string]string{}},
-		{"number": 21, "title": "Conflicting feature", "body": validIssueBody("source/featA/sub.go"), "url": "https://gh/i/21", "state": "OPEN", "labels": []map[string]string{}},
+		{"number": 9, "title": "Unlabeled non-pipeline issue", "body": "ignored", "url": "https://gh/i/9", "state": "OPEN", "labels": labelObjs("bug")},
+		{"number": 10, "title": "Close ready issue", "body": validIssueBody("source/close"), "url": "https://gh/i/10", "state": "OPEN", "labels": labelObjs("state:in-progress", "stage:verify")},
+		{"number": 20, "title": "Implement feature A", "body": validIssueBody("source/featA"), "url": "https://gh/i/20", "state": "OPEN", "labels": labelObjs("state:ready", "stage:implement")},
+		{"number": 21, "title": "Conflicting feature", "body": validIssueBody("source/featA/sub.go"), "url": "https://gh/i/21", "state": "OPEN", "labels": labelObjs("state:ready", "stage:implement")},
+		{"number": 30, "title": "Drifted design task", "body": validIssueBody("source/drift"), "url": "https://gh/i/30", "state": "OPEN", "labels": labelObjs("state:ready", "stage:design")},
 	})
 	prsJSON, _ := json.Marshal([]map[string]any{
 		{
@@ -64,7 +73,7 @@ func TestCLI_StatusTextEmptyAndJSON(t *testing.T) {
 			if name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "list" {
 				return string(prsJSON), "", nil
 			}
-			return "", "", errors.New("unexpected command: " + name)
+			return "", "", errors.New("unexpected command (zero writes allowed): " + name + " " + strings.Join(args, " "))
 		})
 		defer restore()
 
@@ -75,14 +84,18 @@ func TestCLI_StatusTextEmptyAndJSON(t *testing.T) {
 		wantHeader := "Andon Status · " + filepath.Base(repoRoot) + " (dev)"
 		for _, want := range []string{
 			wantHeader,
-			"ISSUE", "STAGE", "PR", "SCOPE", "DETAIL",
-			"#10 Close ready issue", "close", "#100", "APPROVE + CI green", "passed(1): ci(SUCCESS)",
-			"#20 Implement feature A", "implement", "source/featA",
+			"ISSUE", "STATE", "STAGE", "PR", "SCOPE", "DETAIL",
+			"#10 Close ready issue", "in-progress", "verify", "#100", "APPROVE + CI green", "passed(1): ci(SUCCESS)",
+			"#20 Implement feature A", "ready", "implement", "source/featA",
 			"#21 Conflicting feature", "conflict:#20",
+			"#30 Drifted design task", "design", "[-> state:blocked]",
 		} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("status output missing %q:\n%s", want, out)
 			}
+		}
+		if strings.Contains(out, "#9 Unlabeled") {
+			t.Fatalf("unlabeled issue #9 must not appear in status output:\n%s", out)
 		}
 		if strings.Contains(out, "\x1b[") {
 			t.Fatalf("expected non-TTY status output without ANSI escapes, got:\n%s", out)
@@ -100,7 +113,7 @@ func TestCLI_StatusTextEmptyAndJSON(t *testing.T) {
 			if name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "list" {
 				return string(prsJSON), "", nil
 			}
-			return "", "", errors.New("unexpected command: " + name)
+			return "", "", errors.New("unexpected command (zero writes allowed): " + name + " " + strings.Join(args, " "))
 		})
 		defer restore()
 
@@ -108,12 +121,27 @@ func TestCLI_StatusTextEmptyAndJSON(t *testing.T) {
 		if err != nil {
 			t.Fatalf("andon status --json failed: %v", err)
 		}
-		var snap auto.Snapshot
+		var snap pipeline.Snapshot
 		if err := json.Unmarshal([]byte(out), &snap); err != nil {
-			t.Fatalf("failed decoding status JSON: %v\n%s", err, out)
+			t.Fatalf("failed decoding status JSON into pipeline.Snapshot: %v\n%s", err, out)
 		}
-		if snap.TargetBranch != "dev" || len(snap.Items) != 3 {
+		if snap.TargetBranch != "dev" || len(snap.Tasks) != 4 {
 			t.Fatalf("unexpected status snapshot: %+v", snap)
+		}
+		if snap.Tasks[0].IssueNumber != 10 || snap.Tasks[0].State != pipeline.StateInProgress || snap.Tasks[0].Stage != pipeline.StageVerify || snap.Tasks[0].WorkKind != pipeline.WorkVerifyCloseout {
+			t.Fatalf("unexpected top-priority task: %+v", snap.Tasks[0])
+		}
+		var foundDrift bool
+		for _, task := range snap.Tasks {
+			if task.IssueNumber == 30 {
+				foundDrift = true
+				if task.PendingAction != pipeline.PendingActionBlock || task.Stage != pipeline.StageDesign {
+					t.Fatalf("expected #30 flagged PendingActionBlock without rewriting stage, got %+v", task)
+				}
+			}
+		}
+		if !foundDrift {
+			t.Fatalf("missing drifted task #30 in JSON snapshot: %+v", snap.Tasks)
 		}
 	})
 
