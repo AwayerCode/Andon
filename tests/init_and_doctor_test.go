@@ -319,8 +319,9 @@ func TestInit_HooksMergeConflictBrokenJSONAndAntiPartialWrite(t *testing.T) {
 	if !reflect.DeepEqual(updatedObj["other-hook"], map[string]any{"enabled": true}) {
 		t.Fatalf("other-hook was not preserved on --force update: %+v", updatedObj["other-hook"])
 	}
-	if !strings.Contains(string(mustReadFile(t, conflictHooksPath)), "andon hook pre-tool-use") {
-		t.Fatal("andon-workflow-gate was not updated on --force")
+	updatedRaw := string(mustReadFile(t, conflictHooksPath))
+	if !strings.Contains(updatedRaw, "hook pre-tool-use") || !strings.Contains(updatedRaw, "decision") {
+		t.Fatalf("andon-workflow-gate was not updated on --force: %s", updatedRaw)
 	}
 
 	// 3. Modified skill conflict aborts before writing andon.yaml or hooks.json
