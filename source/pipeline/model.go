@@ -1,7 +1,11 @@
 package pipeline
 
 import (
+	"fmt"
+	"math"
 	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/AwayerCode/Andon/source/github"
@@ -280,11 +284,13 @@ func ParseTaskLabels(labels []string) ParsedLabels {
 
 // Task represents an enrolled pipeline Issue, its bound PR facts, and non-persisted scheduler state.
 type Task struct {
-	IssueNumber int      `json:"issueNumber"`
-	IssueTitle  string   `json:"issueTitle"`
-	IssueURL    string   `json:"issueUrl"`
-	Labels      []string `json:"labels,omitempty"`
-	Scope       []string `json:"scope,omitempty"`
+	IssueNumber     int      `json:"issueNumber"`
+	IssueTitle      string   `json:"issueTitle"`
+	IssueURL        string   `json:"issueUrl"`
+	Labels          []string `json:"labels,omitempty"`
+	Scope           []string `json:"scope,omitempty"`
+	DependsOn       []int    `json:"dependsOn,omitempty"`
+	UnsatisfiedDeps []int    `json:"unsatisfiedDeps,omitempty"`
 
 	// Authoritative GitHub label dimensions (never auto-rewritten by Scan).
 	State TaskState `json:"state"`
@@ -333,7 +339,8 @@ func (t Task) IsDispatchable() bool {
 		t.PendingAction == PendingActionNone &&
 		t.State != StateBlocked &&
 		t.State != StateDone &&
-		t.WorkKind != WorkNone
+		t.WorkKind != WorkNone &&
+		len(t.UnsatisfiedDeps) == 0
 }
 
 // IsWriteWork reports whether executing this task writes commits to a branch.
@@ -370,6 +377,124 @@ func (t Task) DispatchPriority() int {
 		return 5
 	default:
 		return 7
+	}
+}
+
+// ExtractDependsOn parses the optional `depends_on` field from an Issue's top YAML contract
+// into a deduplicated, ascending-sorted slice of prerequisite Issue numbers.
+// When `depends_on` is omitted or empty, it returns (nil, nil).
+// Malformed entries, non-positive numbers, or self-dependencies return a non-nil error.
+func ExtractDependsOn(fields map[string]any, selfIssue int) ([]int, error) {
+	if fields == nil {
+		return nil, nil
+	}
+	raw, ok := fields["depends_on"]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+
+	var items []any
+	switch v := raw.(type) {
+	case string:
+		if strings.TrimSpace(v) == "" {
+			return nil, nil
+		}
+		items = []any{v}
+	case []int:
+		if len(v) == 0 {
+			return nil, nil
+		}
+		items = make([]any, len(v))
+		for i, n := range v {
+			items[i] = n
+		}
+	case []string:
+		if len(v) == 0 {
+			return nil, nil
+		}
+		items = make([]any, len(v))
+		for i, s := range v {
+			items[i] = s
+		}
+	case []any:
+		if len(v) == 0 {
+			return nil, nil
+		}
+		items = v
+	default:
+		items = []any{v}
+	}
+
+	seen := make(map[int]struct{}, len(items))
+	out := make([]int, 0, len(items))
+	for _, elem := range items {
+		dep, err := parseDependsOnItem(elem)
+		if err != nil {
+			return nil, err
+		}
+		if selfIssue > 0 && dep == selfIssue {
+			return nil, fmt.Errorf("invalid depends_on: self-dependency on #%d", selfIssue)
+		}
+		if _, dup := seen[dep]; dup {
+			continue
+		}
+		seen[dep] = struct{}{}
+		out = append(out, dep)
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func parseDependsOnItem(v any) (int, error) {
+	switch x := v.(type) {
+	case int:
+		if x <= 0 {
+			return 0, fmt.Errorf("invalid depends_on entry %d: must be a positive issue number", x)
+		}
+		return x, nil
+	case int32:
+		if x <= 0 {
+			return 0, fmt.Errorf("invalid depends_on entry %d: must be a positive issue number", x)
+		}
+		return int(x), nil
+	case int64:
+		if x <= 0 || x > int64(math.MaxInt) {
+			return 0, fmt.Errorf("invalid depends_on entry %d: must be a positive issue number", x)
+		}
+		return int(x), nil
+	case uint:
+		if x == 0 || uint64(x) > uint64(math.MaxInt) {
+			return 0, fmt.Errorf("invalid depends_on entry %d: must be a positive issue number", x)
+		}
+		return int(x), nil
+	case uint32:
+		if x == 0 || uint64(x) > uint64(math.MaxInt) {
+			return 0, fmt.Errorf("invalid depends_on entry %d: must be a positive issue number", x)
+		}
+		return int(x), nil
+	case uint64:
+		if x == 0 || x > uint64(math.MaxInt) {
+			return 0, fmt.Errorf("invalid depends_on entry %d: must be a positive issue number", x)
+		}
+		return int(x), nil
+	case string:
+		s := strings.TrimSpace(x)
+		s = strings.TrimPrefix(s, "#")
+		if len(s) == 0 || s[0] < '1' || s[0] > '9' {
+			return 0, fmt.Errorf("invalid depends_on entry %q: must be a positive issue number (e.g. 65 or \"#65\")", x)
+		}
+		for i := 1; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return 0, fmt.Errorf("invalid depends_on entry %q: must be a positive issue number (e.g. 65 or \"#65\")", x)
+			}
+		}
+		n, err := strconv.Atoi(s)
+		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("invalid depends_on entry %q: must be a positive issue number (e.g. 65 or \"#65\")", x)
+		}
+		return n, nil
+	default:
+		return 0, fmt.Errorf("invalid depends_on entry %v (%T): must be a positive issue number", v, v)
 	}
 }
 

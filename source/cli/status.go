@@ -133,6 +133,13 @@ func formatStatusScope(task pipeline.Task) string {
 
 func formatStatusDetail(task pipeline.Task) string {
 	detail := strings.TrimSpace(task.Detail)
+	if detail == "" && len(task.UnsatisfiedDeps) > 0 {
+		parts := make([]string, len(task.UnsatisfiedDeps))
+		for i, dep := range task.UnsatisfiedDeps {
+			parts[i] = fmt.Sprintf("#%d", dep)
+		}
+		detail = "waiting on depends_on: " + strings.Join(parts, ", ")
+	}
 	ci := strings.TrimSpace(task.CISummary)
 	isPendingCIWait := task.SchedulerStatus == pipeline.SchedulerWaiting && strings.HasPrefix(task.WaitReason, "pending CI check")
 	if ci != "" && ci != "no CI check records" && ci != "no checks" && !isPendingCIWait && !strings.Contains(detail, ci) {

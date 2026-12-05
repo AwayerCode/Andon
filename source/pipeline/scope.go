@@ -126,8 +126,9 @@ type scopeOwner struct {
 //     against new stage:implement (OpenPRCount == 0) candidates until the PR is merged or closed.
 //  2. Concurrent write lock: running stage:implement tasks lock their Scope against all other
 //     stage:implement tasks (both initial and rework).
-//  3. Pending order lock: non-blocked stage:implement (OpenPRCount == 0) candidates claim their
-//     Scope in ascending IssueNumber order (automatically released if an earlier candidate is blocked).
+//  3. Pending order lock: non-blocked stage:implement (OpenPRCount == 0) candidates without
+//     unsatisfied depends_on claim their Scope in ascending IssueNumber order (automatically
+//     released if an earlier candidate is blocked or waiting on depends_on).
 func ApplyScopeLocks(tasks []Task, running []RunningTask) {
 	if len(tasks) == 0 {
 		return
@@ -183,7 +184,7 @@ func ApplyScopeLocks(tasks []Task, running []RunningTask) {
 	var tier3CandidateIdx []int
 	for i := range tasks {
 		t := &tasks[i]
-		if t.Stage != StageImplement || t.SchedulerStatus != SchedulerIdle || t.PendingAction != PendingActionNone || t.State == StateBlocked || t.State == StateDone {
+		if t.Stage != StageImplement || t.SchedulerStatus != SchedulerIdle || t.PendingAction != PendingActionNone || t.State == StateBlocked || t.State == StateDone || len(t.UnsatisfiedDeps) > 0 {
 			continue
 		}
 		switch t.WorkKind {

@@ -749,3 +749,79 @@ func TestTUI_PurityZeroDirectGitOrGitHubImports(t *testing.T) {
 	// Sanity check error sentinel usage for spy coverage.
 	_ = errors.New("ok")
 }
+
+func TestTUI_DependsOnWaitPillAndDetailModal(t *testing.T) {
+	now := time.Now()
+	snap := pipeline.Snapshot{
+		RefreshedAt:  now,
+		RepoRoot:     "/tmp/demo-repo",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOff,
+		Tasks: []pipeline.Task{
+			{
+				IssueNumber:     11,
+				IssueTitle:      "Single dependency task",
+				IssueURL:        "https://github.com/org/repo/issues/11",
+				State:           pipeline.StateReady,
+				Stage:           pipeline.StageImplement,
+				DependsOn:       []int{10},
+				UnsatisfiedDeps: []int{10},
+				SchedulerStatus: pipeline.SchedulerWaiting,
+				WaitReason:      "waiting on depends_on: #10",
+				Detail:          "waiting on depends_on: #10",
+			},
+			{
+				IssueNumber:     12,
+				IssueTitle:      "Multi dependency task",
+				IssueURL:        "https://github.com/org/repo/issues/12",
+				State:           pipeline.StateReady,
+				Stage:           pipeline.StageImplement,
+				DependsOn:       []int{10, 11, 15},
+				UnsatisfiedDeps: []int{10, 11, 15},
+				SchedulerStatus: pipeline.SchedulerWaiting,
+				WaitReason:      "waiting on depends_on: #10, #11, #15",
+				Detail:          "waiting on depends_on: #10, #11, #15",
+			},
+			{
+				IssueNumber:     13,
+				IssueTitle:      "WaitReason-only dep task",
+				IssueURL:        "https://github.com/org/repo/issues/13",
+				State:           pipeline.StateReady,
+				Stage:           pipeline.StageVerify,
+				SchedulerStatus: pipeline.SchedulerWaiting,
+				WaitReason:      "waiting on depends_on: #42",
+				Detail:          "waiting on depends_on: #42",
+			},
+		},
+	}
+
+	ctrl := newSpyTUIController(snap)
+	m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+	widePlain := ansi.Strip(m.View())
+	for _, want := range []string{"wait dep #10", "wait dep #10 +2", "wait dep #42"} {
+		if !strings.Contains(widePlain, want) {
+			t.Fatalf("expected %q pill in wide board view:\n%s", want, widePlain)
+		}
+	}
+
+	// Verify amber pill also renders in compact vertical layout.
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 48, Height: 34})
+	compactPlain := ansi.Strip(m.View())
+	for _, want := range []string{"wait dep #10", "wait dep #10 +2", "wait dep #42"} {
+		if !strings.Contains(compactPlain, want) {
+			t.Fatalf("expected %q pill in compact view:\n%s", want, compactPlain)
+		}
+	}
+
+	// Switch back to wide and click card #11 in Implement column (col 1) to verify detail modal shows Deps.
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	_, _ = m.Update(tea.MouseMsg{X: 40, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	modalPlain := ansi.Strip(m.View())
+	for _, want := range []string{"Issue #11", "Deps:   #10", "waiting on depends_on: #10"} {
+		if !strings.Contains(modalPlain, want) {
+			t.Fatalf("expected %q in card detail modal:\n%s", want, modalPlain)
+		}
+	}
+}

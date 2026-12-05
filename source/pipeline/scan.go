@@ -99,6 +99,19 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 		targetBranch = cfg.PR.TargetBranch
 	}
 
+	// Build the set of all currently OPEN issues (enrolled, exempt, or unlabeled)
+	// from the already-fetched issues slice with zero extra GitHub API calls.
+	openIssueSet := make(map[int]bool, len(issues))
+	for _, iss := range issues {
+		if iss.Number <= 0 {
+			continue
+		}
+		if st := strings.ToUpper(strings.TrimSpace(iss.State)); st != "" && st != "OPEN" {
+			continue
+		}
+		openIssueSet[iss.Number] = true
+	}
+
 	// Map open PRs to linked Issue numbers via the PR top YAML `issue` field.
 	prsByIssue := make(map[int][]github.PRSummary)
 	for _, p := range prs {
@@ -162,8 +175,10 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 		}
 
 		issueFields, issueContractErr := shared.ValidateYAMLContract(iss.Body, issueRequiredKeys, "Issue")
+		var dependsOnErr error
 		if issueContractErr == nil {
 			task.Scope = ExtractScope(issueFields)
+			task.DependsOn, dependsOnErr = ExtractDependsOn(issueFields, iss.Number)
 		}
 
 		linkedPRs := prsByIssue[iss.Number]
@@ -216,18 +231,29 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			markBlocked(&task, fmt.Sprintf("unknown stage %q", task.Stage))
 		}
 
-		// Reflect active in-process worker status when healthy and matching stage.
-		if r, ok := runningByIssue[task.IssueNumber]; ok {
-			if task.PendingAction == PendingActionNone &&
-				task.State != StateBlocked &&
-				task.State != StateDone &&
-				task.Stage == r.Stage &&
-				task.SchedulerStatus == SchedulerIdle {
-				task.SchedulerStatus = SchedulerRunning
-			}
+		// Gate 3b: Optional depends_on contract validation (invalid entries or self-dependency).
+		if dependsOnErr != nil && task.PendingAction != PendingActionBlock {
+			markBlocked(&task, dependsOnErr.Error())
 		}
 
 		snap.Tasks = append(snap.Tasks, task)
+	}
+
+	// Evaluate read-only depends_on DAG cycle detection and open prerequisite gating.
+	applyDependsOn(snap.Tasks, openIssueSet)
+
+	// Reflect active in-process worker status when healthy, unblocked, and matching stage.
+	for i := range snap.Tasks {
+		t := &snap.Tasks[i]
+		if r, ok := runningByIssue[t.IssueNumber]; ok {
+			if t.PendingAction == PendingActionNone &&
+				t.State != StateBlocked &&
+				t.State != StateDone &&
+				t.Stage == r.Stage &&
+				t.SchedulerStatus == SchedulerIdle {
+				t.SchedulerStatus = SchedulerRunning
+			}
+		}
 	}
 
 	// Enforce 3-tier scope mutual-exclusion locks before final priority sorting.
@@ -248,9 +274,108 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 func markBlocked(task *Task, reason string) {
 	task.WorkKind = WorkNone
 	task.SchedulerStatus = SchedulerIdle
+	task.WaitReason = ""
 	task.BlockReason = reason
 	task.Detail = reason
 	task.PendingAction = PendingActionBlock
+}
+
+// applyDependsOn performs deterministic DFS cycle detection across open enrolled tasks'
+// depends_on edges and holds active tasks whose prerequisite issues are still OPEN.
+func applyDependsOn(tasks []Task, openIssueSet map[int]bool) {
+	if len(tasks) == 0 {
+		return
+	}
+
+	adj := make(map[int][]int, len(tasks))
+	for _, t := range tasks {
+		if !openIssueSet[t.IssueNumber] || len(t.DependsOn) == 0 {
+			continue
+		}
+		adj[t.IssueNumber] = t.DependsOn
+	}
+
+	for i := range tasks {
+		t := &tasks[i]
+		if !openIssueSet[t.IssueNumber] || len(t.DependsOn) == 0 {
+			continue
+		}
+		if cycle := findDependencyCycle(t.IssueNumber, adj); len(cycle) > 0 {
+			if t.State != StateBlocked && t.PendingAction != PendingActionBlock {
+				markBlocked(t, formatCyclePath(cycle))
+			}
+		}
+	}
+
+	for i := range tasks {
+		t := &tasks[i]
+		if t.State == StateBlocked || t.State == StateDone || t.PendingAction == PendingActionBlock || len(t.DependsOn) == 0 {
+			continue
+		}
+		var unsatisfied []int
+		for _, dep := range t.DependsOn {
+			if openIssueSet[dep] {
+				unsatisfied = append(unsatisfied, dep)
+			}
+		}
+		if len(unsatisfied) > 0 {
+			t.UnsatisfiedDeps = unsatisfied
+			t.WorkKind = WorkNone
+			t.PendingAction = PendingActionNone
+			t.SchedulerStatus = SchedulerWaiting
+			t.WaitReason = formatDependsOnWaitReason(unsatisfied)
+			t.Detail = t.WaitReason
+		}
+	}
+}
+
+func findDependencyCycle(start int, adj map[int][]int) []int {
+	visited := make(map[int]bool)
+	path := []int{start}
+
+	var dfs func(u int) []int
+	dfs = func(u int) []int {
+		for _, next := range adj[u] {
+			if next == start {
+				cycle := make([]int, len(path)+1)
+				copy(cycle, path)
+				cycle[len(path)] = start
+				return cycle
+			}
+			if visited[next] {
+				continue
+			}
+			if len(adj[next]) == 0 {
+				visited[next] = true
+				continue
+			}
+			visited[next] = true
+			path = append(path, next)
+			if cycle := dfs(next); cycle != nil {
+				return cycle
+			}
+			path = path[:len(path)-1]
+		}
+		return nil
+	}
+
+	return dfs(start)
+}
+
+func formatCyclePath(cycle []int) string {
+	parts := make([]string, len(cycle))
+	for i, n := range cycle {
+		parts[i] = fmt.Sprintf("#%d", n)
+	}
+	return "dependency cycle detected: " + strings.Join(parts, " -> ")
+}
+
+func formatDependsOnWaitReason(unsatisfied []int) string {
+	parts := make([]string, len(unsatisfied))
+	for i, n := range unsatisfied {
+		parts[i] = fmt.Sprintf("#%d", n)
+	}
+	return "waiting on depends_on: " + strings.Join(parts, ", ")
 }
 
 func evaluateDesignStage(task *Task, iss github.IssueSummary, issueContractErr error, linkedPRs []github.PRSummary) {
