@@ -14,11 +14,7 @@ auto:
     model: ""        # Optional: model override (empty uses agent default)
     effort: ""       # Optional: thinking level (low | medium | high | xhigh | max)
   stages:            # Optional: per-stage overrides; empty fields inherit auto.default
-    implement:
-      agent: ""
-      model: ""
-      effort: ""
-    fix:
+    implement:       # Used for both initial implementation and rework fixes
       agent: ""
       model: ""
       effort: ""

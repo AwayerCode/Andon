@@ -217,8 +217,8 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 		t.Fatalf("expected English hub view after switching language, step=%q view=%q", m.StepName(), m.View())
 	}
 
-	// 2. Edit parallel (hubConfirm=8 -> up 6 to hubParallel=2) -> pick 3 (down from 2) -> back to hub
-	m = sendWizardKeys(m, "up", "up", "up", "up", "up", "up", "enter", "down", "enter")
+	// 2. Edit parallel (hubConfirm=7 -> up 5 to hubParallel=2) -> pick 3 (down from 2) -> back to hub
+	m = sendWizardKeys(m, "up", "up", "up", "up", "up", "enter", "down", "enter")
 	if m.StepName() != "hub" || m.Result().Auto.Parallel != 3 {
 		t.Fatalf("expected hub with parallel=3, step=%q auto=%+v", m.StepName(), m.Result().Auto)
 	}
@@ -252,8 +252,8 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 		t.Fatalf("expected return to hub after picking effort, got %q", m.StepName())
 	}
 
-	// 5. Skip fix completely! Jump straight to review (down 2 to hubReview=6): pick non-suffixed agy model -> pick xhigh -> back to Hub
-	m = sendWizardKeys(m, "down", "down", "enter", "down", "down", "enter")
+	// 5. Move directly to review (down 1 to hubReview=6): pick non-suffixed agy model -> pick xhigh -> back to Hub
+	m = sendWizardKeys(m, "down", "enter", "down", "down", "enter")
 	if m.StepName() != "pick_effort:review" {
 		t.Fatalf("non-suffixed agy model should open effort picker, got %q", m.StepName())
 	}
@@ -267,9 +267,6 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 	}
 	if res.Auto.Stages.Implement != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "low"}) {
 		t.Fatalf("unexpected implement stage: %+v", res.Auto.Stages.Implement)
-	}
-	if res.Auto.Stages.Fix != (shared.AgentRoleConfig{}) {
-		t.Fatalf("untouched fix stage must remain empty (inherit default), got %+v", res.Auto.Stages.Fix)
 	}
 	if res.Auto.Stages.Review != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-pro-orchestrator-neon", Effort: "xhigh"}) {
 		t.Fatalf("unexpected review stage: %+v", res.Auto.Stages.Review)
@@ -298,8 +295,8 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 	if effImpl := cfg.Auto.EffectiveStageAgent("implement"); effImpl.Agent != "codex" || effImpl.Model != "gpt-6.1-sol" || effImpl.Effort != "low" {
 		t.Fatalf("unexpected effective implement config: %+v", effImpl)
 	}
-	if effFix := cfg.Auto.EffectiveStageAgent("fix"); effFix.Agent != "agy" || effFix.Model != "gemini-4-neon-high" || effFix.Effort != "high" {
-		t.Fatalf("fix should inherit default, got %+v", effFix)
+	if effFix := cfg.Auto.EffectiveStageAgent("fix"); effFix.Agent != "codex" || effFix.Model != "gpt-6.1-sol" || effFix.Effort != "low" {
+		t.Fatalf("fix rework should use implement config, got %+v", effFix)
 	}
 	if effRev := cfg.Auto.EffectiveStageAgent("review"); effRev.Agent != "agy" || effRev.Model != "gemini-pro-orchestrator-neon" || effRev.Effort != "xhigh" {
 		t.Fatalf("unexpected effective review config: %+v", effRev)

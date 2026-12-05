@@ -832,7 +832,6 @@ func TestAuto_SemanticAgentBuilderStageRoutingAndStreamFormatter(t *testing.T) {
 			Stages: shared.AutoStagesConfig{
 				Implement: shared.AgentRoleConfig{Effort: "high"},
 				Review:    shared.AgentRoleConfig{Agent: "codex", Model: "o3", Effort: "high"},
-				Fix:       shared.AgentRoleConfig{Agent: "claude", Model: "sonnet", Effort: "low"},
 			},
 		},
 	}
@@ -840,13 +839,18 @@ func TestAuto_SemanticAgentBuilderStageRoutingAndStreamFormatter(t *testing.T) {
 	if err != nil || implSpec.PromptFlag != "-p" || implSpec.Display() != "agy --dangerously-skip-permissions --output-format stream-json --model gemini-2.5-pro --effort high -p <prompt>" {
 		t.Fatalf("unexpected implement spec: %q flag=%q err=%v", implSpec.Display(), implSpec.PromptFlag, err)
 	}
+	// Rework fixes ("fix") are part of implementation and inherit stages.implement.
+	fixSpec, err := auto.ResolveStageAgent(cfg, "", auto.StageFix, noEnv, allFound)
+	if err != nil || fixSpec.Display() != implSpec.Display() {
+		t.Fatalf("expected StageFix to match StageImplement spec %q, got %q err=%v", implSpec.Display(), fixSpec.Display(), err)
+	}
 	revSpec, err := auto.ResolveStageAgent(cfg, "", auto.StageReview, noEnv, allFound)
 	if err != nil || revSpec.Display() != "codex exec --dangerously-bypass-approvals-and-sandbox --json --model o3 -c model_reasoning_effort=high -" {
 		t.Fatalf("unexpected review spec: %q err=%v", revSpec.Display(), err)
 	}
-	fixSpec, err := auto.ResolveStageAgent(cfg, "", auto.StageFix, noEnv, allFound)
-	if err != nil || fixSpec.Display() != "claude -p --dangerously-skip-permissions --verbose --output-format stream-json --model sonnet --effort low" {
-		t.Fatalf("unexpected fix spec: %q err=%v", fixSpec.Display(), err)
+	claudeSpec, err := auto.BuildAgentSpec(shared.AgentRoleConfig{Agent: "claude", Model: "sonnet", Effort: "low"})
+	if err != nil || claudeSpec.Display() != "claude -p --dangerously-skip-permissions --verbose --output-format stream-json --model sonnet --effort low" {
+		t.Fatalf("unexpected claude spec: %q err=%v", claudeSpec.Display(), err)
 	}
 
 	// 3. Stream JSONL formatter extracts clean live lines for agy, claude, and codex, and suppresses noisy init dumps.

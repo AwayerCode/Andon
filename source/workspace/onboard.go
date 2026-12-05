@@ -517,7 +517,6 @@ func RenderConfigYAMLWithSpec(spec ConfigRenderSpec) string {
 	fmt.Fprintf(&b, "    effort: %s\n", formatYAMLScalar(strings.TrimSpace(spec.Auto.Default.Effort)))
 	b.WriteString("  stages:\n")
 	writeStageRoleYAML(&b, "implement", spec.Auto.Stages.Implement)
-	writeStageRoleYAML(&b, "fix", spec.Auto.Stages.Fix)
 	writeStageRoleYAML(&b, "review", spec.Auto.Stages.Review)
 
 	if spec.WithBoard {

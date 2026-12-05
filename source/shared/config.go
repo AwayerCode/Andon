@@ -35,7 +35,6 @@ type AgentRoleConfig struct {
 
 type AutoStagesConfig struct {
 	Implement AgentRoleConfig `yaml:"implement"`
-	Fix       AgentRoleConfig `yaml:"fix"`
 	Review    AgentRoleConfig `yaml:"review"`
 }
 
@@ -58,14 +57,13 @@ func (a AutoConfig) AutoCloseEnabled() bool {
 }
 
 // EffectiveStageAgent merges stage-specific overrides over auto.default.
+// Rework fixes ("fix") are part of the implementation stage and use stages.implement.
 func (a AutoConfig) EffectiveStageAgent(stage string) AgentRoleConfig {
 	out := a.Default
 	var over AgentRoleConfig
 	switch strings.ToLower(strings.TrimSpace(stage)) {
-	case "implement":
+	case "implement", "fix":
 		over = a.Stages.Implement
-	case "fix":
-		over = a.Stages.Fix
 	case "review":
 		over = a.Stages.Review
 	}
@@ -339,7 +337,6 @@ func validateConfig(cfg *Config) error {
 	}
 	trimAgentRole(&cfg.Auto.Default)
 	trimAgentRole(&cfg.Auto.Stages.Implement)
-	trimAgentRole(&cfg.Auto.Stages.Fix)
 	trimAgentRole(&cfg.Auto.Stages.Review)
 
 	cleanedDirs, err := validateCloneDirs(cfg.Worktree.CloneDirs)

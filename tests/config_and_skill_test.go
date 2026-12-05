@@ -388,10 +388,6 @@ auto:
       agent: ""
       model: ""
       effort: high
-    fix:
-      agent: ""
-      model: ""
-      effort: ""
     review:
       agent: codex
       model: o3
@@ -437,6 +433,10 @@ auto:
 	implEff := cfg.Auto.EffectiveStageAgent("implement")
 	if implEff.Agent != "agy" || implEff.Model != "gemini-2.5-pro" || implEff.Effort != "high" {
 		t.Fatalf("expected implement stage to inherit default agent/model and override effort, got %+v", implEff)
+	}
+	fixEff := cfg.Auto.EffectiveStageAgent("fix")
+	if fixEff != implEff {
+		t.Fatalf("expected fix rework to use implement stage config %+v, got %+v", implEff, fixEff)
 	}
 	revEff := cfg.Auto.EffectiveStageAgent("review")
 	if revEff.Agent != "codex" || revEff.Model != "o3" || revEff.Effort != "high" {
