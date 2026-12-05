@@ -10,11 +10,32 @@ import (
 func NewTaskCommand() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:          "task",
-		Short:        "Generate headless task context packets (implement / review) to inject directly as a sub-agent's first prompt",
+		Short:        "Generate headless task context packets (design / implement / review) to inject directly as a sub-agent's first prompt",
 		SilenceUsage: true,
-		Example:      "  andon task implement 42 --json\n  andon task review 42 88 --workspace isolated",
+		Example:      "  andon task design 42 --dry-run\n  andon task implement 42 --json\n  andon task review 42 88 --workspace isolated",
 	}
-	cmd.AddCommand(newTaskImplementCmd(), newTaskReviewCmd())
+	cmd.AddCommand(newTaskDesignCmd(), newTaskImplementCmd(), newTaskReviewCmd())
+	return cmd
+}
+
+func newTaskDesignCmd() *cobra.Command {
+	var opts task.DesignOptions
+	cmd := &cobra.Command{
+		Use:          "design <issue#>",
+		Short:        "Generate a read-only design task packet (inject verbatim as the sub-agent's first prompt)",
+		Args:         cobra.ExactArgs(1),
+		SilenceUsage: true,
+		Example:      "  andon task design 42\n  andon task design 42 --out /tmp/design.md --json\n  andon task design 42 --dry-run",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			opts.IssueRef = args[0]
+			opts.Stdout = cmd.OutOrStdout()
+			opts.Stderr = cmd.ErrOrStderr()
+			return task.RunDesign(cmd.Context(), opts)
+		},
+	}
+	cmd.Flags().StringVar(&opts.OutPath, "out", "", "Write task packet to file (still inject its verbatim content as the sub-agent's first prompt)")
+	cmd.Flags().BoolVar(&opts.JSONOut, "json", false, "Output task packet metadata and body as structured JSON")
+	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Validate and preview task packet without writing --out")
 	return cmd
 }
 

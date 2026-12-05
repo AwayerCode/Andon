@@ -126,6 +126,18 @@ func TestHookEvaluate_FourBlockedRulesAndSafeVariants(t *testing.T) {
 			wantReasonPart: "andon issue update",
 		},
 		{
+			name:           "deny gh issue edit -b= short form",
+			cmd:            "gh issue edit 290 -b=hello",
+			wantDecision:   "deny",
+			wantReasonPart: "andon issue update",
+		},
+		{
+			name:           "deny gh issue edit -F attached form",
+			cmd:            "gh issue edit 290 -F/tmp/body.md",
+			wantDecision:   "deny",
+			wantReasonPart: "andon issue update",
+		},
+		{
 			name:         "allow gh issue edit labels only",
 			cmd:          "gh issue edit 290 --add-label P1 --title 'new title'",
 			wantDecision: "allow",
@@ -162,6 +174,9 @@ func TestHookEvaluate_FourBlockedRulesAndSafeVariants(t *testing.T) {
 			}
 			if strings.Contains(got.Reason, "--cleanup") {
 				t.Fatalf("cmd=%q: reason must not mention deprecated --cleanup: %q", tc.cmd, got.Reason)
+			}
+			if strings.Contains(got.Reason, "syncs board") {
+				t.Fatalf("cmd=%q: reason must not mention removed Projects board sync: %q", tc.cmd, got.Reason)
 			}
 		})
 	}
@@ -225,6 +240,7 @@ func TestHookEvaluate_HelpQueries(t *testing.T) {
 		{"gh pr merge --help", "gh pr merge --help", "allow"},
 		{"title value -h is not help", "gh issue create --title -h --body-file /tmp/a.md", "deny"},
 		{"short title value --help is not help", "gh issue create -t --help --body-file /tmp/a.md", "deny"},
+		{"add-label value -h is not help", "gh issue edit 10 --add-label -h --body hi", "deny"},
 		{"double-dash stops help scan", "gh issue create -- -h", "deny"},
 	}
 
