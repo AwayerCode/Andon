@@ -9,9 +9,7 @@ coverage.txt
 # >>> andon >>>
 andon.yaml
 .agents/hooks.json
-.agents/skills/andon-manage/
 .agents/skills/andon-design/
 .agents/skills/andon-implement/
-.agents/skills/andon-ci/
-.agents/skills/andon-review/
+.agents/skills/andon-verify/
 # <<< andon <<<
