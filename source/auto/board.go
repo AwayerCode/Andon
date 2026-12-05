@@ -566,7 +566,7 @@ func (m *BoardModel) setLineState(target LineState) tea.Cmd {
 	switch target {
 	case LineOn:
 		if m.opts.Agent.Name == "" {
-			m.statusNote = "Cannot start line: no headless coordinator agent configured (set auto.default.agent in andon.yaml or pass --agent)"
+			m.statusNote = "Cannot start line: no headless agent configured (set auto.default.agent in andon.yaml or pass --agent)"
 			return nil
 		}
 		if dev := m.configuredDevBranch(); dev != "" && m.opts.Config != nil && m.opts.Config.RepoRoot != "" {
@@ -803,7 +803,7 @@ func (m *BoardModel) resetFailureLocks() {
 }
 
 // reconcileHistoryWithSnapshot enforces two safety invariants after each GitHub scan:
-//  1. Circuit-break tasks whose coordinator exited 0 without advancing GitHub state
+//  1. Circuit-break tasks whose worker exited 0 without advancing GitHub state
 //     (or exceeded MaxRounds fix attempts across StageFix -> StageWaitCI/StageReview -> StageFix
 //     cycles) to prevent infinite token burn.
 //  2. Automatically clear stale failure/circuit-breaker locks whenever remote GitHub state changes
@@ -830,7 +830,7 @@ func (m *BoardModel) reconcileHistoryWithSnapshot(snap *Snapshot) {
 		if rec.CheckPending {
 			rec.CheckPending = false
 			if rec.StartSignature != "" && curSig == rec.StartSignature {
-				rec.Err = fmt.Sprintf("ANDON: coordinator exited 0 for %s without advancing GitHub state (paused; toggle OFF→ON or push new state to retry)", rec.Stage)
+				rec.Err = fmt.Sprintf("ANDON: worker exited 0 for %s without advancing GitHub state (paused; toggle OFF→ON or push new state to retry)", rec.Stage)
 				if rec.Logs != nil {
 					rec.Logs.Append(rec.Err)
 				}
