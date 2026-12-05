@@ -2,6 +2,8 @@ package hook
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -89,6 +91,7 @@ var (
 		"--config-env":   true,
 	}
 	readonlyDeniedGitSubcmds = map[string]bool{
+		"add":         true,
 		"checkout":    true,
 		"switch":      true,
 		"reset":       true,
@@ -98,38 +101,82 @@ var (
 		"merge":       true,
 		"rebase":      true,
 		"cherry-pick": true,
+		"revert":      true,
 		"stash":       true,
 		"apply":       true,
 		"am":          true,
 		"pull":        true,
+		"push":        true,
 		"rm":          true,
 		"mv":          true,
 	}
 
 	// Common value-taking flags whose values (e.g. "-h" / "--help") must not be mistaken for help queries.
 	commonValueFlags = map[string]bool{
-		"-t":          true,
-		"--title":     true,
-		"-b":          true,
-		"--body":      true,
-		"-F":          true,
-		"--body-file": true,
-		"-l":          true,
-		"--label":     true,
-		"-B":          true,
-		"--base":      true,
-		"-H":          true,
-		"--head":      true,
-		"-R":          true,
-		"--repo":      true,
-		"--hostname":  true,
-		"--status":    true,
-		"--since":     true,
-		"--comment":   true,
-		"--out":       true,
-		"--workspace": true,
-		"-m":          true,
-		"--message":   true,
+		"-t":                true,
+		"--title":           true,
+		"-b":                true,
+		"--body":            true,
+		"-F":                true,
+		"--body-file":       true,
+		"-l":                true,
+		"--label":           true,
+		"--add-label":       true,
+		"--remove-label":    true,
+		"--add-assignee":    true,
+		"--remove-assignee": true,
+		"--add-project":     true,
+		"--remove-project":  true,
+		"--milestone":       true,
+		"-B":                true,
+		"--base":            true,
+		"-H":                true,
+		"--head":            true,
+		"-R":                true,
+		"--repo":            true,
+		"--hostname":        true,
+		"--status":          true,
+		"--since":           true,
+		"--comment":         true,
+		"--out":             true,
+		"--workspace":       true,
+		"--agent":           true,
+		"--parallel":        true,
+		"--interval":        true,
+		"--max-rounds":      true,
+		"--stage-timeout":   true,
+		"--idle-timeout":    true,
+		"-m":                true,
+		"--message":         true,
+	}
+
+	ghIssueEditValueFlags = map[string]bool{
+		"-R":                true,
+		"--repo":            true,
+		"--hostname":        true,
+		"-t":                true,
+		"--title":           true,
+		"-b":                true,
+		"--body":            true,
+		"-F":                true,
+		"--body-file":       true,
+		"-m":                true,
+		"--milestone":       true,
+		"--add-assignee":    true,
+		"--remove-assignee": true,
+		"--add-label":       true,
+		"--remove-label":    true,
+		"--add-project":     true,
+		"--remove-project":  true,
+	}
+
+	autoValueFlags = map[string]bool{
+		"--agent":         true,
+		"--parallel":      true,
+		"--interval":      true,
+		"--max-rounds":    true,
+		"--stage-timeout": true,
+		"--idle-timeout":  true,
 	}
 
 	envAssignRe = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=`)
@@ -166,8 +213,14 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 		return Allow()
 	}
 	if isWriteToolName(payload.ToolCall.Name) {
-		if DetectRole(payload) == RoleReviewReadonly {
-			return Deny("Read-only review worker (readonly mode) is forbidden from calling " + payload.ToolCall.Name + " to modify or create workspace files.")
+		role := detectSession(payload).role
+		if role == RoleDesign || role == RoleReviewReadonly {
+			if !isAllowedReadonlyWriteTarget(payload.Cwd, payload.ToolCall.Args) {
+				if role == RoleDesign {
+					return Deny("Design worker (design mode) is forbidden from calling " + payload.ToolCall.Name + " to modify or create files inside the repository; only temporary files outside the repository (e.g., under /tmp) are permitted.")
+				}
+				return Deny("Read-only review worker (readonly mode) is forbidden from calling " + payload.ToolCall.Name + " to modify or create workspace files.")
+			}
 		}
 		return Allow()
 	}
@@ -191,8 +244,8 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 	var (
 		exemptLoaded    bool
 		exempt          ExemptLabels
-		roleLoaded      bool
-		role            Role
+		sessionLoaded   bool
+		session         sessionInfo
 		pendingForceAsk *Decision
 	)
 	getExempt := func() ExemptLabels {
@@ -206,12 +259,15 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 		}
 		return exempt
 	}
-	getRole := func() Role {
-		if !roleLoaded {
-			roleLoaded = true
-			role = DetectRole(payload)
+	getSession := func() sessionInfo {
+		if !sessionLoaded {
+			sessionLoaded = true
+			session = detectSession(payload)
 		}
-		return role
+		return session
+	}
+	getRole := func() Role {
+		return getSession().role
 	}
 
 	segments := splitCommandSegments(commandLine)
@@ -245,32 +301,50 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 				continue
 			}
 			if sub1 == "pr" && sub2 == "create" {
-				if r := getRole(); r == RoleReviewIsolated || r == RoleReviewReadonly {
-					return Deny("Review worker (" + string(r) + ") is forbidden from calling `andon pr create`.")
+				if r := getRole(); r == RoleDesign || r == RoleReviewIsolated || r == RoleReviewReadonly {
+					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon pr create`.")
 				}
 				continue
 			}
-			if sub1 == "task" && (sub2 == "implement" || sub2 == "review") {
+			if sub1 == "task" && sub2 != "" {
 				if r := getRole(); r != RoleCoordinator {
 					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon task " + sub2 + "` to recursively spawn task packets; hand off to the coordinator.")
 				}
 				continue
 			}
+			if sub1 == "auto" {
+				if !hasDryRunFlag(tokens) {
+					if r := getRole(); r != RoleCoordinator {
+						return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon auto`; only the coordinator may run the automation pipeline.")
+					}
+				}
+				continue
+			}
+			if sub1 == "init" || sub1 == "clear" || sub1 == "update" || (sub1 == "skill" && sub2 != "") {
+				if r := getRole(); r != RoleCoordinator {
+					adminCmd := sub1
+					if sub1 == "skill" {
+						adminCmd = sub1 + " " + sub2
+					}
+					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon " + adminCmd + "`; administrative commands are reserved for the coordinator.")
+				}
+				continue
+			}
 			if sub1 == "worktree" && sub2 == "setup" {
-				if getRole() == RoleReviewReadonly {
-					return Deny("Read-only review worker (readonly mode) is forbidden from calling `andon worktree setup` to mutate workspace directories.")
+				if r := getRole(); r == RoleDesign || r == RoleReviewReadonly {
+					return Deny("Read-only worker (" + string(r) + ") is forbidden from calling `andon worktree setup` to mutate workspace directories.")
 				}
 				continue
 			}
 			continue
 		}
 
-		// 2. Read-only review worker (readonly) cannot run mutating git subcommands
+		// 2. Read-only workers (design / review-readonly) cannot run mutating git subcommands
 		if cmd == "git" {
 			gitSub1, _ := extractTwoSubcommands(tokens, gitValueFlags)
 			if readonlyDeniedGitSubcmds[gitSub1] {
-				if getRole() == RoleReviewReadonly {
-					return Deny("Read-only review worker (readonly mode) is forbidden from running `git " + gitSub1 + "` to mutate or switch the workspace; use read-only commands (`git fetch` / `git diff` / `git show`).")
+				if r := getRole(); r == RoleDesign || r == RoleReviewReadonly {
+					return Deny("Read-only worker (" + string(r) + ") is forbidden from running `git " + gitSub1 + "` to mutate or switch the workspace; use read-only commands (`git fetch` / `git diff` / `git show`).")
 				}
 			}
 			continue
@@ -286,19 +360,29 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			if hasExemptLabel(tokens, getExempt().Issue) {
 				continue
 			}
-			return Deny("Direct `gh issue create` is forbidden; use `andon issue create --title <title> --body-file <path>` (validates contract and syncs board).")
+			return Deny("Direct `gh issue create` is forbidden; use `andon issue create --title <title> --body-file <path>` (validates contract and initializes pipeline labels).")
 		}
 
-		// 4. Block body-mutating raw `gh issue edit`; enforce `andon issue update`
+		// 4. Block body-mutating and unauthorized state:*/stage:* label mutations via raw `gh issue edit`
 		if ghSub1 == "issue" && ghSub2 == "edit" {
-			if hasBodyEditFlag(tokens) {
+			editInfo := parseGhIssueEdit(tokens)
+			if editInfo.hasBodyEdit {
 				return Deny("Direct body editing via `gh issue edit` is forbidden; use `andon issue update <issue#> --body-file <path>` (validates contract).")
+			}
+			if editInfo.touchesPipelineLabels() {
+				sess := getSession()
+				if reason := checkPipelineLabelEdit(editInfo, sess); reason != "" {
+					return Deny(reason)
+				}
 			}
 			continue
 		}
 
-		// 5. Block raw `gh pr create` (except exempt labels); enforce `andon pr create`
+		// 5. Block raw `gh pr create` (except exempt labels for coordinator/implement); enforce `andon pr create`
 		if ghSub1 == "pr" && ghSub2 == "create" {
+			if r := getRole(); r == RoleDesign || r == RoleReviewIsolated || r == RoleReviewReadonly {
+				return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `gh pr create`.")
+			}
 			if hasExemptLabel(tokens, getExempt().PR) {
 				continue
 			}
@@ -310,17 +394,17 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			return Deny("Direct `gh pr merge` is forbidden; use `andon pr close <issue#> <pr#>` for task PRs, or `andon pr merge <pr#>` for non-issue PRs.")
 		}
 
-		// 7. Block `gh pr checkout` for read-only review workers
+		// 7. Block `gh pr checkout` for read-only workers (design / review-readonly)
 		if ghSub1 == "pr" && ghSub2 == "checkout" {
-			if getRole() == RoleReviewReadonly {
-				return Deny("Read-only review worker (readonly mode) is forbidden from calling `gh pr checkout`; use `gh pr diff` / `git diff` / `git show` for read-only inspection.")
+			if r := getRole(); r == RoleDesign || r == RoleReviewReadonly {
+				return Deny("Read-only worker (" + string(r) + ") is forbidden from calling `gh pr checkout`; use `gh pr diff` / `git diff` / `git show` for read-only inspection.")
 			}
 		}
 
-		// 8. Block `gh pr review` for implement workers to prevent single-account self-approval bypass
+		// 8. Block `gh pr review` for design and implement workers
 		if ghSub1 == "pr" && ghSub2 == "review" {
-			if getRole() == RoleImplement {
-				return Deny("Implement worker is forbidden from calling `gh pr review` to self-review its own PR; hand off to the coordinator for independent review.")
+			if r := getRole(); r == RoleDesign || r == RoleImplement {
+				return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `gh pr review`; hand off to the coordinator for independent review.")
 			}
 		}
 	}
@@ -645,17 +729,347 @@ func hasForceCloseFlag(tokens []string) bool {
 	return force && !dryRun
 }
 
-func hasBodyEditFlag(tokens []string) bool {
-	for _, tok := range tokens {
+func hasDryRunFlag(tokens []string) bool {
+	dryRun := false
+	for i := 1; i < len(tokens); i++ {
+		tok := tokens[i]
 		if tok == "--" {
 			break
 		}
-		if tok == "--body" ||
-			tok == "-b" ||
-			tok == "--body-file" ||
-			tok == "-F" ||
-			strings.HasPrefix(tok, "--body=") ||
-			strings.HasPrefix(tok, "--body-file=") {
+		if tok == "--dry-run" {
+			dryRun = true
+		} else if strings.HasPrefix(tok, "--dry-run=") {
+			if b, err := strconv.ParseBool(strings.TrimPrefix(tok, "--dry-run=")); err == nil {
+				dryRun = b
+			}
+		} else if !strings.Contains(tok, "=") && autoValueFlags[tok] {
+			i++
+		}
+	}
+	return dryRun
+}
+
+type ghIssueEditInfo struct {
+	hasBodyEdit   bool
+	addedLabels   []string
+	removedLabels []string
+	targets       []string
+}
+
+func (info ghIssueEditInfo) touchesPipelineLabels() bool {
+	for _, l := range info.addedLabels {
+		if isPipelineLabel(l) {
+			return true
+		}
+	}
+	for _, l := range info.removedLabels {
+		if isPipelineLabel(l) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStateLabel(label string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "state:")
+}
+
+func isStageLabel(label string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "stage:")
+}
+
+func isPipelineLabel(label string) bool {
+	return isStateLabel(label) || isStageLabel(label)
+}
+
+func appendSplitLabels(dst []string, raw string) []string {
+	for _, part := range strings.Split(raw, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			dst = append(dst, trimmed)
+		}
+	}
+	return dst
+}
+
+func parseGhIssueEdit(tokens []string) ghIssueEditInfo {
+	var info ghIssueEditInfo
+
+	// Advance past `gh`, optional global flags, and the two subcommands (`issue`, `edit`).
+	startIdx := len(tokens)
+	seenSubs := 0
+	for i := 1; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok == "--" {
+			break
+		}
+		if strings.HasPrefix(tok, "-") {
+			if !strings.Contains(tok, "=") && ghValueFlags[tok] {
+				i++
+			}
+			continue
+		}
+		seenSubs++
+		if seenSubs == 2 {
+			startIdx = i + 1
+			break
+		}
+	}
+
+	for i := startIdx; i < len(tokens); i++ {
+		tok := tokens[i]
+		if tok == "--" {
+			info.targets = append(info.targets, tokens[i+1:]...)
+			break
+		}
+		switch {
+		case tok == "--body" || tok == "-b" || tok == "--body-file" || tok == "-F":
+			info.hasBodyEdit = true
+			i++
+		case strings.HasPrefix(tok, "--body=") || strings.HasPrefix(tok, "--body-file=") ||
+			(!strings.HasPrefix(tok, "--") && (strings.HasPrefix(tok, "-b") || strings.HasPrefix(tok, "-F"))):
+			info.hasBodyEdit = true
+		case tok == "--add-label":
+			if i+1 < len(tokens) {
+				info.addedLabels = appendSplitLabels(info.addedLabels, tokens[i+1])
+			}
+			i++
+		case strings.HasPrefix(tok, "--add-label="):
+			info.addedLabels = appendSplitLabels(info.addedLabels, strings.TrimPrefix(tok, "--add-label="))
+		case tok == "--remove-label":
+			if i+1 < len(tokens) {
+				info.removedLabels = appendSplitLabels(info.removedLabels, tokens[i+1])
+			}
+			i++
+		case strings.HasPrefix(tok, "--remove-label="):
+			info.removedLabels = appendSplitLabels(info.removedLabels, strings.TrimPrefix(tok, "--remove-label="))
+		case strings.HasPrefix(tok, "-"):
+			if !strings.Contains(tok, "=") && ghIssueEditValueFlags[tok] {
+				i++
+			}
+		default:
+			info.targets = append(info.targets, tok)
+		}
+	}
+
+	return info
+}
+
+func parseIssueRefNumber(raw string) (int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0, false
+	}
+	s = strings.TrimPrefix(s, "#")
+	if n, err := strconv.Atoi(s); err == nil && n > 0 {
+		return n, true
+	}
+	if idx := strings.LastIndex(s, "/issues/"); idx >= 0 {
+		rest := s[idx+len("/issues/"):]
+		if cut := strings.IndexAny(rest, "/?#"); cut >= 0 {
+			rest = rest[:cut]
+		}
+		if n, err := strconv.Atoi(rest); err == nil && n > 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func checkPipelineLabelEdit(edit ghIssueEditInfo, sess sessionInfo) string {
+	switch sess.role {
+	case RoleCoordinator:
+		return ""
+	case RoleDesign:
+		for _, l := range edit.addedLabels {
+			if isStageLabel(l) {
+				return "Design worker is forbidden from mutating `stage:*` labels via raw `gh issue edit`; use `andon issue update <issue#>` to converge and advance the Issue contract."
+			}
+		}
+		for _, l := range edit.removedLabels {
+			if isStageLabel(l) {
+				return "Design worker is forbidden from mutating `stage:*` labels via raw `gh issue edit`; use `andon issue update <issue#>` to converge and advance the Issue contract."
+			}
+		}
+
+		addsBlocked := false
+		for _, l := range edit.addedLabels {
+			if !isStateLabel(l) {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(l), "state:blocked") {
+				addsBlocked = true
+			} else {
+				return "Design worker may only add `state:blocked` via `gh issue edit`; unauthorized `state:*` transition `" + strings.TrimSpace(l) + "` is forbidden."
+			}
+		}
+		for _, l := range edit.removedLabels {
+			if !isStateLabel(l) {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(l), "state:blocked") {
+				return "Design worker is forbidden from removing `state:blocked` via `gh issue edit`."
+			}
+		}
+		if !addsBlocked {
+			return "Design worker may only remove conflicting `state:*` labels when simultaneously adding `state:blocked`."
+		}
+
+		if sess.boundIssue > 0 {
+			if len(edit.targets) != 1 {
+				return "Design worker may only set `state:blocked` on its single bound Issue #" + strconv.Itoa(sess.boundIssue) + "."
+			}
+			targetNum, ok := parseIssueRefNumber(edit.targets[0])
+			if !ok || targetNum != sess.boundIssue {
+				return "Design worker may only set `state:blocked` on its bound Issue #" + strconv.Itoa(sess.boundIssue) + "."
+			}
+		}
+		return ""
+	default:
+		return "Sub-worker (" + string(sess.role) + ") is forbidden from mutating `state:*` or `stage:*` pipeline labels via raw `gh issue edit`."
+	}
+}
+
+func extractWriteTargetPath(args map[string]any) string {
+	if args == nil {
+		return ""
+	}
+	for _, key := range []string{"Path", "file_path", "notebook_path", "TargetFile", "path", "AbsolutePath"} {
+		if s, ok := args[key].(string); ok && strings.TrimSpace(s) != "" {
+			return strings.TrimSpace(s)
+		}
+	}
+	return ""
+}
+
+func isAllowedReadonlyWriteTarget(cwd string, args map[string]any) bool {
+	trimmedCwd := strings.TrimSpace(cwd)
+	if trimmedCwd == "" {
+		return false
+	}
+	rawPath := extractWriteTargetPath(args)
+	if rawPath == "" || !filepath.IsAbs(rawPath) {
+		return false
+	}
+
+	target := canonicalizePath(rawPath)
+	for _, root := range resolveRepoRoots(trimmedCwd) {
+		if isPathWithin(target, canonicalizePath(root), true) {
+			return false
+		}
+	}
+	return isTempPath(target)
+}
+
+func resolveRepoRoots(cwd string) []string {
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return []string{filepath.Clean(cwd)}
+	}
+	for cur := absCwd; ; {
+		if _, err := os.Stat(filepath.Join(cur, ".git")); err == nil {
+			roots := []string{cur}
+			if mainRoot := findMainWorktreeRoot(cur); mainRoot != "" && mainRoot != cur {
+				roots = append(roots, mainRoot)
+			}
+			return roots
+		}
+		if info, err := os.Stat(filepath.Join(cur, "andon.yaml")); err == nil && !info.IsDir() {
+			return []string{cur}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return []string{absCwd}
+}
+
+func findMainWorktreeRoot(dir string) string {
+	gitEntry := filepath.Join(dir, ".git")
+	info, err := os.Stat(gitEntry)
+	if err != nil || info.IsDir() {
+		return ""
+	}
+	raw, err := os.ReadFile(gitEntry)
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(line, "gitdir:") {
+		return ""
+	}
+	gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if gitDir == "" {
+		return ""
+	}
+	gitDir = filepath.FromSlash(gitDir)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(dir, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+	worktreesDir := filepath.Dir(gitDir)
+	if strings.EqualFold(filepath.Base(worktreesDir), "worktrees") {
+		dotGit := filepath.Dir(worktreesDir)
+		if strings.EqualFold(filepath.Base(dotGit), ".git") {
+			return filepath.Dir(dotGit)
+		}
+	}
+	return ""
+}
+
+func canonicalizePath(p string) string {
+	cleaned := filepath.Clean(p)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil {
+		return filepath.Clean(resolved)
+	}
+	var tail []string
+	cur := cleaned
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return cleaned
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if resolved, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, len(tail)+1)
+			parts = append(parts, resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}
+
+func isPathWithin(target, base string, allowEqual bool) bool {
+	if target == "" || base == "" {
+		return false
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return allowEqual
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return false
+	}
+	return true
+}
+
+func isTempPath(canonicalTarget string) bool {
+	if tmpDir := strings.TrimSpace(os.TempDir()); tmpDir != "" {
+		if absTmp, err := filepath.Abs(tmpDir); err == nil {
+			if isPathWithin(canonicalTarget, canonicalizePath(absTmp), false) {
+				return true
+			}
+		}
+	}
+	if filepath.IsAbs("/tmp") {
+		if isPathWithin(canonicalTarget, canonicalizePath("/tmp"), false) {
 			return true
 		}
 	}

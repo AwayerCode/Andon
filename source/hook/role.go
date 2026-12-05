@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -16,10 +17,16 @@ type Role string
 
 const (
 	RoleCoordinator    Role = "coordinator"
+	RoleDesign         Role = "design"
 	RoleImplement      Role = "implement"
 	RoleReviewIsolated Role = "review-isolated"
 	RoleReviewReadonly Role = "review-readonly"
 )
+
+type sessionInfo struct {
+	role       Role
+	boundIssue int
+}
 
 const (
 	userRequestOpenTag    = "<USER_REQUEST>"
@@ -29,6 +36,7 @@ const (
 )
 
 var (
+	designTaskHeaderRe      = regexp.MustCompile(`^# Task: Design Issue #([1-9]\d*)(?:\b|$)`)
 	reviewTaskHeaderRe      = regexp.MustCompile(`^# Task: Review PR #[1-9]\d*(?:\b|$)`)
 	implementTaskHeaderRe   = regexp.MustCompile(`^# Task: Implement Issue #[1-9]\d*(?:\b|$)`)
 	messageEnvelopePrefixRe = regexp.MustCompile(`^\[Message\](?:\s+\S+)*\s+content=`)
@@ -39,21 +47,25 @@ var (
 // DetectRole infers the session role purely from PreToolUse payload metadata
 // (transcriptPath initial prompt with cwd fallback), without writing any disk state.
 func DetectRole(payload Payload) Role {
+	return detectSession(payload).role
+}
+
+func detectSession(payload Payload) sessionInfo {
 	if tp := strings.TrimSpace(payload.TranscriptPath); tp != "" {
-		if role, ok := detectRoleFromTranscript(tp); ok {
-			return role
+		if info, ok := detectSessionFromTranscript(tp); ok {
+			return info
 		}
 	}
 	if role, ok := detectRoleFromCwd(payload.Cwd); ok {
-		return role
+		return sessionInfo{role: role}
 	}
-	return RoleCoordinator
+	return sessionInfo{role: RoleCoordinator}
 }
 
-func detectRoleFromTranscript(transcriptPath string) (Role, bool) {
+func detectSessionFromTranscript(transcriptPath string) (sessionInfo, bool) {
 	content, truncated, ok := readInitialPrompt(transcriptPath)
 	if !ok {
-		return "", false
+		return sessionInfo{}, false
 	}
 	// Compact transcript.jsonl may truncate the middle of long worker prompts
 	// (cutting out "- Workspace Mode: ..." or the task header itself). When
@@ -184,9 +196,9 @@ func hasTruncatedContent(fields []string, text string) bool {
 	return strings.Contains(text, "<truncated ")
 }
 
-func classifyUserInput(content string) (Role, bool) {
+func classifyUserInput(content string) (sessionInfo, bool) {
 	if content == "" {
-		return "", false
+		return sessionInfo{}, false
 	}
 
 	// Strictly require line-anchored task headers (allowing an optional leading
@@ -202,14 +214,18 @@ func classifyUserInput(content string) (Role, bool) {
 		if loc := messageEnvelopePrefixRe.FindStringIndex(line); loc != nil {
 			line = strings.TrimSpace(line[loc[1]:])
 		}
+		if m := designTaskHeaderRe.FindStringSubmatch(line); m != nil {
+			issueNum, _ := strconv.Atoi(m[1])
+			return sessionInfo{role: RoleDesign, boundIssue: issueNum}, true
+		}
 		if reviewTaskHeaderRe.MatchString(line) {
-			return classifyReviewWorkspaceMode(lines[i+1:]), true
+			return sessionInfo{role: classifyReviewWorkspaceMode(lines[i+1:])}, true
 		}
 		if implementTaskHeaderRe.MatchString(line) {
-			return RoleImplement, true
+			return sessionInfo{role: RoleImplement}, true
 		}
 	}
-	return "", false
+	return sessionInfo{}, false
 }
 
 func matchesModePrefix(line, prefix string) bool {

@@ -644,6 +644,394 @@ func TestHookEvaluate_SelfReviewEnvWrappersReadonlyGitAndClaudePayload(t *testin
 	}
 }
 
+func TestHookRoleGuard_DesignRoleLabelAntiBypassAndWireFormats(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Real git-like repo root inside tmpDir to test RepoRoot containment + symlink escape + sibling temp writes.
+	repoRoot := filepath.Join(tmpDir, "repo")
+	subDir := filepath.Join(repoRoot, "source", "hook")
+	if err := os.MkdirAll(filepath.Join(repoRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	outsideTmpDir := t.TempDir()
+	symlinkIntoRepo := filepath.Join(outsideTmpDir, "escape-link")
+	if err := os.Symlink(repoRoot, symlinkIntoRepo); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. RoleDesign detection across Antigravity USER_INPUT, SYSTEM_MESSAGE, Claude Code, truncation, quoting, and zero-ID guard.
+	designTranscript := writeTranscriptJSONL(t, tmpDir, "design-67.jsonl", []string{
+		userInputLine(t, "# Task: Design Issue #67\n\n- Target Issue: #67\n\n## Current Issue Snapshot\n# Task: Implement Issue #54\n# Task: Review PR #88\n- Workspace Mode: isolated"),
+	})
+	sysDesignTranscript := writeTranscriptJSONL(t, tmpDir, "sys-design.jsonl", []string{
+		systemMessageLine(t, 0, "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-05T13:00:00Z sender=parent priority=MESSAGE_PRIORITY_HIGH content=# Task: Design Issue #67\n\n- Target Issue: #67"),
+	})
+	attachedDesignTranscript := writeTranscriptJSONL(t, tmpDir, "attached-design.jsonl", []string{
+		userInputLine(t, "<USER_REQUEST># Task: Design Issue #67\n"),
+	})
+	claudeDesignLine, err := json.Marshal(map[string]any{
+		"type": "user",
+		"message": map[string]any{
+			"role":    "user",
+			"content": "# Task: Design Issue #67\n\n- Target Issue: #67\n",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claudeDesignTranscript := writeTranscriptJSONL(t, tmpDir, "claude-design.jsonl", []string{string(claudeDesignLine)})
+
+	designTruncDir := filepath.Join(tmpDir, "design-trunc")
+	if err := os.MkdirAll(designTruncDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	designTruncBytes, err := json.Marshal(map[string]any{
+		"step_index":       0,
+		"type":             "USER_INPUT",
+		"content":          "<USER_REQUEST>\n<truncated 8000 bytes>\n",
+		"truncated_fields": []string{"content"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	designTruncCompact := writeTranscriptJSONL(t, designTruncDir, "transcript.jsonl", []string{string(designTruncBytes)})
+	_ = writeTranscriptJSONL(t, designTruncDir, "transcript_full.jsonl", []string{
+		userInputLine(t, "# Task: Design Issue #67\n\n- Target Issue: #67"),
+	})
+
+	zeroDesignTranscript := writeTranscriptJSONL(t, tmpDir, "design-zero.jsonl", []string{
+		userInputLine(t, "# Task: Design Issue #0\n"),
+	})
+	coordQuotingDesign := writeTranscriptJSONL(t, tmpDir, "coord-quote-design.jsonl", []string{
+		userInputLine(t, "Please add detection for '# Task: Design Issue #67' in role.go"),
+	})
+	implQuotingDesign := writeTranscriptJSONL(t, tmpDir, "impl-quote-design.jsonl", []string{
+		userInputLine(t, "# Task: Implement Issue #67\n\n## Authoritative Issue Snapshot\n# Task: Design Issue #67"),
+	})
+
+	detectCases := []struct {
+		name           string
+		cwd            string
+		transcriptPath string
+		want           hook.Role
+	}{
+		{"design USER_INPUT quoting other headers", repoRoot, designTranscript, hook.RoleDesign},
+		{"design overrides impl worktree cwd", "/Users/dev/repo/issue-67-impl", designTranscript, hook.RoleDesign},
+		{"design step 0 SYSTEM_MESSAGE envelope", repoRoot, sysDesignTranscript, hook.RoleDesign},
+		{"design attached USER_REQUEST tag", repoRoot, attachedDesignTranscript, hook.RoleDesign},
+		{"design Claude Code user transcript", repoRoot, claudeDesignTranscript, hook.RoleDesign},
+		{"design truncated transcript falls back to transcript_full.jsonl", repoRoot, designTruncCompact, hook.RoleDesign},
+		{"design zero issue number stays coordinator", repoRoot, zeroDesignTranscript, hook.RoleCoordinator},
+		{"coordinator quoting design header inline stays coordinator", repoRoot, coordQuotingDesign, hook.RoleCoordinator},
+		{"implement quoting design header stays implement", repoRoot, implQuotingDesign, hook.RoleImplement},
+	}
+	for _, tc := range detectCases {
+		t.Run("detect/"+tc.name, func(t *testing.T) {
+			got := hook.DetectRole(hook.Payload{Cwd: tc.cwd, TranscriptPath: tc.transcriptPath})
+			if got != tc.want {
+				t.Fatalf("DetectRole = %q, want %q", got, tc.want)
+			}
+		})
+	}
+
+	// 2. RoleDesign write-tool containment (blocks inside RepoRoot, relative paths, non-tmp paths, symlinks; allows temp files outside RepoRoot).
+	writeCases := []struct {
+		name     string
+		toolName string
+		cwd      string
+		args     map[string]any
+		want     string
+	}{
+		{"deny write_file inside RepoRoot", "write_file", repoRoot, map[string]any{"Path": filepath.Join(repoRoot, "README.md")}, "deny"},
+		{"deny edit_file from nested subdir targeting repo root file", "edit_file", subDir, map[string]any{"Path": filepath.Join(repoRoot, "go.mod")}, "deny"},
+		{"deny Claude Edit relative path", "Edit", repoRoot, map[string]any{"file_path": "source/hook/gate.go"}, "deny"},
+		{"deny Claude Write inside RepoRoot", "Write", repoRoot, map[string]any{"file_path": filepath.Join(repoRoot, "new.go")}, "deny"},
+		{"deny Claude MultiEdit inside RepoRoot", "MultiEdit", repoRoot, map[string]any{"file_path": filepath.Join(repoRoot, "a.go")}, "deny"},
+		{"deny Claude NotebookEdit inside RepoRoot", "NotebookEdit", repoRoot, map[string]any{"notebook_path": filepath.Join(repoRoot, "n.ipynb")}, "deny"},
+		{"deny write_file missing path", "write_file", repoRoot, map[string]any{}, "deny"},
+		{"deny write_file empty cwd", "write_file", "", map[string]any{"Path": filepath.Join(outsideTmpDir, "draft.md")}, "deny"},
+		{"deny write_file outside temp dir", "write_file", repoRoot, map[string]any{"Path": "/Users/dev/.bashrc"}, "deny"},
+		{"deny symlink escape from temp dir into RepoRoot", "write_file", repoRoot, map[string]any{"Path": filepath.Join(symlinkIntoRepo, "hijack.go")}, "deny"},
+		{"allow write_file temp file outside RepoRoot for body-file", "write_file", repoRoot, map[string]any{"Path": filepath.Join(outsideTmpDir, "issue-67.md")}, "allow"},
+		{"allow Claude Write temp file outside RepoRoot", "Write", subDir, map[string]any{"file_path": filepath.Join(outsideTmpDir, "issue-67.md")}, "allow"},
+		{"allow read_file inside RepoRoot", "read_file", repoRoot, map[string]any{"Path": filepath.Join(repoRoot, "README.md")}, "allow"},
+	}
+	for _, tc := range writeCases {
+		t.Run("design_write/"+tc.name, func(t *testing.T) {
+			p := makeToolPayload(tc.toolName, tc.args, tc.cwd, designTranscript)
+			got := hook.Evaluate(p, hook.DefaultExemptLabels)
+			if got.Decision != tc.want {
+				t.Fatalf("tool=%s args=%v: got %+v, want %q", tc.toolName, tc.args, got, tc.want)
+			}
+		})
+	}
+
+	// 3. RoleDesign shell command boundary (git, gh, andon, admin commands, and state:blocked vs unauthorized labels).
+	designCmdCases := []struct {
+		name string
+		cmd  string
+		want string
+	}{
+		// Blocked git mutations
+		{"deny git commit", "git commit -m 'bad'", "deny"},
+		{"deny git add", "git add .", "deny"},
+		{"deny git push", "git push origin dev", "deny"},
+		{"deny git checkout", "git checkout -b feat/x", "deny"},
+		{"deny git switch", "git switch dev", "deny"},
+		{"deny git reset", "git reset --hard", "deny"},
+		{"deny git restore", "git restore README.md", "deny"},
+		{"deny git revert", "git revert HEAD", "deny"},
+		{"deny git -C commit", "git -C /repo commit -m x", "deny"},
+		// Allowed read-only git
+		{"allow git status", "git status", "allow"},
+		{"allow git diff", "git diff HEAD~1", "allow"},
+		{"allow git show", "git show HEAD:README.md", "allow"},
+		{"allow git log", "git log -n 5", "allow"},
+		{"allow git grep", "git grep RoleDesign", "allow"},
+		{"allow git fetch", "git fetch origin dev", "allow"},
+		// Blocked gh / andon commands
+		{"deny gh pr checkout", "gh pr checkout 88", "deny"},
+		{"deny gh pr review", "gh pr review 88 --comment -b ok", "deny"},
+		{"deny gh pr create", "gh pr create --title x --body-file /tmp/p.md", "deny"},
+		{"deny gh pr create even with exempt label", "gh pr create --title x --label exempt:trivial", "deny"},
+		{"deny gh pr merge", "gh pr merge 88 --squash", "deny"},
+		{"deny andon worktree setup", "andon worktree setup", "deny"},
+		{"deny andon pr create", "andon pr create --title x --body-file /tmp/p.md", "deny"},
+		{"deny andon pr close", "andon pr close 67 88", "deny"},
+		{"deny andon pr close --force", "andon pr close 67 88 --force", "deny"},
+		{"deny andon pr merge", "andon pr merge 88", "deny"},
+		{"deny andon task design", "andon task design 67", "deny"},
+		{"deny andon task implement", "andon task implement 67", "deny"},
+		{"deny andon task review", "andon task review 67 88", "deny"},
+		{"deny andon auto", "andon auto", "deny"},
+		{"deny andon auto --dry-run=false", "andon auto --dry-run=false", "deny"},
+		{"deny andon auto -- --dry-run", "andon auto -- --dry-run", "deny"},
+		{"deny andon init", "andon init", "deny"},
+		{"deny andon clear", "andon clear", "deny"},
+		{"deny andon update", "andon update", "deny"},
+		{"deny andon skill install", "andon skill install", "deny"},
+		{"deny andon skill uninstall", "andon skill uninstall", "deny"},
+		// Allowed andon commands
+		{"allow andon issue update", "andon issue update 67 --body-file /tmp/issue-67.md", "allow"},
+		{"allow andon status", "andon status --json", "allow"},
+		{"allow andon doctor", "andon doctor --json", "allow"},
+		{"allow andon auto --dry-run", "andon auto --dry-run", "allow"},
+		{"allow andon auto --help", "andon auto --help", "allow"},
+		{"allow andon task design --help", "andon task design --help", "allow"},
+		{"allow andon init --help", "andon init --help", "allow"},
+		// Allowed gh issue edit for bound Issue #67 state:blocked
+		{"allow gh issue edit bound issue add state:blocked", "gh issue edit 67 --add-label state:blocked", "allow"},
+		{"allow gh issue edit hash-prefixed bound issue add state:blocked", "gh issue edit #67 --add-label state:blocked", "allow"},
+		{"allow gh issue edit URL bound issue add state:blocked", "gh issue edit https://github.com/AwayerCode/Andon/issues/67 --add-label state:blocked", "allow"},
+		{"allow gh issue edit flag before issue num", "gh issue edit --add-label=state:blocked 67", "allow"},
+		{"allow gh issue edit add state:blocked and remove conflicting state:*", "gh issue edit 67 --add-label state:blocked --remove-label state:in-progress", "allow"},
+		{"allow gh issue edit add state:blocked and remove multiple conflicting state:*", "gh issue edit 67 --add-label state:blocked --remove-label state:ready,state:in-progress", "allow"},
+		{"allow gh issue edit non-pipeline label", "gh issue edit 67 --add-label P1", "allow"},
+		{"allow gh issue comment", "gh issue comment 67 --body 'ambiguous requirement'", "allow"},
+		// Blocked gh issue edit pipeline label tampering for RoleDesign
+		{"deny gh issue edit add stage:implement", "gh issue edit 67 --add-label stage:implement", "deny"},
+		{"deny gh issue edit add stage:verify", "gh issue edit 67 --add-label=stage:verify", "deny"},
+		{"deny gh issue edit remove stage:design", "gh issue edit 67 --remove-label stage:design", "deny"},
+		{"deny gh issue edit add state:blocked with remove stage:design", "gh issue edit 67 --add-label state:blocked --remove-label stage:design", "deny"},
+		{"deny gh issue edit add state:ready", "gh issue edit 67 --add-label state:ready", "deny"},
+		{"deny gh issue edit add state:in-progress", "gh issue edit 67 --add-label state:in-progress", "deny"},
+		{"deny gh issue edit add state:done", "gh issue edit 67 --add-label state:done", "deny"},
+		{"deny gh issue edit case bypass State:Done", "gh issue edit 67 --add-label State:Done", "deny"},
+		{"deny gh issue edit comma list sneaking stage:implement", "gh issue edit 67 --add-label state:blocked,stage:implement", "deny"},
+		{"deny gh issue edit comma list sneaking state:done", "gh issue edit 67 --add-label state:blocked,state:done", "deny"},
+		{"deny gh issue edit remove state:blocked", "gh issue edit 67 --remove-label state:blocked", "deny"},
+		{"deny gh issue edit add and remove state:blocked", "gh issue edit 67 --add-label state:blocked --remove-label state:blocked", "deny"},
+		{"deny gh issue edit remove state:in-progress without adding state:blocked", "gh issue edit 67 --remove-label state:in-progress", "deny"},
+		{"deny gh issue edit state:blocked on unbound issue", "gh issue edit 99 --add-label state:blocked", "deny"},
+		{"deny gh issue edit state:blocked on multiple issues", "gh issue edit 67 99 --add-label state:blocked", "deny"},
+		{"deny gh issue edit state:blocked with body flag", "gh issue edit 67 --add-label state:blocked --body 'bypass'", "deny"},
+		{"deny compound state:blocked then git commit", "gh issue edit 67 --add-label state:blocked && git commit -m x", "deny"},
+	}
+	for _, tc := range designCmdCases {
+		t.Run("design_cmd/"+tc.name, func(t *testing.T) {
+			got := hook.Evaluate(makeRoleRunCmd(tc.cmd, repoRoot, designTranscript), hook.DefaultExemptLabels)
+			if got.Decision != tc.want {
+				t.Fatalf("cmd=%q: got %+v, want %q", tc.cmd, got, tc.want)
+			}
+		})
+	}
+
+	// 4. Label anti-bypass & admin/auto/task-design guard across Implement, ReviewReadonly, ReviewIsolated, and Coordinator.
+	implTranscript := writeTranscriptJSONL(t, tmpDir, "impl-67.jsonl", []string{
+		userInputLine(t, "# Task: Implement Issue #67"),
+	})
+	reviewReadonlyTranscript := writeTranscriptJSONL(t, tmpDir, "rev-ro-67.jsonl", []string{
+		userInputLine(t, "# Task: Review PR #88 for Issue #67\n- Workspace Mode: readonly"),
+	})
+	reviewIsolatedTranscript := writeTranscriptJSONL(t, tmpDir, "rev-iso-67.jsonl", []string{
+		userInputLine(t, "# Task: Review PR #88 for Issue #67\n- Workspace Mode: isolated"),
+	})
+
+	nonCoordRoles := []struct {
+		name       string
+		cwd        string
+		transcript string
+	}{
+		{"implement", "/Users/dev/repo/issue-67-impl", implTranscript},
+		{"review_readonly", repoRoot, reviewReadonlyTranscript},
+		{"review_isolated", "/Users/dev/repo/issue-67-pr-88-review", reviewIsolatedTranscript},
+	}
+	nonCoordBlocked := []string{
+		"gh issue edit 67 --add-label state:done",
+		"gh issue edit 67 --add-label stage:verify",
+		"gh issue edit 67 --add-label state:blocked",
+		"gh issue edit 67 --remove-label stage:implement",
+		"gh issue edit 67 --add-label=State:Ready",
+		"gh -R owner/repo issue edit 67 --remove-label state:in-progress",
+		"env GH_PAGER=cat gh issue edit 67 --add-label P1,stage:done",
+		"andon task design 67",
+		"andon auto",
+		"andon init",
+		"andon clear",
+		"andon update",
+		"andon skill install",
+		"andon skill uninstall",
+	}
+	for _, r := range nonCoordRoles {
+		for _, cmd := range nonCoordBlocked {
+			t.Run(r.name+"/deny_"+cmd, func(t *testing.T) {
+				got := hook.Evaluate(makeRoleRunCmd(cmd, r.cwd, r.transcript), hook.DefaultExemptLabels)
+				if got.Decision != "deny" {
+					t.Fatalf("role=%s cmd=%q: got %+v, want deny", r.name, cmd, got)
+				}
+			})
+		}
+		for _, allowed := range []string{
+			"gh issue edit 67 --add-label P1",
+			"andon auto --dry-run",
+			"andon auto --help",
+		} {
+			t.Run(r.name+"/allow_"+allowed, func(t *testing.T) {
+				got := hook.Evaluate(makeRoleRunCmd(allowed, r.cwd, r.transcript), hook.DefaultExemptLabels)
+				if got.Decision != "allow" {
+					t.Fatalf("role=%s cmd=%q: got %+v, want allow", r.name, allowed, got)
+				}
+			})
+		}
+	}
+
+	// Coordinator retains permission for task design, auto, admin commands, and triage label updates.
+	for _, coordCmd := range []string{
+		"andon task design 67",
+		"andon auto",
+		"andon init",
+		"andon clear",
+		"andon update",
+		"andon skill install",
+		"gh issue edit 67 --add-label state:ready --remove-label state:blocked",
+	} {
+		t.Run("coordinator/allow_"+coordCmd, func(t *testing.T) {
+			got := hook.Evaluate(makeRoleRunCmd(coordCmd, repoRoot, ""), hook.DefaultExemptLabels)
+			if got.Decision != "allow" {
+				t.Fatalf("coordinator cmd=%q: got %+v, want allow", coordCmd, got)
+			}
+		})
+	}
+
+	// 5. End-to-end RunPreToolUse wire protocol for both Antigravity and Claude Code formats.
+	agyPayloads := []struct {
+		name string
+		raw  string
+		want string
+	}{
+		{
+			name: "antigravity design deny stage:implement",
+			raw:  `{"cwd":` + strconvQuote(repoRoot) + `,"transcriptPath":` + strconvQuote(designTranscript) + `,"toolCall":{"name":"run_command","args":{"CommandLine":"gh issue edit 67 --add-label stage:implement"}}}`,
+			want: "deny",
+		},
+		{
+			name: "antigravity design allow state:blocked",
+			raw:  `{"cwd":` + strconvQuote(repoRoot) + `,"transcriptPath":` + strconvQuote(designTranscript) + `,"toolCall":{"name":"run_command","args":{"CommandLine":"gh issue edit 67 --add-label state:blocked"}}}`,
+			want: "allow",
+		},
+		{
+			name: "antigravity design allow andon issue update",
+			raw:  `{"cwd":` + strconvQuote(repoRoot) + `,"transcriptPath":` + strconvQuote(designTranscript) + `,"toolCall":{"name":"run_command","args":{"CommandLine":"andon issue update 67 --body-file /tmp/issue-67.md"}}}`,
+			want: "allow",
+		},
+		{
+			name: "antigravity design deny write_file inside RepoRoot",
+			raw:  `{"cwd":` + strconvQuote(repoRoot) + `,"transcriptPath":` + strconvQuote(designTranscript) + `,"toolCall":{"name":"write_file","args":{"Path":` + strconvQuote(filepath.Join(repoRoot, "README.md")) + `}}}`,
+			want: "deny",
+		},
+	}
+	for _, tc := range agyPayloads {
+		t.Run("wire/"+tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			hook.RunPreToolUse(strings.NewReader(tc.raw), &out, hook.DefaultExemptLabels)
+			d := decodeSingleLineDecision(t, out.String())
+			if d.Decision != tc.want {
+				t.Fatalf("got %+v, want %q", d, tc.want)
+			}
+		})
+	}
+
+	claudeDesignPayloads := []struct {
+		name     string
+		raw      string
+		wantPerm string // "" expects `{}` passthrough
+	}{
+		{
+			name:     "claude design deny Edit inside RepoRoot",
+			raw:      `{"hook_event_name":"PreToolUse","cwd":` + strconvQuote(repoRoot) + `,"transcript_path":` + strconvQuote(claudeDesignTranscript) + `,"tool_name":"Edit","tool_input":{"file_path":` + strconvQuote(filepath.Join(repoRoot, "source/hook/gate.go")) + `}}`,
+			wantPerm: "deny",
+		},
+		{
+			name:     "claude design allow Write in temp dir outside RepoRoot",
+			raw:      `{"hook_event_name":"PreToolUse","cwd":` + strconvQuote(repoRoot) + `,"transcript_path":` + strconvQuote(claudeDesignTranscript) + `,"tool_name":"Write","tool_input":{"file_path":` + strconvQuote(filepath.Join(outsideTmpDir, "issue-67.md")) + `}}`,
+			wantPerm: "",
+		},
+		{
+			name:     "claude design deny gh issue edit stage:implement",
+			raw:      `{"hook_event_name":"PreToolUse","cwd":` + strconvQuote(repoRoot) + `,"transcript_path":` + strconvQuote(claudeDesignTranscript) + `,"tool_name":"Bash","tool_input":{"command":"gh issue edit 67 --add-label stage:implement"}}`,
+			wantPerm: "deny",
+		},
+		{
+			name:     "claude design allow gh issue edit state:blocked",
+			raw:      `{"hook_event_name":"PreToolUse","cwd":` + strconvQuote(repoRoot) + `,"transcript_path":` + strconvQuote(claudeDesignTranscript) + `,"tool_name":"Bash","tool_input":{"command":"gh issue edit 67 --add-label state:blocked"}}`,
+			wantPerm: "",
+		},
+		{
+			name:     "claude design deny gh pr review",
+			raw:      `{"hook_event_name":"PreToolUse","cwd":` + strconvQuote(repoRoot) + `,"transcript_path":` + strconvQuote(claudeDesignTranscript) + `,"tool_name":"Bash","tool_input":{"command":"gh pr review 88 --comment -b ok"}}`,
+			wantPerm: "deny",
+		},
+	}
+	for _, tc := range claudeDesignPayloads {
+		t.Run("wire/"+tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			hook.RunPreToolUse(strings.NewReader(tc.raw), &out, hook.DefaultExemptLabels)
+			rawLine := strings.TrimSuffix(out.String(), "\n")
+			if tc.wantPerm == "" {
+				if rawLine != "{}" {
+					t.Fatalf("expected `{}` passthrough, got %q", rawLine)
+				}
+				return
+			}
+			var env struct {
+				HookSpecificOutput *struct {
+					HookEventName      string `json:"hookEventName"`
+					PermissionDecision string `json:"permissionDecision"`
+				} `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal([]byte(rawLine), &env); err != nil {
+				t.Fatalf("invalid Claude JSON %q: %v", rawLine, err)
+			}
+			if env.HookSpecificOutput == nil || env.HookSpecificOutput.HookEventName != "PreToolUse" || env.HookSpecificOutput.PermissionDecision != tc.wantPerm {
+				t.Fatalf("unexpected Claude response: %s", rawLine)
+			}
+		})
+	}
+}
+
 func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
