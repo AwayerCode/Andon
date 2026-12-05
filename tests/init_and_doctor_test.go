@@ -105,12 +105,13 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 		t.Fatalf("generated hooks.json missing andon-workflow-gate: %s", string(hooksRaw))
 	}
 
-	// Must NEVER write to global ~/.agents/skills/ or add andon.yaml to .gitignore
+	// Must NEVER write to global ~/.agents/skills/, and defaults to adding managed ignore block in .gitignore
 	if _, err := os.Stat(filepath.Join(fakeHome, ".agents")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("andon init must never touch global ~/.agents, got err=%v", err)
 	}
-	if _, err := os.Stat(filepath.Join(repo, ".gitignore")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("andon init must not create or modify .gitignore for andon.yaml, got err=%v", err)
+	gitIgnoreRaw := string(mustReadFile(t, filepath.Join(repo, ".gitignore")))
+	if !strings.Contains(gitIgnoreRaw, "# >>> andon >>>") || !strings.Contains(gitIgnoreRaw, "andon.yaml") || !strings.Contains(gitIgnoreRaw, ".agents/hooks.json") {
+		t.Fatalf("expected managed andon ignore block in .gitignore, got:\n%s", gitIgnoreRaw)
 	}
 
 	// 2. Idempotent second run preserves existing andon.yaml (skipped), hooks (unchanged), skills (unchanged)
@@ -130,6 +131,9 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	}
 	if res2.Hooks.Status != workspace.StatusUnchanged {
 		t.Fatalf("expected identical hooks.json to be unchanged, got %+v", res2.Hooks)
+	}
+	if res2.Ignore == nil || res2.Ignore.Status != workspace.StatusUnchanged {
+		t.Fatalf("expected identical .gitignore block to be unchanged, got %+v", res2.Ignore)
 	}
 	for _, item := range res2.Skills.Items {
 		if item.Status != workspace.StatusUnchanged {

@@ -45,6 +45,9 @@ func printClearSummary(w io.Writer, res *workspace.ClearResult) {
 	fmt.Fprintf(w, "Andon project cleanup complete: %s\n", res.RepoRoot)
 	printFileAction(w, res.Config)
 	printFileAction(w, res.Hooks)
+	for _, ig := range res.Ignore {
+		printFileAction(w, ig)
+	}
 	if res.Skills != nil {
 		for _, item := range res.Skills.Items {
 			fmt.Fprintf(w, "  %-9s %s (%s)\n", item.Status, item.Name, item.Path)

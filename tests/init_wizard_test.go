@@ -217,13 +217,19 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 		t.Fatalf("expected English hub view after switching language, step=%q view=%q", m.StepName(), m.View())
 	}
 
-	// 2. Edit parallel (hubConfirm=7 -> up 5 to hubParallel=2) -> pick 3 (down from 2) -> back to hub
-	m = sendWizardKeys(m, "up", "up", "up", "up", "up", "enter", "down", "enter")
+	// 2. Edit parallel (hubConfirm=8 -> up 6 to hubParallel=2) -> pick 3 (down from 2) -> back to hub
+	m = sendWizardKeys(m, "up", "up", "up", "up", "up", "up", "enter", "down", "enter")
 	if m.StepName() != "hub" || m.Result().Auto.Parallel != 3 {
 		t.Fatalf("expected hub with parallel=3, step=%q auto=%+v", m.StepName(), m.Result().Auto)
 	}
 
-	// 3. Edit default model (down 1 to hubDefault=3) -> pick gemini-4-neon-high (down 1 from Default) -> auto-fills high and returns straight to Hub (skips effort!)
+	// 2b. Edit ignore mode (down 1 to hubIgnore=3) -> pick exclude (down 1 from gitignore) -> back to hub
+	m = sendWizardKeys(m, "down", "enter", "down", "enter")
+	if m.StepName() != "hub" || m.Result().Ignore != workspace.IgnoreModeExclude {
+		t.Fatalf("expected hub with ignore=exclude, step=%q ignore=%q", m.StepName(), m.Result().Ignore)
+	}
+
+	// 3. Edit default model (down 1 to hubDefault=4) -> pick gemini-4-neon-high (down 1 from Default) -> auto-fills high and returns straight to Hub (skips effort!)
 	m = sendWizardKeys(m, "down", "enter", "down", "enter")
 	if m.StepName() != "hub" {
 		t.Fatalf("suffixed agy model must skip effort and return directly to hub, got %q", m.StepName())

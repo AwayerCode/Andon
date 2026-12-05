@@ -59,6 +59,9 @@ func TestClear_FullCleanupIdempotencyAndDryRun(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(repo, "andon.yaml")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("andon.yaml should be removed, err=%v", err)
 	}
+	if _, err := os.Stat(filepath.Join(repo, ".gitignore")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("empty .gitignore created solely by Andon should be removed, err=%v", err)
+	}
 	if _, err := os.Stat(filepath.Join(repo, ".agents")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("empty .agents directory should be pruned, err=%v", err)
 	}
@@ -170,5 +173,82 @@ func TestClear_PreservesUnrelatedHooksSkillsAndAbortsOnBrokenJSON(t *testing.T) 
 	cmdOut := cli.NewClearCommand()
 	if err := cmdOut.Execute(); err == nil || !strings.Contains(err.Error(), "Git repository") {
 		t.Fatalf("expected git repo error outside repo, got: %v", err)
+	}
+}
+
+func TestIgnoreModes_GitignoreExcludeNoneAndSymmetricClear(t *testing.T) {
+	// 1. Existing .gitignore with user rules: init merges block, clear strips ONLY Andon block
+	repo1 := t.TempDir()
+	restore1 := mockGitAndGH(t, repo1, "refs/remotes/origin/main", "main", "")
+	defer restore1()
+
+	giPath := filepath.Join(repo1, ".gitignore")
+	if err := os.WriteFile(giPath, []byte(".DS_Store\ndist/\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	resInit, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{NoSkills: true})
+	if err != nil {
+		t.Fatalf("Onboard failed: %v", err)
+	}
+	if resInit.Ignore == nil || resInit.Ignore.Status != workspace.StatusMerged {
+		t.Fatalf("expected .gitignore StatusMerged, got %+v", resInit.Ignore)
+	}
+	afterInit := string(mustReadFile(t, giPath))
+	if !strings.Contains(afterInit, ".DS_Store\ndist/\n") || !strings.Contains(afterInit, "# >>> andon >>>") {
+		t.Fatalf("unexpected merged .gitignore:\n%s", afterInit)
+	}
+
+	if _, err := workspace.Clear(workspace.ClearOptions{}); err != nil {
+		t.Fatalf("Clear failed: %v", err)
+	}
+	afterClear := string(mustReadFile(t, giPath))
+	if afterClear != ".DS_Store\ndist/\n" {
+		t.Fatalf("clear must preserve user .gitignore rules verbatim, got:\n%q", afterClear)
+	}
+
+	// 2. --ignore=exclude writes .git/info/exclude without touching .gitignore, and clear removes block while keeping exclude file
+	repo2 := t.TempDir()
+	restore2 := mockGitAndGH(t, repo2, "refs/remotes/origin/main", "main", "")
+	defer restore2()
+
+	if _, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
+		Ignore:   workspace.IgnoreModeExclude,
+		NoSkills: true,
+	}); err != nil {
+		t.Fatalf("Onboard --ignore=exclude failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo2, ".gitignore")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("--ignore=exclude must not create .gitignore, err=%v", err)
+	}
+	excludePath := filepath.Join(repo2, ".git", "info", "exclude")
+	excludeRaw := string(mustReadFile(t, excludePath))
+	if !strings.Contains(excludeRaw, "# >>> andon >>>") || !strings.Contains(excludeRaw, "andon.yaml") {
+		t.Fatalf("expected ignore block in .git/info/exclude, got:\n%s", excludeRaw)
+	}
+	if _, err := workspace.Clear(workspace.ClearOptions{}); err != nil {
+		t.Fatalf("Clear failed for exclude mode: %v", err)
+	}
+	excludeAfter := string(mustReadFile(t, excludePath))
+	if strings.Contains(excludeAfter, "andon.yaml") {
+		t.Fatalf("clear should strip andon block from .git/info/exclude, got:\n%q", excludeAfter)
+	}
+
+	// 3. --ignore=none writes neither .gitignore nor .git/info/exclude
+	repo3 := t.TempDir()
+	restore3 := mockGitAndGH(t, repo3, "refs/remotes/origin/main", "main", "")
+	defer restore3()
+
+	resNone, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
+		Ignore:   workspace.IgnoreModeNone,
+		NoSkills: true,
+	})
+	if err != nil {
+		t.Fatalf("Onboard --ignore=none failed: %v", err)
+	}
+	if resNone.Ignore == nil || resNone.Ignore.Status != workspace.StatusSkipped {
+		t.Fatalf("expected StatusSkipped for --ignore=none, got %+v", resNone.Ignore)
+	}
+	if _, err := os.Stat(filepath.Join(repo3, ".gitignore")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("--ignore=none must not create .gitignore, err=%v", err)
 	}
 }

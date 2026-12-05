@@ -31,6 +31,7 @@ type OnboardOptions struct {
 	TargetBranch   string
 	ProdBranch     string
 	Auto           *shared.AutoConfig
+	Ignore         IgnoreMode
 	WithBoard      bool
 	NoSkills       bool
 	Force          bool
@@ -76,6 +77,7 @@ type OnboardResult struct {
 	TargetBranch string              `json:"targetBranch"`
 	BoardOwner   string              `json:"boardOwner,omitempty"`
 	Config       FileAction          `json:"config"`
+	Ignore       *FileAction         `json:"ignore,omitempty"`
 	Hooks        FileAction          `json:"hooks"`
 	Skills       *SkillInstallResult `json:"skills,omitempty"`
 	Conflicts    []string            `json:"conflicts,omitempty"`
@@ -126,6 +128,11 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 		BoardOwner:   boardOwner,
 	}
 
+	ignoreMode, err := ParseIgnoreMode(string(opts.Ignore))
+	if err != nil {
+		return nil, err
+	}
+
 	// 1. Plan andon.yaml (project-local pipeline configuration)
 	configPath := filepath.Join(repoRoot, "andon.yaml")
 	configContent := RenderConfigYAMLWithSpec(ConfigRenderSpec{
@@ -140,6 +147,13 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 		return nil, err
 	}
 	res.Config = configAction
+
+	// 1b. Plan ignore rules (.gitignore / .git/info/exclude / none)
+	ignoreAction, ignoreContent, err := planIgnoreFile(ctx, repoRoot, ignoreMode)
+	if err != nil {
+		return nil, err
+	}
+	res.Ignore = &ignoreAction
 
 	// 2. Plan .agents/hooks.json (strictly validates existing JSON before any write)
 	hookOS := strings.TrimSpace(opts.HookOS)
@@ -186,6 +200,15 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 	if res.Config.Status == StatusCreated || res.Config.Status == StatusUpdated {
 		if err := os.WriteFile(configPath, []byte(configContent), 0o644); err != nil {
 			return nil, fmt.Errorf("failed to write %s: %w", configPath, err)
+		}
+	}
+
+	if res.Ignore != nil && (res.Ignore.Status == StatusCreated || res.Ignore.Status == StatusMerged || res.Ignore.Status == StatusUpdated) {
+		if err := os.MkdirAll(filepath.Dir(res.Ignore.Path), 0o755); err != nil {
+			return nil, fmt.Errorf("failed to create directory %s: %w", filepath.Dir(res.Ignore.Path), err)
+		}
+		if err := os.WriteFile(res.Ignore.Path, ignoreContent, 0o644); err != nil {
+			return nil, fmt.Errorf("failed to write %s: %w", res.Ignore.Path, err)
 		}
 	}
 

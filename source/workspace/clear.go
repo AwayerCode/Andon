@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -23,6 +24,7 @@ type ClearResult struct {
 	Config   FileAction            `json:"config"`
 	Hooks    FileAction            `json:"hooks"`
 	Skills   *SkillUninstallResult `json:"skills"`
+	Ignore   []FileAction          `json:"ignore,omitempty"`
 }
 
 // Clear safely removes project-local Andon assets (`andon.yaml`, `andon-workflow-gate`
@@ -59,6 +61,29 @@ func Clear(opts ClearOptions) (*ClearResult, error) {
 		return nil, err
 	}
 
+	// 4. Plan managed ignore block cleanup in .gitignore and .git/info/exclude
+	type ignorePlanItem struct {
+		action    FileAction
+		remaining []byte
+	}
+	var ignorePlans []ignorePlanItem
+	for _, target := range []struct {
+		mode          IgnoreMode
+		deleteIfEmpty bool
+	}{
+		{IgnoreModeGitignore, true},
+		{IgnoreModeExclude, false},
+	} {
+		name, targetPath := resolveIgnoreTargetPath(context.Background(), repoRoot, target.mode)
+		act, rem, iErr := planClearIgnoreFile(name, targetPath, target.deleteIfEmpty)
+		if iErr != nil {
+			return nil, iErr
+		}
+		if act.Status == StatusRemoved || act.Status == StatusUpdated {
+			ignorePlans = append(ignorePlans, ignorePlanItem{action: act, remaining: rem})
+		}
+	}
+
 	res := &ClearResult{
 		DryRun:   opts.DryRun,
 		RepoRoot: repoRoot,
@@ -66,11 +91,14 @@ func Clear(opts ClearOptions) (*ClearResult, error) {
 		Hooks:    hooksAction,
 		Skills:   skillPlan,
 	}
+	for _, p := range ignorePlans {
+		res.Ignore = append(res.Ignore, p.action)
+	}
 	if opts.DryRun {
 		return res, nil
 	}
 
-	// 4. Execute removals
+	// 5. Execute removals
 	if res.Config.Status == StatusRemoved {
 		if err := os.Remove(configPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("failed to remove %s: %w", configPath, err)
@@ -94,7 +122,20 @@ func Clear(opts ClearOptions) (*ClearResult, error) {
 	}
 	res.Skills = skillRes
 
-	// 5. Prune .agents/skills and .agents only if completely empty (os.Remove fails safely when non-empty)
+	for _, p := range ignorePlans {
+		switch p.action.Status {
+		case StatusRemoved:
+			if err := os.Remove(p.action.Path); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, fmt.Errorf("failed to remove %s: %w", p.action.Path, err)
+			}
+		case StatusUpdated:
+			if err := os.WriteFile(p.action.Path, p.remaining, 0o644); err != nil {
+				return nil, fmt.Errorf("failed to update %s: %w", p.action.Path, err)
+			}
+		}
+	}
+
+	// 6. Prune .agents/skills and .agents only if completely empty (os.Remove fails safely when non-empty)
 	_ = os.Remove(filepath.Join(repoRoot, ".agents", "skills"))
 	_ = os.Remove(filepath.Join(repoRoot, ".agents"))
 

@@ -14,9 +14,10 @@ import (
 // NewInitCommand creates the `andon init` command.
 func NewInitCommand() *cobra.Command {
 	var (
-		opts    workspace.OnboardOptions
-		jsonOut bool
-		yes     bool
+		opts       workspace.OnboardOptions
+		ignoreFlag string
+		jsonOut    bool
+		yes        bool
 	)
 
 	cmd := &cobra.Command{
@@ -24,8 +25,14 @@ func NewInitCommand() *cobra.Command {
 		Short:        "Initialize Andon onboarding assets in the current repo (andon.yaml / .agents/hooks.json / .agents/skills/andon-*)",
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
-		Example:      "  andon init\n  andon init --yes\n  andon init --with-board --target-branch dev --json\n  andon init --dry-run",
+		Example:      "  andon init\n  andon init --yes\n  andon init --ignore=exclude --yes\n  andon init --with-board --target-branch dev --json\n  andon init --dry-run",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			ignoreMode, err := workspace.ParseIgnoreMode(ignoreFlag)
+			if err != nil {
+				return fmt.Errorf("[andon-init] %w", err)
+			}
+			opts.Ignore = ignoreMode
+
 			if !opts.DryRun && !jsonOut && !yes && isInteractiveTerminal(cmd.InOrStdin(), cmd.OutOrStdout()) {
 				// Run dry-run preflight before launching the interactive wizard so invalid hooks/conflicts abort early.
 				planOpts := opts
@@ -53,6 +60,7 @@ func NewInitCommand() *cobra.Command {
 					opts.ProdBranch = wizRes.ProdBranch
 					autoCfg := wizRes.Auto
 					opts.Auto = &autoCfg
+					opts.Ignore = wizRes.Ignore
 				}
 			}
 
@@ -69,6 +77,7 @@ func NewInitCommand() *cobra.Command {
 	}
 
 	cmd.Flags().StringVar(&opts.TargetBranch, "target-branch", "", "Set branches.dev / pr.targetBranch (auto-detects origin/HEAD, falling back to current branch or main)")
+	cmd.Flags().StringVar(&ignoreFlag, "ignore", string(workspace.IgnoreModeGitignore), "Where to write local Andon asset ignore rules: gitignore | exclude | none")
 	cmd.Flags().BoolVar(&opts.WithBoard, "with-board", false, "Enable the board configuration block in generated andon.yaml")
 	cmd.Flags().BoolVar(&opts.NoSkills, "no-skills", false, "Skip installing project-level .agents/skills/andon-* skills")
 	cmd.Flags().BoolVar(&opts.Force, "force", false, "Force overwrite existing andon.yaml, conflicting andon-workflow-gate, or modified skills")
@@ -109,6 +118,7 @@ func collectInitWizardInput(ctx context.Context, repoRoot string, opts workspace
 		Branches:   branches,
 		Agents:     agents,
 		Models:     models,
+		Ignore:     opts.Ignore,
 		WithBoard:  opts.WithBoard,
 		BoardOwner: boardOwner,
 		NoSkills:   opts.NoSkills,
@@ -118,6 +128,9 @@ func collectInitWizardInput(ctx context.Context, repoRoot string, opts workspace
 func printOnboardSummary(w io.Writer, res *workspace.OnboardResult) {
 	fmt.Fprintf(w, "Andon project onboarding complete: %s (targetBranch: %s)\n", res.RepoRoot, res.TargetBranch)
 	printFileAction(w, res.Config)
+	if res.Ignore != nil {
+		printFileAction(w, *res.Ignore)
+	}
 	printFileAction(w, res.Hooks)
 	if res.Skills != nil {
 		for _, item := range res.Skills.Items {

@@ -26,6 +26,7 @@ const (
 	viewHub
 	viewPickBranch
 	viewPickParallel
+	viewPickIgnore
 	viewPickModel
 	viewPickEffort
 )
@@ -34,6 +35,7 @@ const (
 	hubProd = iota
 	hubDev
 	hubParallel
+	hubIgnore
 	hubDefault
 	hubImplement
 	hubFix
@@ -58,6 +60,7 @@ type InitWizardInput struct {
 	Branches   workspace.BranchDetection
 	Agents     []workspace.AgentInfo
 	Models     map[string][]workspace.ModelOption // keyed by agent name ("agy", "codex")
+	Ignore     workspace.IgnoreMode
 	WithBoard  bool
 	BoardOwner string
 	NoSkills   bool
@@ -70,6 +73,7 @@ type InitWizardResult struct {
 	ProdBranch string
 	DevBranch  string
 	Auto       shared.AutoConfig
+	Ignore     workspace.IgnoreMode
 }
 
 // InitWizardModel implements a bilingual, pure-selection hub wizard for `andon init`.
@@ -93,6 +97,7 @@ type InitWizardModel struct {
 	prodBranch string
 	devBranch  string
 	auto       shared.AutoConfig
+	ignoreMode workspace.IgnoreMode
 
 	confirmed      bool
 	cancelled      bool
@@ -101,6 +106,10 @@ type InitWizardModel struct {
 
 // NewInitWizardModel constructs an initialized bilingual hub wizard ready for Bubble Tea or unit tests.
 func NewInitWizardModel(input InitWizardInput) InitWizardModel {
+	ignoreMode, err := workspace.ParseIgnoreMode(string(input.Ignore))
+	if err != nil {
+		ignoreMode = workspace.IgnoreModeGitignore
+	}
 	m := InitWizardModel{
 		input:      input,
 		lang:       langZH,
@@ -109,6 +118,7 @@ func NewInitWizardModel(input InitWizardInput) InitWizardModel {
 		prodBranch: input.Branches.DefaultProd,
 		devBranch:  input.Branches.DefaultDev,
 		auto:       workspace.DefaultInitAutoConfig(),
+		ignoreMode: ignoreMode,
 	}
 	if m.prodBranch == "" {
 		m.prodBranch = "main"
@@ -133,6 +143,7 @@ func (m InitWizardModel) Result() InitWizardResult {
 		ProdBranch: m.prodBranch,
 		DevBranch:  m.devBranch,
 		Auto:       m.auto,
+		Ignore:     m.ignoreMode,
 	}
 }
 
@@ -150,6 +161,8 @@ func (m InitWizardModel) StepName() string {
 		return "pick_dev_branch"
 	case viewPickParallel:
 		return "pick_parallel"
+	case viewPickIgnore:
+		return "pick_ignore"
 	case viewPickModel:
 		return "pick_model:" + m.slotKey(m.editingSlot)
 	case viewPickEffort:
@@ -251,6 +264,8 @@ func (m InitWizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updatePickBranch(key)
 		case viewPickParallel:
 			return m.updatePickParallel(key)
+		case viewPickIgnore:
+			return m.updatePickIgnore(key)
 		case viewPickModel:
 			return m.updatePickModel(key)
 		case viewPickEffort:
@@ -307,6 +322,9 @@ func (m InitWizardModel) updateHub(key string) (tea.Model, tea.Cmd) {
 		case hubParallel:
 			m.view = viewPickParallel
 			m.subCursor = findChoiceIndex(m.parallelChoices(), fmt.Sprintf("%d", m.auto.Parallel))
+		case hubIgnore:
+			m.view = viewPickIgnore
+			m.subCursor = findChoiceIndex(m.ignoreChoices(), string(m.ignoreMode))
 		case hubDefault:
 			m.openModelPicker(-1)
 		case hubImplement:
@@ -389,6 +407,30 @@ func (m InitWizardModel) updatePickParallel(key string) (tea.Model, tea.Cmd) {
 				m.auto.Parallel = 4
 			default:
 				m.auto.Parallel = 2
+			}
+		}
+		m.view = viewHub
+	}
+	return m, nil
+}
+
+func (m InitWizardModel) updatePickIgnore(key string) (tea.Model, tea.Cmd) {
+	choices := m.ignoreChoices()
+	switch key {
+	case "esc", "backspace", "q":
+		m.view = viewHub
+	case "up", "k":
+		if len(choices) > 0 {
+			m.subCursor = (m.subCursor - 1 + len(choices)) % len(choices)
+		}
+	case "down", "j":
+		if len(choices) > 0 {
+			m.subCursor = (m.subCursor + 1) % len(choices)
+		}
+	case "enter", " ":
+		if m.subCursor >= 0 && m.subCursor < len(choices) {
+			if mode, err := workspace.ParseIgnoreMode(choices[m.subCursor].Value); err == nil {
+				m.ignoreMode = mode
 			}
 		}
 		m.view = viewHub
@@ -522,6 +564,37 @@ func (m InitWizardModel) parallelChoices() []wizardChoice {
 		{Label: "2", Value: "2", Hint: m.tr("推荐", "recommended")},
 		{Label: "3", Value: "3"},
 		{Label: "4", Value: "4"},
+	}
+}
+
+func (m InitWizardModel) ignoreChoices() []wizardChoice {
+	return []wizardChoice{
+		{
+			Label: ".gitignore",
+			Value: string(workspace.IgnoreModeGitignore),
+			Hint:  m.tr("推荐，写入项目 .gitignore", "recommended, add block to .gitignore"),
+		},
+		{
+			Label: ".git/info/exclude",
+			Value: string(workspace.IgnoreModeExclude),
+			Hint:  m.tr("仅本机忽略，不改 .gitignore", "local only, leaves .gitignore untouched"),
+		},
+		{
+			Label: m.tr("不添加", "None"),
+			Value: string(workspace.IgnoreModeNone),
+			Hint:  m.tr("由开发者自行管理", "manage ignore rules manually"),
+		},
+	}
+}
+
+func (m InitWizardModel) formatIgnoreValue() string {
+	switch m.ignoreMode {
+	case workspace.IgnoreModeExclude:
+		return ".git/info/exclude"
+	case workspace.IgnoreModeNone:
+		return m.tr("不添加", "none")
+	default:
+		return ".gitignore"
 	}
 }
 
@@ -672,6 +745,7 @@ func (m InitWizardModel) View() string {
 			{idx: hubProd, label: m.tr("主分支 (prod)", "Prod branch"), val: m.prodBranch},
 			{idx: hubDev, label: m.tr("开发分支 (dev)", "Dev branch"), val: m.devBranch},
 			{idx: hubParallel, label: m.tr("并发任务数 (parallel)", "Parallel tasks"), val: fmt.Sprintf("%d", m.auto.Parallel)},
+			{idx: hubIgnore, label: m.tr("Git 忽略 (ignore)", "Git ignore"), val: m.formatIgnoreValue(), dimVal: m.ignoreMode == workspace.IgnoreModeNone},
 			{idx: hubDefault, label: m.tr("默认模型 (default)", "Default model"), val: m.formatRoleValue(m.auto.Default, false), divider: true},
 			{idx: hubImplement, label: m.tr("实现阶段 (implement)", "Implement stage"), val: m.formatRoleValue(m.auto.Stages.Implement, true), dimVal: isEmptyRole(m.auto.Stages.Implement)},
 			{idx: hubFix, label: m.tr("修复阶段 (fix)", "Fix stage"), val: m.formatRoleValue(m.auto.Stages.Fix, true), dimVal: isEmptyRole(m.auto.Stages.Fix)},
@@ -730,6 +804,12 @@ func (m InitWizardModel) View() string {
 	case viewPickParallel:
 		b.WriteString(titleStyle.Render(m.tr("选择最大并发任务数 (auto.parallel)", "Select max parallel tasks (auto.parallel)")) + "\n\n")
 		renderScrollableChoices(&b, m.parallelChoices(), m.subCursor, m.terminalHeight, selectedStyle, dimStyle, m.lang)
+		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 选择 · Enter 确认 · Esc 返回总览", "↑/↓ move · Enter select · Esc back")) + "\n")
+		return b.String()
+
+	case viewPickIgnore:
+		b.WriteString(titleStyle.Render(m.tr("选择 Git 忽略方式", "Select Git ignore behavior")) + "\n\n")
+		renderScrollableChoices(&b, m.ignoreChoices(), m.subCursor, m.terminalHeight, selectedStyle, dimStyle, m.lang)
 		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 选择 · Enter 确认 · Esc 返回总览", "↑/↓ move · Enter select · Esc back")) + "\n")
 		return b.String()
 
