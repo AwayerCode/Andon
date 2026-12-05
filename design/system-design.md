@@ -46,11 +46,15 @@ Andon/
 │   │   ├── tui/            # Bubble Tea 交互式四列看板（Design | Implement | Verify | Done）
 │   │   └── menubar/        # macOS purego NSStatusBar 状态栏监控与多项目 Unix Socket IPC
 │   ├── pipeline/           # 核心编排引擎（编译期禁止引入 bubbletea / lipgloss / purego）
-│   │   ├── model.go        #   Pipeline / Task / Stage 类型、双标签解析与 1:1 BoardColumn()
-│   │   ├── scan.go         #   纯只读 GitHub 扫描 -> 一致性评估与三层 Scope 锁
-│   │   ├── stage.go        #   三阶段执行（Design / Implement / Verify；支持注入 ExecFunc）与标签流转
+│   │   ├── model.go        #   PipelineState / Task / StageID / ColumnSpec / Snapshot 类型与双标签解析
+│   │   ├── pipeline.go     #   可插拔 Stage 接口与 Pipeline 有序阶段管理（Add/InsertBefore/Replace/Remove/NextStage/Columns/Priority）
+│   │   ├── stage_design.go #   内置 DesignStage 实现（WritesCode == false）
+│   │   ├── stage_implement.go # 内置 ImplementStage 实现（WritesCode == true，首次实现 + 返工）
+│   │   ├── stage_verify.go #   内置 VerifyStage 实现（WritesCode == false，CI 门禁 + 独立 Review + 确定性收口）
+│   │   ├── scan.go         #   纯只读 GitHub 扫描 -> 委托 Pipeline Stage 评估与三层 Scope 锁
+│   │   ├── stage.go        #   通用阶段派发、超时/重试、Agent 解析、产出核验与标签流转封装
 │   │   ├── controller.go   #   单协程 Controller 循环、私有运行态表、Subscribe 与 TaskLogs
-│   │   ├── scope.go        #   Scope 路径归一化与前缀冲突检测
+│   │   ├── scope.go        #   Scope 路径归一化、前缀冲突检测与基于 WritesCode() 的三层互斥锁
 │   │   ├── worktree.go     #   隔离外部 Worktree 生命周期与 WIP 状态检测
 │   │   ├── cleanup.go      #   PlanClear / ExecuteClear 与分支检查
 │   │   ├── stream.go       #   无头 Agent JSONL 流解析与进程组关闭（proc_unix / proc_windows）
@@ -119,7 +123,7 @@ andon status [--max-rounds 3] [--json]
 ```
 
 - **Controller 与观察契约（`source/pipeline`）**：单协程 `Controller` 持有 `PipelineState`（`Off` / `Pause` / `On`，默认安全启动于 `Off`，切 `On` 前校验当前检出 `branches.dev`）及按 Issue 索引的私有运行态表（在跑 worker 句柄、瞬态重试次数、返工次数 + `lastAgentHeadOID`、`doneScanSeq`）。`Pause` 时不再启动新任务，允许运行中任务自然完成并落盘已核验的标签变更；`Off` 时优雅终止运行中任务（`<= 3s`）。对外暴露幂等控制指令（`SetPipelineState`、`SwitchToDevAndStart`、`Refresh`、`PlanClear`、`ExecuteClear`、`Close`）、不可变 `Snapshot()` / `Subscribe() (<-chan Snapshot, func())`（最新帧合并防堆积）及按 Issue 线程安全读取的 `TaskLogs(issueNum)`。`andon status [--json]` 直接调用只读 `pipeline.Scan`，输出 `STATE` 与 `STAGE`。
-- **三阶段执行（`Design` / `Implement` / `Verify`）**：按拉动优先级直接派发（`Verify` 收口 > `Verify` 审查 > `Implement` 返工 > `Implement` 首次 > `Design`），无需外层 Coordinator LLM 包装。每次启动 `state:ready` 任务（含人工将 `state:blocked` 恢复为 `state:ready` 后）前，`Controller` 先将 `state:ready` 切为 `state:in-progress`：
+- **可插拔阶段管理与默认三阶段执行（`Pipeline` / `Stage`）**：`Pipeline`（`pipeline.go`）直接管理有序 `[]Stage`（默认 `DefaultPipeline()` 装配 `DesignStage` -> `ImplementStage` -> `VerifyStage` -> `Done`），支持 `AddStage` / `InsertStageBefore` / `ReplaceStage` / `RemoveStage`、动态 `Columns()`、`NextStage()`、基于 `WritesCode()` 的写锁判定与拉动优先级 `Priority()`；`Scan` 与 `Controller` 零硬编码 `switch task.Stage`，统一委托注册的 `Stage` 执行 `Evaluate` / `Execute` / `Verify`。默认按拉动优先级派发（`Verify` 收口 > `Verify` 审查 > `Implement` 返工 > `Implement` 首次 > `Design`），无需外层 Coordinator LLM 包装。每次启动 `state:ready` 任务（含人工将 `state:blocked` 恢复为 `state:ready` 后）前，`Controller` 先将 `state:ready` 切为 `state:in-progress`：
   - **`Design`（`stage:design`）**：在 `RepoRoot` 中运行（`RoleDesign`，内联 `andon-design` 的 `# Task: Design Issue #<N>` 任务包），只读调研代码并通过 `andon issue update <issue#>` 收敛合法 YAML 契约（核验通过后推进 `stage:design` -> `stage:implement`，需求冲突或失败则切为 `state:blocked`）。
   - **`Implement`（`stage:implement`）**：在隔离目录 `<tmp>/andon-worktrees/issue-<N>-impl` 中统一承担首次实现与返工修复（`RoleImplement`，内联 `andon-implement` 的 `# Task: Implement Issue #<N>` 任务包，同步 gitignore 中的 hook 配置并在配置 `cloneDirs` 时执行 `worktree setup`）——`OpenPRCount == 0` 时创建 `feat/issue-<N>` 分支并打开非 Draft PR；`OpenPRCount == 1` 时挂载 `PRHeadRef` 解决合并冲突、CI 失败或 `REQUEST_CHANGES` 阻塞项并推送新 `HeadOID`，随后推进 `stage:implement` -> `stage:verify`。
   - **`Verify`（`stage:verify`）**：由统一的 `skills/andon-verify` 定义两道防线——**第一道防线：机械 CI**（CI `pending` 时保持 `Waiting`，失败或冲突打回 `stage:implement`）；**第二道防线：独立对抗 Review**（CI 全绿后在 `RepoRoot` 以 `RoleVerifyReadonly` 派发 `task/verify.go` 的 `# Task: Verify PR #<M>`）。收到 `REQUEST_CHANGES` 打回 `stage:implement`；当前 `HEAD` 获 `APPROVE` 且 CI 全绿时执行确定性收口（`RemoveWorktreeForBranch` + `github.ClosePR` -> 切换为 `state:done` + `stage:done`；若 `--close=false` 或 `auto.close: false` 则保持 `Waiting`）。

@@ -144,7 +144,7 @@ func TestPipelineModel_DualLabelsAndBoardColumn(t *testing.T) {
 		t.Fatal("bogus PipelineState should be invalid")
 	}
 
-	wantCols := []pipeline.Stage{pipeline.StageDesign, pipeline.StageImplement, pipeline.StageVerify, pipeline.StageDone}
+	wantCols := []pipeline.StageID{pipeline.StageDesign, pipeline.StageImplement, pipeline.StageVerify, pipeline.StageDone}
 	if !reflect.DeepEqual(pipeline.BoardColumns, wantCols) {
 		t.Fatalf("BoardColumns = %v, want %v", pipeline.BoardColumns, wantCols)
 	}
@@ -176,7 +176,7 @@ func TestPipelineModel_DualLabelsAndBoardColumn(t *testing.T) {
 	for _, malformed := range []pipeline.Task{
 		{State: pipeline.StateBlocked, Stage: ""},
 		{State: "", Stage: ""},
-		{State: pipeline.StateBlocked, Stage: pipeline.Stage("invalid")},
+		{State: pipeline.StateBlocked, Stage: pipeline.StageID("invalid")},
 	} {
 		if got := malformed.BoardColumn(); got != pipeline.StageDesign {
 			t.Fatalf("BoardColumn() for malformed task %+v = %q, want %q", malformed, got, pipeline.StageDesign)
@@ -198,15 +198,15 @@ func TestPipelineModel_DualLabelsAndBoardColumn(t *testing.T) {
 		name      string
 		labels    []string
 		wantSub   string
-		wantStage pipeline.Stage
-		wantCol   pipeline.Stage
+		wantStage pipeline.StageID
+		wantCol   pipeline.StageID
 	}{
 		{"missing_state", []string{"stage:verify"}, "missing state:*", pipeline.StageVerify, pipeline.StageVerify},
 		{"missing_stage", []string{"state:ready"}, "missing stage:*", "", pipeline.StageDesign},
 		{"dup_state", []string{"state:ready", "state:in-progress", "stage:implement"}, "conflicting state:*", pipeline.StageImplement, pipeline.StageImplement},
 		{"dup_stage", []string{"state:ready", "stage:design", "stage:implement"}, "conflicting stage:*", "", pipeline.StageDesign},
-		{"unknown_stage", []string{"state:ready", "stage:review"}, "unknown pipeline label", "", pipeline.StageDesign},
-		{"unknown_stage_with_valid_stage", []string{"state:ready", "stage:implement", "stage:bogus"}, "unknown pipeline label", "", pipeline.StageDesign},
+		{"malformed_stage", []string{"state:ready", "stage:bad_name"}, "unknown pipeline label", "", pipeline.StageDesign},
+		{"conflicting_custom_stage", []string{"state:ready", "stage:implement", "stage:bogus"}, "conflicting stage:*", "", pipeline.StageDesign},
 		{"done_state_non_done_stage", []string{"state:done", "stage:verify"}, "mismatched terminal", pipeline.StageVerify, pipeline.StageVerify},
 		{"non_done_state_done_stage", []string{"state:in-progress", "stage:done"}, "mismatched terminal", pipeline.StageDone, pipeline.StageDone},
 		{"blocked_state_done_stage", []string{"state:blocked", "stage:done"}, "mismatched terminal", pipeline.StageDone, pipeline.StageDone},
@@ -286,8 +286,8 @@ func TestPipelineScan_UnlabeledExclusionAndLabelIntegrity(t *testing.T) {
 	for _, tc := range []struct {
 		num       int
 		wantState pipeline.TaskState
-		wantStage pipeline.Stage
-		wantCol   pipeline.Stage
+		wantStage pipeline.StageID
+		wantCol   pipeline.StageID
 		wantSub   string
 	}{
 		{3, "", pipeline.StageImplement, pipeline.StageImplement, "missing state:*"},
@@ -340,7 +340,7 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 		issue         github.IssueSummary
 		prs           []github.PRSummary
 		autoClose     *bool
-		wantStage     pipeline.Stage
+		wantStage     pipeline.StageID
 		wantWork      pipeline.WorkKind
 		wantSched     pipeline.SchedulerStatus
 		wantPending   pipeline.PendingAction

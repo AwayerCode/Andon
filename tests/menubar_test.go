@@ -412,7 +412,7 @@ func TestMenubar_ControllerIntegration_ActionsNoLogLeakAndDevBranchGate(t *testi
 			mu.Unlock()
 			return pipeline.EvaluateSnapshot(scanCfg, cloned, nil, opts), nil
 		},
-		LabelMutator: pipeline.LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.Stage) error {
+		LabelMutator: pipeline.LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID) error {
 			mu.Lock()
 			defer mu.Unlock()
 			for i := range issues {

@@ -26,7 +26,7 @@ const (
 type WorkerState struct {
 	IssueNumber int               `json:"issueNumber"`
 	IssueTitle  string            `json:"issueTitle,omitempty"`
-	Stage       pipeline.Stage    `json:"stage"`
+	Stage       pipeline.StageID  `json:"stage"`
 	WorkKind    pipeline.WorkKind `json:"workKind,omitempty"`
 	StartedAt   time.Time         `json:"startedAt,omitempty"`
 }
@@ -181,7 +181,7 @@ func ProjectSnapshot(snap pipeline.Snapshot, meta ProjectMeta) ProjectState {
 	return st
 }
 
-func incrementStageCount(st *ProjectState, stage pipeline.Stage) {
+func incrementStageCount(st *ProjectState, stage pipeline.StageID) {
 	switch stage {
 	case pipeline.StageDesign:
 		st.DesignCount++

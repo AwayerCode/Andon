@@ -121,17 +121,26 @@ type scopeOwner struct {
 	scope       []string
 }
 
+// ApplyScopeLocks enforces the 3-tier scope mutual-exclusion model across scanned tasks
+// using the default pipeline's WritesCode() stage metadata.
+func ApplyScopeLocks(tasks []Task, running []RunningTask) {
+	DefaultPipeline().ApplyScopeLocks(tasks, running)
+}
+
 // ApplyScopeLocks enforces the 3-tier scope mutual-exclusion model across scanned tasks:
 //  1. Open-PR strong lock: any task with OpenPRCount > 0 (including state:blocked) locks its Scope
-//     against new stage:implement (OpenPRCount == 0) candidates until the PR is merged or closed.
-//  2. Concurrent write lock: running stage:implement tasks lock their Scope against all other
-//     stage:implement tasks (both initial and rework).
-//  3. Pending order lock: non-blocked stage:implement (OpenPRCount == 0) candidates without
+//     against new write-stage (OpenPRCount == 0) candidates until the PR is merged or closed.
+//  2. Concurrent write lock: running write-stage (stage.WritesCode() == true) tasks lock their Scope
+//     against all other write-stage tasks (both OpenPRCount == 0 and OpenPRCount > 0).
+//  3. Pending order lock: non-blocked write-stage (OpenPRCount == 0) candidates without
 //     unsatisfied depends_on claim their Scope in ascending IssueNumber order (automatically
 //     released if an earlier candidate is blocked or waiting on depends_on).
-func ApplyScopeLocks(tasks []Task, running []RunningTask) {
+func (p *Pipeline) ApplyScopeLocks(tasks []Task, running []RunningTask) {
 	if len(tasks) == 0 {
 		return
+	}
+	if p == nil {
+		p = DefaultPipeline()
 	}
 
 	taskScopeByIssue := make(map[int][]string, len(tasks))
@@ -152,7 +161,7 @@ func ApplyScopeLocks(tasks []Task, running []RunningTask) {
 	var tier2Owners []scopeOwner
 	seenRunningWrite := make(map[int]bool)
 	for _, r := range running {
-		if r.IssueNumber <= 0 || r.Stage != StageImplement || seenRunningWrite[r.IssueNumber] {
+		if r.IssueNumber <= 0 || !p.WritesCode(r.Stage) || seenRunningWrite[r.IssueNumber] {
 			continue
 		}
 		seenRunningWrite[r.IssueNumber] = true
@@ -180,15 +189,16 @@ func ApplyScopeLocks(tasks []Task, running []RunningTask) {
 		return 0
 	}
 
-	// Pass 1: Tier 1 (open-PR strong lock for initial implement) and Tier 2 (concurrent write lock for all implement).
+	// Pass 1: Tier 1 (open-PR strong lock for OpenPRCount == 0) and Tier 2 (concurrent write lock for all WritesCode() stages).
 	var tier3CandidateIdx []int
 	for i := range tasks {
 		t := &tasks[i]
-		if t.Stage != StageImplement || t.SchedulerStatus != SchedulerIdle || t.PendingAction != PendingActionNone || t.State == StateBlocked || t.State == StateDone || len(t.UnsatisfiedDeps) > 0 {
+		if !p.WritesCode(t.Stage) || t.WorkKind == WorkNone || t.SchedulerStatus != SchedulerIdle ||
+			t.PendingAction != PendingActionNone || t.State == StateBlocked || t.State == StateDone ||
+			len(t.UnsatisfiedDeps) > 0 {
 			continue
 		}
-		switch t.WorkKind {
-		case WorkImplementInitial:
+		if t.OpenPRCount == 0 {
 			if owner := findConflict(t.IssueNumber, t.Scope, tier1Owners); owner > 0 {
 				t.ConflictWith = owner
 				t.SchedulerStatus = SchedulerWaiting
@@ -204,8 +214,7 @@ func ApplyScopeLocks(tasks []Task, running []RunningTask) {
 				continue
 			}
 			tier3CandidateIdx = append(tier3CandidateIdx, i)
-
-		case WorkImplementRework:
+		} else {
 			if owner := findConflict(t.IssueNumber, t.Scope, tier2Owners); owner > 0 {
 				t.ConflictWith = owner
 				t.SchedulerStatus = SchedulerWaiting
@@ -215,7 +224,7 @@ func ApplyScopeLocks(tasks []Task, running []RunningTask) {
 		}
 	}
 
-	// Pass 2: Tier 3 (pending order lock for non-blocked stage:implement OpenPRCount == 0 in ascending IssueNumber order).
+	// Pass 2: Tier 3 (pending order lock for non-blocked write-stage OpenPRCount == 0 in ascending IssueNumber order).
 	sort.Slice(tier3CandidateIdx, func(i, j int) bool {
 		return tasks[tier3CandidateIdx[i]].IssueNumber < tasks[tier3CandidateIdx[j]].IssueNumber
 	})

@@ -13,7 +13,6 @@ import (
 
 	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
-	"github.com/AwayerCode/Andon/source/task"
 )
 
 const (
@@ -164,16 +163,16 @@ type ScanFunc func(ctx context.Context, cfg *shared.Config, opts ScanOptions) (*
 type ExecFunc func(ctx context.Context, cfg *shared.Config, agent AgentSpec, t Task, autoClose bool, logs *LogBuffer) error
 
 // LabelMutator applies mutually exclusive GitHub state:* / stage:* label transitions on an Issue.
-// Passing an empty TaskState or Stage preserves that dimension.
+// Passing an empty TaskState or StageID preserves that dimension.
 type LabelMutator interface {
-	SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage Stage) error
+	SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error
 }
 
 // LabelMutatorFunc adapts a function to the LabelMutator interface.
-type LabelMutatorFunc func(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage Stage) error
+type LabelMutatorFunc func(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error
 
 // SetIssueLabels invokes f.
-func (f LabelMutatorFunc) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage Stage) error {
+func (f LabelMutatorFunc) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error {
 	return f(ctx, cfg, issueNum, newState, newStage)
 }
 
@@ -181,7 +180,7 @@ func (f LabelMutatorFunc) SetIssueLabels(ctx context.Context, cfg *shared.Config
 type GitHubLabelMutator struct{}
 
 // SetIssueLabels applies an atomic mutually exclusive label transition on GitHub.
-func (GitHubLabelMutator) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage Stage) error {
+func (GitHubLabelMutator) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error {
 	_, err := github.SetIssueLabels(ctx, cfg, issueNum, newState.Label(), newStage.Label())
 	return err
 }
@@ -297,7 +296,7 @@ func ResolveAgent(explicit string, getenv func(string) string, lookPath func(str
 
 // ResolveStageAgent resolves the concrete headless AgentSpec for a given pipeline stage.
 // Precedence: explicit CLI --agent > ANDON_AGENT env > andon.yaml auto.stages.<stage>/default > auto-detect (agy -> claude -> codex).
-func ResolveStageAgent(cfg *shared.Config, explicit string, stage Stage, getenv func(string) string, lookPath func(string) (string, error)) (AgentSpec, error) {
+func ResolveStageAgent(cfg *shared.Config, explicit string, stage StageID, getenv func(string) string, lookPath func(string) (string, error)) (AgentSpec, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
@@ -551,108 +550,30 @@ func BuildReworkPacket(ctx context.Context, cfg *shared.Config, t Task) (string,
 	return strings.Join(lines, "\n"), nil
 }
 
-// ExecuteTask dispatches a single pipeline Task directly without an outer Coordinator LLM wrapper:
-//   - WorkDesign runs `andon task design` (`RoleDesign`) read-only in `cfg.RepoRoot`.
-//   - WorkImplementInitial builds the implement packet, prepares `<tmp>/andon-worktrees/issue-<N>-impl`, and runs `RoleImplement`.
-//   - WorkImplementRework builds the rework packet, attaches `PRHeadRef` in `<tmp>/andon-worktrees/issue-<N>-impl`, and runs `RoleImplement`.
-//   - WorkVerifyReview builds the readonly verify packet (`RoleVerifyReadonly`) and runs in `cfg.RepoRoot`.
-//   - WorkVerifyCloseout deterministically removes any isolated worktree for `PRHeadRef` and runs `github.ClosePR` (zero LLM cost).
+// ExecuteTask dispatches a single pipeline Task via DefaultPipeline() without an outer Coordinator LLM wrapper.
 func ExecuteTask(ctx context.Context, cfg *shared.Config, agent AgentSpec, t Task, autoClose bool, logs *LogBuffer) error {
+	return ExecuteTaskWithPipeline(ctx, DefaultPipeline(), cfg, agent, t, autoClose, logs)
+}
+
+// ExecuteTaskWithPipeline dispatches a single pipeline Task by delegating to the Stage registered on p.
+func ExecuteTaskWithPipeline(ctx context.Context, p *Pipeline, cfg *shared.Config, agent AgentSpec, t Task, autoClose bool, logs *LogBuffer) error {
 	if logs == nil {
 		logs = &LogBuffer{}
 	}
-
-	switch t.WorkKind {
-	case WorkDesign:
-		if agent.Name == "" {
-			return fmt.Errorf("no headless design agent configured (set auto.default.agent / auto.stages.design.agent in andon.yaml or pass --agent)")
-		}
-		if cfg == nil || strings.TrimSpace(cfg.RepoRoot) == "" {
-			return fmt.Errorf("repository config and RepoRoot are required")
-		}
-		logs.Append(fmt.Sprintf("Generating design task packet for Issue #%d...", t.IssueNumber))
-		prompt, err := task.BuildDesignPacket(ctx, cfg, t.IssueNumber)
-		if err != nil {
-			logs.Append("ERROR: " + err.Error())
-			return err
-		}
-		return runAgentProcess(ctx, cfg.RepoRoot, t.WorkKind, agent, prompt, logs)
-
-	case WorkImplementInitial:
-		if agent.Name == "" {
-			return fmt.Errorf("no headless implement agent configured (set auto.default.agent / auto.stages.implement.agent in andon.yaml or pass --agent)")
-		}
-		logs.Append(fmt.Sprintf("Generating implement task packet for Issue #%d...", t.IssueNumber))
-		prompt, err := task.BuildImplementPacket(ctx, cfg, t.IssueNumber, true)
-		if err != nil {
-			logs.Append("ERROR: " + err.Error())
-			return err
-		}
-		worktreePath, err := PrepareImplementWorktree(ctx, cfg, t.IssueNumber, logs)
-		if err != nil {
-			logs.Append("ERROR: " + err.Error())
-			return err
-		}
-		return runAgentProcess(ctx, worktreePath, t.WorkKind, agent, prompt, logs)
-
-	case WorkImplementRework:
-		if agent.Name == "" {
-			return fmt.Errorf("no headless implement rework agent configured (set auto.default.agent / auto.stages.implement.agent in andon.yaml or pass --agent)")
-		}
-		logs.Append(fmt.Sprintf("Generating rework task packet for Issue #%d / PR #%d...", t.IssueNumber, t.PRNumber))
-		prompt, err := BuildReworkPacket(ctx, cfg, t)
-		if err != nil {
-			logs.Append("ERROR: " + err.Error())
-			return err
-		}
-		worktreePath, err := PrepareReworkWorktree(ctx, cfg, t, logs)
-		if err != nil {
-			logs.Append("ERROR: " + err.Error())
-			return err
-		}
-		return runAgentProcess(ctx, worktreePath, t.WorkKind, agent, prompt, logs)
-
-	case WorkVerifyReview:
-		if agent.Name == "" {
-			return fmt.Errorf("no headless verify agent configured (set auto.default.agent / auto.stages.verify.agent in andon.yaml or pass --agent)")
-		}
-		if cfg == nil || strings.TrimSpace(cfg.RepoRoot) == "" {
-			return fmt.Errorf("repository config and RepoRoot are required")
-		}
-		logs.Append(fmt.Sprintf("Generating verify task packet for Issue #%d / PR #%d (readonly)...", t.IssueNumber, t.PRNumber))
-		prompt, err := task.BuildVerifyPacket(ctx, cfg, t.IssueNumber, t.PRNumber, "readonly")
-		if err != nil {
-			logs.Append("ERROR: " + err.Error())
-			return err
-		}
-		return runAgentProcess(ctx, cfg.RepoRoot, t.WorkKind, agent, prompt, logs)
-
-	case WorkVerifyCloseout:
-		if !autoClose {
-			return fmt.Errorf("auto-close is disabled; refusing closeout for Issue #%d / PR #%d", t.IssueNumber, t.PRNumber)
-		}
-		logs.Append(fmt.Sprintf("Closing Issue #%d / PR #%d...", t.IssueNumber, t.PRNumber))
-		if t.PRHeadRef != "" && cfg != nil && cfg.RepoRoot != "" {
-			RemoveWorktreeForBranch(ctx, cfg.RepoRoot, t.PRHeadRef)
-		}
-		lw := &logLineWriter{logs: logs}
-		err := github.ClosePR(ctx, github.ClosePROptions{
-			IssueRef: strconv.Itoa(t.IssueNumber),
-			PRRef:    strconv.Itoa(t.PRNumber),
-			Stdout:   lw,
-			Stderr:   lw,
-		})
-		lw.Flush()
-		if err != nil {
-			logs.Append("ERROR: " + err.Error())
-			return err
-		}
-		logs.Append(fmt.Sprintf("Closed Issue #%d / PR #%d successfully.", t.IssueNumber, t.PRNumber))
-		return nil
-
-	default:
+	if p == nil {
+		p = DefaultPipeline()
+	}
+	st, ok := p.Stage(t.Stage)
+	if !ok {
 		return fmt.Errorf("issue #%d (stage %q, workKind %q) cannot be dispatched", t.IssueNumber, t.Stage, t.WorkKind)
 	}
+	return st.Execute(ctx, StageExecRequest{
+		Config:    cfg,
+		Agent:     agent,
+		Task:      t,
+		AutoClose: autoClose,
+		Logs:      logs,
+	})
 }
 
 func runAgentProcess(ctx context.Context, dir string, kind WorkKind, agent AgentSpec, prompt string, logs *LogBuffer) error {
@@ -689,10 +610,18 @@ func runAgentProcess(ctx context.Context, dir string, kind WorkKind, agent Agent
 	return nil
 }
 
-// PlanDispatch selects the next batch of tasks eligible to launch right now, enforcing maxParallel,
-// pull-based priority order (already reflected in tasks), autoClose gating, Tier 1 open-PR locks,
-// and Tier 2 concurrent write locks across implement/rework tasks.
+// PlanDispatch selects the next batch of tasks eligible to launch right now using DefaultPipeline().
 func PlanDispatch(tasks []Task, activeIssues map[int]bool, activeWriteScopes [][]string, maxParallel int, autoClose bool) []Task {
+	return PlanDispatchWithPipeline(DefaultPipeline(), tasks, activeIssues, activeWriteScopes, maxParallel, autoClose)
+}
+
+// PlanDispatchWithPipeline selects the next batch of tasks eligible to launch right now, enforcing maxParallel,
+// pull-based priority order (already reflected in tasks), autoClose gating, Tier 1 open-PR locks,
+// and Tier 2 concurrent write locks across all stages with WritesCode() == true.
+func PlanDispatchWithPipeline(p *Pipeline, tasks []Task, activeIssues map[int]bool, activeWriteScopes [][]string, maxParallel int, autoClose bool) []Task {
+	if p == nil {
+		p = DefaultPipeline()
+	}
 	if maxParallel <= 0 {
 		maxParallel = 1
 	}
@@ -741,27 +670,19 @@ func PlanDispatch(tasks []Task, activeIssues map[int]bool, activeWriteScopes [][
 		if activeIssues[t.IssueNumber] || !t.IsDispatchable() {
 			continue
 		}
-		switch t.WorkKind {
-		case WorkVerifyCloseout:
-			if !autoClose {
+		if t.WorkKind == WorkVerifyCloseout && !autoClose {
+			continue
+		}
+		if p.WritesCode(t.Stage) {
+			if t.OpenPRCount == 0 && conflictsWithOpenPR(t.IssueNumber, t.Scope) {
 				continue
 			}
-			batch = append(batch, t)
-		case WorkVerifyReview, WorkDesign:
-			batch = append(batch, t)
-		case WorkImplementRework:
 			if conflictsWithAny(t.Scope, writeScopes) {
 				continue
 			}
 			writeScopes = append(writeScopes, t.Scope)
-			batch = append(batch, t)
-		case WorkImplementInitial:
-			if conflictsWithOpenPR(t.IssueNumber, t.Scope) || conflictsWithAny(t.Scope, writeScopes) {
-				continue
-			}
-			writeScopes = append(writeScopes, t.Scope)
-			batch = append(batch, t)
 		}
+		batch = append(batch, t)
 	}
 	return batch
 }
@@ -770,17 +691,17 @@ func PlanDispatch(tasks []Task, activeIssues map[int]bool, activeWriteScopes [][
 type OutcomeAction string
 
 const (
-	OutcomeNone               OutcomeAction = ""
-	OutcomeAdvanceToImplement OutcomeAction = "advance-implement"
-	OutcomeAdvanceToVerify    OutcomeAction = "advance-verify"
-	OutcomeRouteToImplement   OutcomeAction = "route-implement"
-	OutcomeCompleteDone       OutcomeAction = "complete-done"
-	OutcomeBlock              OutcomeAction = "block"
+	OutcomeNone     OutcomeAction = ""
+	OutcomeAdvance  OutcomeAction = "advance"
+	OutcomeReject   OutcomeAction = "reject"
+	OutcomeComplete OutcomeAction = "complete"
+	OutcomeBlock    OutcomeAction = "block"
 )
 
 // StageOutcome captures the post-exit deliverable verification verdict for a completed stage worker.
 type StageOutcome struct {
 	Action        OutcomeAction
+	TargetStage   StageID // target stage for OutcomeReject (or optional override for OutcomeAdvance)
 	Reason        string
 	RecordRework  bool
 	NewHeadOID    string
@@ -788,201 +709,36 @@ type StageOutcome struct {
 	ConfirmedDone bool
 }
 
-// VerifyStageOutcome enforces the core pipeline invariant that exit code 0 alone never advances a stage:
-// post-exit Scan facts must prove stage-specific deliverable progress before mutating labels,
-// otherwise the Issue transitions to `state:blocked` (preserving its current `stage:*`).
+// VerifyStageOutcome verifies post-exit stage deliverable progress using DefaultPipeline().
 func VerifyStageOutcome(kind WorkKind, startTask, postTask Task, found bool, maxRounds, reworkAttempts int) StageOutcome {
+	return VerifyStageOutcomeWithPipeline(DefaultPipeline(), kind, startTask, postTask, found, maxRounds, reworkAttempts)
+}
+
+// VerifyStageOutcomeWithPipeline enforces the core pipeline invariant that exit code 0 alone never advances a stage:
+// it delegates post-exit Scan verification to the registered Stage on p, returning OutcomeBlock if the stage is unknown.
+func VerifyStageOutcomeWithPipeline(p *Pipeline, kind WorkKind, startTask, postTask Task, found bool, maxRounds, reworkAttempts int) StageOutcome {
+	if p == nil {
+		p = DefaultPipeline()
+	}
 	if maxRounds <= 0 {
 		maxRounds = DefaultMaxRounds
 	}
-
-	switch kind {
-	case WorkDesign:
-		if !found {
-			return StageOutcome{Action: OutcomeNone}
-		}
-		if postTask.State == StateBlocked {
-			return StageOutcome{Action: OutcomeNone, Reason: "design explicitly marked state:blocked"}
-		}
-		// Deliverable already advanced (e.g. via `andon issue update` updating both body and labels).
-		if postTask.Stage == StageImplement && postTask.IsConsistent() {
-			return StageOutcome{Action: OutcomeNone}
-		}
-		// Deliverable produced valid YAML contract while Issue still carries stage:design.
-		if postTask.Stage == StageDesign && postTask.OpenPRCount == 0 &&
-			strings.Contains(postTask.BlockReason, "valid YAML contract") {
-			return StageOutcome{
-				Action: OutcomeAdvanceToImplement,
-				Reason: "design converged valid YAML contract",
-			}
-		}
-		reason := postTask.BlockReason
-		if reason == "" {
-			reason = "design exited 0 without producing a valid YAML contract or state:blocked"
-		}
-		return StageOutcome{Action: OutcomeBlock, Reason: reason}
-
-	case WorkImplementInitial:
-		if !found {
-			return StageOutcome{Action: OutcomeNone}
-		}
-		if postTask.State == StateBlocked {
-			return StageOutcome{Action: OutcomeNone}
-		}
-		if isValidImplementDeliverable(postTask) {
-			if postTask.Stage == StageImplement {
-				return StageOutcome{
-					Action: OutcomeAdvanceToVerify,
-					Reason: fmt.Sprintf("implement opened PR #%d", postTask.PRNumber),
-				}
-			}
-			if postTask.Stage == StageVerify {
-				return StageOutcome{Action: OutcomeNone}
-			}
-		}
-		reason := postTask.BlockReason
-		if postTask.PRIsDraft {
-			reason = fmt.Sprintf("implement exited 0 with Draft PR #%d (non-Draft linked PR required)", postTask.PRNumber)
-		} else if reason == "" {
-			reason = "implement exited 0 without creating a non-Draft linked PR"
-		}
-		return StageOutcome{Action: OutcomeBlock, Reason: reason, InspectWIP: true}
-
-	case WorkImplementRework:
-		if !found {
-			return StageOutcome{Action: OutcomeNone}
-		}
-		if postTask.State == StateBlocked {
-			return StageOutcome{Action: OutcomeNone}
-		}
-		newHead := strings.TrimSpace(postTask.PRHeadOID)
-		startHead := strings.TrimSpace(startTask.PRHeadOID)
-		hasNewCommit := newHead != "" && newHead != startHead
-		if hasNewCommit && isValidImplementDeliverable(postTask) {
-			action := OutcomeNone
-			if postTask.Stage == StageImplement {
-				action = OutcomeAdvanceToVerify
-			}
-			return StageOutcome{
-				Action:       action,
-				Reason:       fmt.Sprintf("rework pushed commit %s", shortOID(newHead)),
-				RecordRework: true,
-				NewHeadOID:   newHead,
-			}
-		}
-		reason := postTask.BlockReason
-		switch {
-		case postTask.PRIsDraft:
-			reason = fmt.Sprintf("implement rework exited 0 with Draft PR #%d", postTask.PRNumber)
-		case postTask.OpenPRCount == 1 && !hasNewCommit:
-			reason = fmt.Sprintf("implement rework exited 0 without pushing a new commit beyond %s", shortOID(startHead))
-		case reason == "":
-			reason = "implement rework exited 0 without pushing a new commit to the linked PR"
-		}
-		return StageOutcome{Action: OutcomeBlock, Reason: reason, InspectWIP: true}
-
-	case WorkVerifyReview:
-		if !found {
-			return StageOutcome{Action: OutcomeNone}
-		}
-		if postTask.State == StateBlocked {
-			return StageOutcome{Action: OutcomeNone}
-		}
-		if postTask.Stage == StageDone && postTask.State == StateDone && postTask.IsConsistent() {
-			return StageOutcome{Action: OutcomeCompleteDone, ConfirmedDone: true}
-		}
-		if postTask.Stage != StageVerify {
-			return StageOutcome{Action: OutcomeNone}
-		}
-
-		// Concurrent external push during review: allow natural continuation onto the new commit.
-		startHead := strings.TrimSpace(startTask.PRHeadOID)
-		postHead := strings.TrimSpace(postTask.PRHeadOID)
-		if startHead != "" && postHead != "" && postHead != startHead {
-			return StageOutcome{
-				Action: OutcomeNone,
-				Reason: fmt.Sprintf("external push advanced HEAD to %s during review; continuing on new commit", shortOID(postHead)),
-			}
-		}
-
-		if postTask.WorkKind == WorkVerifyCloseout {
-			return StageOutcome{Action: OutcomeNone, Reason: "review posted APPROVE bound to HEAD"}
-		}
-		if postTask.PendingAction == PendingActionRouteToImplement {
-			if postTask.ReviewRounds >= maxRounds || reworkAttempts >= maxRounds {
-				return StageOutcome{
-					Action: OutcomeBlock,
-					Reason: formatDualReworkLimitReason(postTask.ReviewRounds, reworkAttempts, maxRounds),
-				}
-			}
-			return StageOutcome{
-				Action: OutcomeRouteToImplement,
-				Reason: postTask.Detail,
-			}
-		}
-		if postTask.PendingAction == PendingActionBlock {
-			reason := postTask.BlockReason
-			if reason == "" {
-				reason = "verify review blocked by consistency gate"
-			}
-			return StageOutcome{Action: OutcomeBlock, Reason: reason}
-		}
-		if postTask.SchedulerStatus == SchedulerWaiting && postTask.WorkKind == WorkNone {
-			return StageOutcome{Action: OutcomeNone}
-		}
+	st, ok := p.Stage(startTask.Stage)
+	if !ok {
 		return StageOutcome{
 			Action: OutcomeBlock,
-			Reason: fmt.Sprintf("verify review exited 0 without posting a review verdict bound to %s", shortOID(startHead)),
+			Reason: fmt.Sprintf("unknown stage %q", startTask.Stage),
 		}
-
-	case WorkVerifyCloseout:
-		if !found {
-			return StageOutcome{
-				Action:        OutcomeCompleteDone,
-				Reason:        "closeout merged PR and closed Issue",
-				ConfirmedDone: true,
-			}
-		}
-		if postTask.Stage == StageDone && postTask.State == StateDone && postTask.IsConsistent() {
-			return StageOutcome{
-				Action:        OutcomeCompleteDone,
-				Reason:        "closeout completed (state:done + stage:done)",
-				ConfirmedDone: true,
-			}
-		}
-		if postTask.State == StateBlocked {
-			return StageOutcome{Action: OutcomeNone}
-		}
-		return StageOutcome{
-			Action: OutcomeBlock,
-			Reason: fmt.Sprintf("verify closeout exited 0 but Issue #%d is still open", startTask.IssueNumber),
-		}
-
-	default:
-		return StageOutcome{Action: OutcomeNone}
 	}
-}
-
-func isValidImplementDeliverable(postTask Task) bool {
-	if postTask.OpenPRCount != 1 || postTask.PRNumber <= 0 || postTask.PRIsDraft {
-		return false
-	}
-	if postTask.Stage != StageImplement && postTask.Stage != StageVerify {
-		return false
-	}
-	if postTask.BlockReason == "" {
-		return true
-	}
-	// When labels have not yet been transitioned from stage:implement -> stage:verify,
-	// Scan's consistency check reports "does not require implementation work" for a healthy PR.
-	if postTask.Stage == StageImplement && strings.Contains(postTask.BlockReason, "does not require implementation work") {
-		return true
-	}
-	// A freshly pushed rework commit may still carry historical max review rounds on GitHub.
-	if strings.Contains(postTask.BlockReason, "reached max review rounds") {
-		return true
-	}
-	return false
+	return st.Verify(StageVerifyInput{
+		WorkKind:       kind,
+		StartTask:      startTask,
+		PostTask:       postTask,
+		Found:          found,
+		MaxRounds:      maxRounds,
+		ReworkAttempts: reworkAttempts,
+		NextStage:      p.NextStage(startTask.Stage),
+	})
 }
 
 func formatDualReworkLimitReason(reviewRounds, reworkAttempts, maxRounds int) string {

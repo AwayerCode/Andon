@@ -57,10 +57,55 @@ var pipelineLabelSpecs = map[string]LabelSpec{
 	LabelStageDone:       {Name: LabelStageDone, Color: "5319E7", Description: "Andon pipeline stage: Done"},
 }
 
-// PipelineLabelSpec returns the GitHub label metadata for a canonical state:* or stage:* label.
+const defaultCustomStageColor = "7057FF"
+
+// PipelineLabelSpec returns the GitHub label metadata for a valid state:* or stage:* label,
+// synthesizing sensible defaults for custom stage:<name> labels not in the built-in metadata map.
 func PipelineLabelSpec(label string) (LabelSpec, bool) {
-	spec, ok := pipelineLabelSpecs[strings.ToLower(strings.TrimSpace(label))]
-	return spec, ok
+	norm := strings.ToLower(strings.TrimSpace(label))
+	if spec, ok := pipelineLabelSpecs[norm]; ok {
+		return spec, true
+	}
+	if canon, ok := CanonicalStageLabel(norm); ok {
+		slug := strings.TrimPrefix(canon, "stage:")
+		return LabelSpec{
+			Name:        canon,
+			Color:       defaultCustomStageColor,
+			Description: "Andon pipeline stage: " + titleCaseStageSlug(slug),
+		}, true
+	}
+	return LabelSpec{}, false
+}
+
+func isValidStageSlug(slug string) bool {
+	if len(slug) == 0 {
+		return false
+	}
+	if slug[0] < 'a' || slug[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(slug); i++ {
+		c := slug[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func titleCaseStageSlug(slug string) string {
+	parts := strings.Split(slug, "-")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		out = append(out, strings.ToUpper(p[:1])+p[1:])
+	}
+	if len(out) == 0 {
+		return slug
+	}
+	return strings.Join(out, " ")
 }
 
 // HasStatePrefix reports whether label belongs to the state:* namespace.
@@ -82,13 +127,17 @@ func CanonicalStateLabel(label string) (string, bool) {
 	return "", false
 }
 
-// CanonicalStageLabel returns the canonical stage:* constant if label is valid.
+// CanonicalStageLabel returns the normalized stage:<slug> label if it matches ^[a-z][a-z0-9-]*$.
 func CanonicalStageLabel(label string) (string, bool) {
 	norm := strings.ToLower(strings.TrimSpace(label))
-	if slices.Contains(StageLabels, norm) {
-		return norm, true
+	if !strings.HasPrefix(norm, "stage:") {
+		return "", false
 	}
-	return "", false
+	slug := strings.TrimPrefix(norm, "stage:")
+	if !isValidStageSlug(slug) {
+		return "", false
+	}
+	return norm, true
 }
 
 // IsStateLabel reports whether label is a canonical state:* label.
@@ -246,7 +295,7 @@ func PlanIssueLabelTransition(issueNum int, currentLabels []string, newState, ne
 	if newStage != "" {
 		canon, ok := CanonicalStageLabel(newStage)
 		if !ok {
-			return LabelTransitionPlan{}, fmt.Errorf("invalid stage label %q (expected one of: %s)", newStage, strings.Join(StageLabels, ", "))
+			return LabelTransitionPlan{}, fmt.Errorf("invalid stage label %q (expected stage:<name> matching ^[a-z][a-z0-9-]*$)", newStage)
 		}
 		newStage = canon
 	}
@@ -342,7 +391,7 @@ func SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newSt
 	}
 	if newStage != "" {
 		if _, ok := CanonicalStageLabel(newStage); !ok {
-			return LabelTransitionPlan{}, fmt.Errorf("invalid stage label %q (expected one of: %s)", newStage, strings.Join(StageLabels, ", "))
+			return LabelTransitionPlan{}, fmt.Errorf("invalid stage label %q (expected stage:<name> matching ^[a-z][a-z0-9-]*$)", newStage)
 		}
 	}
 	if newState == "" && newStage == "" {

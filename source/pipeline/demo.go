@@ -219,7 +219,7 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 		return EvaluateSnapshot(scanCfg, toIssueSummaries(), toPRSummaries(), opts), nil
 	}
 
-	mutator := LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState TaskState, newStage Stage) error {
+	mutator := LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState TaskState, newStage StageID) error {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, iss := range issues {

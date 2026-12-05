@@ -156,6 +156,17 @@ func formatStatusDetail(task pipeline.Task) string {
 		} else {
 			detail = detail + " [-> state:blocked]"
 		}
+	case pipeline.PendingActionRoute:
+		target := task.PendingRouteTarget
+		if target == "" {
+			target = pipeline.StageImplement
+		}
+		suffix := fmt.Sprintf("[-> %s]", target.Label())
+		if detail == "" {
+			detail = suffix
+		} else {
+			detail = detail + " " + suffix
+		}
 	case pipeline.PendingActionRouteToImplement:
 		if detail == "" {
 			detail = "[-> stage:implement]"
@@ -195,7 +206,7 @@ func formatStatusState(task pipeline.Task, useColor bool) string {
 	return lipgloss.NewStyle().Foreground(color).Render(s)
 }
 
-func formatStatusStage(stage pipeline.Stage, useColor bool) string {
+func formatStatusStage(stage pipeline.StageID, useColor bool) string {
 	s := string(stage)
 	if s == "" {
 		s = "invalid"

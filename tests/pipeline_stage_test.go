@@ -153,8 +153,8 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 			BlockReason:   "stage:design inconsistent: Issue already has a valid YAML contract",
 		}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkDesign, start, post, true, 3, 0)
-		if out.Action != pipeline.OutcomeAdvanceToImplement {
-			t.Fatalf("got %+v, want OutcomeAdvanceToImplement", out)
+		if out.Action != pipeline.OutcomeAdvance {
+			t.Fatalf("got %+v, want OutcomeAdvance", out)
 		}
 	})
 
@@ -198,8 +198,8 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 			BlockReason:   "stage:implement inconsistent: PR #20 does not require implementation work",
 		}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkImplementInitial, start, post, true, 3, 0)
-		if out.Action != pipeline.OutcomeAdvanceToVerify {
-			t.Fatalf("got %+v, want OutcomeAdvanceToVerify", out)
+		if out.Action != pipeline.OutcomeAdvance {
+			t.Fatalf("got %+v, want OutcomeAdvance", out)
 		}
 	})
 
@@ -242,8 +242,8 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 			BlockReason:   "stage:implement inconsistent: PR #30 does not require implementation work",
 		}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkImplementRework, start, post, true, 3, 0)
-		if out.Action != pipeline.OutcomeAdvanceToVerify || !out.RecordRework || out.NewHeadOID != "sha2" {
-			t.Fatalf("got %+v, want OutcomeAdvanceToVerify + RecordRework(sha2)", out)
+		if out.Action != pipeline.OutcomeAdvance || !out.RecordRework || out.NewHeadOID != "sha2" {
+			t.Fatalf("got %+v, want OutcomeAdvance + RecordRework(sha2)", out)
 		}
 	})
 
@@ -279,8 +279,8 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 			Detail:        "REQUEST_CHANGES (round 1/3)",
 		}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkVerifyReview, start, post, true, 3, 1)
-		if out.Action != pipeline.OutcomeRouteToImplement {
-			t.Fatalf("under limit: got %+v, want OutcomeRouteToImplement", out)
+		if out.Action != pipeline.OutcomeReject || out.TargetStage != pipeline.StageImplement {
+			t.Fatalf("under limit: got %+v, want OutcomeReject(implement)", out)
 		}
 		// At in-memory rework limit -> blocks even though ReviewRounds < maxRounds!
 		outLimit := pipeline.VerifyStageOutcome(pipeline.WorkVerifyReview, start, post, true, 3, 3)
@@ -310,8 +310,8 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 	t.Run("VerifyCloseout_DisappearedOrClosedDone_Completes", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 5, Stage: pipeline.StageVerify, OpenPRCount: 1, PRNumber: 50, WorkKind: pipeline.WorkVerifyCloseout}
 		outMissing := pipeline.VerifyStageOutcome(pipeline.WorkVerifyCloseout, start, pipeline.Task{}, false, 3, 0)
-		if outMissing.Action != pipeline.OutcomeCompleteDone || !outMissing.ConfirmedDone {
-			t.Fatalf("closed/disappeared: got %+v, want OutcomeCompleteDone", outMissing)
+		if outMissing.Action != pipeline.OutcomeComplete || !outMissing.ConfirmedDone {
+			t.Fatalf("closed/disappeared: got %+v, want OutcomeComplete", outMissing)
 		}
 		outStillOpen := pipeline.VerifyStageOutcome(pipeline.WorkVerifyCloseout, start, start, true, 3, 0)
 		if outStillOpen.Action != pipeline.OutcomeBlock {
