@@ -20,17 +20,17 @@ auto:
       agent: ""
       model: ""
       effort: ""
-      # timeout: 15m # Optional: per-stage ceiling override (min 1m)
+      # timeout: 10m # Optional: per-stage ceiling override (min 1m; default: design=10m)
     implement:       # Used for both initial implementation and rework fixes
       agent: ""
       model: ""
       effort: ""
-      # timeout: 25m # Optional: per-stage ceiling override (min 1m; defaults: implement=25m, fix=15m)
+      # timeout: 25m # Optional: per-stage ceiling override (min 1m; defaults: implement=25m, rework=15m)
     verify:          # Legacy alias `review` is also accepted for backwards compatibility
       agent: ""
       model: ""
       effort: ""
-      # timeout: 10m # Optional: per-stage ceiling override (min 1m; default: verify=10m)
+      # timeout: 10m # Optional: per-stage ceiling override (min 1m; defaults: review=10m, close=5m)
 
 # Optional: relative dependency directories to CoW-clone in parallel via `andon worktree setup`
 worktree:

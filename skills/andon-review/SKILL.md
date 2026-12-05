@@ -3,9 +3,9 @@ name: andon-review
 description: "AI-native engineering pipeline independent review-stage workflow: perform adversarial review in a fresh clean context free from design/implementation bias against the Issue contract, final PR diff, and empirical or adversarial verification, outputting a structured Blocker/Suggestion PR review."
 ---
 
-# Task Acceptance Review (Review)
+# Task Acceptance Review (Review · Verify Line 2)
 
-Perform independent adversarial review in a fresh, clean context. **Never conduct final review inside the same session that implemented the code.**
+Perform independent adversarial review as the **second line of defense inside the `Verify` (`stage:verify`) stage** of the `Design -> Implement ⇄ Verify -> Done` pipeline, in a fresh, clean context after 1st-line mechanical CI (`andon-ci`). **Never conduct final review inside the same session that implemented the code, and never merge PRs or mutate `state:*`/`stage:*` labels directly.**
 
 ## 1. Clean Inputs & Empirical Verification
 1. Read the authoritative Issue, PR description, and CI snapshot inlined in the task packet first, then inspect the final changes via `gh pr diff`; never trust verbal summaries.
@@ -25,11 +25,13 @@ Inspect in order:
    - Regexes, empty/null inputs, extreme values, malformed inputs, and adversarial boundaries.
 4. **Prevent over-blocking**: Respect Issue `non_goals`; never block merge over out-of-scope items or subjective style preferences.
 
-## 3. Post the PR Review
+## 3. Post the PR Review & Route Outcome
 Submit a structured review via `gh pr review` (binding the review to the commit OID so subsequent rounds auto-detect the incremental diff), strictly categorized:
 - **Same-account repository rule**: If the authenticated `gh` user is the PR author, GitHub rejects `--approve` / `--request-changes`; post directly with `gh pr review <pr#> --comment --body-file <path>` (no need to attempt `--approve` first). `andon pr close` natively parses the structured verdict line from review bodies.
 - **Blocker (blocks merge)**: Violated `invariants`, unmet `acceptance`, real bugs/races, out-of-`scope` edits, or missing critical evidence. Cite exact file locations and reproduction or reasoning.
 - **Suggestion (non-blocking)**: Optional improvements that do not block merge.
-- **Verdict**: Explicitly include a structured verdict line (such as `## Verdict: \`APPROVE\`` or `## Verdict: \`REQUEST_CHANGES\``), and report the verdict and any blockers to the coordinator.
+- **Verdict & stage routing**: Explicitly include a structured verdict line (`## Verdict: \`APPROVE\`` or `## Verdict: \`REQUEST_CHANGES\``) and report the verdict and any blockers to the coordinator:
+  - `REQUEST_CHANGES` routes the task from `stage:verify` back to `stage:implement` for fixes and regression tests (exceeding rework limits transitions the Issue to `state:blocked` until human recovery).
+  - `APPROVE` (bound to current `HEAD`) paired with green CI unlocks closeout via `andon pr close <issue#> <pr#>`, which merges the PR, closes the Issue, and transitions pipeline labels to `state:done` + `stage:done`.
 
 > After fixes for a rejected PR, re-review must run in a fresh clean context; never self-approve inside the implementation session.
