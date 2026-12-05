@@ -4,7 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,14 +43,19 @@ type BoardOptions struct {
 	SubagentBrainRoot    string
 	StartAuto            bool
 	Compact              bool
+	Menubar              bool
+	OnStateChange        func(MenubarProjectState)
 
 	// Optional hooks for deterministic offline testing (default to live Scan, ExecuteItem, git helpers).
-	ScanFn         func(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, error)
-	ExecFn         func(ctx context.Context, cfg *shared.Config, agent AgentSpec, item BoardItem, autoClose bool, logs *LogBuffer) error
-	CheckBranchFn  func(ctx context.Context, repoRoot, devBranch string) BranchCheck
-	SwitchBranchFn func(ctx context.Context, repoRoot, devBranch string) error
-	PlanClearFn    func(ctx context.Context, cfg *shared.Config, openPRBranches map[string]bool) ClearPlan
-	ExecClearFn    func(ctx context.Context, repoRoot string, plan ClearPlan) ClearResult
+	ScanFn               func(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, error)
+	ExecFn               func(ctx context.Context, cfg *shared.Config, agent AgentSpec, item BoardItem, autoClose bool, logs *LogBuffer) error
+	CheckBranchFn        func(ctx context.Context, repoRoot, devBranch string) BranchCheck
+	SwitchBranchFn       func(ctx context.Context, repoRoot, devBranch string) error
+	PlanClearFn          func(ctx context.Context, cfg *shared.Config, openPRBranches map[string]bool) ClearPlan
+	ExecClearFn          func(ctx context.Context, repoRoot string, plan ClearPlan) ClearResult
+	MenubarSocketPath    string
+	MenubarDriverFactory func() MenubarDriver
+	ProgramOptions       []tea.ProgramOption
 }
 
 // Column index constants matching the 4-column Kanban pipeline (Left -> Right).
@@ -101,6 +110,10 @@ type (
 		stage       Stage
 		err         error
 	}
+	// MenubarActionMsg routes a macOS menu bar action (ON/PAUSE/OFF/Refresh) into BoardModel.
+	MenubarActionMsg struct {
+		Action MenubarAction
+	}
 )
 
 // BoardModel implements tea.Model for the read-only-first Andon Kanban board
@@ -129,8 +142,10 @@ type BoardModel struct {
 	history     map[int]*finishedRecord
 	logsByIssue map[int]*LogBuffer
 	fixAttempts map[int]int
-	doneItems   []BoardItem
-	now         time.Time
+	doneItems           []BoardItem
+	now                 time.Time
+	lastMenubarState    MenubarProjectState
+	hasPublishedMenubar bool
 }
 
 // NewBoardModel constructs a Bubble Tea model for the 4-column Andon Kanban board.
@@ -192,12 +207,181 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 	}
 }
 
-// RunBoard launches the interactive 4-column Bubble Tea Kanban whiteboard with mouse support.
+// RunBoard launches the interactive 4-column Bubble Tea Kanban whiteboard with mouse support,
+// optionally attaching the merged macOS menu bar status monitor on darwin.
 func RunBoard(ctx context.Context, opts BoardOptions) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	makeDriver := opts.MenubarDriverFactory
+	if makeDriver == nil {
+		makeDriver = newPlatformMenubarDriver
+	}
+
+	var firstDriver MenubarDriver
+	if opts.Menubar {
+		firstDriver = makeDriver()
+	}
+	if firstDriver == nil {
+		model := NewBoardModel(ctx, opts)
+		progOpts := append([]tea.ProgramOption{
+			tea.WithAltScreen(),
+			tea.WithMouseCellMotion(),
+			tea.WithContext(ctx),
+		}, opts.ProgramOptions...)
+		p := tea.NewProgram(model, progOpts...)
+		_, err := p.Run()
+		return err
+	}
+
+	var (
+		progMu   sync.RWMutex
+		prog     *tea.Program
+		driverMu sync.RWMutex
+		curDrv   = firstDriver
+	)
+	peerCtx, cancelPeer := context.WithCancel(ctx)
+	defer cancelPeer()
+
+	tuiStopped := make(chan struct{})
+	tuiErrCh := make(chan error, 1)
+	promoteCh := make(chan struct{}, 1)
+	demoteCh := make(chan struct{}, 1)
+
+	var peer *MenubarPeer
+	opts.OnStateChange = func(st MenubarProjectState) {
+		if peer != nil {
+			peer.PublishLocalState(st)
+		}
+	}
+
 	model := NewBoardModel(ctx, opts)
-	p := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion(), tea.WithContext(ctx))
-	_, err := p.Run()
-	return err
+	progOpts := append([]tea.ProgramOption{
+		tea.WithAltScreen(),
+		tea.WithMouseCellMotion(),
+		tea.WithContext(ctx),
+	}, opts.ProgramOptions...)
+	p := tea.NewProgram(model, progOpts...)
+	progMu.Lock()
+	prog = p
+	progMu.Unlock()
+
+	peer = NewMenubarPeer(MenubarPeerConfig{
+		SocketPath: opts.MenubarSocketPath,
+		Initial:    model.MenubarState(),
+		OnAction: func(action MenubarAction) {
+			select {
+			case <-tuiStopped:
+				return
+			default:
+			}
+			progMu.RLock()
+			target := prog
+			progMu.RUnlock()
+			if target != nil {
+				go target.Send(MenubarActionMsg{Action: action})
+			}
+		},
+		OnPromote: func() {
+			select {
+			case promoteCh <- struct{}{}:
+			default:
+			}
+		},
+		OnDemote: func() {
+			select {
+			case demoteCh <- struct{}{}:
+			default:
+			}
+		},
+		OnUpdate: func(agg MenubarAggregate) {
+			driverMu.RLock()
+			drv := curDrv
+			driverMu.RUnlock()
+			if drv != nil {
+				drv.Update(BuildMenubarMenuSpec(agg, time.Now()))
+			}
+		},
+	})
+
+	go func() {
+		_, err := p.Run()
+		close(tuiStopped)
+		tuiErrCh <- err
+	}()
+
+	peerDone := make(chan struct{})
+	go func() {
+		defer close(peerDone)
+		peer.Run(peerCtx)
+	}()
+
+	defer func() {
+		cancelPeer()
+		peer.Close()
+		<-peerDone
+	}()
+
+	usedFirst := false
+	for {
+		select {
+		case <-tuiStopped:
+			return <-tuiErrCh
+		case <-promoteCh:
+			var drv MenubarDriver
+			if !usedFirst {
+				usedFirst = true
+				drv = firstDriver
+			} else {
+				drv = makeDriver()
+			}
+			if drv == nil {
+				return <-tuiErrCh
+			}
+			drv.SetOnClick(func(targetID string, action MenubarAction) {
+				peer.DispatchAction(targetID, action)
+			})
+			driverMu.Lock()
+			curDrv = drv
+			driverMu.Unlock()
+
+			drv.Update(BuildMenubarMenuSpec(peer.CurrentAggregate(), time.Now()))
+
+			hostStop := make(chan struct{})
+			go func(activeDrv MenubarDriver) {
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-hostStop:
+						return
+					case <-tuiStopped:
+						activeDrv.Stop()
+						return
+					case <-demoteCh:
+						activeDrv.Stop()
+						return
+					case now := <-ticker.C:
+						if peer.HasActiveWorkers() {
+							activeDrv.Update(BuildMenubarMenuSpec(peer.CurrentAggregate(), now))
+						}
+					}
+				}
+			}(drv)
+
+			runErr := drv.Run(peerCtx)
+			close(hostStop)
+			if runErr != nil {
+				return <-tuiErrCh
+			}
+			select {
+			case <-tuiStopped:
+				return <-tuiErrCh
+			default:
+			}
+		}
+	}
 }
 
 // Init kicks off the initial GitHub scan and periodic UI/refresh tickers.
@@ -245,9 +429,27 @@ func (m *BoardModel) triggerManualRefresh() tea.Cmd {
 	return m.scanCmd(true)
 }
 
-// Update handles Bubble Tea messages (ticks, scans, worker exits, mouse clicks, keys).
+// Update handles Bubble Tea messages (ticks, scans, worker exits, mouse clicks, keys, menu bar actions).
 func (m *BoardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	model, cmd := m.updateInner(msg)
+	m.publishMenubarState()
+	return model, cmd
+}
+
+func (m *BoardModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case MenubarActionMsg:
+		switch msg.Action {
+		case MenubarActionOn:
+			return m, m.setLineState(LineOn)
+		case MenubarActionPause:
+			return m, m.setLineState(LinePause)
+		case MenubarActionOff:
+			return m, m.setLineState(LineOff)
+		case MenubarActionRefresh:
+			return m, m.triggerManualRefresh()
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -882,4 +1084,113 @@ func (m *BoardModel) recordDone(item BoardItem) {
 	item.Stage = StageClose
 	item.Detail = "closed & merged"
 	m.doneItems = append([]BoardItem{item}, m.doneItems...)
+}
+
+// MenubarState captures a serializable snapshot of the board's current live state for the menu bar.
+func (m *BoardModel) MenubarState() MenubarProjectState {
+	repoRoot := "andon"
+	if m.opts.Config != nil && strings.TrimSpace(m.opts.Config.RepoRoot) != "" {
+		repoRoot = m.opts.Config.RepoRoot
+	}
+	repoName := filepath.Base(repoRoot)
+	if repoName == "" || repoName == "." || repoName == string(filepath.Separator) {
+		repoName = "Andon"
+	}
+	pid := os.Getpid()
+	st := MenubarProjectState{
+		ProjectID:  fmt.Sprintf("%s#%d", repoRoot, pid),
+		RepoName:   repoName,
+		RepoRoot:   repoRoot,
+		PID:        pid,
+		LineState:  m.lineState,
+		DevBranch:  m.configuredDevBranch(),
+		StatusNote: m.statusNote,
+		LastErr:    m.lastErr,
+		UpdatedAt:  m.now,
+	}
+
+	if len(m.active) > 0 {
+		nums := make([]int, 0, len(m.active))
+		for num := range m.active {
+			nums = append(nums, num)
+		}
+		sort.Ints(nums)
+		for _, num := range nums {
+			w := m.active[num]
+			lastLog := ""
+			if w.Logs != nil {
+				lines := w.Logs.Lines()
+				for i := len(lines) - 1; i >= 0; i-- {
+					if s := strings.TrimSpace(lines[i]); s != "" {
+						lastLog = s
+						break
+					}
+				}
+			}
+			st.Active = append(st.Active, MenubarWorkerState{
+				IssueNumber: w.Item.IssueNumber,
+				IssueTitle:  w.Item.IssueTitle,
+				Stage:       w.Item.Stage,
+				StartedAt:   w.StartedAt,
+				LastLog:     lastLog,
+			})
+		}
+	}
+
+	blockedSeen := make(map[int]bool)
+	if m.snapshot != nil {
+		for _, it := range m.snapshot.Items {
+			if _, running := m.active[it.IssueNumber]; running {
+				continue
+			}
+			rec := m.history[it.IssueNumber]
+			if it.Stage == StageBlocked || it.Stage == StageInvalid || (rec != nil && rec.Err != "") {
+				reason := it.Detail
+				if rec != nil && rec.Err != "" {
+					reason = rec.Err
+				}
+				st.BlockedItems = append(st.BlockedItems, MenubarBlockedItem{
+					IssueNumber: it.IssueNumber,
+					Title:       it.IssueTitle,
+					Reason:      reason,
+				})
+				blockedSeen[it.IssueNumber] = true
+				continue
+			}
+			if it.Stage == StageReview || it.Stage == StageClose {
+				st.ReviewCount++
+			} else if it.Stage == StageImplement {
+				st.TodoCount++
+			}
+		}
+	}
+	for num, rec := range m.history {
+		if _, running := m.active[num]; running || blockedSeen[num] || rec == nil || rec.Err == "" {
+			continue
+		}
+		st.BlockedItems = append(st.BlockedItems, MenubarBlockedItem{
+			IssueNumber: num,
+			Title:       rec.Item.IssueTitle,
+			Reason:      rec.Err,
+		})
+		blockedSeen[num] = true
+	}
+	sort.Slice(st.BlockedItems, func(i, j int) bool {
+		return st.BlockedItems[i].IssueNumber < st.BlockedItems[j].IssueNumber
+	})
+	st.BlockedCount = len(st.BlockedItems)
+	return st
+}
+
+func (m *BoardModel) publishMenubarState() {
+	if m.opts.OnStateChange == nil {
+		return
+	}
+	st := m.MenubarState()
+	if m.hasPublishedMenubar && menubarStateEqual(st, m.lastMenubarState) {
+		return
+	}
+	m.lastMenubarState = st
+	m.hasPublishedMenubar = true
+	m.opts.OnStateChange(st)
 }

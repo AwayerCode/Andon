@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -25,6 +26,7 @@ func NewAutoCommand() *cobra.Command {
 		dryRun       bool
 		demo         bool
 		compact      bool
+		menubar      = runtime.GOOS == "darwin"
 	)
 
 	cmd := &cobra.Command{
@@ -63,6 +65,7 @@ func NewAutoCommand() *cobra.Command {
 					opts.IdleTimeoutExplicit = true
 				}
 				opts.Compact = compact
+				opts.Menubar = menubar
 				return auto.RunBoard(cmd.Context(), opts)
 			}
 
@@ -141,6 +144,7 @@ func NewAutoCommand() *cobra.Command {
 				IdleTimeoutExplicit:  idleTimeoutExplicit,
 				StartAuto:            false,
 				Compact:              compact,
+				Menubar:              menubar,
 			})
 		},
 	}
@@ -155,6 +159,7 @@ func NewAutoCommand() *cobra.Command {
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Scan live GitHub state and print the dispatch plan as JSON without opening the TUI")
 	cmd.Flags().BoolVar(&demo, "demo", false, "Launch the TUI whiteboard with offline simulated Issues/PRs and workers (zero GitHub/LLM calls)")
 	cmd.Flags().BoolVar(&compact, "compact", false, "Use vertical compact TUI layout (auto-enabled when terminal width < 76 cols)")
+	cmd.Flags().BoolVar(&menubar, "menubar", runtime.GOOS == "darwin", "Attach a merged macOS menu bar status monitor (macOS only; no-op on other platforms)")
 
 	return cmd
 }

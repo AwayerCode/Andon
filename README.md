@@ -44,7 +44,7 @@ andon doctor  # Read-only health check for git/gh, andon.yaml, hook wiring, work
 | Review | `andon task review <issue#> <pr#>` | Generate full or incremental review packet (inlines `andon-review`) |
 | Merge & Close | `andon pr close <issue#> <pr#>` | Verify `APPROVE` + green CI, then merge, close issue, mark Done, clean branch |
 | Guardrails | `andon hook pre-tool-use` | `.agents/hooks.json` PreToolUse gate against raw `gh` bypasses and role violations (OS-native fail-open) |
-| Live Board | `andon auto` | Interactive TUI task whiteboard (`ON`/`PAUSE`/`OFF` + `CLEAR`, dev-branch gate, per-stage models & ceilings, idle-stall watchdog, auto-close on `dev`) |
+| Live Board | `andon auto` | Interactive TUI task whiteboard (`ON`/`PAUSE`/`OFF` + `CLEAR`, dev-branch gate, per-stage models & ceilings, idle-stall watchdog, auto-close on `dev`, merged macOS menu bar companion via `--menubar`) |
 | Status | `andon status [--json]` | Fast read-only table/JSON overview of open Issues, PRs, stages, and scope conflicts |
 | Upgrade | `andon update` | Self-update the CLI binary (SHA256-verified) and sync project `.agents/skills/andon-*` in one step |
 | Clean Up | `andon clear` | Remove project-local `andon.yaml`, `andon-workflow-gate` hook, and 5 `andon-*` skills (preserving unrelated hooks/skills) |
