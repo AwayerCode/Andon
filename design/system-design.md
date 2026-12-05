@@ -11,8 +11,9 @@ Andon/
 ├── .github/workflows/
 │   ├── ci.yml              # PR / main branch checks and 6-platform cross-compilation verification
 │   └── release.yml         # v*.*.* tag release pipeline (Linux/Windows tests, 6-platform static builds, SHA256SUMS, GitHub Release)
-├── design/                 # System design documentation
-│   └── system-design.md
+├── design/                 # System & business model design documentation
+│   ├── system-design.md
+│   └── business-model.md
 ├── source/                 # Pure-Go CLI implementation (thin CLI layer + cohesive domain packages)
 │   ├── main.go             # Minimal entrypoint (signal cancellation -> cli.Execute)
 │   ├── main_darwin.go      # macOS OS Thread 0 lock (runtime.LockOSThread) for AppKit menu bar host
@@ -59,3 +60,109 @@ andon auto [--agent "<cmd>"] [--parallel 2] [--interval 60s] [--max-rounds 3] [-
 - **Per-stage semantic routing, direct role isolation, dual watchdogs, graceful shutdown, WIP telemetry, transient retry & default auto-close**: Each `andon auto` turn executes strictly its current stage directly: `implement` prepares `<tmp>/andon-worktrees/issue-<N>-impl` on `feat/issue-<N>` (propagating gitignored project hook configs and running `andon worktree setup` when `worktree.cloneDirs` is configured) and spawns the implement worker with the `# Task: Implement Issue #<N>` packet (`RoleImplement`); `fix` attaches/fast-forwards `PRHeadRef` in `<tmp>/andon-worktrees/issue-<N>-impl` (propagating gitignored hook configs) and spawns the implement worker with a `# Task: Implement Issue #<N>` fix packet containing the latest `REQUEST_CHANGES` review, failing CI checks, or `CONFLICTING`/`DIRTY` merge-conflict resolution instructions against `branches.dev` (`RoleImplement`); `review` runs directly in `RepoRoot` with the `readonly` `# Task: Review PR #<M>` packet (`RoleReviewReadonly`). Open non-draft PR scopes remain locked against conflicting downstream `implement` dispatches even when a PR's stage is circuit-broken or backing off locally, while transient startup/transport failures (`EOF`, connection reset, TLS handshake, `502`/`503`/`504`, `eligibility check failed`, or sub-15s no-progress startup exits) auto-retry in memory up to 2 times with exponential backoff (`5s`, `15s`) before tripping `blocked` (never retrying watchdog timeouts, circuit-breaker zero-progress exits, or manual `OFF`). Each stage uses its configured `{agent, model, effort}` from `andon.yaml` (`auto.stages.<stage>` inheriting `auto.default`, auto-detecting `agy` -> `claude` -> `codex`, overridden by `--agent` / `ANDON_AGENT`), assembling verified headless + JSONL stream flags automatically and rendering first-hand worker logs in the TUI modal. Worker execution is guarded by two orthogonal watchdogs: (1) an **activity / idle-stall watchdog** (`--idle-timeout` / `auto.idleTimeout`, default `5m`, minimum `30s`) that resets its liveness timer whenever stdout/stderr/stream-json bytes arrive or a tracked sub-agent's transcript grows, terminating genuinely hung workers promptly with a distinct `stalled` error; and (2) **per-stage wall-clock ceilings** defaulting to `implement: 25m`, `fix: 15m`, `review: 10m`, and `close: 5m`, overridable via `auto.stages.<implement|review>.timeout`, `auto.stageTimeout`, and explicit `--stage-timeout` (`close` always capped at `5m`). On watchdog timeout or idle stall, Unix worker process groups (`Setpgid: true`) receive `SIGTERM` with a `15s` graceful shutdown window before Go's `WaitDelay` escalates to `SIGKILL`, while manual `OFF` / TUI exit cancellations enforce a bounded `<= 3s` shutdown (`taskkill /T /F` on Windows). Whenever a write stage (`implement` or `fix`) exits with a timeout or error, a non-blocking worker-goroutine check (`InspectIssueWorktreeWIP`) inspects any matching isolated worktree (`issue-<N>-impl`) live via `git worktree list` / `git status` / `git rev-list` without modifying disk state and surfaces preserved uncommitted file counts, unpushed commit counts, and the worktree path in the log buffer, status footer, and inspection modal so operators can inspect, resume, or intentionally `CLEAR`. Once a PR has a HEAD-bound `APPROVE` and green CI on `branches.dev`, `StageClose` automatically removes any attached isolated worktree and runs `andon pr close` (zero LLM cost, enabled by default; pass `--close=false` or `auto.close: false` to disable). PreToolUse guardrails apply automatically on Antigravity (`.agents/hooks.json`) and on Claude Code when wired in `.claude/settings.json`; hosts without PreToolUse hooks still enforce all hard gates at `andon` CLI entry points.
 - **Merged macOS menu bar companion (`--menubar`)**: Enabled by default on `darwin` (opt-out via `--menubar=false`; no-op on Linux/Windows) and implemented in pure Go (`CGO_ENABLED=0`) via `purego` + AppKit `NSStatusBar` (`NSApplicationActivationPolicyAccessory`, no Dock icon, OS Thread 0 locked in `source/main_darwin.go`). Multiple simultaneous `andon auto` terminals on the same machine coordinate over an ephemeral per-user Unix domain socket in `os.TempDir()` (`andon-menubar-<uid>.sock`, unlinked on exit with zero local state/daemon): one process elects itself Host to render a single notch-safe compact icon (`◎`, `● 2▶`, `● 2▶ 1◎`, `● 1! 2▶`) and dropdown menu with per-project & global `ON`/`PAUSE`/`OFF`/`Refresh` controls (status monitoring & line controls only, no browser URL opening), while peer Clients stream snapshots and receive commands; if the Host exits, a surviving Client automatically promotes to Host.
 - **Minimal footprint**: Thin `source/cli/auto.go` + compact `source/auto/` (`scope.go`, `worktree.go`, `cleanup.go`, `engine.go`, `stream.go`, `proc_unix.go`, `proc_windows.go`, `board.go`, `board_input.go`, `board_view.go`, `board_compact.go`, `demo.go`, `menubar_state.go`, `menubar_ipc.go`, `menubar_darwin.go`, `menubar_other.go` using `bubbletea`, `lipgloss`, and `purego`), depending only on `shared`, `github`, and `task`.
+
+## Target 4-Layer Architecture & Domain-Driven Evolution
+
+> **Status**: Target architecture specification (detailed domain semantics and state machines live in [business-model.md](business-model.md)). The sections above document the current `source/auto/` baseline; the architecture below governs the upcoming migration to `source/pipeline/` + `source/ui/*`.
+
+### Design Principles & Anti-Overengineering Guardrails
+
+1. **Stateless CLI & standalone commands**: Never persist state, cache, or lock files under `.git/` or local directories; any process can be terminated and restarted at any time and reconstruct 100% of external state from GitHub + local Git. Every atomic command and single-stage run executes independently without the auto scheduler.
+2. **Hard separation between pipeline engine and UI observers**: The core orchestration engine has zero UI dependencies (`bubbletea` / `lipgloss` / `purego`) and can attach multiple peer observers/controllers simultaneously (TUI, macOS menu bar, Headless logs/JSONL, or future IDE/Web clients).
+3. **Composable stages without breaking statelessness or safety gates**: Stages implement a uniform runner interface and can be enabled/trimmed via `andon.yaml`, while strictly prohibiting arbitrary local-DB DAG engines or bypassing `APPROVE` + green CI + YAML contract gates.
+4. **Simplicity restraint (borrow clear boundaries, not distributed complexity)**:
+   - Draw clean boundaries from control theory (control plane isolated from HMI observers, fail-safe `Off` default) and distributed control loops (external source of truth, level-triggered sync, idempotent commands), while keeping a minimal single-binary pure-Go implementation.
+   - **Explicit non-goals**: no local state DB, lock files, or background daemon; no heavy simulation/event-sourcing abstraction around the controller loop; no distributed multi-process lock protocol (rely on Git branch/push protection and pre-run live `Scan`); keep `auto.verifyCmd` simple (single deterministic local command, fail fast without multi-turn inner-loop chat).
+
+### Core Business Model (`Pipeline` / `Task` / `Stage`)
+
+Instead of overloading a single `Stage` enum with wait/error states or scattering per-issue runtime state across parallel maps, all orchestration and UI views converge on three orthogonal first-class concepts (full transitions and examples in [business-model.md](business-model.md)):
+
+| Concept | Responsibility | State Machine | Notes |
+| :--- | :--- | :--- | :--- |
+| **`Pipeline`** | Ordered configurable `Stage` sequence + line switch | `Off` / `Pause` / `On` | `Off` stops line & cancels running stages; `Pause` drains running stages without new dispatches; `On` continuously polls & dispatches |
+| **`Task`** | Aggregate root per GitHub Issue (+ optional linked PR) | `New` / `Ready` / `InProgress` / `Blocked` / `Done` | Macro delivery progress uniquely derived from GitHub facts + current `Stage` status |
+| **`Stage`** | Independent pipeline station (`implement` / `review` / `fix` / `close`) | `Pending` / `Ready` / `Waiting` / `Running` / `Passed` / `Failed` | Each station owns its entry rules, `Waiting` reasons (e.g., scope conflict, Draft PR, CI pending), `Signature` progress check, and execution |
+
+> **One-sentence rule**: A `Task` advances step-by-step across the `Stage` sequence defined by `Pipeline`; `Stage` owns micro execution and status, `Task` projects macro progress, and `Pipeline` governs line power and stage composition.
+
+### 4-Layer Architecture
+
+```text
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ Layer 4 · UI Observers / HMI (source/ui/{tui, menubar, headless})           │
+│   Consumes read-only Snapshot { PipelineState, Tasks []Task }               │
+│   Sends idempotent Pipeline commands (SetState / Refresh / Clear)           │
+│   Zero business-state derivation; slow UIs drop stale frames without back-  │
+│   pressuring the engine                                                     │
+└────────────────────────────────────┬────────────────────────────────────────┘
+                                     │ Command API + Subscribe(Snapshot)
+                                     ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ Layer 3 · Pipeline Engine (source/pipeline — zero UI dependencies)          │
+│   1) Business model (Pipeline / Task / Stage) & GitHub Scan derivation      │
+│   2) StageRunner registry (implement / review / fix / close)                │
+│   3) Pure-Go Controller (single-goroutine event loop holding PipelineState  │
+│      and tasks map[int]*Task: sync, scope mutex, watchdogs, retry, circuit  │
+│      breaker via Signature verification)                                    │
+└────────────────────────────────────┬────────────────────────────────────────┘
+                                     │ Calls stateless atomic capabilities
+                                     ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ Layer 2 · Stateless Atomic CLI (source/{github, task, hook, workspace})     │
+│   issue / pr / task / worktree / hook / init / doctor / update / run        │
+│   Deterministic guardrails, contract validation, task packets, CoW setup,   │
+│   PreToolUse isolation, and standalone single-stage execution               │
+└────────────────────────────────────┬────────────────────────────────────────┘
+                                     │ Live Query / Mutation
+                                     ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ Layer 1 · Single Source of Truth (GitHub + Local Git)                       │
+│   GitHub Issues / PRs / Reviews / CI Checks / Projects + Local Git          │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+### Target Package Layout & Unidirectional Dependencies
+
+Splitting `source/auto/` into `source/pipeline/` and `source/ui/*` enforces the zero-UI-dependency boundary at compile time via Go's package graph while preserving `CGO_ENABLED=0` 6-platform static builds:
+
+```text
+shared -> github -> task -> pipeline -> ui/{tui, menubar, headless} -> cli -> main
+```
+
+```text
+source/
+├── pipeline/          # Layer 3 core (zero bubbletea / lipgloss / purego imports)
+│   ├── model.go       #   Pipeline / Task / Stage structs & state machines
+│   ├── scan.go        #   Live GitHub scan -> Task.State & StageStatus derivation
+│   ├── stage.go       #   StageRunner interface + implement / review / fix / close runners
+│   ├── controller.go  #   Single-goroutine Controller loop, watchdogs, retries, Subscribe
+│   ├── scope.go       #   Scope path normalization & prefix conflict detection
+│   ├── worktree.go    #   Isolated worktree lifecycle & WIP telemetry
+│   ├── cleanup.go     #   PlanClear / ExecuteClear
+│   └── stream.go      #   Headless agent JSONL streaming & process-group shutdown
+├── ui/                # Layer 4 peer observers (depend only on source/pipeline)
+│   ├── tui/           #   Bubble Tea 4-column Kanban view & keyboard/mouse bindings
+│   ├── menubar/       #   macOS purego NSStatusBar + multi-project Unix socket IPC
+│   └── headless/      #   Non-TTY structured log / JSONL observer
+└── cli/               # Cobra bindings (`andon auto --ui=...`, `andon run <stage> ...`)
+```
+
+### Key Contracts
+
+- **Engine-to-UI Contract (`pipeline.Controller`)**:
+  - **Concurrency**: Single-goroutine actor loop owns all mutable in-memory state (`PipelineState` + `tasks map[int]*Task`), eliminating scattered mutexes; workers run asynchronously and post results back to the loop.
+  - **Commands (idempotent)**: `SetPipelineState(Off|Pause|On)`, `SwitchToDevAndStart()`, `Refresh()`, `PlanClear()`, `ExecuteClear(plan)`, `Close()`.
+  - **Observation**: `Snapshot() Snapshot` and `Subscribe() (<-chan Snapshot, unsubscribe func())` delivering immutable snapshots with non-blocking latest-frame coalescing.
+  - **Multi-UI CLI**: `andon auto --ui <tui|menubar|headless>` (comma-combinable; `--menubar=false` kept for backwards compatibility): `tui,menubar` (macOS default, peer observers subscribed to the same `Controller` with no `tea.Program.Send` coupling), `menubar` (menu-bar-only mode without occupying a terminal window), and `headless` (non-TTY structured log / JSONL mode for background or external IDE/Web consumers). Defaults to fail-safe `Off` unless `--start` is passed explicitly.
+- **Composable Stages & Standalone Execution**:
+  - **Uniform `StageRunner` interface** (`Name()`, `IsWriteStage()`, `DefaultTimeout()`, `Priority()`, `Run(ctx, req)`) backed by a built-in `StageRegistry` (`implement`, `review`, `fix`, `close`).
+  - **Pipeline customization**: `andon.yaml` `auto.pipeline` trims enabled stages (e.g., `[implement, fix, review, close]`, `[implement, fix, review]`, or `[review]`); optional `auto.verifyCmd` executes a deterministic zero-LLM local command after write stages before push/merge.
+  - **Standalone stage CLI**: `andon run <implement|fix|review|close> <issue#> [--pr <pr#>] [--dry-run] [--json]` reuses `source/pipeline` directly without starting a TUI or polling loop.
+
+### Phased Migration Roadmap (Zero-Rework Sequence)
+
+| Phase | Scope | Rationale |
+| :--- | :--- | :--- |
+| **Phase 1: Domain Model + Engine/UI Decoupling** | Introduce `source/pipeline` (`Pipeline` / `Task` / `Stage` model, internal `StageRunner`, pure-Go `Controller`) and `source/ui/{tui,menubar,headless}` with `andon auto --ui=...`, retiring `source/auto`. | Lands the clean `Snapshot { PipelineState, Tasks []Task }` contract upfront so all UI observers align once with zero Phase 2 rework. Prerequisites `#52`/`#53`/`#54`/`#56` are already merged. |
+| **Phase 2: Composable Pipeline Config + Standalone `andon run`** | Expose `andon.yaml` `auto.pipeline` & optional `auto.verifyCmd`, and add `andon run <stage> <issue#> [--pr <pr#>] [--dry-run] [--json]`. | Purely additive on top of Phase 1's `source/pipeline`. |
