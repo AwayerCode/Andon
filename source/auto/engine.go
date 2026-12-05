@@ -241,7 +241,7 @@ func Scan(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, er
 				}
 			}
 
-			derivePRStage(&item, p, maxRounds)
+			derivePRStage(&item, p, cfg.PR.TargetBranch, maxRounds)
 		default:
 			item.Stage = StageBlocked
 			item.Detail = fmt.Sprintf("%d open PRs linked to Issue #%d", len(linkedPRs), iss.Number)
@@ -281,7 +281,7 @@ func Scan(ctx context.Context, cfg *shared.Config, maxRounds int) (*Snapshot, er
 	return snap, nil
 }
 
-func derivePRStage(item *BoardItem, p github.PRSummary, maxRounds int) {
+func derivePRStage(item *BoardItem, p github.PRSummary, targetBranch string, maxRounds int) {
 	timeline := github.BuildReviewTimeline(p.Reviews, p.Comments)
 	rounds := 0
 	latestVerdict := ""
@@ -295,26 +295,39 @@ func derivePRStage(item *BoardItem, p github.PRSummary, maxRounds int) {
 	}
 	item.ReviewRounds = rounds
 
+	hasMergeConflict := strings.EqualFold(strings.TrimSpace(p.Mergeable), "CONFLICTING") ||
+		strings.EqualFold(strings.TrimSpace(p.MergeStateStatus), "DIRTY")
+
 	approved, _ := github.EvaluateReviewApproval(p.HeadRefOID, p.ReviewDecision, p.Reviews, p.Comments)
 	ci := github.EvaluateCIChecks(p.StatusCheckRollup)
 
-	if approved && ci.OK {
+	if !hasMergeConflict && approved && ci.OK {
 		item.Stage = StageClose
 		item.Detail = "APPROVE + CI green"
 		return
 	}
 
 	requestChangesOnHead := latestVerdict == "REQUEST_CHANGES" && (latestCommit == "" || latestCommit == p.HeadRefOID)
-	if requestChangesOnHead || len(ci.Failed) > 0 {
+	if hasMergeConflict || requestChangesOnHead || len(ci.Failed) > 0 {
 		if rounds >= maxRounds {
 			item.Stage = StageBlocked
 			item.Detail = fmt.Sprintf("reached max review rounds (%d/%d)", rounds, maxRounds)
 			return
 		}
 		item.Stage = StageFix
-		if requestChangesOnHead {
+		switch {
+		case hasMergeConflict:
+			base := strings.TrimSpace(targetBranch)
+			if base == "" {
+				base = strings.TrimSpace(p.BaseRefName)
+			}
+			if base == "" {
+				base = "dev"
+			}
+			item.Detail = fmt.Sprintf("merge conflict with %s (resolve & push)", base)
+		case requestChangesOnHead:
 			item.Detail = fmt.Sprintf("REQUEST_CHANGES (round %d/%d)", rounds, maxRounds)
-		} else {
+		default:
 			item.Detail = ci.Reason
 		}
 		return
@@ -343,9 +356,17 @@ func hasLabel(labels []string, target string) bool {
 	return false
 }
 
+func hasOpenPRScopeLock(it BoardItem) bool {
+	return it.PRNumber > 0 && it.Stage != StageImplement && it.Stage != StageBlocked && it.Stage != StageInvalid
+}
+
 // PlanDispatch selects the next batch of items eligible to run right now, enforcing maxParallel
 // and deterministic scope disjointness across write stages (implement / fix).
 func PlanDispatch(items []BoardItem, activeIssues map[int]bool, activeWriteScopes [][]string, maxParallel int, autoClose bool) []BoardItem {
+	return planDispatch(items, activeIssues, activeWriteScopes, nil, maxParallel, autoClose)
+}
+
+func planDispatch(items []BoardItem, activeIssues map[int]bool, activeWriteScopes, lockedOpenPRScopes [][]string, maxParallel int, autoClose bool) []BoardItem {
 	if maxParallel <= 0 {
 		maxParallel = 1
 	}
@@ -357,12 +378,13 @@ func PlanDispatch(items []BoardItem, activeIssues map[int]bool, activeWriteScope
 	fixWriteScopes := make([][]string, 0, len(activeWriteScopes))
 	fixWriteScopes = append(fixWriteScopes, activeWriteScopes...)
 
-	implementWriteScopes := make([][]string, 0, len(activeWriteScopes))
+	implementWriteScopes := make([][]string, 0, len(activeWriteScopes)+len(lockedOpenPRScopes))
 	implementWriteScopes = append(implementWriteScopes, activeWriteScopes...)
+	implementWriteScopes = append(implementWriteScopes, lockedOpenPRScopes...)
 
 	// Include open PR scopes for items currently in-flight (not StageImplement) to prevent merge conflicts.
 	for _, it := range items {
-		if it.PRNumber > 0 && it.Stage != StageBlocked && it.Stage != StageInvalid {
+		if hasOpenPRScopeLock(it) {
 			implementWriteScopes = append(implementWriteScopes, it.Scope)
 		}
 	}
@@ -615,7 +637,14 @@ func BuildCoordinatorPrompt(cfg *shared.Config, item BoardItem, autoClose bool) 
 	case StageImplement:
 		stageInstruction = fmt.Sprintf("- Execute ONLY the `implement` stage for Issue #%d: run `andon task implement %d`, dispatch an isolated implement sub-agent in an external worktree, verify tests/builds, and open a ready (non-draft) PR targeting `%s` via `andon pr create`. Stop and exit cleanly as soon as the PR is opened — the Andon board will schedule the independent `review` stage using its configured review model.", item.IssueNumber, item.IssueNumber, cfg.PR.TargetBranch)
 	case StageFix:
-		stageInstruction = fmt.Sprintf("- Execute ONLY the `fix` stage for Issue #%d / PR #%d: resolve all `REQUEST_CHANGES` blockers or failing CI checks in an isolated external worktree, verify tests/builds, and push new commit(s) to branch `%s`. Stop and exit cleanly once pushed — the Andon board will schedule incremental re-review.", item.IssueNumber, item.PRNumber, item.PRHeadRef)
+		targetBranch := strings.TrimSpace(cfg.PR.TargetBranch)
+		if targetBranch == "" {
+			targetBranch = strings.TrimSpace(cfg.Branches.Dev)
+		}
+		if targetBranch == "" {
+			targetBranch = "dev"
+		}
+		stageInstruction = fmt.Sprintf("- Execute ONLY the `fix` stage for Issue #%d / PR #%d: resolve all `REQUEST_CHANGES` blockers, failing CI checks, or merge conflicts against `%s` (merge/rebase `origin/%s` and resolve conflicts cleanly) in an isolated external worktree, verify tests/builds, and push new commit(s) to branch `%s`. Stop and exit cleanly once pushed — the Andon board will schedule incremental re-review.", item.IssueNumber, item.PRNumber, targetBranch, targetBranch, item.PRHeadRef)
 	case StageReview:
 		stageInstruction = fmt.Sprintf("- Execute ONLY the `review` stage for Issue #%d / PR #%d: run `andon task review %d %d` and dispatch an independent review sub-agent to post a HEAD-bound structured `APPROVE` or `REQUEST_CHANGES` verdict via `gh pr review`. Do not merge the PR yourself; stop and exit cleanly once the verdict is posted.", item.IssueNumber, item.PRNumber, item.IssueNumber, item.PRNumber)
 	default:
@@ -788,7 +817,7 @@ func BuildFixPacket(ctx context.Context, cfg *shared.Config, item BoardItem) (st
 	lines := []string{
 		fmt.Sprintf("# Task: Implement Issue #%d", item.IssueNumber),
 		"",
-		fmt.Sprintf("- Mode: fix (resolve review blockers / failing CI on PR #%d)", item.PRNumber),
+		fmt.Sprintf("- Mode: fix (resolve review blockers, failing CI, or merge conflicts against `%s` on PR #%d)", baseRef, item.PRNumber),
 		fmt.Sprintf("- Target Issue: #%d (%s)", item.IssueNumber, issueURL),
 		fmt.Sprintf("- Issue Title: %s", issueTitle),
 		fmt.Sprintf("- Target PR: #%d (%s)", item.PRNumber, prURL),
@@ -796,7 +825,7 @@ func BuildFixPacket(ctx context.Context, cfg *shared.Config, item BoardItem) (st
 		fmt.Sprintf("- Current PR HEAD: %s", headOID),
 		fmt.Sprintf("- CI Checks Snapshot: %s", ciSummary),
 		"- Before taking any action, read `AGENTS.md` at the repository root and strictly respect the Issue `scope`, `invariants`, `non_goals`, and `acceptance` below.",
-		fmt.Sprintf("- You are in the isolated external worktree with branch `%s` checked out. Fix every blocker and failing CI check, add a regression test for each defect, run the full test/build suite, commit, and push new commit(s) to `origin %s`. Do NOT create a new PR and do NOT self-review or merge the PR.", headRef, headRef),
+		fmt.Sprintf("- You are in the isolated external worktree with branch `%s` checked out. Resolve any merge conflicts against `origin/%s` (merge or rebase cleanly), fix every blocker and failing CI check, add a regression test for each defect, run the full test/build suite, commit, and push new commit(s) to `origin %s`. Do NOT create a new PR and do NOT self-review or merge the PR.", headRef, baseRef, headRef),
 	}
 
 	if len(ci.Failed) > 0 {

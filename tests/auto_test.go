@@ -3654,3 +3654,734 @@ func TestAuto_BoardWIPPreservationTelemetryAndModal(t *testing.T) {
 		t.Fatalf("expected clean worktree #55 not to render WIP banner/log:\n%s", modal55)
 	}
 }
+
+func pumpBoardWithRetries(t *testing.T, m *auto.BoardModel, initialCmd tea.Cmd, stepTimeout time.Duration) []string {
+	t.Helper()
+	var views []string
+	queue := []tea.Cmd{initialCmd}
+	for steps := 0; len(queue) > 0 && steps < 60; steps++ {
+		cur := queue[0]
+		queue = queue[1:]
+		if cur == nil {
+			continue
+		}
+		ch := make(chan tea.Msg, 1)
+		go func(c tea.Cmd) { ch <- c() }(cur)
+		var msg tea.Msg
+		select {
+		case msg = <-ch:
+		case <-time.After(stepTimeout):
+			continue
+		}
+		if msg == nil {
+			continue
+		}
+		if batch, ok := msg.(tea.BatchMsg); ok {
+			queue = append(queue, batch...)
+			continue
+		}
+		typeName := fmt.Sprintf("%T", msg)
+		if strings.Contains(typeName, "uiTickMsg") || strings.Contains(typeName, "refreshTickMsg") {
+			continue
+		}
+		_, next := m.Update(msg)
+		views = append(views, stripANSIForTest(m.View()))
+		if next != nil {
+			queue = append(queue, next)
+		}
+	}
+	return views
+}
+
+func TestAuto_CircuitBrokenPRPreservesScopeLock(t *testing.T) {
+	cfg := &shared.Config{
+		RepoRoot: t.TempDir(),
+		Branches: shared.BranchesConfig{Dev: "dev"},
+		PR:       shared.PRConfig{TargetBranch: "dev"},
+	}
+
+	t.Run("circuit_broken_open_pr_blocks_overlapping_implement_allows_disjoint", func(t *testing.T) {
+		var mu sync.Mutex
+		runs := make(map[int]int)
+		var done99 atomic.Bool
+
+		m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+			Config:            cfg,
+			Agent:             auto.AgentSpec{Name: "fake-agent"},
+			MaxParallel:       3,
+			MaxRounds:         2,
+			TransientBackoffs: []time.Duration{},
+			CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+				return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+			},
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				items := []auto.BoardItem{
+					{
+						IssueNumber: 50,
+						IssueTitle:  "Open PR whose review failed",
+						PRNumber:    51,
+						PRHeadOID:   "head51",
+						Stage:       auto.StageReview,
+						Scope:       []string{"source/auto"},
+					},
+					{
+						IssueNumber: 52,
+						IssueTitle:  "Overlapping downstream implement",
+						Stage:       auto.StageImplement,
+						Scope:       []string{"source/auto/board.go"},
+					},
+				}
+				if !done99.Load() {
+					items = append(items, auto.BoardItem{
+						IssueNumber: 99,
+						IssueTitle:  "Disjoint implement",
+						Stage:       auto.StageImplement,
+						Scope:       []string{"source/hook"},
+					})
+				}
+				return &auto.Snapshot{RefreshedAt: time.Now(), Items: items}, nil
+			},
+			ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+				mu.Lock()
+				runs[item.IssueNumber]++
+				mu.Unlock()
+				if item.IssueNumber == 50 {
+					// Exit 0 without changing GitHub state -> trips circuit breaker (history[50].Err != "").
+					logs.Append("[tool] read_file: source/auto/board.go")
+					return nil
+				}
+				if item.IssueNumber == 99 {
+					done99.Store(true)
+				}
+				return nil
+			},
+		})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		pumpBoardWithRetries(t, m, startCmd, 200*time.Millisecond)
+
+		// Trigger another refresh while #50 has history[50].Err != "" to verify #52 stays blocked.
+		_, refreshCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+		pumpBoardWithRetries(t, m, refreshCmd, 200*time.Millisecond)
+
+		mu.Lock()
+		got50 := runs[50]
+		got52 := runs[52]
+		got99 := runs[99]
+		mu.Unlock()
+
+		if got50 != 1 {
+			t.Fatalf("expected circuit-broken PR #50 to run once, got %d", got50)
+		}
+		if got52 != 0 {
+			t.Fatalf("expected overlapping StageImplement #52 to remain blocked while PR #51 is open, got %d runs", got52)
+		}
+		if got99 != 1 {
+			t.Fatalf("expected disjoint StageImplement #99 to dispatch normally, got %d runs", got99)
+		}
+	})
+
+	t.Run("retry_backoff_also_preserves_open_pr_scope_lock", func(t *testing.T) {
+		var mu sync.Mutex
+		runs := make(map[int]int)
+		var pr50Done atomic.Bool
+		var pr99Done atomic.Bool
+
+		m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+			Config:            cfg,
+			Agent:             auto.AgentSpec{Name: "fake-agent"},
+			MaxParallel:       3,
+			MaxRounds:         2,
+			TransientBackoffs: []time.Duration{40 * time.Millisecond},
+			CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+				return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+			},
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				items := []auto.BoardItem{
+					{
+						IssueNumber: 50,
+						IssueTitle:  "Transiently failing PR review",
+						PRNumber:    51,
+						PRHeadOID:   "head51",
+						Stage:       auto.StageReview,
+						Scope:       []string{"source/auto"},
+					},
+					{
+						IssueNumber: 52,
+						IssueTitle:  "Overlapping implement",
+						Stage:       auto.StageImplement,
+						Scope:       []string{"source/auto/engine.go"},
+					},
+				}
+				if pr50Done.Load() {
+					items[0].Stage = auto.StageClose
+				}
+				if !pr99Done.Load() {
+					items = append(items, auto.BoardItem{
+						IssueNumber: 99,
+						IssueTitle:  "Disjoint implement",
+						Stage:       auto.StageImplement,
+						Scope:       []string{"source/hook"},
+					})
+				}
+				return &auto.Snapshot{RefreshedAt: time.Now(), Items: items}, nil
+			},
+			ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+				mu.Lock()
+				runs[item.IssueNumber]++
+				n := runs[item.IssueNumber]
+				mu.Unlock()
+				if item.IssueNumber == 50 {
+					if n == 1 {
+						return errors.New(`Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF`)
+					}
+					pr50Done.Store(true)
+					return nil
+				}
+				if item.IssueNumber == 99 {
+					pr99Done.Store(true)
+				}
+				return nil
+			},
+		})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		pumpBoardWithRetries(t, m, startCmd, 200*time.Millisecond)
+
+		mu.Lock()
+		got50, got52, got99 := runs[50], runs[52], runs[99]
+		mu.Unlock()
+		if got50 != 2 {
+			t.Fatalf("expected #50 to retry and succeed (2 runs), got %d", got50)
+		}
+		if got52 != 0 {
+			t.Fatalf("expected #52 to stay locked during #50 retry backoff and until PR closes, got %d", got52)
+		}
+		if got99 != 1 {
+			t.Fatalf("expected #99 to run concurrently, got %d", got99)
+		}
+	})
+
+	t.Run("github_andon_blocked_retains_existing_semantics", func(t *testing.T) {
+		var ran52 atomic.Int32
+		m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+			Config:      cfg,
+			Agent:       auto.AgentSpec{Name: "fake-agent"},
+			MaxParallel: 2,
+			CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+				return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+			},
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				if ran52.Load() > 0 {
+					return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+				}
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 50, PRNumber: 51, Stage: auto.StageBlocked, Scope: []string{"source/auto"}},
+						{IssueNumber: 52, Stage: auto.StageImplement, Scope: []string{"source/auto/board.go"}},
+					},
+				}, nil
+			},
+			ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+				if item.IssueNumber == 52 {
+					ran52.Add(1)
+				}
+				return nil
+			},
+		})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		pumpBoardWithRetries(t, m, startCmd, 200*time.Millisecond)
+		if ran52.Load() != 1 {
+			t.Fatalf("expected StageBlocked #50 not to block #52, got %d runs", ran52.Load())
+		}
+	})
+}
+
+func TestAuto_TransientStartupFailureAutoRetryAndCap(t *testing.T) {
+	cfg := &shared.Config{
+		RepoRoot: t.TempDir(),
+		Branches: shared.BranchesConfig{Dev: "dev"},
+		PR:       shared.PRConfig{TargetBranch: "dev"},
+	}
+
+	t.Run("succeeds_on_second_retry_and_logs_attempts", func(t *testing.T) {
+		var attempts atomic.Int32
+		var done atomic.Bool
+
+		m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+			Config:            cfg,
+			Agent:             auto.AgentSpec{Name: "fake-agent"},
+			MaxParallel:       1,
+			TransientBackoffs: []time.Duration{10 * time.Millisecond, 20 * time.Millisecond},
+			CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+				return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+			},
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				if done.Load() {
+					return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+				}
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 71, IssueTitle: "Transient EOF recovery", Stage: auto.StageImplement, Scope: []string{"source/a"}},
+					},
+				}, nil
+			},
+			ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+				n := attempts.Add(1)
+				switch n {
+				case 1:
+					return errors.New(`Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF`)
+				case 2:
+					logs.Append("[error] eligibility check failed: 503 Service Unavailable")
+					return errors.New("exit status 1")
+				default:
+					logs.Append("completed cleanly")
+					done.Store(true)
+					return nil
+				}
+			},
+		})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		views := pumpBoardWithRetries(t, m, startCmd, 250*time.Millisecond)
+
+		if attempts.Load() != 3 || !done.Load() {
+			t.Fatalf("expected 3 attempts (initial + 2 retries) and success, got attempts=%d done=%v", attempts.Load(), done.Load())
+		}
+		allViews := strings.Join(views, "\n")
+		if strings.Contains(allViews, "ANDON: Issue #71") {
+			t.Fatalf("expected transient retries not to flash permanent ANDON blocked error:\n%s", allViews)
+		}
+	})
+
+	t.Run("exhausts_retry_cap_blocks_and_resets_on_off_to_on", func(t *testing.T) {
+		var attempts atomic.Int32
+		var succeed atomic.Bool
+		var finished atomic.Bool
+
+		m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+			Config:            cfg,
+			Agent:             auto.AgentSpec{Name: "fake-agent"},
+			MaxParallel:       1,
+			TransientBackoffs: []time.Duration{10 * time.Millisecond, 15 * time.Millisecond},
+			CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+				return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+			},
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				if finished.Load() {
+					return &auto.Snapshot{RefreshedAt: time.Now()}, nil
+				}
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 72, IssueTitle: "Persistent EOF", Stage: auto.StageImplement, Scope: []string{"source/b"}},
+					},
+				}, nil
+			},
+			ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+				attempts.Add(1)
+				if succeed.Load() {
+					finished.Store(true)
+					return nil
+				}
+				return errors.New("unexpected EOF")
+			},
+		})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		pumpBoardWithRetries(t, m, startCmd, 250*time.Millisecond)
+
+		if attempts.Load() != 3 {
+			t.Fatalf("expected 3 total attempts (initial + 2 retries) before blocking, got %d", attempts.Load())
+		}
+		if !strings.Contains(stripANSIForTest(m.View()), "blocked") {
+			t.Fatalf("expected #72 to show blocked after retries exhausted:\n%s", stripANSIForTest(m.View()))
+		}
+
+		// Manual refresh must NOT retry once exhausted.
+		_, refreshCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+		pumpBoardWithRetries(t, m, refreshCmd, 250*time.Millisecond)
+		if attempts.Load() != 3 {
+			t.Fatalf("expected exhausted retry lock to persist across refresh, got %d", attempts.Load())
+		}
+
+		// Open modal to verify [retry] log lines are recorded.
+		_, _ = m.Update(tea.MouseMsg{X: 15, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+		modalView := stripANSIForTest(m.View())
+		if !strings.Contains(modalView, "[retry] transient startup failure (attempt 1/2)") ||
+			!strings.Contains(modalView, "[retry] transient startup failure (attempt 2/2)") {
+			t.Fatalf("expected retry attempt log lines in modal:\n%s", modalView)
+		}
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+		// Toggle OFF -> ON resets retry counters and failure locks.
+		succeed.Store(true)
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+		_, retryOnCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		pumpBoardWithRetries(t, m, retryOnCmd, 250*time.Millisecond)
+		if attempts.Load() != 4 || !finished.Load() {
+			t.Fatalf("expected OFF->ON to clear retry lock and run attempt 4, got attempts=%d finished=%v", attempts.Load(), finished.Load())
+		}
+	})
+
+	t.Run("github_state_change_resets_retry_counter", func(t *testing.T) {
+		head := "head-v1"
+		var attempts atomic.Int32
+		m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+			Config:            cfg,
+			Agent:             auto.AgentSpec{Name: "fake-agent"},
+			MaxParallel:       1,
+			TransientBackoffs: []time.Duration{400 * time.Millisecond, 10 * time.Millisecond},
+			InspectWIPFn: func(_ context.Context, _ string, _ int, _ string) *auto.WorktreeWIP {
+				return nil
+			},
+			CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+				return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+			},
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items: []auto.BoardItem{
+						{IssueNumber: 73, PRNumber: 173, PRHeadOID: head, Stage: auto.StageFix, Scope: []string{"source/c"}},
+					},
+				}, nil
+			},
+			ExecFn: func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+				attempts.Add(1)
+				return errors.New("connection reset by peer")
+			},
+		})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+
+		// Start line: attempt #1 runs and fails transiently -> enters 400ms backoff (1/2 used).
+		// Use an 80ms step timeout so the 400ms retryTickCmd does not fire yet before the GitHub state change.
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		pumpBoardWithRetries(t, m, startCmd, 80*time.Millisecond)
+		if attempts.Load() != 1 {
+			t.Fatalf("expected 1 initial attempt before backoff expires, got %d", attempts.Load())
+		}
+
+		// GitHub state changes (new HEAD) -> refresh clears retry state & immediately runs a fresh 3-attempt cycle!
+		head = "head-v2"
+		_, refreshCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+		pumpBoardWithRetries(t, m, refreshCmd, 600*time.Millisecond)
+		if attempts.Load() != 4 {
+			t.Fatalf("expected GitHub state change to reset retry counter and allow 3 fresh attempts (total 4), got %d", attempts.Load())
+		}
+	})
+
+	t.Run("deterministic_failures_do_not_retry", func(t *testing.T) {
+		runOnceExpectNoRetry := func(name string, stage auto.Stage, timeout time.Duration, execFn func(context.Context, *shared.Config, auto.AgentSpec, auto.BoardItem, bool, *auto.LogBuffer) error) {
+			t.Helper()
+			var runs atomic.Int32
+			m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+				Config:            cfg,
+				Agent:             auto.AgentSpec{Name: "fake-agent"},
+				MaxParallel:       1,
+				AutoClose:         true,
+				StageTimeout:      timeout,
+				TransientBackoffs: []time.Duration{10 * time.Millisecond, 10 * time.Millisecond},
+				CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+					return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+				},
+				ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+					return &auto.Snapshot{
+						RefreshedAt: time.Now(),
+						Items: []auto.BoardItem{
+							{IssueNumber: 74, PRNumber: 174, PRHeadOID: "h74", Stage: stage, Scope: []string{"source/d"}},
+						},
+					}, nil
+				},
+				ExecFn: func(ctx context.Context, c *shared.Config, a auto.AgentSpec, it auto.BoardItem, ac bool, l *auto.LogBuffer) error {
+					runs.Add(1)
+					return execFn(ctx, c, a, it, ac, l)
+				},
+			})
+			_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+			if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+				_, _ = m.Update(bm[0]())
+			}
+			_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+			pumpBoardWithRetries(t, m, startCmd, 200*time.Millisecond)
+			if runs.Load() != 1 {
+				t.Fatalf("%s: expected 1 run (no auto-retry), got %d", name, runs.Load())
+			}
+		}
+
+		runOnceExpectNoRetry("watchdog_timeout", auto.StageImplement, 30*time.Millisecond, func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		runOnceExpectNoRetry("tool_progress_failure", auto.StageImplement, time.Second, func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+			logs.Append("[15:04:05] [tool] run_command: go test")
+			return errors.New("exit status 1")
+		})
+		runOnceExpectNoRetry("circuit_breaker_exit0", auto.StageReview, time.Second, func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+			return nil
+		})
+		runOnceExpectNoRetry("stage_close_eof", auto.StageClose, time.Second, func(_ context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+			return errors.New("EOF")
+		})
+	})
+
+	t.Run("manual_line_off_does_not_retry", func(t *testing.T) {
+		var runs atomic.Int32
+		started := make(chan struct{}, 1)
+		m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+			Config:            cfg,
+			Agent:             auto.AgentSpec{Name: "fake-agent"},
+			MaxParallel:       1,
+			TransientBackoffs: []time.Duration{10 * time.Millisecond},
+			CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+				return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+			},
+			ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+				return &auto.Snapshot{
+					RefreshedAt: time.Now(),
+					Items:       []auto.BoardItem{{IssueNumber: 75, Stage: auto.StageImplement, Scope: []string{"source/e"}}},
+				}, nil
+			},
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, _ auto.BoardItem, _ bool, _ *auto.LogBuffer) error {
+				runs.Add(1)
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		if bm, ok := m.Init()().(tea.BatchMsg); ok && len(bm) > 0 && bm[0] != nil {
+			_, _ = m.Update(bm[0]())
+		}
+		_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+		workerDoneCh := make(chan tea.Msg, 4)
+		if bm, ok := startCmd().(tea.BatchMsg); ok {
+			for _, c := range bm {
+				if c == nil {
+					continue
+				}
+				go func(cmd tea.Cmd) {
+					if msg := cmd(); msg != nil {
+						workerDoneCh <- msg
+					}
+				}(c)
+			}
+		}
+		<-started
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'3'}})
+		var doneMsg tea.Msg
+		for {
+			msg := <-workerDoneCh
+			if strings.Contains(fmt.Sprintf("%T", msg), "workerDoneMsg") {
+				doneMsg = msg
+				break
+			}
+		}
+		_, next := m.Update(doneMsg)
+		if next != nil {
+			t.Fatalf("expected no retry cmd after manual OFF cancellation")
+		}
+		if runs.Load() != 1 {
+			t.Fatalf("expected 1 run on manual OFF, got %d", runs.Load())
+		}
+	})
+
+	t.Run("transient_classifier_boundaries", func(t *testing.T) {
+		noTools := &auto.LogBuffer{}
+		noTools.Append("─── [implement] agy ───")
+		noTools.Append("Spawning coordinator (agy) in /repo/eof-502")
+
+		withTools := &auto.LogBuffer{}
+		withTools.Append("─── [implement] agy ───")
+		withTools.Append("[15:04:05] $ go test ./...")
+
+		withPriorStageTools := &auto.LogBuffer{}
+		withPriorStageTools.Append("─── [implement] agy ───")
+		withPriorStageTools.Append("[15:04:05] [tool] run_command: go test")
+		withPriorStageTools.Append("─── [review] agy ───")
+		withPriorStageTools.Append("Spawning coordinator (agy) in /repo")
+
+		withLogMarker := &auto.LogBuffer{}
+		withLogMarker.Append("─── [implement] agy ───")
+		withLogMarker.Append("[error] net/http: TLS handshake timeout")
+
+		cases := []struct {
+			name    string
+			stage   auto.Stage
+			elapsed time.Duration
+			err     error
+			logs    *auto.LogBuffer
+			want    bool
+		}{
+			{"eof_err_fast", auto.StageImplement, 2 * time.Second, errors.New("loadCodeAssist: EOF"), noTools, true},
+			{"connection_reset_30s", auto.StageReview, 30 * time.Second, errors.New("read: connection reset by peer"), withTools, true},
+			{"broken_pipe", auto.StageFix, 10 * time.Second, errors.New("write: broken pipe"), withTools, true},
+			{"tls_handshake_in_logs", auto.StageImplement, 20 * time.Second, errors.New("exit status 1"), withLogMarker, true},
+			{"io_timeout", auto.StageImplement, 5 * time.Second, errors.New("i/o timeout"), withTools, true},
+			{"temporary_failure", auto.StageImplement, 5 * time.Second, errors.New("temporary failure in name resolution"), withTools, true},
+			{"http_502", auto.StageImplement, 5 * time.Second, errors.New("502 Bad Gateway"), withTools, true},
+			{"http_503", auto.StageImplement, 5 * time.Second, errors.New("HTTP 503"), withTools, true},
+			{"http_504", auto.StageImplement, 5 * time.Second, errors.New("504 Gateway Timeout"), withTools, true},
+			{"eligibility_check_failed", auto.StageImplement, 5 * time.Second, errors.New("eligibility check failed"), withTools, true},
+			{"dial_tcp", auto.StageImplement, 5 * time.Second, errors.New("dial tcp 1.2.3.4:443: connect: refused"), withTools, true},
+			{"http2_lost", auto.StageImplement, 5 * time.Second, errors.New("http2: client connection lost"), withTools, true},
+			{"marker_past_45s", auto.StageImplement, 46 * time.Second, errors.New("unexpected EOF"), withTools, false},
+			{"sub_15s_no_progress", auto.StageImplement, 10 * time.Second, errors.New("exit status 1"), noTools, true},
+			{"prior_stage_tools_ignored_for_new_stage", auto.StageReview, 3 * time.Second, errors.New("exit status 1"), withPriorStageTools, true},
+			{"sub_15s_with_tools_deterministic", auto.StageImplement, 3 * time.Second, errors.New("exit status 1"), withTools, false},
+			{"sustained_past_15s_deterministic", auto.StageImplement, 16 * time.Second, errors.New("exit status 1"), noTools, false},
+			{"hereof_not_eof", auto.StageImplement, 20 * time.Second, errors.New("terms hereof violated"), withTools, false},
+			{"watchdog_timed_out", auto.StageImplement, 2 * time.Second, errors.New("stage implement timed out after 25m"), noTools, false},
+			{"watchdog_stalled", auto.StageImplement, 2 * time.Second, errors.New("stage implement stalled (no activity for 5m)"), noTools, false},
+			{"context_deadline_exceeded", auto.StageImplement, 2 * time.Second, context.DeadlineExceeded, noTools, false},
+			{"stage_close_excluded", auto.StageClose, 1 * time.Second, errors.New("EOF"), noTools, false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := auto.IsTransientStartupFailure(tc.stage, tc.elapsed, tc.err, tc.logs); got != tc.want {
+					t.Fatalf("IsTransientStartupFailure(%q, %v, %v) = %v, want %v", tc.stage, tc.elapsed, tc.err, got, tc.want)
+				}
+			})
+		}
+	})
+}
+
+func TestAuto_ConflictingPRRoutesToStageFix(t *testing.T) {
+	repoRoot, cfg := setupTestRepo(t)
+
+	validIssueBody := func(scope string) string {
+		return "```yaml\nscope: [" + scope + "]\ninvariants: [keep]\nnon_goals: [none]\nacceptance: [pass]\n```\nDetails"
+	}
+	prBody := func(issueNum string) string {
+		return "```yaml\nissue: \"#" + issueNum + "\"\ndeviations: none\nevidence: [make test]\n```\nPR body"
+	}
+
+	issuesPayload, _ := json.Marshal([]map[string]any{
+		{"number": 201, "title": "Approved green but CONFLICTING", "body": validIssueBody("source/a"), "url": "https://gh/i/201", "state": "OPEN"},
+		{"number": 202, "title": "Approved green with DIRTY state", "body": validIssueBody("source/b"), "url": "https://gh/i/202", "state": "OPEN"},
+		{"number": 203, "title": "Approved green with UNKNOWN mergeable", "body": validIssueBody("source/c"), "url": "https://gh/i/203", "state": "OPEN"},
+		{"number": 204, "title": "Pending CI but CONFLICTING", "body": validIssueBody("source/d"), "url": "https://gh/i/204", "state": "OPEN"},
+		{"number": 205, "title": "Max rounds exceeded with CONFLICTING", "body": validIssueBody("source/e"), "url": "https://gh/i/205", "state": "OPEN"},
+	})
+
+	prsPayload, _ := json.Marshal([]map[string]any{
+		{
+			"number": 301, "title": "PR 301", "body": prBody("201"), "url": "https://gh/p/301", "state": "OPEN",
+			"isDraft": false, "baseRefName": "dev", "headRefName": "feat/201", "headRefOid": "1111aaaa",
+			"reviewDecision": "APPROVED", "mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
+			"reviews":           []map[string]any{{"state": "APPROVED", "submittedAt": "2026-01-01T00:00:00Z", "commit": map[string]string{"oid": "1111aaaa"}}},
+			"statusCheckRollup": []map[string]any{{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}},
+		},
+		{
+			"number": 302, "title": "PR 302", "body": prBody("202"), "url": "https://gh/p/302", "state": "OPEN",
+			"isDraft": false, "baseRefName": "dev", "headRefName": "feat/202", "headRefOid": "2222bbbb",
+			"reviewDecision": "APPROVED", "mergeable": "UNKNOWN", "mergeStateStatus": "DIRTY",
+			"reviews":           []map[string]any{{"state": "APPROVED", "submittedAt": "2026-01-01T00:00:00Z", "commit": map[string]string{"oid": "2222bbbb"}}},
+			"statusCheckRollup": []map[string]any{{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}},
+		},
+		{
+			"number": 303, "title": "PR 303", "body": prBody("203"), "url": "https://gh/p/303", "state": "OPEN",
+			"isDraft": false, "baseRefName": "dev", "headRefName": "feat/203", "headRefOid": "3333cccc",
+			"reviewDecision": "APPROVED", "mergeable": "UNKNOWN", "mergeStateStatus": "UNKNOWN",
+			"reviews":           []map[string]any{{"state": "APPROVED", "submittedAt": "2026-01-01T00:00:00Z", "commit": map[string]string{"oid": "3333cccc"}}},
+			"statusCheckRollup": []map[string]any{{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}},
+		},
+		{
+			"number": 304, "title": "PR 304", "body": prBody("204"), "url": "https://gh/p/304", "state": "OPEN",
+			"isDraft": false, "baseRefName": "dev", "headRefName": "feat/204", "headRefOid": "4444dddd",
+			"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
+			"statusCheckRollup": []map[string]any{{"name": "ci", "status": "IN_PROGRESS"}},
+		},
+		{
+			"number": 305, "title": "PR 305", "body": prBody("205"), "url": "https://gh/p/305", "state": "OPEN",
+			"isDraft": false, "baseRefName": "dev", "headRefName": "feat/205", "headRefOid": "5555eeee",
+			"mergeable": "CONFLICTING", "mergeStateStatus": "DIRTY",
+			"reviews": []map[string]any{
+				{"state": "CHANGES_REQUESTED", "submittedAt": "2026-01-01T00:00:00Z", "commit": map[string]string{"oid": "55550001"}},
+				{"state": "CHANGES_REQUESTED", "submittedAt": "2026-01-02T00:00:00Z", "commit": map[string]string{"oid": "55550002"}},
+				{"state": "CHANGES_REQUESTED", "submittedAt": "2026-01-03T00:00:00Z", "commit": map[string]string{"oid": "5555eeee"}},
+			},
+		},
+	})
+
+	var prListJSONFields string
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		if name == "git" && len(args) >= 2 && args[0] == "rev-parse" {
+			return repoRoot, "", nil
+		}
+		if name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "list" {
+			return string(issuesPayload), "", nil
+		}
+		if name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "list" {
+			for i := 0; i < len(args)-1; i++ {
+				if args[i] == "--json" {
+					prListJSONFields = args[i+1]
+				}
+			}
+			return string(prsPayload), "", nil
+		}
+		return "", "", errors.New("unexpected command: " + name)
+	})
+	defer restore()
+
+	snap, err := auto.Scan(context.Background(), cfg, 3)
+	if err != nil {
+		t.Fatalf("Scan failed: %v", err)
+	}
+	if !strings.Contains(prListJSONFields, "mergeable") || !strings.Contains(prListJSONFields, "mergeStateStatus") {
+		t.Fatalf("expected gh pr list --json to query mergeable and mergeStateStatus, got %q", prListJSONFields)
+	}
+
+	byIssue := make(map[int]auto.BoardItem, len(snap.Items))
+	for _, it := range snap.Items {
+		byIssue[it.IssueNumber] = it
+	}
+
+	for _, num := range []int{201, 202, 204} {
+		it := byIssue[num]
+		if it.Stage != auto.StageFix {
+			t.Fatalf("issue #%d stage = %q, want %q (detail=%q)", num, it.Stage, auto.StageFix, it.Detail)
+		}
+		if !strings.Contains(it.Detail, "merge conflict with dev") {
+			t.Fatalf("issue #%d expected merge conflict detail, got %q", num, it.Detail)
+		}
+	}
+	if byIssue[203].Stage != auto.StageClose {
+		t.Fatalf("issue #203 with UNKNOWN mergeable should stay StageClose, got %q (%q)", byIssue[203].Stage, byIssue[203].Detail)
+	}
+	if byIssue[205].Stage != auto.StageBlocked {
+		t.Fatalf("issue #205 at maxRounds with CONFLICTING should route to StageBlocked, got %q", byIssue[205].Stage)
+	}
+
+	prompt, err := auto.BuildCoordinatorPrompt(cfg, byIssue[201], true)
+	if err != nil {
+		t.Fatalf("BuildCoordinatorPrompt(StageFix) failed: %v", err)
+	}
+	if !strings.Contains(prompt, "merge conflicts against `dev`") || !strings.Contains(prompt, "origin/dev") {
+		t.Fatalf("expected StageFix coordinator prompt to instruct resolving merge conflicts against dev:\n%s", prompt)
+	}
+}

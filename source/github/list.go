@@ -35,6 +35,8 @@ type PRSummary struct {
 	HeadRefName       string              `json:"headRefName"`
 	HeadRefOID        string              `json:"headRefOid"`
 	ReviewDecision    string              `json:"reviewDecision"`
+	Mergeable         string              `json:"mergeable"`
+	MergeStateStatus  string              `json:"mergeStateStatus"`
 	Labels            []ghLabel           `json:"labels"`
 	Reviews           []ReviewRecord      `json:"reviews"`
 	Comments          []ReviewRecord      `json:"comments"`
@@ -60,5 +62,5 @@ func ListOpenIssues(ctx context.Context, cfg *shared.Config) ([]IssueSummary, er
 func ListOpenPRs(ctx context.Context, cfg *shared.Config) ([]PRSummary, error) {
 	return shared.RunJSON[[]PRSummary](ctx, cfg.RepoRoot, "gh",
 		"pr", "list", "--state", "open", "--base", cfg.PR.TargetBranch, "--limit", strconv.Itoa(ListLimit),
-		"--json", "number,title,body,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,labels,reviews,comments,statusCheckRollup")
+		"--json", "number,title,body,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,mergeable,mergeStateStatus,labels,reviews,comments,statusCheckRollup")
 }

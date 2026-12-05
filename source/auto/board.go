@@ -56,6 +56,7 @@ type BoardOptions struct {
 	InspectWIPFn         func(ctx context.Context, repoRoot string, issueNumber int, prBranch string) *WorktreeWIP
 	MenubarSocketPath    string
 	MenubarDriverFactory func() MenubarDriver
+	TransientBackoffs    []time.Duration // optional backoff schedule for transient startup failures; nil defaults to [5s, 15s]
 	ProgramOptions       []tea.ProgramOption
 }
 
@@ -96,11 +97,23 @@ func progressSignature(it BoardItem) string {
 	return fmt.Sprintf("%s|%d|%s|%d", it.Stage, it.PRNumber, it.PRHeadOID, it.ReviewRounds)
 }
 
+type retryState struct {
+	attempts int
+	startSig string
+	retryAt  time.Time
+	retryID  uint64
+}
+
 type (
 	uiTickMsg      time.Time
 	refreshTickMsg struct {
 		gen uint64
 		at  time.Time
+	}
+	retryTickMsg struct {
+		issueNumber int
+		id          uint64
+		at          time.Time
 	}
 	scanResultMsg struct {
 		snap   *Snapshot
@@ -145,6 +158,8 @@ type BoardModel struct {
 	history     map[int]*finishedRecord
 	logsByIssue map[int]*LogBuffer
 	fixAttempts map[int]int
+	retries     map[int]*retryState
+	retrySeq    uint64
 	doneItems           []BoardItem
 	now                 time.Time
 	lastMenubarState    MenubarProjectState
@@ -209,6 +224,7 @@ func NewBoardModel(ctx context.Context, opts BoardOptions) *BoardModel {
 		history:     make(map[int]*finishedRecord),
 		logsByIssue: make(map[int]*LogBuffer),
 		fixAttempts: make(map[int]int),
+		retries:     make(map[int]*retryState),
 		now:         time.Now(),
 	}
 }
@@ -415,6 +431,12 @@ func refreshTickCmd(interval time.Duration, gen uint64) tea.Cmd {
 	})
 }
 
+func retryTickCmd(issueNumber int, id uint64, delay time.Duration) tea.Cmd {
+	return tea.Tick(delay, func(t time.Time) tea.Msg {
+		return retryTickMsg{issueNumber: issueNumber, id: id, at: t}
+	})
+}
+
 func (m *BoardModel) scanCmd(manual bool) tea.Cmd {
 	cfg := m.opts.Config
 	maxRounds := m.opts.MaxRounds
@@ -479,6 +501,15 @@ func (m *BoardModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.scanning = true
 		return m, tea.Batch(m.scanCmd(false), refreshTickCmd(m.opts.Interval, m.pollGen))
 
+	case retryTickMsg:
+		if st, ok := m.retries[msg.issueNumber]; ok && st.retryID == msg.id {
+			st.retryAt = time.Time{}
+		}
+		if m.lineState != LineOn {
+			return m, nil
+		}
+		return m, tea.Batch(m.autoDispatchCmds()...)
+
 	case scanResultMsg:
 		m.scanning = false
 		if msg.err != nil {
@@ -511,6 +542,39 @@ func (m *BoardModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if w.Cancel != nil {
 			w.Cancel()
 		}
+		elapsed := time.Since(w.StartedAt)
+		if msg.err != nil {
+			backoffs := m.effectiveTransientBackoffs()
+			st := m.retries[msg.issueNumber]
+			attempts := 0
+			if st != nil {
+				attempts = st.attempts
+			}
+			if m.lineState == LineOn && m.ctx.Err() == nil && attempts < len(backoffs) && IsTransientStartupFailure(msg.stage, elapsed, msg.err, w.Logs) {
+				attempt := attempts + 1
+				delay := backoffs[attempts]
+				m.retrySeq++
+				retryID := m.retrySeq
+				if m.retries == nil {
+					m.retries = make(map[int]*retryState)
+				}
+				if st == nil {
+					st = &retryState{}
+					m.retries[msg.issueNumber] = st
+				}
+				st.attempts = attempt
+				st.startSig = w.StartSignature
+				st.retryAt = time.Now().Add(delay)
+				st.retryID = retryID
+				if w.Logs != nil {
+					w.Logs.Append(fmt.Sprintf("[retry] transient startup failure (attempt %d/%d); retrying in %s: %v", attempt, len(backoffs), delay, msg.err))
+				}
+				m.statusNote = fmt.Sprintf("Retry %d/%d for Issue #%d (%s) in %s", attempt, len(backoffs), msg.issueNumber, msg.stage, delay)
+				cmds := append(m.autoDispatchCmds(), retryTickCmd(msg.issueNumber, retryID, delay))
+				return m, tea.Batch(cmds...)
+			}
+		}
+
 		rec := &finishedRecord{
 			Item:           w.Item,
 			Stage:          msg.stage,
@@ -521,6 +585,7 @@ func (m *BoardModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			Logs:           w.Logs,
 		}
 		if msg.err != nil {
+			delete(m.retries, msg.issueNumber)
 			rec.Err = msg.err.Error()
 			if msg.wip != nil {
 				m.statusNote = fmt.Sprintf("ANDON: Issue #%d (%s) failed — WIP: %d dirty, %d unpushed (%s)",
@@ -529,6 +594,7 @@ func (m *BoardModel) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.statusNote = fmt.Sprintf("ANDON: Issue #%d (%s) failed: %v", msg.issueNumber, msg.stage, msg.err)
 			}
 		} else {
+			delete(m.retries, msg.issueNumber)
 			rec.CheckPending = true
 			if msg.stage == StageFix {
 				m.fixAttempts[msg.issueNumber]++
@@ -698,6 +764,7 @@ func (m *BoardModel) confirmClear() tea.Cmd {
 	m.history = make(map[int]*finishedRecord)
 	m.logsByIssue = make(map[int]*LogBuffer)
 	m.fixAttempts = make(map[int]int)
+	m.retries = make(map[int]*retryState)
 	m.doneItems = nil
 	m.lastErr = ""
 	m.consecutiveScanErrs = 0
@@ -966,6 +1033,7 @@ func (m *BoardModel) resetFailureLocks() {
 		rec.CheckPending = false
 	}
 	clear(m.fixAttempts)
+	clear(m.retries)
 }
 
 // reconcileHistoryWithSnapshot enforces two safety invariants after each GitHub scan:
@@ -1021,6 +1089,22 @@ func (m *BoardModel) reconcileHistoryWithSnapshot(snap *Snapshot) {
 			}
 		}
 	}
+	for num, st := range m.retries {
+		it, stillOpen := byIssue[num]
+		if !stillOpen || (st.startSig != "" && progressSignature(it) != st.startSig) {
+			delete(m.retries, num)
+		}
+	}
+}
+
+func (m *BoardModel) isDispatchBlocked(issueNumber int, now time.Time) bool {
+	if rec, ok := m.history[issueNumber]; ok && rec.Err != "" {
+		return true
+	}
+	if st, ok := m.retries[issueNumber]; ok && !st.retryAt.IsZero() && now.Before(st.retryAt) {
+		return true
+	}
+	return false
 }
 
 func (m *BoardModel) autoDispatchCmds() []tea.Cmd {
@@ -1036,15 +1120,20 @@ func (m *BoardModel) autoDispatchCmds() []tea.Cmd {
 		}
 	}
 
+	var lockedOpenPRScopes [][]string
 	candidates := make([]BoardItem, 0, len(m.snapshot.Items))
+	now := time.Now()
 	for _, it := range m.snapshot.Items {
-		if rec, ok := m.history[it.IssueNumber]; ok && rec.Err != "" {
+		if m.isDispatchBlocked(it.IssueNumber, now) {
+			if hasOpenPRScopeLock(it) {
+				lockedOpenPRScopes = append(lockedOpenPRScopes, it.Scope)
+			}
 			continue
 		}
 		candidates = append(candidates, it)
 	}
 
-	batch := PlanDispatch(candidates, activeIssues, activeWriteScopes, m.opts.MaxParallel, m.opts.AutoClose)
+	batch := planDispatch(candidates, activeIssues, activeWriteScopes, lockedOpenPRScopes, m.opts.MaxParallel, m.opts.AutoClose)
 	var cmds []tea.Cmd
 	for _, it := range batch {
 		if cmd := m.launchItem(it); cmd != nil {
@@ -1052,6 +1141,165 @@ func (m *BoardModel) autoDispatchCmds() []tea.Cmd {
 		}
 	}
 	return cmds
+}
+
+var defaultTransientBackoffs = []time.Duration{5 * time.Second, 15 * time.Second}
+
+func (m *BoardModel) effectiveTransientBackoffs() []time.Duration {
+	if m.opts.TransientBackoffs != nil {
+		return m.opts.TransientBackoffs
+	}
+	return defaultTransientBackoffs
+}
+
+const (
+	transientNoProgressStartupWindow = 15 * time.Second
+	transientMarkerWindow            = 45 * time.Second
+)
+
+var transientLogMarkers = []string{
+	"unexpected eof",
+	"connection reset",
+	"broken pipe",
+	"tls handshake",
+	"i/o timeout",
+	"temporary failure",
+	"502 bad gateway",
+	"503 service unavailable",
+	"504 gateway timeout",
+	"http 502",
+	"http 503",
+	"http 504",
+	"status 502",
+	"status 503",
+	"status 504",
+	"error 502",
+	"error 503",
+	"error 504",
+	"eligibility check failed",
+	"dial tcp",
+	"http2: client connection lost",
+}
+
+// IsTransientStartupFailure reports whether a worker error looks like an immediate
+// transport/startup failure eligible for bounded auto-retry rather than a deterministic failure.
+func IsTransientStartupFailure(stage Stage, elapsed time.Duration, err error, logs *LogBuffer) bool {
+	if stage == StageClose || err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	errLower := strings.ToLower(err.Error())
+	if strings.Contains(errLower, "timed out") ||
+		strings.Contains(errLower, "stalled") ||
+		strings.Contains(errLower, "deadline exceeded") {
+		return false
+	}
+
+	var attemptLines []string
+	if logs != nil {
+		all := logs.Lines()
+		startIdx := 0
+		for i := len(all) - 1; i >= 0; i-- {
+			if strings.HasPrefix(all[i], "─── [") {
+				startIdx = i + 1
+				break
+			}
+		}
+		attemptLines = all[startIdx:]
+	}
+
+	hasTransientMarker := containsTransientMarker(errLower, true)
+	if !hasTransientMarker && len(attemptLines) > 0 {
+		tailStart := len(attemptLines) - 15
+		if tailStart < 0 {
+			tailStart = 0
+		}
+		for _, line := range attemptLines[tailStart:] {
+			if strings.HasPrefix(line, "Spawning coordinator ") {
+				continue
+			}
+			if containsTransientMarker(strings.ToLower(line), false) {
+				hasTransientMarker = true
+				break
+			}
+		}
+	}
+	if hasTransientMarker && elapsed < transientMarkerWindow {
+		return true
+	}
+
+	if elapsed < transientNoProgressStartupWindow && !hasWorkerToolProgress(logs, attemptLines) {
+		return true
+	}
+	return false
+}
+
+func containsTransientMarker(lower string, allowBareHTTPStatus bool) bool {
+	if hasStandaloneToken(lower, "eof") {
+		return true
+	}
+	if allowBareHTTPStatus {
+		for _, code := range []string{"502", "503", "504"} {
+			if hasStandaloneToken(lower, code) {
+				return true
+			}
+		}
+	}
+	for _, marker := range transientLogMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasStandaloneToken(lower, tok string) bool {
+	n := len(tok)
+	for i := 0; i <= len(lower)-n; i++ {
+		if lower[i:i+n] != tok {
+			continue
+		}
+		prevOK := i == 0 || !isAlphaNum(lower[i-1])
+		nextOK := i+n == len(lower) || !isAlphaNum(lower[i+n])
+		if prevOK && nextOK {
+			return true
+		}
+	}
+	return false
+}
+
+func isAlphaNum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func hasWorkerToolProgress(logs *LogBuffer, attemptLines []string) bool {
+	if logs != nil && len(logs.Subagents()) > 0 {
+		return true
+	}
+	for _, line := range attemptLines {
+		s := stripLogTimestamp(strings.TrimSpace(line))
+		switch {
+		case strings.HasPrefix(s, "[tool] "),
+			strings.HasPrefix(s, "[cmd] "),
+			strings.HasPrefix(s, "[subagent] "),
+			strings.HasPrefix(s, "[ok] "),
+			strings.HasPrefix(s, "$ "),
+			strings.HasPrefix(s, "edit "),
+			strings.HasPrefix(s, "read "),
+			strings.HasPrefix(s, "search "):
+			return true
+		}
+	}
+	return false
+}
+
+func stripLogTimestamp(s string) string {
+	if len(s) >= 11 && s[0] == '[' && s[3] == ':' && s[6] == ':' && s[9] == ']' && s[10] == ' ' {
+		return s[11:]
+	}
+	return s
 }
 
 func (m *BoardModel) columnBuckets() [numColumns][]BoardItem {
