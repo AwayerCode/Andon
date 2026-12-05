@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -2108,4 +2109,337 @@ func TestAuto_VerticalCompactModeAndNarrowModals(t *testing.T) {
 		t.Fatalf("expected clicking scrolled #301 at y=%d to open Issue #301 log modal:\n%s", row301, stripANSIForTest(scrolledModal))
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+}
+
+func TestAuto_GracefulTimeoutSIGTERMAndFastManualOff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX SIGTERM/SIGKILL process-group semantics test")
+	}
+
+	_, cfg := setupTestRepo(t)
+
+	// 1. Watchdog timeout gives trapped SIGTERM process >3s (up to 15s default WaitDelay) to flush and exit cleanly.
+	timeoutCtx, timeoutCancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer timeoutCancel()
+	timeoutLogs := &auto.LogBuffer{}
+	startTimeout := time.Now()
+	timeoutErr := auto.ExecuteItem(timeoutCtx, cfg, auto.AgentSpec{
+		Name: "sh",
+		Args: []string{"-c", "trap 'echo sigterm-caught; sleep 3.2; echo sigterm-flushed; exit 0' TERM; echo ready; while :; do sleep 0.05; done"},
+	}, auto.BoardItem{
+		IssueNumber: 5401,
+		IssueTitle:  "Graceful SIGTERM flush",
+		Stage:       auto.StageImplement,
+	}, false, timeoutLogs)
+	timeoutElapsed := time.Since(startTimeout)
+	if timeoutErr == nil {
+		t.Fatalf("expected timed-out ExecuteItem to return context error")
+	}
+	joinedTimeout := strings.Join(timeoutLogs.Lines(), "\n")
+	if !strings.Contains(joinedTimeout, "sigterm-caught") || !strings.Contains(joinedTimeout, "sigterm-flushed") {
+		t.Fatalf("expected trapped process to catch SIGTERM and flush output before SIGKILL (took %v), got:\n%s", timeoutElapsed, joinedTimeout)
+	}
+	if timeoutElapsed > 8*time.Second {
+		t.Fatalf("expected graceful SIGTERM exit well before 15s WaitDelay, took %v", timeoutElapsed)
+	}
+
+	// 2. Manual OFF cancellation (context.Canceled) remains bounded <= 3s even when child ignores SIGTERM.
+	manualCtx, manualCancel := context.WithCancel(context.Background())
+	defer manualCancel()
+	manualLogs := &auto.LogBuffer{}
+	errCh := make(chan error, 1)
+	startManual := time.Now()
+	go func() {
+		errCh <- auto.ExecuteItem(manualCtx, cfg, auto.AgentSpec{
+			Name: "sh",
+			Args: []string{"-c", "trap '' TERM; echo manual-ready; sleep 30"},
+		}, auto.BoardItem{
+			IssueNumber: 5402,
+			IssueTitle:  "Manual fast cancel",
+			Stage:       auto.StageImplement,
+		}, false, manualLogs)
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(strings.Join(manualLogs.Lines(), "\n"), "manual-ready") {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for child process readiness, logs:\n%s", strings.Join(manualLogs.Lines(), "\n"))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancelStart := time.Now()
+	manualCancel()
+
+	select {
+	case manualErr := <-errCh:
+		cancelElapsed := time.Since(cancelStart)
+		if manualErr == nil {
+			t.Fatalf("expected manual cancel to return error")
+		}
+		if cancelElapsed > 4*time.Second {
+			t.Fatalf("expected manual cancel to terminate SIGTERM-ignoring process within ~3s, took %v (total %v)", cancelElapsed, time.Since(startManual))
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatalf("manual cancellation hung past 6s")
+	}
+}
+
+func TestAuto_InspectIssueWorktreeWIP(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	remoteDir := filepath.Join(tmp, "origin.git")
+	repoDir := filepath.Join(tmp, "repo")
+	wtDir := filepath.Join(tmp, "andon-worktrees", "issue-54-impl")
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s (dir=%q) failed: %v\n%s", strings.Join(args, " "), dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("", "init", "--bare", remoteDir)
+	runGit("", "clone", remoteDir, repoDir)
+	runGit(repoDir, "config", "user.name", "Test User")
+	runGit(repoDir, "config", "user.email", "test@example.com")
+	runGit(repoDir, "checkout", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("init\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "andon.yaml"), []byte("branches:\n  dev: dev\n  prod: main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repoDir, "add", "README.md", "andon.yaml")
+	runGit(repoDir, "commit", "-m", "initial")
+	runGit(repoDir, "push", "-u", "origin", "dev")
+	runGit(remoteDir, "symbolic-ref", "HEAD", "refs/heads/dev")
+
+	// 1. No matching worktree -> nil.
+	if got := auto.InspectIssueWorktreeWIP(ctx, repoDir, 54, ""); got != nil {
+		t.Fatalf("expected nil WIP when no worktree exists, got %+v", got)
+	}
+
+	// 2. Clean matching worktree -> DirtyFiles=0, UnpushedCommits=0.
+	if err := os.MkdirAll(filepath.Dir(wtDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGit(repoDir, "worktree", "add", "--no-track", "-b", "feat/issue-54", wtDir, "origin/dev")
+	runGit(wtDir, "config", "user.name", "Test User")
+	runGit(wtDir, "config", "user.email", "test@example.com")
+
+	cleanWIP := auto.InspectIssueWorktreeWIP(ctx, repoDir, 54, "")
+	if cleanWIP == nil {
+		t.Fatal("expected non-nil WIP for existing clean worktree")
+	}
+	cleanCanonical, _ := filepath.EvalSymlinks(wtDir)
+	gotCanonical, _ := filepath.EvalSymlinks(cleanWIP.Path)
+	if gotCanonical != cleanCanonical {
+		t.Fatalf("expected path %q, got %q", cleanCanonical, gotCanonical)
+	}
+	if cleanWIP.Branch != "feat/issue-54" || cleanWIP.DirtyFiles != 0 || cleanWIP.UnpushedCommits != 0 {
+		t.Fatalf("expected clean WIP on feat/issue-54, got %+v", cleanWIP)
+	}
+
+	// 3. Dirty modified + untracked files -> DirtyFiles=2.
+	if err := os.WriteFile(filepath.Join(wtDir, "README.md"), []byte("modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "wip.go"), []byte("package wip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirtyWIP := auto.InspectIssueWorktreeWIP(ctx, repoDir, 54, "")
+	if dirtyWIP == nil || dirtyWIP.DirtyFiles != 2 || dirtyWIP.UnpushedCommits != 0 {
+		t.Fatalf("expected 2 dirty files and 0 unpushed commits, got %+v", dirtyWIP)
+	}
+
+	// 4. Local commit without upstream falls back to origin/dev..HEAD -> UnpushedCommits=1, DirtyFiles=1.
+	runGit(wtDir, "add", "README.md")
+	runGit(wtDir, "commit", "-m", "wip commit 1")
+	unpushedNoUpstream := auto.InspectIssueWorktreeWIP(ctx, repoDir, 54, "")
+	if unpushedNoUpstream == nil || unpushedNoUpstream.DirtyFiles != 1 || unpushedNoUpstream.UnpushedCommits != 1 {
+		t.Fatalf("expected 1 dirty file and 1 unpushed commit (via origin/dev fallback), got %+v", unpushedNoUpstream)
+	}
+
+	// 5. Upstream configured with additional unpushed commit -> @{u}..HEAD counts 1.
+	runGit(wtDir, "push", "-u", "origin", "feat/issue-54")
+	if err := os.WriteFile(filepath.Join(wtDir, "README.md"), []byte("second\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(wtDir, "add", "README.md")
+	runGit(wtDir, "commit", "-m", "wip commit 2")
+	unpushedUpstream := auto.InspectIssueWorktreeWIP(ctx, repoDir, 54, "")
+	if unpushedUpstream == nil || unpushedUpstream.DirtyFiles != 1 || unpushedUpstream.UnpushedCommits != 1 {
+		t.Fatalf("expected 1 dirty file and 1 unpushed commit (via @{u}), got %+v", unpushedUpstream)
+	}
+
+	// 6. Branch-name fallback matches when prBranch matches checked-out worktree branch.
+	branchMatched := auto.InspectIssueWorktreeWIP(ctx, repoDir, 999, "feat/issue-54")
+	if branchMatched == nil || branchMatched.Branch != "feat/issue-54" || branchMatched.UnpushedCommits != 1 {
+		t.Fatalf("expected prBranch fallback match, got %+v", branchMatched)
+	}
+
+	// 7. Read-only invariant: dirty file still untouched on disk.
+	if _, err := os.Stat(filepath.Join(wtDir, "wip.go")); err != nil {
+		t.Fatalf("expected InspectIssueWorktreeWIP not to mutate worktree files: %v", err)
+	}
+}
+
+func TestAuto_BoardWIPPreservationTelemetryAndModal(t *testing.T) {
+	_, cfg := setupTestRepo(t)
+
+	var inspectCalls atomic.Int32
+	var logs54 *auto.LogBuffer
+	var logsMu sync.Mutex
+	m := auto.NewBoardModel(context.Background(), auto.BoardOptions{
+		Config:       cfg,
+		Agent:        auto.AgentSpec{Name: "codex"},
+		MaxParallel:  2,
+		StageTimeout: 40 * time.Millisecond,
+		CheckBranchFn: func(_ context.Context, _, _ string) auto.BranchCheck {
+			return auto.BranchCheck{OnDev: true, CurrentBranch: "dev", DevBranch: "dev"}
+		},
+		ScanFn: func(_ context.Context, _ *shared.Config, _ int) (*auto.Snapshot, error) {
+			return &auto.Snapshot{
+				RefreshedAt: time.Now(),
+				Items: []auto.BoardItem{
+					{IssueNumber: 54, IssueTitle: "Preserve dirty WIP", Stage: auto.StageImplement, Scope: []string{"source/a"}},
+					{IssueNumber: 55, IssueTitle: "Clean failure", Stage: auto.StageImplement, Scope: []string{"source/b"}},
+					{IssueNumber: 56, IssueTitle: "Review failure", Stage: auto.StageReview, PRNumber: 77, Scope: []string{"source/c"}},
+				},
+			}, nil
+		},
+		ExecFn: func(ctx context.Context, _ *shared.Config, _ auto.AgentSpec, item auto.BoardItem, _ bool, logs *auto.LogBuffer) error {
+			switch item.IssueNumber {
+			case 54:
+				logsMu.Lock()
+				logs54 = logs
+				logsMu.Unlock()
+				<-ctx.Done()
+				return ctx.Err()
+			case 55, 56:
+				return errors.New("boom")
+			}
+			return nil
+		},
+		InspectWIPFn: func(_ context.Context, _ string, issueNumber int, _ string) *auto.WorktreeWIP {
+			inspectCalls.Add(1)
+			switch issueNumber {
+			case 54:
+				return &auto.WorktreeWIP{
+					Path:            "/tmp/andon-worktrees/issue-54-impl",
+					Branch:          "feat/issue-54",
+					DirtyFiles:      3,
+					UnpushedCommits: 2,
+				}
+			case 55:
+				return &auto.WorktreeWIP{
+					Path:            "/tmp/andon-worktrees/issue-55-impl",
+					Branch:          "feat/issue-55",
+					DirtyFiles:      0,
+					UnpushedCommits: 0,
+				}
+			default:
+				return nil
+			}
+		},
+	})
+
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+	drainCmds := func(cmd tea.Cmd) {
+		queue := []tea.Cmd{cmd}
+		for steps := 0; len(queue) > 0 && steps < 24; steps++ {
+			cur := queue[0]
+			queue = queue[1:]
+			if cur == nil {
+				continue
+			}
+			ch := make(chan tea.Msg, 1)
+			go func(c tea.Cmd) { ch <- c() }(cur)
+			var msg tea.Msg
+			select {
+			case msg = <-ch:
+			case <-time.After(300 * time.Millisecond):
+				continue
+			}
+			if msg == nil {
+				continue
+			}
+			if batch, ok := msg.(tea.BatchMsg); ok {
+				queue = append(queue, batch...)
+				continue
+			}
+			typeName := fmt.Sprintf("%T", msg)
+			if strings.Contains(typeName, "TickMsg") {
+				continue
+			}
+			// Verify InspectWIPFn already ran in the worker goroutine before Update receives workerDoneMsg.
+			beforeUpdateCalls := inspectCalls.Load()
+			_, next := m.Update(msg)
+			if typeName == "auto.workerDoneMsg" && inspectCalls.Load() != beforeUpdateCalls {
+				t.Fatalf("InspectWIPFn must not run synchronously inside Bubble Tea Update()")
+			}
+			if next != nil {
+				queue = append(queue, next)
+			}
+		}
+	}
+
+	drainCmds(m.Init())
+	_, startCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	drainCmds(startCmd)
+
+	// StageReview (#56) must NOT trigger WIP inspection; only write stages #54 and #55 do.
+	if got := inspectCalls.Load(); got != 2 {
+		t.Fatalf("expected InspectWIPFn called only for write stages (#54, #55), got %d calls", got)
+	}
+
+	// Verify exact full [wip] log line in #54's LogBuffer.
+	logsMu.Lock()
+	gotLogs54 := strings.Join(logs54.Lines(), "\n")
+	logsMu.Unlock()
+	if !strings.Contains(gotLogs54, "[wip] preserved worktree /tmp/andon-worktrees/issue-54-impl (branch feat/issue-54: 3 dirty file(s), 2 unpushed commit(s))") {
+		t.Fatalf("expected full [wip] log line in #54 LogBuffer, got:\n%s", gotLogs54)
+	}
+
+	// Open modal for #54 (first card in Todo column) and verify preserved WIP banner + log line.
+	plainBoard := stripANSIForTest(m.View())
+	if !strings.Contains(plainBoard, "blocked") {
+		t.Fatalf("expected #54 card blocked pill:\n%s", plainBoard)
+	}
+	_, _ = m.Update(tea.MouseMsg{X: 15, Y: 5, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	modal54 := stripANSIForTest(m.View())
+	if !strings.Contains(modal54, "WIP preserved: /tmp/andon-worktrees/issue-54-impl (feat/issue-54, 3 dirty, 2 unpushed)") {
+		t.Fatalf("expected WIP banner in #54 modal:\n%s", modal54)
+	}
+	if !strings.Contains(modal54, "[wip] preserved worktree /tmp/andon-worktrees/issue-54-impl (branch feat/issue-54: 3 dirty") {
+		t.Fatalf("expected [wip] log line in #54 modal:\n%s", modal54)
+	}
+
+	// Narrow viewport with WIP banner must not overflow horizontally or vertically.
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 72, Height: 18})
+	narrowModal := stripANSIForTest(m.View())
+	narrowLines := strings.Split(narrowModal, "\n")
+	if len(narrowLines) != 18 {
+		t.Fatalf("expected narrow modal height 18, got %d:\n%s", len(narrowLines), narrowModal)
+	}
+	for i, ln := range narrowLines {
+		if w := lipgloss.Width(ln); w > 72 {
+			t.Fatalf("narrow modal line %d exceeded width 72 (%d): %q", i, w, ln)
+		}
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Open modal for #55 (clean worktree): must NOT display WIP preserved banner or [wip] log line.
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+	_, _ = m.Update(tea.MouseMsg{X: 15, Y: 11, Button: tea.MouseButtonLeft, Action: tea.MouseActionPress})
+	modal55 := stripANSIForTest(m.View())
+	if strings.Contains(modal55, "WIP preserved:") || strings.Contains(modal55, "[wip]") {
+		t.Fatalf("expected clean worktree #55 not to render WIP banner/log:\n%s", modal55)
+	}
 }
