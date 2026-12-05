@@ -37,8 +37,9 @@ const (
 	hubParallel
 	hubIgnore
 	hubDefault
+	hubDesign
 	hubImplement
-	hubReview
+	hubVerify
 	hubConfirm
 	hubCancel
 	hubItemCount
@@ -61,8 +62,6 @@ type InitWizardInput struct {
 	Models      map[string][]workspace.ModelOption // keyed by agent name ("agy", "codex")
 	FetchModels func(agentName string) []workspace.ModelOption
 	Ignore      workspace.IgnoreMode
-	WithBoard   bool
-	BoardOwner  string
 	NoSkills    bool
 }
 
@@ -93,7 +92,7 @@ type InitWizardModel struct {
 
 	// Sub-view state
 	editingProd  bool
-	editingSlot  int // -1=default, 0=implement, 1=review
+	editingSlot  int // -1=default, 0=design, 1=implement, 2=verify
 	agentTab     int // index into agentNames()
 	pendingAgent string
 	pendingModel *workspace.ModelOption
@@ -216,9 +215,11 @@ func (m InitWizardModel) slotKey(slot int) string {
 	case -1:
 		return "default"
 	case 0:
+		return "design"
+	case 1:
 		return "implement"
 	default:
-		return "review"
+		return "verify"
 	}
 }
 
@@ -243,9 +244,11 @@ func (m *InitWizardModel) slotRolePtr(slot int) *shared.AgentRoleConfig {
 	case -1:
 		return &m.auto.Default
 	case 0:
+		return &m.auto.Stages.Design
+	case 1:
 		return &m.auto.Stages.Implement
 	default:
-		return &m.auto.Stages.Review
+		return &m.auto.Stages.Verify
 	}
 }
 
@@ -254,9 +257,11 @@ func (m InitWizardModel) slotRole(slot int) shared.AgentRoleConfig {
 	case -1:
 		return m.auto.Default
 	case 0:
+		return m.auto.Stages.Design
+	case 1:
 		return m.auto.Stages.Implement
 	default:
-		return m.auto.Stages.Review
+		return m.auto.Stages.Verify
 	}
 }
 
@@ -383,10 +388,12 @@ func (m InitWizardModel) updateHub(key string) (tea.Model, tea.Cmd) {
 			m.subCursor = findChoiceIndex(m.ignoreChoices(), string(m.ignoreMode))
 		case hubDefault:
 			m.openModelPicker(-1)
-		case hubImplement:
+		case hubDesign:
 			m.openModelPicker(0)
-		case hubReview:
+		case hubImplement:
 			m.openModelPicker(1)
+		case hubVerify:
+			m.openModelPicker(2)
 		case hubConfirm:
 			m.confirmed = true
 			return m, tea.Quit
@@ -757,9 +764,11 @@ func (m InitWizardModel) slotTitle(slot int) string {
 	case -1:
 		return m.tr("默认模型 (default)", "Default model (default)")
 	case 0:
+		return m.tr("设计阶段 (design)", "Design stage (design)")
+	case 1:
 		return m.tr("实现阶段 (implement)", "Implement stage (implement)")
 	default:
-		return m.tr("验证阶段 (review)", "Review stage (review)")
+		return m.tr("验证阶段 (verify)", "Verify stage (verify)")
 	}
 }
 
@@ -806,8 +815,9 @@ func (m InitWizardModel) View() string {
 			{idx: hubParallel, label: m.tr("并发任务数 (parallel)", "Parallel tasks"), val: fmt.Sprintf("%d", m.auto.Parallel)},
 			{idx: hubIgnore, label: m.tr("Git 忽略 (ignore)", "Git ignore"), val: m.formatIgnoreValue(), dimVal: m.ignoreMode == workspace.IgnoreModeNone},
 			{idx: hubDefault, label: m.tr("默认模型 (default)", "Default model"), val: m.formatRoleValue(m.auto.Default, false), divider: true},
+			{idx: hubDesign, label: m.tr("设计阶段 (design)", "Design stage"), val: m.formatRoleValue(m.auto.Stages.Design, true), dimVal: isEmptyRole(m.auto.Stages.Design)},
 			{idx: hubImplement, label: m.tr("实现阶段 (implement)", "Implement stage"), val: m.formatRoleValue(m.auto.Stages.Implement, true), dimVal: isEmptyRole(m.auto.Stages.Implement)},
-			{idx: hubReview, label: m.tr("验证阶段 (review)", "Review stage"), val: m.formatRoleValue(m.auto.Stages.Review, true), dimVal: isEmptyRole(m.auto.Stages.Review)},
+			{idx: hubVerify, label: m.tr("验证阶段 (verify)", "Verify stage"), val: m.formatRoleValue(m.auto.Stages.Verify, true), dimVal: isEmptyRole(m.auto.Stages.Verify)},
 			{idx: hubConfirm, label: m.tr("确认并写入配置", "Confirm & write files"), divider: true, action: true},
 			{idx: hubCancel, label: m.tr("取消", "Cancel"), action: true},
 		}

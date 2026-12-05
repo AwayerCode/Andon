@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/AwayerCode/Andon/source/cli"
@@ -21,15 +20,7 @@ import (
 func setupTestRepo(t *testing.T) (string, *shared.Config) {
 	t.Helper()
 	repoRoot := t.TempDir()
-	cfgYAML := `board:
-  owner: TestOwner
-  projectNumber: 12
-  statusField: Status
-  statuses:
-    todo: Todo
-    in-progress: In Progress
-    done: Done
-issue:
+	cfgYAML := `issue:
   exemptLabels:
     - agent:meta
     - exempt:trivial
@@ -145,110 +136,22 @@ func TestPRMerge_BlocksUnexemptTargetBranchAndAllowsExempt(t *testing.T) {
 	}
 }
 
-func TestIssueCreate_BoardSyncFailureReportsCreatedURL(t *testing.T) {
-	repoRoot, _ := setupTestRepo(t)
-	bodyPath := filepath.Join(repoRoot, "issue.md")
-	body := "```yaml\nscope: [a]\ninvariants: [b]\nnon_goals: [c]\nacceptance: [d]\n```\n\n## Goal\n"
-	if err := os.WriteFile(bodyPath, []byte(body), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
-		cmdStr := name + " " + strings.Join(args, " ")
-		switch {
-		case cmdStr == "git rev-parse --show-toplevel":
-			return repoRoot, "", nil
-		case strings.HasPrefix(cmdStr, "gh project view"):
-			return `{"id":"PVT_1"}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project field-list"):
-			return `{"fields":[{"id":"FLD_1","name":"Status","options":[{"id":"OPT_TODO","name":"Todo"},{"id":"OPT_PROG","name":"In Progress"},{"id":"OPT_DONE","name":"Done"}]}]}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh issue create"):
-			return "https://github.com/TestOwner/Repo/issues/321", "", nil
-		case strings.HasPrefix(cmdStr, "gh project item-add"):
-			return "", "missing project scope", errors.New("exit 1")
-		default:
-			return "", "", nil
-		}
-	})
-	defer restore()
-
-	cmd := cli.NewIssueCommand()
-	cmd.SetArgs([]string{"create", "--title", "Test Issue", "--body-file", bodyPath})
-	err := cmd.Execute()
-	if err == nil {
-		t.Fatal("expected board sync failure error")
-	}
-	if !strings.Contains(err.Error(), "https://github.com/TestOwner/Repo/issues/321") || !strings.Contains(err.Error(), "andon issue status 321 todo") {
-		t.Fatalf("error should include created URL and recovery command, got: %v", err)
-	}
-}
-
-func TestIssueStatus_ConflictingArgsAndDryRunOptionCheck(t *testing.T) {
-	repoRoot, _ := setupTestRepo(t)
-
-	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
-		cmdStr := name + " " + strings.Join(args, " ")
-		switch {
-		case cmdStr == "git rev-parse --show-toplevel":
-			return repoRoot, "", nil
-		case strings.HasPrefix(cmdStr, "gh issue view"):
-			return `{"number":42,"url":"https://github.com/TestOwner/Repo/issues/42","labels":[]}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project view"):
-			return `{"id":"PVT_1"}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project field-list"):
-			return `{"fields":[{"id":"FLD_1","name":"Status","options":[{"id":"OPT_TODO","name":"Todo"}]}]}`, "", nil
-		default:
-			return "", "", nil
-		}
-	})
-	defer restore()
-
-	cmd := cli.NewIssueCommand()
-	cmd.SetArgs([]string{"status", "42", "done", "--status", "todo"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "conflicting") {
-		t.Fatalf("expected conflicting status error, got: %v", err)
-	}
-
-	cmd2 := cli.NewIssueCommand()
-	cmd2.SetArgs([]string{"status", "42", "done", "--dry-run"})
-	if err := cmd2.Execute(); err == nil || !strings.Contains(err.Error(), "missing option") {
-		t.Fatalf("expected dry-run missing option error, got: %v", err)
-	}
-}
-
-func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
+func TestTaskImplement_ContractStdoutIsolationAndFlags(t *testing.T) {
 	repoRoot, _ := setupTestRepo(t)
 	validIssueBody := "```yaml\\nscope: [a]\\ninvariants: [b]\\nnon_goals: [c]\\nacceptance: [d]\\n```\\n\\n## Goal"
 
-	var (
-		mu             sync.Mutex
-		issueStateMock = "CLOSED"
-		boardSyncCalls int
-		failBoardSync  bool
-	)
+	issueStateMock := "CLOSED"
 
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
 		cmdStr := name + " " + strings.Join(args, " ")
+		if strings.HasPrefix(cmdStr, "gh project ") {
+			t.Fatalf("task implement must never invoke gh project: %s", cmdStr)
+		}
 		switch {
 		case cmdStr == "git rev-parse --show-toplevel":
 			return repoRoot, "", nil
 		case strings.HasPrefix(cmdStr, "gh issue view"):
 			return `{"number":55,"title":"Fix bug","body":"` + validIssueBody + `","url":"https://github.com/TestOwner/Repo/issues/55","state":"` + issueStateMock + `","labels":[]}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project view"):
-			mu.Lock()
-			boardSyncCalls++
-			shouldFail := failBoardSync
-			mu.Unlock()
-			if shouldFail {
-				return "", "board down", errors.New("exit 1")
-			}
-			return `{"id":"PVT_1"}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project field-list"):
-			return `{"fields":[{"id":"FLD_1","name":"Status","options":[{"id":"OPT_TODO","name":"Todo"},{"id":"OPT_PROG","name":"In Progress"},{"id":"OPT_DONE","name":"Done"}]}]}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project item-add"):
-			return `{"id":"ITEM_1"}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project item-edit"):
-			return "", "", nil
 		default:
 			return "", "", nil
 		}
@@ -262,7 +165,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 		t.Fatalf("expected CLOSED issue to be rejected, got: %v", err)
 	}
 
-	// 2. Default mode: stdout is strictly pure prompt, board sync log goes to stderr
+	// 2. Default mode: stdout is strictly pure prompt, stderr is clean
 	issueStateMock = "OPEN"
 	stdout, stderr, err := captureOutputs(t, func() error {
 		c := cli.NewTaskCommand()
@@ -281,8 +184,8 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	if !strings.Contains(stdout, "andon worktree setup") || !strings.Contains(stdout, "# Role implement") {
 		t.Fatalf("stdout missing worktree setup hint or implement skill: %q", stdout)
 	}
-	if !strings.Contains(stderr, "[andon-issue] Synced Issue #55") {
-		t.Fatalf("expected board sync log on stderr, got: %q", stderr)
+	if stderr != "" {
+		t.Fatalf("expected empty stderr on default task implement, got: %q", stderr)
 	}
 
 	// 3. --out writes file and keeps stdout completely empty
@@ -317,13 +220,12 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 		t.Fatalf("task implement --json --out failed: %v", err)
 	}
 	var jsonRes struct {
-		Issue        int    `json:"issue"`
-		Title        string `json:"title"`
-		Exempt       bool   `json:"exempt"`
-		StatusSynced bool   `json:"statusSynced"`
-		PromptBytes  int    `json:"promptBytes"`
-		Prompt       string `json:"prompt"`
-		OutPath      string `json:"outPath"`
+		Issue       int    `json:"issue"`
+		Title       string `json:"title"`
+		Exempt      bool   `json:"exempt"`
+		PromptBytes int    `json:"promptBytes"`
+		Prompt      string `json:"prompt"`
+		OutPath     string `json:"outPath"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &jsonRes); err != nil {
 		t.Fatalf("invalid JSON output %q: %v", stdout, err)
@@ -332,7 +234,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected --out file written: %v", err)
 	}
-	if jsonRes.Issue != 55 || !jsonRes.StatusSynced || jsonRes.OutPath != outFile2 || jsonRes.PromptBytes != len(written2) || jsonRes.Prompt != "" {
+	if jsonRes.Issue != 55 || jsonRes.OutPath != outFile2 || jsonRes.PromptBytes != len(written2) || jsonRes.Prompt != "" {
 		t.Fatalf("expected --json --out to omit duplicate prompt and report metadata, got: %+v", jsonRes)
 	}
 
@@ -358,8 +260,7 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 		t.Fatalf("expected pure --json to inline prompt, got: %+v", pureJSONRes)
 	}
 
-	// 5. --dry-run does NOT sync board and does NOT write --out file
-	beforeSync := boardSyncCalls
+	// 5. --dry-run does NOT write --out file
 	dryOutFile := filepath.Join(t.TempDir(), "should-not-exist.md")
 	stdout, _, err = captureOutputs(t, func() error {
 		c := cli.NewTaskCommand()
@@ -369,36 +270,18 @@ func TestTaskImplement_ContractBoardStdoutIsolationAndFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("task implement --dry-run failed: %v", err)
 	}
-	if boardSyncCalls != beforeSync {
-		t.Fatalf("dry-run must not sync board, calls before=%d after=%d", beforeSync, boardSyncCalls)
-	}
 	if _, err := os.Stat(dryOutFile); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dry-run must not write --out file, stat err=%v", err)
 	}
 	var dryRes struct {
-		DryRun            bool `json:"dryRun"`
-		StatusSyncPlanned bool `json:"statusSyncPlanned"`
-		PromptBytes       int  `json:"promptBytes"`
+		DryRun      bool `json:"dryRun"`
+		PromptBytes int  `json:"promptBytes"`
 	}
 	if err := json.Unmarshal([]byte(stdout), &dryRes); err != nil {
 		t.Fatalf("invalid dry-run JSON %q: %v", stdout, err)
 	}
-	if !dryRes.DryRun || !dryRes.StatusSyncPlanned || dryRes.PromptBytes <= 0 {
+	if !dryRes.DryRun || dryRes.PromptBytes <= 0 {
 		t.Fatalf("unexpected dry-run JSON: %+v", dryRes)
-	}
-
-	// 6. Board sync failure warns on stderr without polluting stdout
-	failBoardSync = true
-	stdout, stderr, err = captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"implement", "55"})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("board sync failure should degrade gracefully, got: %v", err)
-	}
-	if !strings.HasPrefix(stdout, "# Task: Implement Issue #55\n") || !strings.Contains(stderr, "[andon-task][warn]") {
-		t.Fatalf("expected clean stdout and warning on stderr, stdout=%q stderr=%q", stdout, stderr)
 	}
 }
 
@@ -587,12 +470,7 @@ func TestWorktreeSetup_MainNoopSubWorktreeAndFailureCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfgYAML := `board:
-  owner: TestOwner
-  projectNumber: 12
-  statusField: Status
-  statuses: { todo: Todo, in-progress: In Progress, done: Done }
-issue:
+	cfgYAML := `issue:
   contract: { scope: [a] }
 pr:
   targetBranch: dev

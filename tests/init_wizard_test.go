@@ -217,8 +217,8 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 		t.Fatalf("expected English hub view after switching language, step=%q view=%q", m.StepName(), m.View())
 	}
 
-	// 2. Edit parallel (hubConfirm=7 -> up 5 to hubParallel=2) -> pick 3 (down from 2) -> back to hub
-	m = sendWizardKeys(m, "up", "up", "up", "up", "up", "enter", "down", "enter")
+	// 2. Edit parallel (hubConfirm=8 -> up 6 to hubParallel=2) -> pick 3 (down from 2) -> back to hub
+	m = sendWizardKeys(m, "up", "up", "up", "up", "up", "up", "enter", "down", "enter")
 	if m.StepName() != "hub" || m.Result().Auto.Parallel != 3 {
 		t.Fatalf("expected hub with parallel=3, step=%q auto=%+v", m.StepName(), m.Result().Auto)
 	}
@@ -238,7 +238,16 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 		t.Fatalf("unexpected default role: %+v", m.Result().Auto.Default)
 	}
 
-	// 4. Edit ONLY implement (down 1 to hubImplement=4): Tab switches to codex -> pick gpt-6.1-sol -> enter on default effort "low" -> back to Hub
+	// 3b. Edit design (down 1 to hubDesign=5): pick gemini-4-neon-high (down 1 from Inherit) -> auto-fills high and returns to Hub
+	m = sendWizardKeys(m, "down", "enter", "down", "enter")
+	if m.StepName() != "hub" {
+		t.Fatalf("suffixed agy model for design must skip effort and return to hub, got %q", m.StepName())
+	}
+	if m.Result().Auto.Stages.Design != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("unexpected design stage: %+v", m.Result().Auto.Stages.Design)
+	}
+
+	// 4. Edit implement (down 1 to hubImplement=6): Tab switches to codex -> pick gpt-6.1-sol -> enter on default effort "low" -> back to Hub
 	m = sendWizardKeys(m, "down", "enter", "tab")
 	if m.ActiveAgentTab() != "codex" {
 		t.Fatalf("expected Tab to switch to codex tab, got %q", m.ActiveAgentTab())
@@ -252,24 +261,27 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 		t.Fatalf("expected return to hub after picking effort, got %q", m.StepName())
 	}
 
-	// 5. Move directly to review (down 1 to hubReview=6): pick non-suffixed agy model -> pick xhigh -> back to Hub
+	// 5. Move directly to verify (down 1 to hubVerify=7): pick non-suffixed agy model -> pick xhigh -> back to Hub
 	m = sendWizardKeys(m, "down", "enter", "down", "down", "enter")
-	if m.StepName() != "pick_effort:review" {
+	if m.StepName() != "pick_effort:verify" {
 		t.Fatalf("non-suffixed agy model should open effort picker, got %q", m.StepName())
 	}
 	m = sendWizardKeys(m, "down", "down", "down", "down", "enter") // Default, low, medium, high, xhigh -> back to hub
 
-	// 6. Confirm from Hub (down 1 to hubConfirm=7 -> enter)
+	// 6. Confirm from Hub (down 1 to hubConfirm=8 -> enter)
 	m = sendWizardKeys(m, "down", "enter")
 	res := m.Result()
 	if !res.Confirmed || res.Cancelled {
 		t.Fatalf("expected confirmed wizard result, got %+v", res)
 	}
+	if res.Auto.Stages.Design != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("unexpected design stage: %+v", res.Auto.Stages.Design)
+	}
 	if res.Auto.Stages.Implement != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "low"}) {
 		t.Fatalf("unexpected implement stage: %+v", res.Auto.Stages.Implement)
 	}
-	if res.Auto.Stages.Review != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-pro-orchestrator-neon", Effort: "xhigh"}) {
-		t.Fatalf("unexpected review stage: %+v", res.Auto.Stages.Review)
+	if res.Auto.Stages.Verify != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-pro-orchestrator-neon", Effort: "xhigh"}) {
+		t.Fatalf("unexpected verify stage: %+v", res.Auto.Stages.Verify)
 	}
 
 	// Verify rendered YAML passes strict shared.LoadConfigFromFile
@@ -292,14 +304,20 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generated andon.yaml failed strict validation: %v", err)
 	}
+	if effDesign := cfg.Auto.EffectiveStageAgent("design"); effDesign.Agent != "agy" || effDesign.Model != "gemini-4-neon-high" || effDesign.Effort != "high" {
+		t.Fatalf("unexpected effective design config: %+v", effDesign)
+	}
 	if effImpl := cfg.Auto.EffectiveStageAgent("implement"); effImpl.Agent != "codex" || effImpl.Model != "gpt-6.1-sol" || effImpl.Effort != "low" {
 		t.Fatalf("unexpected effective implement config: %+v", effImpl)
 	}
 	if effFix := cfg.Auto.EffectiveStageAgent("fix"); effFix.Agent != "codex" || effFix.Model != "gpt-6.1-sol" || effFix.Effort != "low" {
 		t.Fatalf("fix rework should use implement config, got %+v", effFix)
 	}
+	if effVer := cfg.Auto.EffectiveStageAgent("verify"); effVer.Agent != "agy" || effVer.Model != "gemini-pro-orchestrator-neon" || effVer.Effort != "xhigh" {
+		t.Fatalf("unexpected effective verify config: %+v", effVer)
+	}
 	if effRev := cfg.Auto.EffectiveStageAgent("review"); effRev.Agent != "agy" || effRev.Model != "gemini-pro-orchestrator-neon" || effRev.Effort != "xhigh" {
-		t.Fatalf("unexpected effective review config: %+v", effRev)
+		t.Fatalf("unexpected effective review alias config: %+v", effRev)
 	}
 }
 
@@ -364,7 +382,7 @@ func TestInitWizard_AsyncModelLoadAndAgyRetry(t *testing.T) {
 	}
 
 	// Open model picker while still loading -> shows loading hint
-	m = sendWizardKeys(m, "enter", "up", "up", "up", "enter") // Chinese -> hubConfirm -> hubDefault -> pick_model
+	m = sendWizardKeys(m, "enter", "up", "up", "up", "up", "enter") // Chinese -> hubConfirm -> hubDefault -> pick_model
 	if !strings.Contains(m.View(), "正在拉取 agy 模型列表") {
 		t.Fatalf("expected loading hint while agy models fetch is in flight, view:\n%s", m.View())
 	}

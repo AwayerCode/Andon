@@ -52,14 +52,6 @@ func TestCLI_IssueAndPR_StdinBodyFileAndValidation(t *testing.T) {
 		if name == "gh" && len(args) >= 2 {
 			sub := args[0] + " " + args[1]
 			switch sub {
-			case "project view":
-				return `{"id":"PVT_123"}`, "", nil
-			case "project field-list":
-				return `{"fields":[{"id":"PVTSSF_1","name":"Status","options":[{"id":"OPT_TODO","name":"Todo"},{"id":"OPT_PROG","name":"In Progress"},{"id":"OPT_DONE","name":"Done"}]}]}`, "", nil
-			case "project item-add":
-				return `{"id":"ITEM_1"}`, "", nil
-			case "project item-edit":
-				return `{}`, "", nil
 			case "issue view":
 				return `{"number":42,"url":"https://github.com/o/r/issues/42","labels":[]}`, "", nil
 			case "issue create":
@@ -125,8 +117,11 @@ func TestCLI_IssueAndPR_StdinBodyFileAndValidation(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &createRes); err != nil {
 		t.Fatalf("expected valid JSON from issue create --json, got %v:\n%s", err, out)
 	}
-	if createRes["issue"] != float64(42) || createRes["url"] != "https://github.com/o/r/issues/42" || createRes["boardSynced"] != true {
+	if createRes["issue"] != float64(42) || createRes["url"] != "https://github.com/o/r/issues/42" {
 		t.Fatalf("unexpected issue create JSON: %+v", createRes)
+	}
+	if _, hasBoardSynced := createRes["boardSynced"]; hasBoardSynced {
+		t.Fatalf("issue create JSON must not include boardSynced: %+v", createRes)
 	}
 
 	// 4. issue update 42 -F - --json forwards stdin cleanly and emits JSON.
@@ -272,7 +267,7 @@ pr:
 	}
 }
 
-func TestCLI_IssueStatusAndPRCloseMerge_JSONAndWriterIsolation(t *testing.T) {
+func TestCLI_PRCloseMerge_JSONAndWriterIsolation(t *testing.T) {
 	repoRoot, _ := setupTestRepo(t)
 	origWD, _ := os.Getwd()
 	if err := os.Chdir(repoRoot); err != nil {
@@ -290,14 +285,6 @@ func TestCLI_IssueStatusAndPRCloseMerge_JSONAndWriterIsolation(t *testing.T) {
 		}
 		if name == "gh" && len(args) >= 2 {
 			switch args[0] + " " + args[1] {
-			case "project view":
-				return `{"id":"PVT_1"}`, "", nil
-			case "project field-list":
-				return `{"fields":[{"id":"PVTSSF_1","name":"Status","options":[{"id":"OPT_TODO","name":"Todo"},{"id":"OPT_PROG","name":"In Progress"},{"id":"OPT_DONE","name":"Done"}]}]}`, "", nil
-			case "project item-add":
-				return `{"id":"ITEM_1"}`, "", nil
-			case "project item-edit":
-				return `{}`, "", nil
 			case "issue view":
 				return `{"number":77,"url":"https://github.com/o/r/issues/77","state":"OPEN","labels":[]}`, "", nil
 			case "issue close":
@@ -317,34 +304,8 @@ func TestCLI_IssueStatusAndPRCloseMerge_JSONAndWriterIsolation(t *testing.T) {
 
 	// Ensure nothing leaks to os.Stdout / os.Stderr
 	leakedOut, leakedErr, err := captureOutputs(t, func() error {
-		// issue status --dry-run --json
-		out, _, err := runCLI(t, "", "issue", "status", "77", "in-progress", "--dry-run", "--json")
-		if err != nil {
-			return err
-		}
-		var statusDry map[string]any
-		if err := json.Unmarshal([]byte(out), &statusDry); err != nil {
-			return err
-		}
-		if statusDry["issue"] != float64(77) || statusDry["url"] != "https://github.com/o/r/issues/77" || statusDry["dryRun"] != true {
-			t.Fatalf("unexpected issue status dry-run JSON: %+v", statusDry)
-		}
-
-		// issue status --json
-		out, _, err = runCLI(t, "", "issue", "status", "77", "in-progress", "--json")
-		if err != nil {
-			return err
-		}
-		var statusRes map[string]any
-		if err := json.Unmarshal([]byte(out), &statusRes); err != nil {
-			return err
-		}
-		if statusRes["issue"] != float64(77) || statusRes["url"] != "https://github.com/o/r/issues/77" || statusRes["boardSynced"] != true {
-			t.Fatalf("unexpected issue status JSON: %+v", statusRes)
-		}
-
 		// pr close --json
-		out, _, err = runCLI(t, "", "pr", "close", "77", "88", "--json")
+		out, _, err := runCLI(t, "", "pr", "close", "77", "88", "--json")
 		if err != nil {
 			return err
 		}
@@ -354,6 +315,9 @@ func TestCLI_IssueStatusAndPRCloseMerge_JSONAndWriterIsolation(t *testing.T) {
 		}
 		if closeRes["pr"] != float64(88) || closeRes["url"] != "https://github.com/o/r/pull/88" || closeRes["issue"] != float64(77) {
 			t.Fatalf("unexpected pr close JSON: %+v", closeRes)
+		}
+		if _, hasBoardSynced := closeRes["boardSynced"]; hasBoardSynced {
+			t.Fatalf("pr close JSON must not include boardSynced: %+v", closeRes)
 		}
 
 		// pr merge --json
@@ -378,7 +342,7 @@ func TestCLI_IssueStatusAndPRCloseMerge_JSONAndWriterIsolation(t *testing.T) {
 	}
 }
 
-func TestCLI_IssueStatusCompletionsAndExamples(t *testing.T) {
+func TestCLI_IssueAndPR_ExamplesAndNoStatusSubcommand(t *testing.T) {
 	root := cli.NewRootCommand()
 
 	issueCmd, _, err := root.Find([]string{"issue"})
@@ -386,6 +350,9 @@ func TestCLI_IssueStatusCompletionsAndExamples(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, sub := range issueCmd.Commands() {
+		if sub.Name() == "status" {
+			t.Fatal("deprecated `andon issue status` subcommand must be removed")
+		}
 		if strings.TrimSpace(sub.Example) == "" {
 			t.Fatalf("expected non-empty Example on `andon issue %s`", sub.Name())
 		}
@@ -399,22 +366,5 @@ func TestCLI_IssueStatusCompletionsAndExamples(t *testing.T) {
 		if strings.TrimSpace(sub.Example) == "" {
 			t.Fatalf("expected non-empty Example on `andon pr %s`", sub.Name())
 		}
-	}
-
-	statusCmd, _, err := root.Find([]string{"issue", "status"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if statusCmd.ValidArgsFunction == nil {
-		t.Fatal("expected ValidArgsFunction on `andon issue status`")
-	}
-	got, _ := statusCmd.ValidArgsFunction(statusCmd, []string{"42"}, "")
-	want := []string{"todo", "in-progress", "done"}
-	if !slices.Equal(got, want) {
-		t.Fatalf("unexpected issue status completions: got %v, want %v", got, want)
-	}
-	gotFirst, _ := statusCmd.ValidArgsFunction(statusCmd, nil, "")
-	if len(gotFirst) != 0 {
-		t.Fatalf("expected no completions for first positional arg <issue#>, got %v", gotFirst)
 	}
 }

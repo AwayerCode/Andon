@@ -14,7 +14,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -174,23 +173,18 @@ func Diagnose(ctx context.Context, deps DoctorDeps) *DoctorReport {
 	}
 
 	// 2. gh availability and authentication status
-	ghItem, ghOK := checkGH(ctx, deps, repoRoot)
-	report.Add(ghItem)
+	report.Add(checkGH(ctx, deps, repoRoot))
 
 	// 3. andon.yaml validity
-	cfgItem, cfg := checkConfig(repoRoot)
-	report.Add(cfgItem)
+	report.Add(checkConfig(repoRoot))
 
-	// 4. optional GitHub Project board connectivity
-	report.Add(checkBoard(ctx, repoRoot, cfg, ghOK))
-
-	// 5. .agents/hooks.json integration
+	// 4. .agents/hooks.json integration
 	report.Add(checkHooks(repoRoot))
 
-	// 6. skills integrity, drift detection, and legacy global skills warning
+	// 5. skills integrity, drift detection, and legacy global skills warning
 	report.Add(checkSkills(deps, repoRoot))
 
-	// 7. optional warning for stray repo-internal or locked worktrees (zero extra item when clean)
+	// 6. optional warning for stray repo-internal or locked worktrees (zero extra item when clean)
 	if wtWarn := checkStrayWorktrees(ctx, repoRoot); wtWarn != nil {
 		report.Add(*wtWarn)
 	}
@@ -215,7 +209,7 @@ func checkGit(deps DoctorDeps) CheckItem {
 	}
 }
 
-func checkGH(ctx context.Context, deps DoctorDeps, repoRoot string) (CheckItem, bool) {
+func checkGH(ctx context.Context, deps DoctorDeps, repoRoot string) CheckItem {
 	ghPath, err := deps.LookPath("gh")
 	if err != nil {
 		return CheckItem{
@@ -223,7 +217,7 @@ func checkGH(ctx context.Context, deps DoctorDeps, repoRoot string) (CheckItem, 
 			Status:  CheckFail,
 			Message: fmt.Sprintf("gh not found in PATH: %v", err),
 			Hint:    "Install GitHub CLI (gh) and run `gh auth login`",
-		}, false
+		}
 	}
 	if _, _, err := shared.RunCommand(ctx, repoRoot, "gh", "auth", "status"); err != nil {
 		return CheckItem{
@@ -231,22 +225,22 @@ func checkGH(ctx context.Context, deps DoctorDeps, repoRoot string) (CheckItem, 
 			Status:  CheckFail,
 			Message: fmt.Sprintf("gh is installed (%s) but not authenticated: %v", ghPath, err),
 			Hint:    "Run `gh auth login` to authenticate GitHub CLI",
-		}, false
+		}
 	}
 	return CheckItem{
 		Name:    "gh",
 		Status:  CheckOK,
 		Message: fmt.Sprintf("gh available and authenticated (%s)", ghPath),
-	}, true
+	}
 }
 
-func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
+func checkConfig(repoRoot string) CheckItem {
 	if repoRoot == "" {
 		return CheckItem{
 			Name:    "config",
 			Status:  CheckSkip,
 			Message: "Not inside a Git repository; skipping andon.yaml check",
-		}, nil
+		}
 	}
 
 	cfgPath := filepath.Join(repoRoot, "andon.yaml")
@@ -264,7 +258,7 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 			Status:  CheckFail,
 			Message: fmt.Sprintf("Missing project config file %s", cfgPath),
 			Hint:    "Run `andon init` to generate a minimal valid andon.yaml",
-		}, nil
+		}
 	}
 
 	cfg, err := shared.LoadConfigFromFile(repoRoot, cfgPath)
@@ -274,85 +268,18 @@ func checkConfig(repoRoot string) (CheckItem, *shared.Config) {
 			Status:  CheckFail,
 			Message: fmt.Sprintf("andon.yaml validation failed: %v", err),
 			Hint:    "Fix andon.yaml based on the validation error",
-		}, nil
+		}
 	}
 
 	minVer := cfg.MinVersion
 	if minVer == "" {
 		minVer = "unset"
 	}
-	boardDesc := "disabled"
-	if cfg.HasBoard() {
-		boardDesc = fmt.Sprintf("enabled (%s#%d)", cfg.Board.Owner, cfg.Board.ProjectNumber)
-	}
 
 	return CheckItem{
 		Name:    "config",
 		Status:  CheckOK,
-		Message: fmt.Sprintf("andon.yaml is valid (targetBranch=%s, minVersion=%s, board=%s)", cfg.PR.TargetBranch, minVer, boardDesc),
-	}, cfg
-}
-
-func checkBoard(ctx context.Context, repoRoot string, cfg *shared.Config, ghOK bool) CheckItem {
-	if repoRoot == "" {
-		return CheckItem{
-			Name:    "board",
-			Status:  CheckSkip,
-			Message: "Not inside a Git repository; skipping board connectivity check",
-		}
-	}
-	if cfg == nil {
-		return CheckItem{
-			Name:    "board",
-			Status:  CheckSkip,
-			Message: "andon.yaml failed validation; skipping board connectivity check",
-		}
-	}
-	if !cfg.HasBoard() {
-		return CheckItem{
-			Name:    "board",
-			Status:  CheckSkip,
-			Message: "andon.yaml.board is not configured (board-free mode); skipping board connectivity check",
-		}
-	}
-	if !ghOK {
-		return CheckItem{
-			Name:    "board",
-			Status:  CheckSkip,
-			Message: "gh is unavailable or unauthenticated; skipping board connectivity check",
-		}
-	}
-
-	meta, err := github.LoadProjectMeta(ctx, cfg)
-	if err != nil {
-		return CheckItem{
-			Name:    "board",
-			Status:  CheckFail,
-			Message: fmt.Sprintf("GitHub Project board unreachable (%s#%d): %v", cfg.Board.Owner, cfg.Board.ProjectNumber, err),
-			Hint:    "Check board.owner / board.projectNumber / board.statusField in andon.yaml, or run `gh auth refresh -s project`",
-		}
-	}
-
-	var missingOpts []string
-	for _, key := range []string{"todo", "in-progress", "done"} {
-		optName := cfg.Board.Statuses[key]
-		if _, ok := meta.StatusOptions[optName]; !ok {
-			missingOpts = append(missingOpts, fmt.Sprintf("%s=%q", key, optName))
-		}
-	}
-	if len(missingOpts) > 0 {
-		return CheckItem{
-			Name:    "board",
-			Status:  CheckFail,
-			Message: fmt.Sprintf("Project #%d field %q is missing configured status option(s): %s", cfg.Board.ProjectNumber, cfg.Board.StatusField, strings.Join(missingOpts, ", ")),
-			Hint:    "Verify andon.yaml.board.statuses matches the GitHub Project status option names",
-		}
-	}
-
-	return CheckItem{
-		Name:    "board",
-		Status:  CheckOK,
-		Message: fmt.Sprintf("GitHub Project board reachable (%s#%d, field=%s, id=%s)", cfg.Board.Owner, cfg.Board.ProjectNumber, cfg.Board.StatusField, meta.ProjectID),
+		Message: fmt.Sprintf("andon.yaml is valid (targetBranch=%s, minVersion=%s)", cfg.PR.TargetBranch, minVer),
 	}
 }
 

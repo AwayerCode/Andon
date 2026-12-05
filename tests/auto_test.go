@@ -534,17 +534,9 @@ func TestAuto_ExecuteItemSubprocessCancelAndStageCloseIsolation(t *testing.T) {
 			return `{"number":41,"title":"Stream review","body":"` + validPRBody("14") + `","url":"https://github.com/o/r/pull/41","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/issue-14","headRefOid":"rev1414","reviews":[],"comments":[],"statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}`, "", nil
 		case strings.HasPrefix(cmdStr, "gh pr view 42 "):
 			return `{"number":42,"title":"Cancel review","body":"` + validPRBody("15") + `","url":"https://github.com/o/r/pull/42","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/issue-15","headRefOid":"rev1515","reviews":[],"comments":[],"statusCheckRollup":[{"name":"test","status":"COMPLETED","conclusion":"SUCCESS"}]}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project view "):
-			return `{"id":"PVT_1"}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project field-list "):
-			return `{"fields":[{"id":"F_1","name":"Status","options":[{"id":"OPT_DONE","name":"Done"}]}]}`, "", nil
 		case strings.HasPrefix(cmdStr, "gh pr merge 31 "):
 			return "", "", nil
 		case strings.HasPrefix(cmdStr, "gh issue close 10 "):
-			return "", "", nil
-		case strings.HasPrefix(cmdStr, "gh project item-add "):
-			return `{"id":"ITEM_1"}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project item-edit "):
 			return "", "", nil
 		case strings.HasPrefix(cmdStr, "git push origin --delete "):
 			return "", "", nil
@@ -864,6 +856,12 @@ func TestAuto_SemanticAgentBuilderStageRoutingAndStreamFormatter(t *testing.T) {
 	revSpec, err := auto.ResolveStageAgent(cfg, "", auto.StageReview, noEnv, allFound)
 	if err != nil || revSpec.Display() != "codex exec --dangerously-bypass-approvals-and-sandbox --json --model o3 -c model_reasoning_effort=high -" {
 		t.Fatalf("unexpected review spec: %q err=%v", revSpec.Display(), err)
+	}
+	// stages.verify takes precedence over legacy stages.review when resolving StageReview.
+	cfg.Auto.Stages.Verify = shared.AgentRoleConfig{Model: "o4-mini", Effort: "low"}
+	verSpec, err := auto.ResolveStageAgent(cfg, "", auto.StageReview, noEnv, allFound)
+	if err != nil || verSpec.Display() != "codex exec --dangerously-bypass-approvals-and-sandbox --json --model o4-mini -c model_reasoning_effort=low -" {
+		t.Fatalf("expected stages.verify precedence over stages.review, got: %q err=%v", verSpec.Display(), err)
 	}
 	claudeSpec, err := auto.BuildAgentSpec(shared.AgentRoleConfig{Agent: "claude", Model: "sonnet", Effort: "low"})
 	if err != nil || claudeSpec.Display() != "claude -p --dangerously-skip-permissions --verbose --output-format stream-json --model sonnet --effort low" {
@@ -2159,7 +2157,6 @@ func TestAuto_DirectStagePacketsAndHookRoleIsolation(t *testing.T) {
 	validIssueBody := "```yaml\\nscope: [source/auto]\\ninvariants: [stateless]\\nnon_goals: [none]\\nacceptance: [make test]\\n```\\n\\n## Goal\\nDirect worker dispatch"
 	validPRBody := "```yaml\\nissue: \\\"#42\\\"\\ndeviations: none\\nevidence:\\n  - \\\"make test\\\"\\n```"
 
-	var boardSynced atomic.Bool
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
 		cmdStr := name + " " + strings.Join(args, " ")
 		switch {
@@ -2167,15 +2164,6 @@ func TestAuto_DirectStagePacketsAndHookRoleIsolation(t *testing.T) {
 			return `{"number":42,"title":"Direct stage worker","body":"` + validIssueBody + `","url":"https://github.com/o/r/issues/42","state":"OPEN","labels":[]}`, "", nil
 		case strings.HasPrefix(cmdStr, "gh pr view 99 "):
 			return `{"number":99,"title":"feat: direct dispatch","body":"` + validPRBody + `","url":"https://github.com/o/r/pull/99","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/issue-42","headRefOid":"deadbeef1234","reviews":[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\nBlocker 1: missing nil check (compare against # Task: Review PR #99)","submittedAt":"2026-12-05T00:00:00Z","commit":{"oid":"aaaa1111"}}],"comments":[],"statusCheckRollup":[{"name":"ci-test","status":"COMPLETED","conclusion":"FAILURE"}]}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project view "):
-			return `{"id":"PVT_1"}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project field-list "):
-			return `{"fields":[{"id":"F_1","name":"Status","options":[{"id":"OPT_PROG","name":"In Progress"}]}]}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project item-add "):
-			return `{"id":"ITEM_1"}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh project item-edit "):
-			boardSynced.Store(true)
-			return "", "", nil
 		default:
 			return "", "", errors.New("unexpected command: " + cmdStr)
 		}
@@ -2190,8 +2178,8 @@ func TestAuto_DirectStagePacketsAndHookRoleIsolation(t *testing.T) {
 	if !strings.HasPrefix(implPacket, "# Task: Implement Issue #42\n") {
 		t.Fatalf("unexpected implement packet header:\n%s", implPacket)
 	}
-	if !strings.Contains(implPacket, "# Role implement") || !boardSynced.Load() {
-		t.Fatalf("expected implement skill inlined and board synced to In Progress")
+	if !strings.Contains(implPacket, "# Role implement") {
+		t.Fatalf("expected implement skill inlined")
 	}
 	implTP := writeTranscriptForRoleTest(t, implPacket)
 	if role := hook.DetectRole(hook.Payload{Cwd: auto.ImplWorktreePath(42), TranscriptPath: implTP}); role != hook.RoleImplement {

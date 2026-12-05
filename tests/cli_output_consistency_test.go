@@ -58,8 +58,6 @@ func TestCLI_TaskWriterIsolationAndSilenceUsage(t *testing.T) {
 				"comments":          []any{},
 				"statusCheckRollup": []any{},
 			}), "", nil
-		case strings.HasPrefix(cmdStr, "gh project view"):
-			return "", "project unreachable", errors.New("exit 1")
 		default:
 			return "", "", nil
 		}
@@ -81,8 +79,8 @@ func TestCLI_TaskWriterIsolationAndSilenceUsage(t *testing.T) {
 	if implOut.Len() != 0 {
 		t.Fatalf("expected empty stdout when --out is used without --json, got: %q", implOut.String())
 	}
-	if !strings.Contains(implErr.String(), "[andon-task][warn]") || !strings.Contains(implErr.String(), "Wrote implementation task packet") {
-		t.Fatalf("expected board warning and file notice on injected stderr, got: %q", implErr.String())
+	if !strings.Contains(implErr.String(), "Wrote implementation task packet") {
+		t.Fatalf("expected file notice on injected stderr, got: %q", implErr.String())
 	}
 
 	// 2. CLI `andon task implement --json` routes JSON strictly to cmd.OutOrStdout()
@@ -347,7 +345,7 @@ func TestCLI_DoctorAndUpdateNOCOLORAndSemanticColors(t *testing.T) {
 			{Name: "git", Status: workspace.CheckOK, Message: "ok"},
 			{Name: "hooks", Status: workspace.CheckWarn, Message: "warn"},
 			{Name: "config", Status: workspace.CheckFail, Message: "fail"},
-			{Name: "board", Status: workspace.CheckSkip, Message: "skip"},
+			{Name: "skills", Status: workspace.CheckSkip, Message: "skip"},
 		},
 		Summary: workspace.DoctorSummary{OK: 1, Warn: 1, Fail: 1, Skip: 1},
 	}

@@ -139,7 +139,7 @@ type ClosePROptions struct {
 	Stderr   io.Writer
 }
 
-// ClosePR verifies review and CI gates, merges the PR, closes the Issue, syncs the board to Done, and cleans branches.
+// ClosePR verifies review and CI gates, merges the PR, closes the Issue, and cleans branches.
 func ClosePR(ctx context.Context, opts ClosePROptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
@@ -176,14 +176,11 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		StatusCheckRollup []StatusCheckRecord `json:"statusCheckRollup"`
 	}
 
-	hasBoard := cfg.HasBoard()
 	var (
 		issInfo issueInfo
 		prData  prInfo
-		meta    *ProjectMeta
 		issErr  error
 		prErr   error
-		metaErr error
 		fetchWg sync.WaitGroup
 	)
 	fetchWg.Add(2)
@@ -198,13 +195,6 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 			"pr", "view", strconv.Itoa(prNum), "--json",
 			"number,url,body,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,reviews,comments,statusCheckRollup")
 	}()
-	if hasBoard {
-		fetchWg.Add(1)
-		go func() {
-			defer fetchWg.Done()
-			meta, metaErr = LoadProjectMeta(ctx, cfg)
-		}()
-	}
 	fetchWg.Wait()
 
 	if issErr != nil {
@@ -214,10 +204,6 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		return fmt.Errorf("[andon-pr] %w", prErr)
 	}
 	issueExempt := cfg.IsIssueExempt(extractLabelNames(issInfo.Labels))
-	syncBoard := hasBoard && !issueExempt
-	if syncBoard && metaErr != nil {
-		return fmt.Errorf("[andon-pr] %w", metaErr)
-	}
 
 	if prData.BaseRefName != cfg.PR.TargetBranch {
 		return fmt.Errorf("[andon-pr] PR #%d targets branch %q, expected configured targetBranch %q", prData.Number, prData.BaseRefName, cfg.PR.TargetBranch)
@@ -249,17 +235,6 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		}
 	}
 
-	var doneName string
-	var doneOptionID string
-	if syncBoard {
-		doneName = cfg.Board.Statuses["done"]
-		var ok bool
-		doneOptionID, ok = meta.StatusOptions[doneName]
-		if !ok {
-			return fmt.Errorf("[andon-pr] Project #%d is missing status option %q", cfg.Board.ProjectNumber, doneName)
-		}
-	}
-
 	canDeleteHeadBranch := !prData.IsCrossRepository && !cfg.IsProtectedBranch(prData.HeadRefName)
 
 	var planned [][]string
@@ -268,12 +243,6 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 	}
 	if issInfo.State != "CLOSED" {
 		planned = append(planned, []string{"gh", "issue", "close", strconv.Itoa(issInfo.Number), "--comment", fmt.Sprintf("Merged via PR #%d", prData.Number)})
-	}
-	if syncBoard {
-		planned = append(planned,
-			[]string{"gh", "project", "item-add", strconv.Itoa(cfg.Board.ProjectNumber), "--owner", cfg.Board.Owner, "--url", issInfo.URL, "--format", "json"},
-			[]string{"gh", "project", "item-edit", "--project-id", meta.ProjectID, "--id", "<item-id>", "--field-id", meta.StatusFieldID, "--single-select-option-id", doneOptionID},
-		)
 	}
 	if canDeleteHeadBranch {
 		planned = append(planned, []string{"git", "push", "origin", "--delete", prData.HeadRefName})
@@ -303,10 +272,9 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		}
 	}
 
-	// 2. Run Issue close, board Done sync, and remote branch cleanup in parallel.
+	// 2. Run Issue close and remote branch cleanup in parallel.
 	var (
 		closeErr  error
-		boardErr  error
 		remoteErr error
 		postWg    sync.WaitGroup
 	)
@@ -317,13 +285,6 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 			_, _, closeErr = shared.RunCommand(ctx, cfg.RepoRoot, "gh",
 				"issue", "close", strconv.Itoa(issInfo.Number),
 				"--comment", fmt.Sprintf("Merged via PR #%d", prData.Number))
-		}()
-	}
-	if syncBoard {
-		postWg.Add(1)
-		go func() {
-			defer postWg.Done()
-			boardErr = AddAndSetStatus(ctx, cfg, issInfo.URL, "done", meta)
 		}()
 	}
 	if canDeleteHeadBranch {
@@ -337,9 +298,6 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 
 	if closeErr != nil {
 		return fmt.Errorf("[andon-pr] %w", closeErr)
-	}
-	if boardErr != nil {
-		return fmt.Errorf("[andon-pr] %w", boardErr)
 	}
 
 	var warnings []string
@@ -367,26 +325,17 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 			"pr":           prData.Number,
 			"url":          prData.URL,
 			"exempt":       issueExempt,
-			"boardSynced":  syncBoard,
 			"removedLocal": removedLocal,
 			"warnings":     warnings,
 		})
 	}
 
-	if !hasBoard {
-		if issueExempt {
-			_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, exempt Issue #%d closed (no board configured; skipped sync).\n",
-				prData.Number, cfg.PR.TargetBranch, issInfo.Number)
-		} else {
-			_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, Issue #%d closed (no board configured; skipped sync).\n",
-				prData.Number, cfg.PR.TargetBranch, issInfo.Number)
-		}
-	} else if issueExempt {
-		_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, exempt Issue #%d closed (excluded from Project #%d).\n",
-			prData.Number, cfg.PR.TargetBranch, issInfo.Number, cfg.Board.ProjectNumber)
+	if issueExempt {
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, exempt Issue #%d closed.\n",
+			prData.Number, cfg.PR.TargetBranch, issInfo.Number)
 	} else {
-		_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, Issue #%d closed and Project #%d updated to %s.\n",
-			prData.Number, cfg.PR.TargetBranch, issInfo.Number, cfg.Board.ProjectNumber, doneName)
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Closeout complete: PR #%d -> %s, Issue #%d closed.\n",
+			prData.Number, cfg.PR.TargetBranch, issInfo.Number)
 	}
 	if removedLocal {
 		_, _ = fmt.Fprintf(outW, "[andon-pr] Deleted local branch: %s\n", prData.HeadRefName)

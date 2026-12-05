@@ -363,12 +363,7 @@ func TestRunPreToolUse_FailOpenAndConfigLoading(t *testing.T) {
 	}
 
 	customCfgPath := filepath.Join(tmpDir, "custom-andon.yaml")
-	customYAML := `board:
-  owner: A
-  projectNumber: 1
-  statusField: Status
-  statuses: { todo: Todo, in-progress: In Progress, done: Done }
-issue:
+	customYAML := `issue:
   exemptLabels: [custom:issue-ok]
   contract: { scope: [a] }
 pr:

@@ -22,7 +22,6 @@ const (
 	defaultHooksMatcher = "run_command|edit_file|write_file"
 	defaultHooksTimeout = 10
 	defaultTargetBranch = "main"
-	defaultBoardOwner   = "your-org-or-user"
 )
 
 // OnboardOptions configures an `andon init` run.
@@ -32,7 +31,6 @@ type OnboardOptions struct {
 	ProdBranch     string
 	Auto           *shared.AutoConfig
 	Ignore         IgnoreMode
-	WithBoard      bool
 	NoSkills       bool
 	Force          bool
 	DryRun         bool
@@ -45,8 +43,6 @@ type ConfigRenderSpec struct {
 	DevBranch  string
 	ProdBranch string
 	Auto       shared.AutoConfig
-	WithBoard  bool
-	BoardOwner string
 }
 
 // DefaultInitAutoConfig returns the default auto pipeline configuration used by non-interactive `andon init`.
@@ -71,11 +67,9 @@ type FileAction struct {
 type OnboardResult struct {
 	DryRun       bool                `json:"dryRun"`
 	Force        bool                `json:"force"`
-	WithBoard    bool                `json:"withBoard"`
 	NoSkills     bool                `json:"noSkills"`
 	RepoRoot     string              `json:"repoRoot"`
 	TargetBranch string              `json:"targetBranch"`
-	BoardOwner   string              `json:"boardOwner,omitempty"`
 	Config       FileAction          `json:"config"`
 	Ignore       *FileAction         `json:"ignore,omitempty"`
 	Hooks        FileAction          `json:"hooks"`
@@ -113,19 +107,12 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 			autoCfg.Parallel = 2
 		}
 	}
-	var boardOwner string
-	if opts.WithBoard {
-		boardOwner = detectBoardOwner(ctx, repoRoot)
-	}
-
 	res := &OnboardResult{
 		DryRun:       opts.DryRun,
 		Force:        opts.Force,
-		WithBoard:    opts.WithBoard,
 		NoSkills:     opts.NoSkills,
 		RepoRoot:     repoRoot,
 		TargetBranch: targetBranch,
-		BoardOwner:   boardOwner,
 	}
 
 	ignoreMode, err := ParseIgnoreMode(string(opts.Ignore))
@@ -139,8 +126,6 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 		DevBranch:  targetBranch,
 		ProdBranch: prodBranch,
 		Auto:       autoCfg,
-		WithBoard:  opts.WithBoard,
-		BoardOwner: boardOwner,
 	})
 	configAction, err := planConfigFile(configPath, opts.Force)
 	if err != nil {
@@ -249,21 +234,6 @@ func detectTargetBranch(ctx context.Context, repoRoot, explicit string) string {
 		return current
 	}
 	return defaultTargetBranch
-}
-
-func detectBoardOwner(ctx context.Context, repoRoot string) string {
-	type repoView struct {
-		Owner struct {
-			Login string `json:"login"`
-		} `json:"owner"`
-	}
-	view, err := shared.RunJSON[repoView](ctx, repoRoot, "gh", "repo", "view", "--json", "owner")
-	if err == nil {
-		if login := strings.TrimSpace(view.Owner.Login); login != "" {
-			return login
-		}
-	}
-	return defaultBoardOwner
 }
 
 func planConfigFile(configPath string, force bool) (FileAction, error) {
@@ -474,17 +444,15 @@ func marshalPrettyJSON(v any) ([]byte, error) {
 }
 
 // RenderConfigYAML renders a minimal valid andon.yaml that passes shared.LoadConfigFromFile.
-func RenderConfigYAML(targetBranch string, withBoard bool, boardOwner string) string {
+func RenderConfigYAML(targetBranch string) string {
 	return RenderConfigYAMLWithSpec(ConfigRenderSpec{
 		DevBranch:  targetBranch,
 		ProdBranch: defaultTargetBranch,
 		Auto:       DefaultInitAutoConfig(),
-		WithBoard:  withBoard,
-		BoardOwner: boardOwner,
 	})
 }
 
-// RenderConfigYAMLWithSpec renders a valid andon.yaml from explicit branch, auto, and board settings.
+// RenderConfigYAMLWithSpec renders a valid andon.yaml from explicit branch and auto settings.
 func RenderConfigYAMLWithSpec(spec ConfigRenderSpec) string {
 	devBranch := strings.TrimSpace(spec.DevBranch)
 	if devBranch == "" {
@@ -494,13 +462,14 @@ func RenderConfigYAMLWithSpec(spec ConfigRenderSpec) string {
 	if prodBranch == "" {
 		prodBranch = defaultTargetBranch
 	}
-	owner := strings.TrimSpace(spec.BoardOwner)
-	if owner == "" {
-		owner = defaultBoardOwner
-	}
 	parallel := spec.Auto.Parallel
 	if parallel <= 0 {
 		parallel = 2
+	}
+
+	verifyRole := spec.Auto.Stages.Verify
+	if verifyRole.Agent == "" && verifyRole.Model == "" && verifyRole.Effort == "" {
+		verifyRole = spec.Auto.Stages.Review
 	}
 
 	var b strings.Builder
@@ -516,19 +485,9 @@ func RenderConfigYAMLWithSpec(spec ConfigRenderSpec) string {
 	fmt.Fprintf(&b, "    model: %s\n", formatYAMLScalar(strings.TrimSpace(spec.Auto.Default.Model)))
 	fmt.Fprintf(&b, "    effort: %s\n", formatYAMLScalar(strings.TrimSpace(spec.Auto.Default.Effort)))
 	b.WriteString("  stages:\n")
+	writeStageRoleYAML(&b, "design", spec.Auto.Stages.Design)
 	writeStageRoleYAML(&b, "implement", spec.Auto.Stages.Implement)
-	writeStageRoleYAML(&b, "review", spec.Auto.Stages.Review)
-
-	if spec.WithBoard {
-		b.WriteString("\nboard:\n")
-		fmt.Fprintf(&b, "  owner: %s\n", formatYAMLScalar(owner))
-		b.WriteString("  projectNumber: 1\n")
-		b.WriteString("  statusField: Status\n")
-		b.WriteString("  statuses:\n")
-		b.WriteString("    todo: Todo\n")
-		b.WriteString("    in-progress: In Progress\n")
-		b.WriteString("    done: Done\n")
-	}
+	writeStageRoleYAML(&b, "verify", verifyRole)
 
 	b.WriteString("\n# Optional: relative dependency directories to CoW-clone via `andon worktree setup`\n")
 	b.WriteString("# worktree:\n")

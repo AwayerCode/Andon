@@ -22,7 +22,7 @@ func newTaskImplementCmd() *cobra.Command {
 	var opts task.ImplementOptions
 	cmd := &cobra.Command{
 		Use:          "implement <issue#>",
-		Short:        "Validate Issue contract, sync board to In Progress, and generate an implementation packet (inject verbatim as the sub-agent's first prompt)",
+		Short:        "Validate Issue contract and generate an implementation packet (inject verbatim as the sub-agent's first prompt)",
 		Args:         cobra.ExactArgs(1),
 		SilenceUsage: true,
 		Example:      "  andon task implement 42\n  andon task implement 42 --out /tmp/task.md --json\n  andon task implement 42 --dry-run",
@@ -35,7 +35,7 @@ func newTaskImplementCmd() *cobra.Command {
 	}
 	cmd.Flags().StringVar(&opts.OutPath, "out", "", "Write task packet to file (still inject its verbatim content as the sub-agent's first prompt)")
 	cmd.Flags().BoolVar(&opts.JSONOut, "json", false, "Output task packet metadata and body as structured JSON")
-	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Validate and preview task packet without syncing board or writing --out")
+	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Validate and preview task packet without writing --out")
 	return cmd
 }
 
