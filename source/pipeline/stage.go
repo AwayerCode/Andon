@@ -672,6 +672,7 @@ const (
 	OutcomeReject   OutcomeAction = "reject"
 	OutcomeComplete OutcomeAction = "complete"
 	OutcomeBlock    OutcomeAction = "block"
+	OutcomeError    OutcomeAction = "error"
 )
 
 // StageOutcome captures the post-exit deliverable verification verdict for a completed stage worker.

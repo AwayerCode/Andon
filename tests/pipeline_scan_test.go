@@ -149,7 +149,7 @@ func TestPipelineModel_DualLabelsAndBoardColumn(t *testing.T) {
 		t.Fatalf("BoardColumns = %v, want %v", pipeline.BoardColumns, wantCols)
 	}
 
-	for _, st := range []pipeline.TaskState{pipeline.StateReady, pipeline.StateInProgress, pipeline.StateBlocked, pipeline.StateDone} {
+	for _, st := range []pipeline.TaskState{pipeline.StateReady, pipeline.StateInProgress, pipeline.StateBlocked, pipeline.StateError, pipeline.StateDone} {
 		if !st.Valid() || st.Label() == "" || st.Title() == "" {
 			t.Fatalf("expected valid TaskState %q", st)
 		}

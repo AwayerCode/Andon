@@ -306,7 +306,7 @@ func (p *Pipeline) TaskPriority(t Task) int {
 	if t.State == StateDone && t.PendingAction == PendingActionNone {
 		return base + 40
 	}
-	if t.State == StateBlocked || t.PendingAction == PendingActionBlock {
+	if t.State == StateBlocked || t.State == StateError || t.PendingAction == PendingActionBlock {
 		return base + 30
 	}
 	if t.SchedulerStatus == SchedulerWaiting {

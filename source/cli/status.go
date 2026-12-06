@@ -189,8 +189,10 @@ func formatStatusState(task pipeline.Task, useColor bool) string {
 		return s
 	}
 	var color lipgloss.Color
-	if task.PendingAction == pipeline.PendingActionBlock || task.State == pipeline.StateBlocked || task.State == "" {
+	if task.State == pipeline.StateError || task.State == "" {
 		color = lipgloss.Color("196")
+	} else if task.PendingAction == pipeline.PendingActionBlock || task.State == pipeline.StateBlocked {
+		color = lipgloss.Color("208")
 	} else {
 		switch task.State {
 		case pipeline.StateReady:

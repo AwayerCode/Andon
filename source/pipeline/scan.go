@@ -238,11 +238,13 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			continue
 		}
 
-		// Gate 2: Already explicitly blocked on GitHub (awaiting human recovery).
-		if task.State == StateBlocked {
+		// Gate 2: Already halted on GitHub (state:blocked = external/decision blocker, state:error = execution fault).
+		if task.State == StateBlocked || task.State == StateError {
 			task.WorkKind = WorkNone
 			task.PendingAction = PendingActionNone
-			if len(linkedPRs) > 1 {
+			if task.State == StateError {
+				task.Detail = "error (execution failed; inspect logs or retry)"
+			} else if len(linkedPRs) > 1 {
 				task.Detail = fmt.Sprintf("blocked (%d open PRs linked to Issue #%d)", len(linkedPRs), iss.Number)
 			} else {
 				task.Detail = "blocked (awaiting human recovery)"
@@ -297,6 +299,7 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 		if r, ok := runningByIssue[t.IssueNumber]; ok {
 			if t.PendingAction == PendingActionNone &&
 				t.State != StateBlocked &&
+				t.State != StateError &&
 				t.State != StateDone &&
 				t.Stage == r.Stage &&
 				t.SchedulerStatus == SchedulerIdle {
@@ -607,7 +610,7 @@ func applyDependsOn(tasks []Task, openIssueSet map[int]bool) {
 				continue
 			}
 			if u, ok := nodeIdx[t.IssueNumber]; ok && cycleReasons[u] != "" {
-				if t.State != StateBlocked && t.PendingAction != PendingActionBlock {
+				if t.State != StateBlocked && t.State != StateError && t.PendingAction != PendingActionBlock {
 					markBlocked(t, cycleReasons[u])
 				}
 			}
@@ -616,7 +619,7 @@ func applyDependsOn(tasks []Task, openIssueSet map[int]bool) {
 
 	for i := range tasks {
 		t := &tasks[i]
-		if t.State == StateBlocked || t.State == StateDone || t.PendingAction == PendingActionBlock || len(t.DependsOn) == 0 {
+		if t.State == StateBlocked || t.State == StateError || t.State == StateDone || t.PendingAction == PendingActionBlock || len(t.DependsOn) == 0 {
 			continue
 		}
 		var unsatisfied []int

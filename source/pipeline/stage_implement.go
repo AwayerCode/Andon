@@ -147,7 +147,7 @@ func (ImplementStage) Verify(in StageVerifyInput) StageOutcome {
 	if !in.Found {
 		return StageOutcome{Action: OutcomeNone}
 	}
-	if in.PostTask.State == StateBlocked {
+	if in.PostTask.State == StateBlocked || in.PostTask.State == StateError {
 		return StageOutcome{Action: OutcomeNone}
 	}
 	nextStage := in.NextStage
@@ -174,7 +174,7 @@ func (ImplementStage) Verify(in StageVerifyInput) StageOutcome {
 		} else if reason == "" {
 			reason = "implement exited 0 without creating a non-Draft linked PR"
 		}
-		return StageOutcome{Action: OutcomeBlock, Reason: reason, InspectWIP: true}
+		return StageOutcome{Action: OutcomeError, Reason: reason, InspectWIP: true}
 
 	case WorkImplementRework:
 		newHead := strings.TrimSpace(in.PostTask.PRHeadOID)
@@ -201,7 +201,7 @@ func (ImplementStage) Verify(in StageVerifyInput) StageOutcome {
 		case reason == "":
 			reason = "implement rework exited 0 without pushing a new commit to the linked PR"
 		}
-		return StageOutcome{Action: OutcomeBlock, Reason: reason, InspectWIP: true}
+		return StageOutcome{Action: OutcomeError, Reason: reason, InspectWIP: true}
 
 	default:
 		return StageOutcome{Action: OutcomeNone}

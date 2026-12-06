@@ -68,6 +68,9 @@ func (DesignStage) Verify(in StageVerifyInput) StageOutcome {
 	if in.PostTask.State == StateBlocked {
 		return StageOutcome{Action: OutcomeNone, Reason: "design explicitly marked state:blocked"}
 	}
+	if in.PostTask.State == StateError {
+		return StageOutcome{Action: OutcomeNone}
+	}
 	nextStage := in.NextStage
 	if nextStage == "" {
 		nextStage = StageImplement
@@ -88,5 +91,5 @@ func (DesignStage) Verify(in StageVerifyInput) StageOutcome {
 	if reason == "" {
 		reason = "design exited 0 without producing a valid YAML contract or state:blocked"
 	}
-	return StageOutcome{Action: OutcomeBlock, Reason: reason}
+	return StageOutcome{Action: OutcomeError, Reason: reason}
 }

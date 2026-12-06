@@ -740,9 +740,9 @@ func TestPipelineController_ZeroProgressExitsMarkBlockedAndSurfaceWIP(t *testing
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		waitPipelineUntil(t, 2*time.Second, "design zero-progress marked state:blocked", func() bool {
+		waitPipelineUntil(t, 2*time.Second, "design zero-progress marked state:error", func() bool {
 			lbls := sim.getIssueLabels(30)
-			return slices.Contains(lbls, github.LabelStateBlocked) && slices.Contains(lbls, github.LabelStageDesign)
+			return slices.Contains(lbls, github.LabelStateError) && slices.Contains(lbls, github.LabelStageDesign)
 		})
 	})
 
@@ -772,10 +772,10 @@ func TestPipelineController_ZeroProgressExitsMarkBlockedAndSurfaceWIP(t *testing
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		waitPipelineUntil(t, 2*time.Second, "implement zero-progress marked state:blocked with WIP", func() bool {
+		waitPipelineUntil(t, 2*time.Second, "implement zero-progress marked state:error with WIP", func() bool {
 			lbls := sim.getIssueLabels(31)
 			wip := ctrl.TaskWIP(31)
-			return slices.Contains(lbls, github.LabelStateBlocked) && wip != nil && wip.DirtyFiles == 2 && wip.UnpushedCommits == 1
+			return slices.Contains(lbls, github.LabelStateError) && wip != nil && wip.DirtyFiles == 2 && wip.UnpushedCommits == 1
 		})
 	})
 
@@ -834,9 +834,9 @@ func TestPipelineController_ZeroProgressExitsMarkBlockedAndSurfaceWIP(t *testing
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		// #32 blocked for zero-progress review; #33 naturally continued onto sha-r2-new and got APPROVED (Waiting since autoClose=false).
-		waitPipelineUntil(t, 3*time.Second, "#32 blocked and #33 approved on new HEAD", func() bool {
-			blocked32 := slices.Contains(sim.getIssueLabels(32), github.LabelStateBlocked)
+		// #32 marked state:error for zero-progress review; #33 naturally continued onto sha-r2-new and got APPROVED (Waiting since autoClose=false).
+		waitPipelineUntil(t, 3*time.Second, "#32 errored and #33 approved on new HEAD", func() bool {
+			errored32 := slices.Contains(sim.getIssueLabels(32), github.LabelStateError)
 			snap := ctrl.Snapshot()
 			approved33 := false
 			for _, tk := range snap.Tasks {
@@ -844,7 +844,7 @@ func TestPipelineController_ZeroProgressExitsMarkBlockedAndSurfaceWIP(t *testing
 					approved33 = true
 				}
 			}
-			return blocked32 && approved33 && review33Calls.Load() >= 2
+			return errored32 && approved33 && review33Calls.Load() >= 2
 		})
 	})
 }
@@ -947,8 +947,8 @@ func TestPipelineController_WatchdogsAndTransientRetries(t *testing.T) {
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		waitPipelineUntil(t, 2*time.Second, "idle watchdog blocks stalled task", func() bool {
-			return slices.Contains(sim.getIssueLabels(50), github.LabelStateBlocked)
+		waitPipelineUntil(t, 2*time.Second, "idle watchdog marks stalled task state:error", func() bool {
+			return slices.Contains(sim.getIssueLabels(50), github.LabelStateError)
 		})
 		joined := strings.Join(ctrl.TaskLogs(50), "\n")
 		if !strings.Contains(joined, "stalled") {
@@ -989,8 +989,8 @@ func TestPipelineController_WatchdogsAndTransientRetries(t *testing.T) {
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		waitPipelineUntil(t, 2*time.Second, "wall-clock timeout blocks task", func() bool {
-			return slices.Contains(sim.getIssueLabels(52), github.LabelStateBlocked)
+		waitPipelineUntil(t, 2*time.Second, "wall-clock timeout marks task state:error", func() bool {
+			return slices.Contains(sim.getIssueLabels(52), github.LabelStateError)
 		})
 		joined := strings.Join(ctrl.TaskLogs(52), "\n")
 		if !strings.Contains(joined, "wall-clock limit") {
@@ -1689,4 +1689,85 @@ func TestPipelineController_InFlightScanStartedBeforeWorkerExitDoesNotReuseStale
 		t.Fatalf("stale currentLabels passed to SetIssueLabelsWithCurrent: %v", mismatches)
 	}
 	assertSingleDualLabels(t, 401, sim.getIssueLabels(401))
+}
+
+func TestPipelineController_ExecutionFailureMarksStateErrorAndRecovers(t *testing.T) {
+	sim := newSimGitHub()
+	sim.addIssue(701, "Failing worker", testIssueContractBody("source/fail"), github.LabelStateReady, github.LabelStageImplement)
+	sim.addIssue(702, "Independent sibling", testIssueContractBody("source/fail"), github.LabelStateReady, github.LabelStageImplement)
+
+	var attempts701 atomic.Int32
+	var done702 atomic.Bool
+	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+		Config:            sim.cfg,
+		Agent:             pipeline.AgentSpec{Name: "sim-agent"},
+		MaxParallel:       2,
+		TransientBackoffs: []time.Duration{},
+		ScanFn:            sim.scanFn(),
+		ExecFn: func(_ context.Context, _ *shared.Config, _ pipeline.AgentSpec, task pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
+			switch task.IssueNumber {
+			case 701:
+				if attempts701.Add(1) == 1 {
+					return errors.New("agent process crashed: exit status 1")
+				}
+				sim.createPR(701, "sha-701", false, greenCIChecks())
+				return nil
+			case 702:
+				sim.createPR(702, "sha-702", false, greenCIChecks())
+				done702.Store(true)
+				return nil
+			}
+			return nil
+		},
+		LabelMutator:  sim.mutator(),
+		CheckBranchFn: simOnDevCheck,
+		InspectWIPFn: func(_ context.Context, _ string, issueNum int, _ string) *pipeline.WorktreeWIP {
+			return &pipeline.WorktreeWIP{
+				Path:       pipeline.ImplWorktreePath(issueNum),
+				Branch:     fmt.Sprintf("feat/issue-%d", issueNum),
+				DirtyFiles: 1,
+			}
+		},
+	})
+	defer ctrl.Close()
+
+	if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
+		t.Fatal(err)
+	}
+
+	// #701 fails -> marked state:error (NOT state:blocked), preserving stage:implement and WIP;
+	// #702 runs independently without being stalled by #701.
+	waitPipelineUntil(t, 3*time.Second, "#701 marked state:error and #702 succeeds independently", func() bool {
+		lbls701 := sim.getIssueLabels(701)
+		wip701 := ctrl.TaskWIP(701)
+		return slices.Contains(lbls701, github.LabelStateError) &&
+			!slices.Contains(lbls701, github.LabelStateBlocked) &&
+			slices.Contains(lbls701, github.LabelStageImplement) &&
+			wip701 != nil && wip701.DirtyFiles == 1 &&
+			done702.Load()
+	})
+
+	// Snapshot overlays lastErr onto the errored task.
+	var found701 bool
+	for _, tk := range ctrl.Snapshot().Tasks {
+		if tk.IssueNumber == 701 {
+			found701 = true
+			if tk.State != pipeline.StateError || !strings.Contains(tk.Detail, "exit status 1") {
+				t.Fatalf("unexpected errored task snapshot: %+v", tk)
+			}
+		}
+	}
+	if !found701 {
+		t.Fatal("expected #701 in snapshot")
+	}
+
+	// Human recovers state:error -> state:ready -> #701 retries and advances to stage:verify.
+	sim.setIssueLabelsDirect(701, github.LabelStateReady, github.LabelStageImplement)
+	if err := ctrl.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	waitPipelineUntil(t, 3*time.Second, "#701 recovers from state:error and advances to stage:verify", func() bool {
+		lbls := sim.getIssueLabels(701)
+		return slices.Contains(lbls, github.LabelStageVerify) && attempts701.Load() >= 2
+	})
 }

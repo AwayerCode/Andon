@@ -55,13 +55,14 @@ const (
 	StateReady      TaskState = "ready"
 	StateInProgress TaskState = "in-progress"
 	StateBlocked    TaskState = "blocked"
+	StateError      TaskState = "error"
 	StateDone       TaskState = "done"
 )
 
 // Valid reports whether s is a canonical TaskState.
 func (s TaskState) Valid() bool {
 	switch s {
-	case StateReady, StateInProgress, StateBlocked, StateDone:
+	case StateReady, StateInProgress, StateBlocked, StateError, StateDone:
 		return true
 	default:
 		return false
@@ -77,6 +78,8 @@ func (s TaskState) Label() string {
 		return github.LabelStateInProgress
 	case StateBlocked:
 		return github.LabelStateBlocked
+	case StateError:
+		return github.LabelStateError
 	case StateDone:
 		return github.LabelStateDone
 	default:
@@ -93,6 +96,8 @@ func (s TaskState) Title() string {
 		return "InProgress"
 	case StateBlocked:
 		return "Blocked"
+	case StateError:
+		return "Error"
 	case StateDone:
 		return "Done"
 	default:
@@ -225,6 +230,8 @@ func ParseTaskState(label string) (TaskState, bool) {
 		return StateInProgress, true
 	case github.LabelStateBlocked:
 		return StateBlocked, true
+	case github.LabelStateError:
+		return StateError, true
 	case github.LabelStateDone:
 		return StateDone, true
 	default:
@@ -355,6 +362,7 @@ func (t Task) IsDispatchable() bool {
 	return t.SchedulerStatus == SchedulerIdle &&
 		t.PendingAction == PendingActionNone &&
 		t.State != StateBlocked &&
+		t.State != StateError &&
 		t.State != StateDone &&
 		t.WorkKind != WorkNone &&
 		len(t.UnsatisfiedDeps) == 0
@@ -372,7 +380,7 @@ func (t Task) DispatchPriority() int {
 	if t.State == StateDone && t.PendingAction == PendingActionNone {
 		return 9
 	}
-	if t.State == StateBlocked || t.PendingAction == PendingActionBlock {
+	if t.State == StateBlocked || t.State == StateError || t.PendingAction == PendingActionBlock {
 		return 8
 	}
 	if t.SchedulerStatus == SchedulerWaiting {
