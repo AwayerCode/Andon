@@ -2,7 +2,12 @@ package github
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -357,15 +362,17 @@ func PlanIssueLabelTransition(issueNum int, currentLabels []string, newState, ne
 }
 
 // EnsurePipelineLabels idempotently creates any canonical state:* / stage:* labels present in labels
-// on the target GitHub repository using `gh label create --force`.
+// on the target GitHub repository (via HTTP/2 REST in production or `gh label create --force` fallback).
 func EnsurePipelineLabels(ctx context.Context, repoRoot string, labels []string) error {
-	seen := make(map[string]bool)
-	for _, raw := range labels {
-		spec, ok := PipelineLabelSpec(raw)
-		if !ok || seen[spec.Name] {
-			continue
-		}
-		seen[spec.Name] = true
+	specs := collectPipelineLabelSpecs(labels)
+	if len(specs) == 0 {
+		return nil
+	}
+	if target, ok := resolveGitHubTarget(ctx, repoRoot); ok {
+		_, err := ensurePipelineLabelsHTTP(ctx, target, specs)
+		return err
+	}
+	for _, spec := range specs {
 		if _, _, err := shared.RunCommand(ctx, repoRoot, "gh",
 			"label", "create", spec.Name,
 			"--force",
@@ -377,9 +384,72 @@ func EnsurePipelineLabels(ctx context.Context, repoRoot string, labels []string)
 	return nil
 }
 
-// SetIssueLabels fetches the Issue's current labels, ensures target pipeline labels exist on the
-// repository, and applies a single idempotent `gh issue edit` removing conflicting labels in any
-// mutated dimension. Passing "" for newState or newStage preserves that dimension.
+func collectPipelineLabelSpecs(labels []string) []LabelSpec {
+	seen := make(map[string]bool)
+	specs := make([]LabelSpec, 0, len(labels))
+	for _, raw := range labels {
+		spec, ok := PipelineLabelSpec(raw)
+		if !ok || seen[spec.Name] {
+			continue
+		}
+		seen[spec.Name] = true
+		specs = append(specs, spec)
+	}
+	return specs
+}
+
+func ensurePipelineLabelsHTTP(ctx context.Context, target githubTarget, specs []LabelSpec) (map[string]string, error) {
+	type labelResp struct {
+		NodeID string `json:"node_id"`
+		Name   string `json:"name"`
+	}
+	type ensureResult struct {
+		name   string
+		nodeID string
+		err    error
+	}
+	results := shared.RunWithConcurrency(specs, 4, func(spec LabelSpec) ensureResult {
+		var out labelResp
+		createBody := map[string]string{
+			"name":        spec.Name,
+			"color":       spec.Color,
+			"description": spec.Description,
+		}
+		createPath := fmt.Sprintf("/repos/%s/%s/labels", url.PathEscape(target.owner), url.PathEscape(target.repo))
+		_, err := target.doREST(ctx, http.MethodPost, createPath, createBody, &out)
+		if err == nil {
+			return ensureResult{name: strings.ToLower(spec.Name), nodeID: out.NodeID}
+		}
+		var apiErr *httpAPIError
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity {
+			patchBody := map[string]string{
+				"new_name":    spec.Name,
+				"color":       spec.Color,
+				"description": spec.Description,
+			}
+			patchPath := fmt.Sprintf("/repos/%s/%s/labels/%s", url.PathEscape(target.owner), url.PathEscape(target.repo), url.PathEscape(spec.Name))
+			if _, patchErr := target.doREST(ctx, http.MethodPatch, patchPath, patchBody, &out); patchErr == nil {
+				return ensureResult{name: strings.ToLower(spec.Name), nodeID: out.NodeID}
+			}
+		}
+		return ensureResult{err: fmt.Errorf("failed to ensure repository label %q: %w", spec.Name, err)}
+	})
+
+	nodeIDs := make(map[string]string, len(results))
+	for _, res := range results {
+		if res.err != nil {
+			return nil, res.err
+		}
+		if res.nodeID != "" {
+			nodeIDs[res.name] = res.nodeID
+		}
+	}
+	return nodeIDs, nil
+}
+
+// SetIssueLabels fetches the Issue's current labels and applies an optimistic atomic label
+// transition, creating missing canonical labels only if required. Passing "" for newState or
+// newStage preserves that dimension.
 func SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState, newStage string) (LabelTransitionPlan, error) {
 	if cfg == nil {
 		return LabelTransitionPlan{}, fmt.Errorf("config cannot be nil")
@@ -399,6 +469,31 @@ func SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newSt
 	}
 	if newState == "" && newStage == "" {
 		return LabelTransitionPlan{IssueNumber: issueNum}, nil
+	}
+
+	if target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot); ok {
+		var lookupTargets []string
+		if canon, ok := CanonicalStateLabel(newState); ok {
+			lookupTargets = append(lookupTargets, canon)
+		}
+		if canon, ok := CanonicalStageLabel(newStage); ok {
+			lookupTargets = append(lookupTargets, canon)
+		}
+		state, err := fetchIssueAndLabelIDsHTTP(ctx, target, issueNum, lookupTargets)
+		if err != nil {
+			return LabelTransitionPlan{}, err
+		}
+		plan, err := PlanIssueLabelTransition(issueNum, state.currentLabels, newState, newStage)
+		if err != nil {
+			return LabelTransitionPlan{}, err
+		}
+		if plan.IsNoop() {
+			return plan, nil
+		}
+		if err := applyLabelTransitionPlanHTTP(ctx, target, plan, state.issueID, state.issueLabelIDs, state.repoLabelIDs); err != nil {
+			return plan, err
+		}
+		return plan, nil
 	}
 
 	info, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
@@ -435,15 +530,244 @@ func applyLabelTransitionPlan(ctx context.Context, repoRoot string, plan LabelTr
 	if plan.IsNoop() {
 		return nil
 	}
-	if len(plan.Add) > 0 {
-		if err := EnsurePipelineLabels(ctx, repoRoot, plan.Add); err != nil {
+	if target, ok := resolveGitHubTarget(ctx, repoRoot); ok {
+		state, err := fetchIssueAndLabelIDsHTTP(ctx, target, plan.IssueNumber, plan.Add)
+		if err != nil {
 			return err
 		}
+		return applyLabelTransitionPlanHTTP(ctx, target, plan, state.issueID, state.issueLabelIDs, state.repoLabelIDs)
 	}
-	if _, _, err := shared.RunCommand(ctx, repoRoot, "gh", plan.EditArgs()...); err != nil {
-		return err
+
+	_, _, err := shared.RunCommand(ctx, repoRoot, "gh", plan.EditArgs()...)
+	if err == nil {
+		return nil
 	}
-	return nil
+	if len(plan.Add) > 0 && isMissingLabelError(err) {
+		if ensureErr := EnsurePipelineLabels(ctx, repoRoot, plan.Add); ensureErr != nil {
+			return ensureErr
+		}
+		_, _, retryErr := shared.RunCommand(ctx, repoRoot, "gh", plan.EditArgs()...)
+		return retryErr
+	}
+	return err
+}
+
+type graphQLLabelNode struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type issueLabelLookupState struct {
+	issueID       string
+	currentLabels []string
+	issueLabelIDs map[string]string
+	repoLabelIDs  map[string]string
+}
+
+func fetchIssueAndLabelIDsHTTP(ctx context.Context, target githubTarget, issueNum int, repoLabels []string) (issueLabelLookupState, error) {
+	var b strings.Builder
+	vars := map[string]any{
+		"owner":  target.owner,
+		"name":   target.repo,
+		"number": issueNum,
+	}
+	b.WriteString("query($owner: String!, $name: String!, $number: Int!")
+	for i := range repoLabels {
+		fmt.Fprintf(&b, ", $lbl%d: String!", i)
+		vars[fmt.Sprintf("lbl%d", i)] = repoLabels[i]
+	}
+	b.WriteString(") {\n  repository(owner: $owner, name: $name) {\n")
+	b.WriteString("    issue(number: $number) {\n      id\n      labels(first: 100) {\n        nodes {\n          id\n          name\n        }\n      }\n    }\n")
+	for i := range repoLabels {
+		fmt.Fprintf(&b, "    lbl%d: label(name: $lbl%d) { id name }\n", i, i)
+	}
+	b.WriteString("  }\n}")
+
+	var raw struct {
+		Repository map[string]json.RawMessage `json:"repository"`
+	}
+	if err := target.doGraphQL(ctx, b.String(), vars, &raw, true); err != nil {
+		return issueLabelLookupState{}, err
+	}
+	if raw.Repository == nil {
+		return issueLabelLookupState{}, fmt.Errorf("GitHub repository %s/%s not found", target.owner, target.repo)
+	}
+	issueRaw := raw.Repository["issue"]
+	if len(issueRaw) == 0 || string(issueRaw) == "null" {
+		return issueLabelLookupState{}, fmt.Errorf("GitHub issue #%d not found", issueNum)
+	}
+	var issueObj struct {
+		ID     string `json:"id"`
+		Labels struct {
+			Nodes []graphQLLabelNode `json:"nodes"`
+		} `json:"labels"`
+	}
+	if err := json.Unmarshal(issueRaw, &issueObj); err != nil {
+		return issueLabelLookupState{}, fmt.Errorf("failed to decode GraphQL issue labels: %w", err)
+	}
+	if issueObj.ID == "" {
+		return issueLabelLookupState{}, fmt.Errorf("GitHub issue #%d missing GraphQL node id", issueNum)
+	}
+
+	state := issueLabelLookupState{
+		issueID:       issueObj.ID,
+		currentLabels: make([]string, 0, len(issueObj.Labels.Nodes)),
+		issueLabelIDs: make(map[string]string, len(issueObj.Labels.Nodes)),
+		repoLabelIDs:  make(map[string]string, len(repoLabels)),
+	}
+	for _, lbl := range issueObj.Labels.Nodes {
+		state.currentLabels = append(state.currentLabels, lbl.Name)
+		if lbl.ID != "" {
+			state.issueLabelIDs[strings.ToLower(lbl.Name)] = lbl.ID
+		}
+	}
+	for i, name := range repoLabels {
+		aliasRaw := raw.Repository[fmt.Sprintf("lbl%d", i)]
+		if len(aliasRaw) == 0 || string(aliasRaw) == "null" {
+			continue
+		}
+		var node graphQLLabelNode
+		if err := json.Unmarshal(aliasRaw, &node); err == nil && node.ID != "" {
+			key := strings.ToLower(node.Name)
+			if key == "" {
+				key = strings.ToLower(name)
+			}
+			state.repoLabelIDs[key] = node.ID
+			state.repoLabelIDs[strings.ToLower(name)] = node.ID
+		}
+	}
+	return state, nil
+}
+
+func applyLabelTransitionPlanHTTP(ctx context.Context, target githubTarget, plan LabelTransitionPlan, issueID string, issueLabelIDs, repoLabelIDs map[string]string) error {
+	if repoLabelIDs == nil {
+		repoLabelIDs = make(map[string]string)
+	}
+	var missing []string
+	for _, add := range plan.Add {
+		if repoLabelIDs[strings.ToLower(add)] == "" {
+			missing = append(missing, add)
+		}
+	}
+	alreadyEnsured := false
+	if len(missing) > 0 {
+		alreadyEnsured = true
+		specs := collectPipelineLabelSpecs(missing)
+		if len(specs) > 0 {
+			createdIDs, err := ensurePipelineLabelsHTTP(ctx, target, specs)
+			if err != nil {
+				return err
+			}
+			for k, v := range createdIDs {
+				repoLabelIDs[k] = v
+			}
+		}
+		var stillMissing []string
+		for _, m := range missing {
+			if repoLabelIDs[strings.ToLower(m)] == "" {
+				stillMissing = append(stillMissing, m)
+			}
+		}
+		if len(stillMissing) > 0 {
+			refreshed, err := fetchIssueAndLabelIDsHTTP(ctx, target, plan.IssueNumber, stillMissing)
+			if err != nil {
+				return err
+			}
+			for k, v := range refreshed.repoLabelIDs {
+				repoLabelIDs[k] = v
+			}
+		}
+	}
+
+	executeMutation := func() error {
+		var addIDs []string
+		for _, add := range plan.Add {
+			if id := repoLabelIDs[strings.ToLower(add)]; id != "" {
+				addIDs = append(addIDs, id)
+			} else {
+				return &httpAPIError{StatusCode: http.StatusUnprocessableEntity, Message: fmt.Sprintf("label %q not found", add)}
+			}
+		}
+		var removeIDs []string
+		for _, rem := range plan.Remove {
+			if id := issueLabelIDs[strings.ToLower(rem)]; id != "" {
+				removeIDs = append(removeIDs, id)
+			}
+		}
+		if len(addIDs) == 0 && len(removeIDs) == 0 {
+			return nil
+		}
+
+		vars := map[string]any{"issueId": issueID}
+		var sigParts, bodyParts []string
+		sigParts = append(sigParts, "$issueId: ID!")
+		if len(addIDs) > 0 {
+			sigParts = append(sigParts, "$addIds: [ID!]!")
+			vars["addIds"] = addIDs
+			bodyParts = append(bodyParts, "  addLabelsToLabelable(input: {labelableId: $issueId, labelIds: $addIds}) { clientMutationId }")
+		}
+		if len(removeIDs) > 0 {
+			sigParts = append(sigParts, "$removeIds: [ID!]!")
+			vars["removeIds"] = removeIDs
+			bodyParts = append(bodyParts, "  removeLabelsFromLabelable(input: {labelableId: $issueId, labelIds: $removeIds}) { clientMutationId }")
+		}
+		mutation := fmt.Sprintf("mutation(%s) {\n%s\n}", strings.Join(sigParts, ", "), strings.Join(bodyParts, "\n"))
+		return target.doGraphQL(ctx, mutation, vars, nil, false)
+	}
+
+	err := executeMutation()
+	if err == nil {
+		return nil
+	}
+	if !alreadyEnsured && len(plan.Add) > 0 && isMissingLabelError(err) {
+		specs := collectPipelineLabelSpecs(plan.Add)
+		if len(specs) > 0 {
+			createdIDs, ensureErr := ensurePipelineLabelsHTTP(ctx, target, specs)
+			if ensureErr != nil {
+				return ensureErr
+			}
+			for k, v := range createdIDs {
+				repoLabelIDs[k] = v
+			}
+		}
+		return executeMutation()
+	}
+	return err
+}
+
+var (
+	nonLabelNotFoundRe = regexp.MustCompile(`(?i)\b(?:could not resolve to an issue|issue\s+(?:#?\d+\s+)?not\s+found|pull\s+request\s+(?:#?\d+\s+)?not\s+found|repository\s+not\s+found)\b`)
+	quotedNotFoundRe   = regexp.MustCompile(`(?i)['"][^'"]+['"]\s+not\s+found`)
+)
+
+func isMissingLabelError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *httpAPIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if nonLabelNotFoundRe.MatchString(msg) {
+		return false
+	}
+	for _, needle := range []string{
+		"could not add label",
+		"could not resolve to a label",
+		"unknown label",
+		"missing label",
+		"422",
+		"unprocessable",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	if strings.Contains(msg, "label") && (strings.Contains(msg, "not found") || strings.Contains(msg, "does not exist")) {
+		return true
+	}
+	return quotedNotFoundRe.MatchString(msg)
 }
 
 // mergeCreateIssueLabels combines user-specified labels with initialized pipeline labels,

@@ -196,6 +196,8 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 	var calls []string
 	currentLabelsJSON := `[{"name":"state:ready"},{"name":"stage:design"},{"name":"priority:p1"}]`
 	failLabelCreate := false
+	missingLabelOnce := false
+	editErr := error(nil)
 
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
 		cmdStr := name + " " + strings.Join(args, " ")
@@ -210,6 +212,13 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 				}
 				return "", "", nil
 			case "issue edit":
+				if missingLabelOnce {
+					missingLabelOnce = false
+					return "", "could not add label: 'stage:qa-check' not found", errors.New("command gh issue edit failed: could not add label: 'stage:qa-check' not found")
+				}
+				if editErr != nil {
+					return "", editErr.Error(), editErr
+				}
 				return "", "", nil
 			}
 		}
@@ -217,7 +226,7 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 	})
 	defer restore()
 
-	// 1. Atomic transition ensures target labels exist BEFORE single gh issue edit
+	// 1. Optimistic happy path: single gh issue edit with zero gh label create calls
 	plan, err := github.SetIssueLabels(context.Background(), cfg, 42, github.LabelStateInProgress, github.LabelStageImplement)
 	if err != nil {
 		t.Fatalf("SetIssueLabels failed: %v", err)
@@ -225,19 +234,15 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 	if plan.IsNoop() || plan.State != github.LabelStateInProgress || plan.Stage != github.LabelStageImplement {
 		t.Fatalf("unexpected transition plan: %+v", plan)
 	}
-	if len(calls) != 4 {
-		t.Fatalf("expected 4 gh calls (view, 2x label create, 1x issue edit), got %d: %v", len(calls), calls)
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 gh calls (view, 1x issue edit) on optimistic happy path, got %d: %v", len(calls), calls)
 	}
 	if !strings.HasPrefix(calls[0], "gh issue view 42 ") {
 		t.Fatalf("call[0] should view issue labels, got: %s", calls[0])
 	}
-	if !strings.Contains(calls[1], "gh label create state:in-progress --force") ||
-		!strings.Contains(calls[2], "gh label create stage:implement --force") {
-		t.Fatalf("expected target labels ensured before edit, got: %v", calls[1:3])
-	}
 	wantEdit := "gh issue edit 42 --remove-label state:ready --remove-label stage:design --add-label state:in-progress --add-label stage:implement"
-	if calls[3] != wantEdit {
-		t.Fatalf("edit call = %q, want %q", calls[3], wantEdit)
+	if calls[1] != wantEdit {
+		t.Fatalf("edit call = %q, want %q", calls[1], wantEdit)
 	}
 
 	// 2. Idempotent call when already at target -> only issue view, zero writes
@@ -254,20 +259,17 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 		t.Fatalf("expected only issue view on noop, got: %v", calls)
 	}
 
-	// 3. Single-dimension mutation ensures only the added label and leaves other dimension intact
+	// 3. Single-dimension optimistic mutation skips label create and leaves other dimension intact
 	calls = nil
 	plan, err = github.SetIssueLabels(context.Background(), cfg, 42, "", github.LabelStageVerify)
 	if err != nil {
 		t.Fatalf("single-dimension SetIssueLabels failed: %v", err)
 	}
-	if len(calls) != 3 {
-		t.Fatalf("expected 3 gh calls (view, 1x label create, 1x edit), got %d: %v", len(calls), calls)
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 gh calls (view, 1x edit) on optimistic happy path, got %d: %v", len(calls), calls)
 	}
-	if !strings.Contains(calls[1], "gh label create stage:verify --force") {
-		t.Fatalf("expected only stage:verify created, got: %s", calls[1])
-	}
-	if calls[2] != "gh issue edit 42 --remove-label stage:implement --add-label stage:verify" {
-		t.Fatalf("unexpected edit call: %s", calls[2])
+	if calls[1] != "gh issue edit 42 --remove-label stage:implement --add-label stage:verify" {
+		t.Fatalf("unexpected edit call: %s", calls[1])
 	}
 
 	// 4. Empty newState + newStage and invalid inputs fail/noop without calling gh
@@ -285,28 +287,49 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 		t.Fatalf("expected zero gh calls for noop/invalid inputs, got: %v", calls)
 	}
 
-	// 5. Custom stage:* label is synthesized and ensured before gh issue edit
+	// 5. Missing-label recovery path: initial edit fails with label not found -> creates missing canonical label -> retries edit once
 	calls = nil
+	missingLabelOnce = true
 	currentLabelsJSON = `[{"name":"state:in-progress"},{"name":"stage:implement"}]`
 	plan, err = github.SetIssueLabels(context.Background(), cfg, 42, "", "stage:qa-check")
 	if err != nil {
-		t.Fatalf("custom stage SetIssueLabels failed: %v", err)
+		t.Fatalf("custom stage recovery SetIssueLabels failed: %v", err)
 	}
-	if len(calls) != 3 || !strings.Contains(calls[1], "gh label create stage:qa-check --force") ||
-		calls[2] != "gh issue edit 42 --remove-label stage:implement --add-label stage:qa-check" {
-		t.Fatalf("unexpected gh calls for custom stage: %v (plan=%+v)", calls, plan)
+	if len(calls) != 4 ||
+		!strings.HasPrefix(calls[0], "gh issue view 42 ") ||
+		calls[1] != "gh issue edit 42 --remove-label stage:implement --add-label stage:qa-check" ||
+		!strings.Contains(calls[2], "gh label create stage:qa-check --force") ||
+		calls[3] != "gh issue edit 42 --remove-label stage:implement --add-label stage:qa-check" {
+		t.Fatalf("unexpected gh calls for missing-label recovery: %v (plan=%+v)", calls, plan)
 	}
 
-	// 6. Failure ensuring label aborts before calling gh issue edit
+	// 6. Failure ensuring label during missing-label recovery aborts before retrying gh issue edit
 	calls = nil
+	missingLabelOnce = true
 	failLabelCreate = true
 	currentLabelsJSON = `[{"name":"state:in-progress"},{"name":"stage:verify"}]`
 	if _, err := github.SetIssueLabels(context.Background(), cfg, 42, github.LabelStateDone, github.LabelStageDone); err == nil {
-		t.Fatal("expected error when gh label create fails")
+		t.Fatal("expected error when gh label create fails during recovery")
 	}
+	editCount := 0
 	for _, c := range calls {
 		if strings.HasPrefix(c, "gh issue edit ") {
-			t.Fatalf("gh issue edit must not run when label creation fails, calls=%v", calls)
+			editCount++
 		}
+	}
+	if editCount != 1 {
+		t.Fatalf("expected exactly 1 optimistic edit attempt before label creation failure, got %d, calls=%v", editCount, calls)
+	}
+
+	// 7. Non-missing-label edit errors (e.g. 403/issue not found) never call gh label create or retry
+	calls = nil
+	missingLabelOnce = false
+	failLabelCreate = false
+	editErr = errors.New("GraphQL: Could not resolve to an Issue with the number of 42.")
+	if _, err := github.SetIssueLabels(context.Background(), cfg, 42, github.LabelStateDone, github.LabelStageDone); err == nil {
+		t.Fatal("expected error when issue edit fails with non-label error")
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected zero label create / retry calls on non-label error, got: %v", calls)
 	}
 }

@@ -554,7 +554,7 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 			t.Fatalf("dry-run should only view issue, got: %v", ghCalls)
 		}
 
-		// Real update applies body edit first, ensures labels, then runs single atomic label edit
+		// Real update applies body edit first, then runs optimistic single atomic label edit
 		ghCalls = nil
 		out, _, err = runCLI(t, validIssueBody, "issue", "update", "42", "-F", "-", "--json")
 		if err != nil {
@@ -567,12 +567,10 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if res["state"] != "state:in-progress" || res["stage"] != "stage:implement" {
 			t.Fatalf("expected state:in-progress + stage:implement in update JSON, got: %+v", res)
 		}
-		if len(ghCalls) != 5 ||
+		if len(ghCalls) != 3 ||
 			!strings.HasPrefix(ghCalls[0], "gh issue view 42 ") ||
 			!strings.HasPrefix(ghCalls[1], "gh issue edit 42 --body-file -") ||
-			!strings.Contains(ghCalls[2], "gh label create state:in-progress --force") ||
-			!strings.Contains(ghCalls[3], "gh label create stage:implement --force") ||
-			ghCalls[4] != "gh issue edit 42 --remove-label state:ready --remove-label stage:design --add-label state:in-progress --add-label stage:implement" {
+			ghCalls[2] != "gh issue edit 42 --remove-label state:ready --remove-label stage:design --add-label state:in-progress --add-label stage:implement" {
 			t.Fatalf("unexpected gh calls for issue update design->implement: %v", ghCalls)
 		}
 
@@ -590,8 +588,8 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if blockedRes["state"] != "state:blocked" || blockedRes["stage"] != "stage:implement" {
 			t.Fatalf("expected state:blocked preserved with stage:implement, got: %+v", blockedRes)
 		}
-		if len(ghCalls) != 4 ||
-			ghCalls[3] != "gh issue edit 42 --remove-label stage:design --add-label stage:implement" {
+		if len(ghCalls) != 3 ||
+			ghCalls[2] != "gh issue edit 42 --remove-label stage:design --add-label stage:implement" {
 			t.Fatalf("unexpected gh calls for blocked stage:design update: %v", ghCalls)
 		}
 
@@ -654,12 +652,10 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if res["state"] != "state:in-progress" || res["stage"] != "stage:verify" {
 			t.Fatalf("expected state:in-progress + stage:verify in pr create JSON, got: %+v", res)
 		}
-		if len(ghCalls) != 5 ||
+		if len(ghCalls) != 3 ||
 			!strings.HasPrefix(ghCalls[0], "gh issue view 42 ") ||
 			!strings.HasPrefix(ghCalls[1], "gh pr create ") ||
-			!strings.Contains(ghCalls[2], "gh label create state:in-progress --force") ||
-			!strings.Contains(ghCalls[3], "gh label create stage:verify --force") ||
-			ghCalls[4] != "gh issue edit 42 --remove-label state:ready --remove-label stage:implement --add-label state:in-progress --add-label stage:verify" {
+			ghCalls[2] != "gh issue edit 42 --remove-label state:ready --remove-label stage:implement --add-label state:in-progress --add-label stage:verify" {
 			t.Fatalf("unexpected gh calls for pr create implement->verify: %v", ghCalls)
 		}
 	})
@@ -701,18 +697,10 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if !slices.Contains(ghCalls, wantEdit) {
 			t.Fatalf("expected atomic done label edit %q, got calls: %v", wantEdit, ghCalls)
 		}
-		hasLabelCreateDoneState := false
-		hasLabelCreateDoneStage := false
 		for _, c := range ghCalls {
-			if strings.Contains(c, "gh label create state:done --force") {
-				hasLabelCreateDoneState = true
+			if strings.HasPrefix(c, "gh label create ") {
+				t.Fatalf("expected zero gh label create calls on optimistic close happy path, calls=%v", ghCalls)
 			}
-			if strings.Contains(c, "gh label create stage:done --force") {
-				hasLabelCreateDoneStage = true
-			}
-		}
-		if !hasLabelCreateDoneState || !hasLabelCreateDoneStage {
-			t.Fatalf("expected state:done and stage:done ensured before applying, calls=%v", ghCalls)
 		}
 
 		// Idempotent re-run when already state:done + stage:done makes zero label mutations
