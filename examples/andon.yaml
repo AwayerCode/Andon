@@ -13,23 +13,23 @@ auto:
   # stageTimeout: 25m  # Optional: global fallback wall-clock ceiling (min 1m)
   default:
     agent: agy       # agy | claude | codex (leave empty to auto-detect: agy -> claude -> codex)
-    model: ""        # Optional: model override (empty uses agent default)
-    effort: ""       # Optional: thinking level (low | medium | high | xhigh | max)
-  stages:            # Optional: per-stage overrides; empty fields inherit auto.default
+    model: gemini-4-neon-high
+    effort: high     # Thinking level (low | medium | high | xhigh | max)
+  stages:            # Per-stage settings (explicitly configured; omitted fields inherit auto.default)
     design:
-      agent: ""
-      model: ""
-      effort: ""
+      agent: agy
+      model: gemini-4-neon-high
+      effort: high
       # timeout: 10m # Optional: per-stage ceiling override (min 1m; default: design=10m)
     implement:       # Used for both initial implementation and rework fixes
-      agent: ""
-      model: ""
-      effort: ""
+      agent: agy
+      model: gemini-4-neon-high
+      effort: high
       # timeout: 25m # Optional: per-stage ceiling override (min 1m; defaults: implement=25m, rework=15m)
     verify:          # Legacy alias `review` is also accepted for backwards compatibility
-      agent: ""
-      model: ""
-      effort: ""
+      agent: agy
+      model: gemini-4-neon-high
+      effort: high
       # timeout: 10m # Optional: per-stage ceiling override (min 1m; defaults: review=10m, close=5m)
 
 # Optional: relative dependency directories to CoW-clone in parallel via `andon worktree setup`

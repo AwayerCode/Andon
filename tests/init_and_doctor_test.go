@@ -165,6 +165,50 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	if cfgAfter.PR.TargetBranch != "release/v2" {
 		t.Fatalf("expected pr.targetBranch=release/v2, got %q", cfgAfter.PR.TargetBranch)
 	}
+
+	// 4. Concrete default agent/model/effort resolves explicitly into design/implement/verify (no empty "" shells)
+	concreteAuto := shared.AutoConfig{
+		Parallel: 3,
+		Default: shared.AgentRoleConfig{
+			Agent:  "agy",
+			Model:  "gemini-4-neon-high",
+			Effort: "high",
+		},
+		Stages: shared.AutoStagesConfig{
+			Implement: shared.AgentRoleConfig{
+				Agent:  "codex",
+				Model:  "gpt-6.1-sol",
+				Effort: "medium",
+			},
+		},
+	}
+	if _, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
+		RepoRoot:     repo,
+		TargetBranch: "dev",
+		ProdBranch:   "main",
+		Auto:         &concreteAuto,
+		Force:        true,
+		NoSkills:     true,
+	}); err != nil {
+		t.Fatalf("Onboard with concrete default failed: %v", err)
+	}
+	concreteRaw := string(mustReadFile(t, cfgPath))
+	if strings.Contains(concreteRaw, `""`) {
+		t.Fatalf("expected zero empty placeholder strings when default is concrete, got:\n%s", concreteRaw)
+	}
+	concreteCfg, err := shared.LoadConfigFromFile(repo, cfgPath)
+	if err != nil {
+		t.Fatalf("concrete andon.yaml failed LoadConfigFromFile: %v", err)
+	}
+	if concreteCfg.Auto.Stages.Design != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("expected design stage resolved explicitly from default, got %+v", concreteCfg.Auto.Stages.Design)
+	}
+	if concreteCfg.Auto.Stages.Implement != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium"}) {
+		t.Fatalf("expected implement override preserved explicitly, got %+v", concreteCfg.Auto.Stages.Implement)
+	}
+	if concreteCfg.Auto.Stages.Verify != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("expected verify stage resolved explicitly from default, got %+v", concreteCfg.Auto.Stages.Verify)
+	}
 }
 
 func TestInit_BranchFallbackAndNoSkills(t *testing.T) {

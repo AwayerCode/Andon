@@ -39,6 +39,34 @@ func ParseIgnoreMode(raw string) (IgnoreMode, error) {
 	}
 }
 
+// DetectIgnoreMode reports where the managed `# >>> andon >>>` ignore block currently lives.
+// Returns IgnoreModeGitignore, IgnoreModeExclude, or IgnoreModeNone when absent from both.
+func DetectIgnoreMode(ctx context.Context, repoRoot string) IgnoreMode {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, mode := range []IgnoreMode{IgnoreModeGitignore, IgnoreModeExclude} {
+		_, targetPath := resolveIgnoreTargetPath(ctx, repoRoot, mode)
+		if hasManagedIgnoreBlock(targetPath) {
+			return mode
+		}
+	}
+	return IgnoreModeNone
+}
+
+func hasManagedIgnoreBlock(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	normalized := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	startIdx, endIdx := findIgnoreBlockSpan(strings.Split(normalized, "\n"))
+	return startIdx >= 0 && endIdx >= startIdx
+}
+
 func managedIgnoreLines() []string {
 	lines := []string{
 		ignoreBlockStart,
