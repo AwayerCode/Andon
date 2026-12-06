@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/charmbracelet/lipgloss"
@@ -40,31 +41,70 @@ var (
 	colorSignalAmber = lipgloss.Color("179") // PAUSE / wait / retry / conflict
 	colorSignalRed   = lipgloss.Color("167") // blocked / invalid / failed
 
+	stylesOnce sync.Once
+
+	styleHeaderTitle lipgloss.Style
+	styleColTitle    lipgloss.Style
+	styleCountBadge  lipgloss.Style
+	styleSwitchDim   lipgloss.Style
+	styleSwitchOn    lipgloss.Style
+	styleSwitchPause lipgloss.Style
+	styleSwitchOff   lipgloss.Style
+	styleBtnConfirm  lipgloss.Style
+	styleBtnScanning lipgloss.Style
+	styleBtnDanger   lipgloss.Style
+	styleBtnCancel   lipgloss.Style
+	stylePrimaryText lipgloss.Style
+	styleCardTitle   lipgloss.Style
+	styleCardID      lipgloss.Style
+	styleBodyText    lipgloss.Style
+	styleMuted       lipgloss.Style
+	styleLogErr      lipgloss.Style
+	styleLogWarn     lipgloss.Style
+	styleLogDone     lipgloss.Style
+	stylePillBlocked lipgloss.Style
+	stylePillRunning lipgloss.Style
+	stylePillWaiting lipgloss.Style
+	styleModalClose  lipgloss.Style
+	styleLogBox      lipgloss.Style
+	styleEmptyBox    lipgloss.Style
+	styleColumnBox   lipgloss.Style
+	styleCardBox     lipgloss.Style
+)
+
+func ensureStyles() {
+	stylesOnce.Do(initStyles)
+}
+
+func initStyles() {
 	styleHeaderTitle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255"))
-	styleColTitle    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
-	styleCountBadge  = lipgloss.NewStyle().Foreground(lipgloss.Color("248")).Background(lipgloss.Color("237")).Padding(0, 1)
-	styleSwitchDim   = lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Background(lipgloss.Color("237")).Padding(0, 1)
-	styleSwitchOn    = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
+	styleColTitle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("250"))
+	styleCountBadge = lipgloss.NewStyle().Foreground(lipgloss.Color("248")).Background(lipgloss.Color("237")).Padding(0, 1)
+	styleSwitchDim = lipgloss.NewStyle().Foreground(lipgloss.Color("246")).Background(lipgloss.Color("237")).Padding(0, 1)
+	styleSwitchOn = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
 	styleSwitchPause = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalAmber).Padding(0, 1)
-	styleSwitchOff   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(lipgloss.Color("248")).Padding(0, 1)
-	styleBtnConfirm  = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
+	styleSwitchOff = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(lipgloss.Color("248")).Padding(0, 1)
+	styleBtnConfirm = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
 	styleBtnScanning = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalAmber).Padding(0, 1)
-	styleBtnDanger   = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalRed).Padding(0, 1)
-	styleBtnCancel   = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237")).Padding(0, 1)
+	styleBtnDanger = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalRed).Padding(0, 1)
+	styleBtnCancel = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237")).Padding(0, 1)
 	stylePrimaryText = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255"))
-	styleCardTitle   = lipgloss.NewStyle().Foreground(lipgloss.Color("255"))
-	styleCardID      = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("248"))
-	styleBodyText    = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
-	styleMuted       = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
-	styleLogErr      = lipgloss.NewStyle().Foreground(colorSignalRed)
-	styleLogWarn     = lipgloss.NewStyle().Foreground(colorSignalAmber)
-	styleLogDone     = lipgloss.NewStyle().Foreground(colorSignalGreen)
+	styleCardTitle = lipgloss.NewStyle().Foreground(lipgloss.Color("255"))
+	styleCardID = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("248"))
+	styleBodyText = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
+	styleMuted = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+	styleLogErr = lipgloss.NewStyle().Foreground(colorSignalRed)
+	styleLogWarn = lipgloss.NewStyle().Foreground(colorSignalAmber)
+	styleLogDone = lipgloss.NewStyle().Foreground(colorSignalGreen)
 	stylePillBlocked = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(colorSignalRed).Padding(0, 1)
 	stylePillRunning = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
 	stylePillWaiting = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalAmber).Padding(0, 1)
-	styleModalClose  = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237"))
-	styleLogBox      = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorModalBorder).Background(colorModalBg).Padding(0, 1)
-)
+	styleModalClose = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237"))
+	styleLogBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorModalBorder).Background(colorModalBg).Padding(0, 1)
+	styleEmptyBox = lipgloss.NewStyle().Align(lipgloss.Center, lipgloss.Center).Border(lipgloss.RoundedBorder()).BorderForeground(colorSurfaceBorder).Foreground(lipgloss.Color("242"))
+	styleColumnBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorSurfaceBorder)
+	styleCardBox = lipgloss.NewStyle().Height(cardTitleLines + 1).MaxHeight(approxCardHeight).Padding(0, 1).Border(lipgloss.RoundedBorder()).BorderForeground(colorIdleBorder)
+}
 
 func (m *Model) repoDisplayLabel() string {
 	repoName := "Andon"
@@ -77,19 +117,31 @@ func (m *Model) repoDisplayLabel() string {
 	return repoName
 }
 
-func (m *Model) renderTopBarControls() string {
-	var swParts []string
-	for _, seg := range lineSwitchSegments {
-		swParts = append(swParts, m.renderSwitchSegment(seg))
+func (m *Model) buildTopBarControls() (rendered string, switchWidths []int, refreshW, clearW int) {
+	swParts := make([]string, len(lineSwitchSegments))
+	switchWidths = make([]int, len(lineSwitchSegments))
+	for i, seg := range lineSwitchSegments {
+		s := m.renderSwitchSegment(seg)
+		swParts[i] = s
+		switchWidths[i] = lipgloss.Width(s)
 	}
-	return strings.Join(swParts, " ") + "  " + m.renderRefreshButton() + " " + m.renderClearButton()
+	refreshStr := m.renderRefreshButton()
+	refreshW = lipgloss.Width(refreshStr)
+	clearStr := m.renderClearButton()
+	clearW = lipgloss.Width(clearStr)
+	rendered = strings.Join(swParts, " ") + "  " + refreshStr + " " + clearStr
+	return rendered, switchWidths, refreshW, clearW
 }
 
-func (m *Model) topBarLeftRendered(boardOuterW int) string {
+func (m *Model) renderTopBarControls() string {
+	rendered, _, _, _ := m.buildTopBarControls()
+	return rendered
+}
+
+func (m *Model) topBarLeftRendered(boardOuterW, controlsW int) string {
 	repoLabel := m.repoDisplayLabel()
 	version := strings.TrimSpace(shared.BuildInfo().Version)
 
-	controlsW := lipgloss.Width(m.renderTopBarControls())
 	// Reserve 1 leading space + 3-space gap between title block and controls.
 	availLeft := maxInt(0, boardOuterW-1-controlsW-3)
 
@@ -102,12 +154,10 @@ func (m *Model) topBarLeftRendered(boardOuterW int) string {
 	return " " + leftContent
 }
 
-func (m *Model) topBarControlsStartX(boardOuterW int) int {
-	return lipgloss.Width(m.topBarLeftRendered(boardOuterW)) + 3
-}
-
 func (m *Model) renderTopBar(boardOuterW int) string {
-	return m.topBarLeftRendered(boardOuterW) + "   " + m.renderTopBarControls()
+	ensureStyles()
+	controls := m.renderTopBarControls()
+	return m.topBarLeftRendered(boardOuterW, lipgloss.Width(controls)) + "   " + controls
 }
 
 func (m *Model) renderSwitchSegment(seg lineSwitchSpec) string {
@@ -140,6 +190,7 @@ func (m *Model) renderClearButton() string {
 
 // View renders the dynamic N-column Andon observation board derived from Snapshot.Columns.
 func (m *Model) View() string {
+	ensureStyles()
 	columns := m.columns()
 	cols := m.columnBuckets(columns)
 	m.clampScrolls(columns, cols)
@@ -166,7 +217,11 @@ func (m *Model) renderWideView(columns []pipeline.ColumnSpec, cols [][]pipeline.
 	var b strings.Builder
 
 	// Single-line top bar (y = 0): <repo> (<branch>)  <version>   ON PAUSE OFF  REFRESH CLEAR.
-	b.WriteString(m.renderTopBar(l.boardOuterW) + "\n")
+	topBar := l.topBar
+	if topBar == "" {
+		topBar = m.renderTopBar(l.boardOuterW)
+	}
+	b.WriteString(topBar + "\n")
 
 	parts := make([]string, 0, maxInt(0, len(columns)*2-1))
 	for c, col := range columns {
@@ -221,13 +276,9 @@ func (m *Model) renderColumn(colIdx int, col pipeline.ColumnSpec, tasks []pipeli
 				emptyText = "Loading..."
 			}
 		}
-		emptyBox := lipgloss.NewStyle().
+		emptyBox := styleEmptyBox.
 			Width(cardW - 2).
 			Height(cardTitleLines + 1).
-			Align(lipgloss.Center, lipgloss.Center).
-			Border(lipgloss.RoundedBorder()).
-			BorderForeground(colorSurfaceBorder).
-			Foreground(lipgloss.Color("242")).
 			Render(emptyText)
 		bodyLines = append(bodyLines, indentBlock(emptyBox, padStr))
 	} else {
@@ -243,12 +294,10 @@ func (m *Model) renderColumn(colIdx int, col pipeline.ColumnSpec, tasks []pipeli
 		}
 	}
 
-	return lipgloss.NewStyle().
+	return styleColumnBox.
 		Width(innerW).
 		Height(innerH).
 		MaxHeight(innerH + 2).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(colorSurfaceBorder).
 		Render(strings.Join(bodyLines, "\n"))
 }
 
@@ -283,13 +332,8 @@ func (m *Model) renderCard(stageID pipeline.StageID, t pipeline.Task, cardOuterW
 		}
 	}
 
-	return lipgloss.NewStyle().
+	return styleCardBox.
 		Width(cardOuterW - 2).
-		Height(cardTitleLines + 1).
-		MaxHeight(approxCardHeight).
-		Padding(0, 1).
-		Border(lipgloss.RoundedBorder()).
-		BorderForeground(colorIdleBorder).
 		Render(strings.Join(cardLines, "\n"))
 }
 
@@ -432,6 +476,7 @@ func (m *Model) buildClearModal(totalW, totalH int) (string, rect, rect, rect) {
 }
 
 func (m *Model) buildConfirmModal(totalW, totalH int, heading string, bodyLines []string, confirmLabel, cancelLabel string, danger bool) (string, rect, rect, rect) {
+	ensureStyles()
 	desiredW := totalW * 2 / 3
 	if desiredW < 56 {
 		desiredW = 56
@@ -513,6 +558,7 @@ func (m *Model) buildConfirmModal(totalW, totalH int, heading string, bodyLines 
 }
 
 func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
+	ensureStyles()
 	task, ok := m.findModalTask()
 	var lines []string
 	var heading string
@@ -595,7 +641,7 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
 			lines = logs
 			if running && len(subagents) > 0 {
 				sub := subagents[len(subagents)-1]
-				if tail := pipeline.ReadSubagentTranscriptTail(m.opts.SubagentBrainRoot, sub.ConversationID, 8); len(tail) > 0 {
+				if m.subagentTailConvID == sub.ConversationID && len(m.subagentTailLines) > 0 {
 					shortID := sub.ConversationID
 					if len(shortID) > 8 {
 						shortID = shortID[:8]
@@ -605,7 +651,7 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
 						subHeader = fmt.Sprintf("── subagent: %s (%s) ──", sub.Role, shortID)
 					}
 					lines = append(lines, subHeader)
-					lines = append(lines, tail...)
+					lines = append(lines, m.subagentTailLines...)
 				}
 			}
 		} else if running {
