@@ -2,13 +2,16 @@ package tests
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/AwayerCode/Andon/source/cli"
 	"github.com/AwayerCode/Andon/source/hook"
 )
 
@@ -657,4 +660,124 @@ func TestHookEvaluate_AndonPrCloseForceAskAndPriority(t *testing.T) {
 	if d.Decision != "force_ask" || !strings.Contains(d.Reason, "--force") {
 		t.Fatalf("expected force_ask JSON decision, got %+v (raw=%q)", d, out.String())
 	}
+}
+
+func runCLIExecuteWithStdio(t *testing.T, args []string, stdin string) (string, error) {
+	t.Helper()
+	origArgs := os.Args
+	origStdin := os.Stdin
+	origStdout := os.Stdout
+	defer func() {
+		os.Args = origArgs
+		os.Stdin = origStdin
+		os.Stdout = origStdout
+	}()
+
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(inW, stdin); err != nil {
+		t.Fatal(err)
+	}
+	_ = inW.Close()
+
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	os.Args = args
+	os.Stdin = inR
+	os.Stdout = outW
+
+	execErr := cli.Execute(context.Background())
+	_ = outW.Close()
+	_ = inR.Close()
+
+	outBytes, readErr := io.ReadAll(outR)
+	_ = outR.Close()
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	return string(outBytes), execErr
+}
+
+func TestCLIExecute_PreToolUseFastPathAndHelpFallback(t *testing.T) {
+	// 1. Exact `andon hook pre-tool-use` takes the zero-Cobra fast path and evaluates Antigravity & Claude payloads.
+	allowOut, err := runCLIExecuteWithStdio(t, []string{"andon", "hook", "pre-tool-use"},
+		`{"toolCall":{"name":"read_file","args":{"Path":"README.md"}}}`)
+	if err != nil {
+		t.Fatalf("cli.Execute fast path allow error: %v", err)
+	}
+	if d := decodeSingleLineDecision(t, allowOut); d.Decision != "allow" {
+		t.Fatalf("expected allow decision, got %+v", d)
+	}
+
+	denyOut, err := runCLIExecuteWithStdio(t, []string{"andon", "hook", "pre-tool-use"},
+		`{"toolCall":{"name":"run_command","args":{"CommandLine":"gh pr merge 10 --squash"}}}`)
+	if err != nil {
+		t.Fatalf("cli.Execute fast path deny error: %v", err)
+	}
+	if d := decodeSingleLineDecision(t, denyOut); d.Decision != "deny" {
+		t.Fatalf("expected deny decision, got %+v", d)
+	}
+
+	// Malformed stdin still fails open with exit 0 / nil error.
+	malformedOut, err := runCLIExecuteWithStdio(t, []string{"andon", "hook", "pre-tool-use"}, "{not-valid-json")
+	if err != nil {
+		t.Fatalf("cli.Execute fast path malformed error: %v", err)
+	}
+	if d := decodeSingleLineDecision(t, malformedOut); d.Decision != "allow" {
+		t.Fatalf("expected fail-open allow, got %+v", d)
+	}
+
+	// Claude Code format passthrough emits `{}`.
+	claudeOut, err := runCLIExecuteWithStdio(t, []string{"andon", "hook", "pre-tool-use"},
+		`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"README.md"}}`)
+	if err != nil {
+		t.Fatalf("cli.Execute fast path claude error: %v", err)
+	}
+	if strings.TrimSpace(claudeOut) != "{}" {
+		t.Fatalf("expected `{}` passthrough for Claude Code format, got %q", claudeOut)
+	}
+
+	// 2. `--help` and `-h` fall through to Cobra and preserve help text.
+	for _, helpFlag := range []string{"--help", "-h"} {
+		helpOut, helpErr := runCLIExecuteWithStdio(t, []string{"andon", "hook", "pre-tool-use", helpFlag}, "")
+		if helpErr != nil {
+			t.Fatalf("andon hook pre-tool-use %s failed: %v", helpFlag, helpErr)
+		}
+		if !strings.Contains(helpOut, "PreToolUse") || !strings.Contains(helpOut, "Usage:") {
+			t.Fatalf("expected Cobra help output for %s, got: %q", helpFlag, helpOut)
+		}
+	}
+}
+
+func BenchmarkCLI_PreToolUseFastPathVsCobra(b *testing.B) {
+	payload := []byte(`{"toolCall":{"name":"read_file","args":{"Path":"README.md"}}}`)
+	b.Run("fast_path_RunPreToolUse", func(b *testing.B) {
+		var in bytes.Reader
+		var out bytes.Buffer
+		b.ReportAllocs()
+		for b.Loop() {
+			in.Reset(payload)
+			out.Reset()
+			hook.RunPreToolUse(&in, &out, hook.DefaultExemptLabels)
+		}
+	})
+	b.Run("cobra_NewRootCommand", func(b *testing.B) {
+		var in bytes.Reader
+		var out bytes.Buffer
+		b.ReportAllocs()
+		for b.Loop() {
+			in.Reset(payload)
+			out.Reset()
+			root := cli.NewRootCommand()
+			root.SetIn(&in)
+			root.SetOut(&out)
+			root.SetArgs([]string{"hook", "pre-tool-use", "--help"})
+			_ = root.ExecuteContext(context.Background())
+		}
+	})
 }
