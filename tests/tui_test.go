@@ -16,6 +16,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/AwayerCode/Andon/source/pipeline"
@@ -784,7 +785,8 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 		}
 		ctrl := newSpyTUIController(snap)
 		m := tui.NewModel(context.Background(), ctrl, tui.Options{})
-		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+		// Height=18 -> panelInnerH=14, avail=12, 4 compact cards (3 lines each) fit; 5 Done cards overflow.
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 18})
 
 		plain := ansi.Strip(m.View())
 		if strings.Contains(plain, "Design") {
@@ -830,8 +832,8 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 			_, _ = m.Update(tea.MouseMsg{X: 95, Y: 8, Button: tea.MouseButtonWheelUp})
 		}
 
-		// Click malformed stage-less card #102 (second card in col 0: y=10..15) -> modal shows fallback to Implement.
-		_, _ = m.Update(tea.MouseMsg{X: 10, Y: 11, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		// Click malformed stage-less card #102 (second compact card in col 0: y=7..9) -> modal shows fallback to Implement.
+		_, _ = m.Update(tea.MouseMsg{X: 10, Y: 8, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 		modal0 := ansi.Strip(m.View())
 		if !strings.Contains(modal0, "Issue #102") || !strings.Contains(modal0, "BLOCKED implement") || !strings.Contains(modal0, "(missing; shown in Implement)") {
 			t.Fatalf("expected malformed #102 modal to reference column 0 (Implement), got:\n%s", modal0)
@@ -1521,5 +1523,167 @@ func BenchmarkTUI_ViewWithOpenSubagentModal(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_ = m.View()
+	}
+}
+
+func TestTUI_StateErrorDistinctFromStateBlocked(t *testing.T) {
+	snap := pipeline.Snapshot{
+		RefreshedAt:  time.Now(),
+		RepoRoot:     "/tmp/demo",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOn,
+		Tasks: []pipeline.Task{
+			{
+				IssueNumber: 81,
+				IssueTitle:  "Execution fault task",
+				State:       pipeline.StateError,
+				Stage:       pipeline.StageImplement,
+				Detail:      "exit status 1: unexpected EOF",
+			},
+			{
+				IssueNumber: 82,
+				IssueTitle:  "External blocker task",
+				State:       pipeline.StateBlocked,
+				Stage:       pipeline.StageDesign,
+				BlockReason: "ambiguous requirement",
+			},
+		},
+	}
+
+	ctrl := newSpyTUIController(snap)
+	m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+
+	view := ansi.Strip(m.View())
+	if !strings.Contains(view, "error") {
+		t.Fatalf("expected board to render 'error' pill for StateError task, got:\n%s", view)
+	}
+	if !strings.Contains(view, "blocked") {
+		t.Fatalf("expected board to render 'blocked' pill for StateBlocked task, got:\n%s", view)
+	}
+
+	// Clicking #81 opens modal showing ERROR implement (distinct from BLOCKED).
+	_, _ = m.Update(tea.MouseMsg{X: 40, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	modalView := ansi.Strip(m.View())
+	if !strings.Contains(modalView, "ERROR implement") {
+		t.Fatalf("expected modal header to show 'ERROR implement', got:\n%s", modalView)
+	}
+}
+
+func TestTUI_ResponsiveWidthShrinkingAndClickHitboxes(t *testing.T) {
+	now := time.Now()
+	snap := pipeline.Snapshot{
+		RefreshedAt:  now,
+		RepoRoot:     "/tmp/Andon",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOn,
+		Tasks: []pipeline.Task{
+			{IssueNumber: 91, IssueTitle: "Design architecture", State: pipeline.StateReady, Stage: pipeline.StageDesign, WorkKind: pipeline.WorkDesign},
+			{IssueNumber: 95, IssueTitle: "HTTP/2 GraphQL client", State: pipeline.StateError, Stage: pipeline.StageImplement, Detail: "exit status 1"},
+			{IssueNumber: 106, IssueTitle: "Structured block reason", State: pipeline.StateReady, Stage: pipeline.StageImplement, UnsatisfiedDeps: []int{108}, SchedulerStatus: pipeline.SchedulerWaiting, WaitReason: "waiting on depends_on: #108"},
+			{IssueNumber: 108, IssueTitle: "Prevent false blocked flash", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, SchedulerStatus: pipeline.SchedulerWaiting, WaitReason: "CI pending"},
+			{IssueNumber: 100, IssueTitle: "Worktree optimization", State: pipeline.StateDone, Stage: pipeline.StageDone},
+		},
+	}
+	ctrl := newSpyTUIController(snap)
+	ctrl.active = []pipeline.ActiveWorkerInfo{
+		{IssueNumber: 91, IssueTitle: "Design architecture", Stage: pipeline.StageDesign, StartedAt: now.Add(-65 * time.Second)},
+	}
+
+	m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+
+	// Verify zero horizontal overflow across narrow split panes and wide monitors.
+	for _, width := range []int{40, 48, 56, 72, 100, 160} {
+		_, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+		rendered := m.View()
+		for lineIdx, line := range strings.Split(rendered, "\n") {
+			if w := lipgloss.Width(line); w > width {
+				t.Errorf("width=%d line %d exceeds terminal width (%d > %d):\n%s", width, lineIdx, w, width, ansi.Strip(rendered))
+				break
+			}
+		}
+		plain := ansi.Strip(rendered)
+		for _, wantID := range []string{"#91", "#95", "#106", "#108", "#100"} {
+			if !strings.Contains(plain, wantID) {
+				t.Errorf("width=%d missing issue %s in rendered view:\n%s", width, wantID, plain)
+			}
+		}
+	}
+
+	// Ultra-narrow split pane (width=44, 4 cols -> colGap=0, panelOuterW=11, borderless 1-line cards at y=4, y=5):
+	// clicking col 1 card 0 (#95) and card 1 (#106) opens exact detail modals with full titles.
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 44, Height: 24})
+	_, _ = m.Update(tea.MouseMsg{X: 14, Y: 4, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if modal := ansi.Strip(m.View()); !strings.Contains(modal, "Issue #95") || !strings.Contains(modal, "HTTP/2 GraphQL client") {
+		t.Fatalf("width=44 click on col 1 row 0 did not open #95 modal:\n%s", modal)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	_, _ = m.Update(tea.MouseMsg{X: 14, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if modal := ansi.Strip(m.View()); !strings.Contains(modal, "Issue #106") || !strings.Contains(modal, "Structured block reason") {
+		t.Fatalf("width=44 click on col 1 row 1 did not open #106 modal:\n%s", modal)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Clicking compact top-bar controls at width=44 ("ON P OFF R C") dispatches exact actions.
+	top44 := ansi.Strip(strings.Split(m.View(), "\n")[0])
+	clickToken := func(token string, offset int) {
+		idx := strings.LastIndex(top44, token)
+		if idx < 0 {
+			t.Fatalf("width=44 top bar missing %q: %q", token, top44)
+		}
+		_, cmd := m.Update(tea.MouseMsg{X: idx + offset, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		runTUICmd(m, cmd)
+	}
+	clickToken("OFF", 0)
+	clickToken(" R ", 1)
+	if len(ctrl.setStateCalls) != 1 || ctrl.setStateCalls[0] != pipeline.PipelineOff {
+		t.Fatalf("width=44 click OFF failed, setStateCalls=%v", ctrl.setStateCalls)
+	}
+	if ctrl.refreshCalls != 1 {
+		t.Fatalf("width=44 click R failed, refreshCalls=%d", ctrl.refreshCalls)
+	}
+}
+
+func TestTUI_StatusFirstCompactCardsExhaustivePills(t *testing.T) {
+	now := time.Now()
+	snap := pipeline.Snapshot{
+		RefreshedAt:  now,
+		RepoRoot:     "/tmp/Andon",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOn,
+		Tasks: []pipeline.Task{
+			{IssueNumber: 1, IssueTitle: "Queued design", State: pipeline.StateReady, Stage: pipeline.StageDesign, WorkKind: pipeline.WorkDesign},
+			{IssueNumber: 2, IssueTitle: "CI failure rework", State: pipeline.StateReady, Stage: pipeline.StageImplement, WorkKind: pipeline.WorkImplementRework, IsRework: true, Detail: "PR #22 CI failed"},
+			{IssueNumber: 3, IssueTitle: "Merge conflict rework", State: pipeline.StateReady, Stage: pipeline.StageImplement, WorkKind: pipeline.WorkImplementRework, IsRework: true, Detail: "PR #23 has merge conflicts"},
+			{IssueNumber: 4, IssueTitle: "Review changes rework", State: pipeline.StateReady, Stage: pipeline.StageImplement, WorkKind: pipeline.WorkImplementRework, IsRework: true, Detail: "PR #24 changes requested"},
+			{IssueNumber: 5, IssueTitle: "Draft PR", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, PRIsDraft: true},
+			{IssueNumber: 6, IssueTitle: "Done item", State: pipeline.StateDone, Stage: pipeline.StageDone},
+		},
+	}
+	ctrl := newSpyTUIController(snap)
+	m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+	plain := ansi.Strip(m.View())
+	for _, want := range []string{"queued", "ci fail", "conflict", "changes", "draft", "done"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("expected status pill %q in compact board view:\n%s", want, plain)
+		}
+	}
+	// Compact cards should NOT dump truncated title fragments on the board surface (titles live in modal).
+	if strings.Contains(plain, "Merge conflict rework") {
+		t.Fatalf("expected compact board cards to omit verbose titles:\n%s", plain)
+	}
+
+	// Switching pipeline OFF changes idle dispatchable pill from "queued" to "ready".
+	ctrl.mu.Lock()
+	ctrl.snap.Pipeline = pipeline.PipelineOff
+	ctrl.mu.Unlock()
+	_, rCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	runTUICmd(m, rCmd)
+	offPlain := ansi.Strip(m.View())
+	if !strings.Contains(offPlain, "ready") {
+		t.Fatalf("expected 'ready' status pill when pipeline is OFF:\n%s", offPlain)
 	}
 }

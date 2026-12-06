@@ -176,12 +176,12 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 		}
 	})
 
-	t.Run("Design_ZeroProgress_Blocks", func(t *testing.T) {
+	t.Run("Design_ZeroProgress_Errors", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 1, Stage: pipeline.StageDesign, WorkKind: pipeline.WorkDesign}
 		post := pipeline.Task{IssueNumber: 1, State: pipeline.StateInProgress, Stage: pipeline.StageDesign, WorkKind: pipeline.WorkDesign}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkDesign, start, post, true, 3, 0)
-		if out.Action != pipeline.OutcomeBlock {
-			t.Fatalf("got %+v, want OutcomeBlock", out)
+		if out.Action != pipeline.OutcomeError {
+			t.Fatalf("got %+v, want OutcomeError", out)
 		}
 	})
 
@@ -203,7 +203,7 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 		}
 	})
 
-	t.Run("ImplementInitial_DraftPR_BlocksWithWIP", func(t *testing.T) {
+	t.Run("ImplementInitial_DraftPR_ErrorsWithWIP", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 2, Stage: pipeline.StageImplement, WorkKind: pipeline.WorkImplementInitial}
 		post := pipeline.Task{
 			IssueNumber:     2,
@@ -215,17 +215,17 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 			SchedulerStatus: pipeline.SchedulerWaiting,
 		}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkImplementInitial, start, post, true, 3, 0)
-		if out.Action != pipeline.OutcomeBlock || !out.InspectWIP {
-			t.Fatalf("got %+v, want OutcomeBlock + InspectWIP", out)
+		if out.Action != pipeline.OutcomeError || !out.InspectWIP {
+			t.Fatalf("got %+v, want OutcomeError + InspectWIP", out)
 		}
 	})
 
-	t.Run("ImplementInitial_ZeroProgress_BlocksWithWIP", func(t *testing.T) {
+	t.Run("ImplementInitial_ZeroProgress_ErrorsWithWIP", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 2, Stage: pipeline.StageImplement, WorkKind: pipeline.WorkImplementInitial}
 		post := pipeline.Task{IssueNumber: 2, State: pipeline.StateInProgress, Stage: pipeline.StageImplement, WorkKind: pipeline.WorkImplementInitial}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkImplementInitial, start, post, true, 3, 0)
-		if out.Action != pipeline.OutcomeBlock || !out.InspectWIP {
-			t.Fatalf("got %+v, want OutcomeBlock + InspectWIP", out)
+		if out.Action != pipeline.OutcomeError || !out.InspectWIP {
+			t.Fatalf("got %+v, want OutcomeError + InspectWIP", out)
 		}
 	})
 
@@ -247,12 +247,12 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 		}
 	})
 
-	t.Run("ImplementRework_SameHeadOID_BlocksWithWIP", func(t *testing.T) {
+	t.Run("ImplementRework_SameHeadOID_ErrorsWithWIP", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 3, Stage: pipeline.StageImplement, OpenPRCount: 1, PRNumber: 30, PRHeadOID: "sha1", WorkKind: pipeline.WorkImplementRework}
 		post := start
 		out := pipeline.VerifyStageOutcome(pipeline.WorkImplementRework, start, post, true, 3, 0)
-		if out.Action != pipeline.OutcomeBlock || !out.InspectWIP {
-			t.Fatalf("got %+v, want OutcomeBlock + InspectWIP", out)
+		if out.Action != pipeline.OutcomeError || !out.InspectWIP {
+			t.Fatalf("got %+v, want OutcomeError + InspectWIP", out)
 		}
 	})
 
@@ -298,12 +298,12 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 		}
 	})
 
-	t.Run("VerifyReview_ZeroProgressOnSameHead_Blocks", func(t *testing.T) {
+	t.Run("VerifyReview_ZeroProgressOnSameHead_Errors", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 4, Stage: pipeline.StageVerify, OpenPRCount: 1, PRNumber: 40, PRHeadOID: "sha1", WorkKind: pipeline.WorkVerifyReview}
 		post := start
 		out := pipeline.VerifyStageOutcome(pipeline.WorkVerifyReview, start, post, true, 3, 0)
-		if out.Action != pipeline.OutcomeBlock {
-			t.Fatalf("got %+v, want OutcomeBlock", out)
+		if out.Action != pipeline.OutcomeError {
+			t.Fatalf("got %+v, want OutcomeError", out)
 		}
 	})
 
@@ -314,8 +314,8 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 			t.Fatalf("closed/disappeared: got %+v, want OutcomeComplete", outMissing)
 		}
 		outStillOpen := pipeline.VerifyStageOutcome(pipeline.WorkVerifyCloseout, start, start, true, 3, 0)
-		if outStillOpen.Action != pipeline.OutcomeBlock {
-			t.Fatalf("still open after exit 0: got %+v, want OutcomeBlock", outStillOpen)
+		if outStillOpen.Action != pipeline.OutcomeError {
+			t.Fatalf("still open after exit 0: got %+v, want OutcomeError", outStillOpen)
 		}
 	})
 }
@@ -330,14 +330,14 @@ func TestPipelineStage_PlanDispatch(t *testing.T) {
 		{IssueNumber: 6, State: pipeline.StateReady, Stage: pipeline.StageDesign, Scope: []string{"source/d"}, WorkKind: pipeline.WorkDesign, SchedulerStatus: pipeline.SchedulerIdle},
 	}
 
-	// autoClose=false skips #1; #2 (review) + #3 (rework) + #5 (disjoint initial) + #6 (read-only design) selected;
-	// #4 conflicts with #3 (both Tier 1 open PR and Tier 2 write scope "source/c").
+	// autoClose=false skips #1; #2 (review), #3 (rework), #4 (overlapping scope — allowed in isolated worktree),
+	// and #5 (initial) are dispatched in pull-priority order up to maxParallel=4.
 	batch := pipeline.PlanDispatch(tasks, map[int]bool{}, nil, 4, false)
 	if len(batch) != 4 {
 		t.Fatalf("expected 4 tasks dispatched, got %d: %+v", len(batch), batch)
 	}
 	gotIDs := []int{batch[0].IssueNumber, batch[1].IssueNumber, batch[2].IssueNumber, batch[3].IssueNumber}
-	wantIDs := []int{2, 3, 5, 6}
+	wantIDs := []int{2, 3, 4, 5}
 	for i := range wantIDs {
 		if gotIDs[i] != wantIDs[i] {
 			t.Fatalf("batch IDs = %v, want %v", gotIDs, wantIDs)

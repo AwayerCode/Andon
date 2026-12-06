@@ -191,7 +191,7 @@ func (VerifyStage) Verify(in StageVerifyInput) StageOutcome {
 		if !in.Found {
 			return StageOutcome{Action: OutcomeNone}
 		}
-		if in.PostTask.State == StateBlocked {
+		if in.PostTask.State == StateBlocked || in.PostTask.State == StateError {
 			return StageOutcome{Action: OutcomeNone}
 		}
 		if in.PostTask.Stage == StageDone && in.PostTask.State == StateDone && in.PostTask.IsConsistent() {
@@ -242,7 +242,7 @@ func (VerifyStage) Verify(in StageVerifyInput) StageOutcome {
 			return StageOutcome{Action: OutcomeNone}
 		}
 		return StageOutcome{
-			Action: OutcomeBlock,
+			Action: OutcomeError,
 			Reason: fmt.Sprintf("verify review exited 0 without posting a review verdict bound to %s", shortOID(startHead)),
 		}
 
@@ -261,11 +261,11 @@ func (VerifyStage) Verify(in StageVerifyInput) StageOutcome {
 				ConfirmedDone: true,
 			}
 		}
-		if in.PostTask.State == StateBlocked {
+		if in.PostTask.State == StateBlocked || in.PostTask.State == StateError {
 			return StageOutcome{Action: OutcomeNone}
 		}
 		return StageOutcome{
-			Action: OutcomeBlock,
+			Action: OutcomeError,
 			Reason: fmt.Sprintf("verify closeout exited 0 but Issue #%d is still open", in.StartTask.IssueNumber),
 		}
 

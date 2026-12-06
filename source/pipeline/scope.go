@@ -330,7 +330,7 @@ func (p *Pipeline) ApplyScopeLocks(tasks []Task, running []RunningTask) {
 	for i := range tasks {
 		t := &tasks[i]
 		if !p.WritesCode(t.Stage) || t.WorkKind == WorkNone || t.SchedulerStatus != SchedulerIdle ||
-			t.PendingAction != PendingActionNone || t.State == StateBlocked || t.State == StateDone ||
+			t.PendingAction != PendingActionNone || t.State == StateBlocked || t.State == StateError || t.State == StateDone ||
 			len(t.UnsatisfiedDeps) > 0 {
 			continue
 		}

@@ -13,7 +13,7 @@ import (
 )
 
 func TestIssueLabelConstantsAndParsing(t *testing.T) {
-	wantStates := []string{"state:ready", "state:in-progress", "state:blocked", "state:done"}
+	wantStates := []string{"state:ready", "state:in-progress", "state:blocked", "state:error", "state:done"}
 	wantStages := []string{"stage:design", "stage:implement", "stage:verify", "stage:done"}
 	if !reflect.DeepEqual(github.StateLabels, wantStates) {
 		t.Fatalf("StateLabels = %v, want %v", github.StateLabels, wantStates)
@@ -50,6 +50,7 @@ func TestIssueLabelConstantsAndParsing(t *testing.T) {
 		{[]string{"state:ready", "stage:design"}, github.LabelStateReady, github.LabelStageDesign},
 		{[]string{"State:In-Progress", "STAGE:IMPLEMENT", "priority:p1"}, github.LabelStateInProgress, github.LabelStageImplement},
 		{[]string{"state:blocked", "stage:verify"}, github.LabelStateBlocked, github.LabelStageVerify},
+		{[]string{"state:error", "stage:implement"}, github.LabelStateError, github.LabelStageImplement},
 		{[]string{"state:done", "stage:done"}, github.LabelStateDone, github.LabelStageDone},
 		{[]string{"state:ready", "stage:test"}, github.LabelStateReady, "stage:test"},
 		{[]string{"state:in-progress", "STAGE:E2E-Check2"}, github.LabelStateInProgress, "stage:e2e-check2"},

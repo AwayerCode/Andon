@@ -15,6 +15,7 @@ const (
 	LabelStateReady      = "state:ready"
 	LabelStateInProgress = "state:in-progress"
 	LabelStateBlocked    = "state:blocked"
+	LabelStateError      = "state:error"
 	LabelStateDone       = "state:done"
 
 	LabelStageDesign    = "stage:design"
@@ -28,6 +29,7 @@ var StateLabels = []string{
 	LabelStateReady,
 	LabelStateInProgress,
 	LabelStateBlocked,
+	LabelStateError,
 	LabelStateDone,
 }
 
@@ -49,7 +51,8 @@ type LabelSpec struct {
 var pipelineLabelSpecs = map[string]LabelSpec{
 	LabelStateReady:      {Name: LabelStateReady, Color: "0E8A16", Description: "Andon pipeline task is ready"},
 	LabelStateInProgress: {Name: LabelStateInProgress, Color: "1D76DB", Description: "Andon pipeline task is in progress"},
-	LabelStateBlocked:    {Name: LabelStateBlocked, Color: "D93F0B", Description: "Andon pipeline task is blocked"},
+	LabelStateBlocked:    {Name: LabelStateBlocked, Color: "D93F0B", Description: "Andon pipeline task is blocked by external dependency or decision"},
+	LabelStateError:      {Name: LabelStateError, Color: "B60205", Description: "Andon pipeline task failed during execution"},
 	LabelStateDone:       {Name: LabelStateDone, Color: "5319E7", Description: "Andon pipeline task is done"},
 	LabelStageDesign:     {Name: LabelStageDesign, Color: "FBCA04", Description: "Andon pipeline stage: Design"},
 	LabelStageImplement:  {Name: LabelStageImplement, Color: "0075CA", Description: "Andon pipeline stage: Implement"},

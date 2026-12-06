@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"strings"
+
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
@@ -8,9 +10,36 @@ import (
 )
 
 const (
-	cardTitleLines   = 3
-	approxCardHeight = 6 // top border + 1 meta line + 3 wrapped title lines + bottom border
+	compactCardHeight = 3 // top border + 1 status-first line (#ID + pill) + bottom border
 )
+
+type cardLayoutMetrics struct {
+	bordered   bool
+	cardOuterW int
+	padX       int
+	cardHeight int
+}
+
+func cardMetrics(panelInnerW int) cardLayoutMetrics {
+	if panelInnerW >= 12 {
+		padX := 0
+		if panelInnerW >= 18 {
+			padX = 1
+		}
+		return cardLayoutMetrics{
+			bordered:   true,
+			cardOuterW: panelInnerW - 2*padX,
+			padX:       padX,
+			cardHeight: compactCardHeight,
+		}
+	}
+	return cardLayoutMetrics{
+		bordered:   false,
+		cardOuterW: maxInt(1, panelInnerW),
+		padX:       0,
+		cardHeight: 1,
+	}
+}
 
 type rect struct {
 	x1, y1, x2, y2 int
@@ -35,6 +64,7 @@ type boardLayout struct {
 	totalW      int
 	totalH      int
 	boardOuterW int
+	colGap      int
 	panelOuterW int
 	panelInnerW int
 	panelInnerH int
@@ -46,15 +76,48 @@ type boardLayout struct {
 	cards       []cardHit
 }
 
-func (m *Model) maxVisibleCards(total int, panelInnerH int) int {
+func (m *Model) boardDimensions(n int) (totalW, totalH, colGap, panelOuterW, panelInnerW, panelInnerH int) {
+	if n < 1 {
+		n = 1
+	}
+	totalW = m.width
+	if totalW <= 0 {
+		totalW = 120
+	}
+	minTotalW := n * 4
+	if totalW < minTotalW {
+		totalW = minTotalW
+	}
+	totalH = m.height
+	if totalH <= 0 {
+		totalH = 24
+	}
+	if totalH < 10 {
+		totalH = 10
+	}
+
+	colGap = 1
+	if totalW < n*12+(n-1) {
+		colGap = 0
+	}
+	panelOuterW = maxInt(4, (totalW-colGap*(n-1))/n)
+	panelInnerW = maxInt(2, panelOuterW-2)
+	panelInnerH = maxInt(6, totalH-4) // top bar (1) + column borders (2) + footer (1)
+	return totalW, totalH, colGap, panelOuterW, panelInnerW, panelInnerH
+}
+
+func (m *Model) maxVisibleCards(total int, panelInnerH int, cardHeight int) int {
+	if cardHeight < 1 {
+		cardHeight = 1
+	}
 	avail := panelInnerH - 2 // column header + divider
-	if avail < approxCardHeight {
+	if avail < cardHeight {
 		return 1
 	}
-	maxVisible := avail / approxCardHeight
+	maxVisible := avail / cardHeight
 	if total > maxVisible && avail >= 2 {
 		// Reserve space for scroll indicators (▲ / ▼) so they never clip.
-		maxVisible = (avail - 2) / approxCardHeight
+		maxVisible = (avail - 2) / cardHeight
 	}
 	if maxVisible < 1 {
 		maxVisible = 1
@@ -62,8 +125,8 @@ func (m *Model) maxVisibleCards(total int, panelInnerH int) int {
 	return maxVisible
 }
 
-func (m *Model) visibleWindow(colIdx int, total int, panelInnerH int) (start, end int) {
-	maxVisible := m.maxVisibleCards(total, panelInnerH)
+func (m *Model) visibleWindow(colIdx int, total int, panelInnerH int, cardHeight int) (start, end int) {
+	maxVisible := m.maxVisibleCards(total, panelInnerH, cardHeight)
 	if colIdx >= 0 && colIdx < len(m.colScroll) {
 		start = m.colScroll[colIdx]
 	}
@@ -84,13 +147,6 @@ func (m *Model) visibleWindow(colIdx int, total int, panelInnerH int) (start, en
 	return start, end
 }
 
-func cardLayoutWidth(panelInnerW int) (cardOuterW int, padX int) {
-	if panelInnerW <= 22 {
-		return maxInt(14, panelInnerW), 0
-	}
-	return maxInt(16, panelInnerW-2), 1
-}
-
 // computeLayout computes exact coordinates for the top ON/PAUSE/OFF switch,
 // REFRESH/CLEAR buttons, column scroll hitboxes, and single-click card hitboxes.
 func (m *Model) computeLayout(columns []pipeline.ColumnSpec, cols [][]pipeline.Task) boardLayout {
@@ -103,24 +159,16 @@ func (m *Model) computeWideLayout(columns []pipeline.ColumnSpec, cols [][]pipeli
 		columns = pipeline.DefaultPipeline().Columns()
 	}
 	n := len(columns)
-	totalW := maxInt(80, m.width)
-	totalH := maxInt(20, m.height)
-
-	const gap = 1
-	minPanelW := 16
-	if n <= 4 {
-		minPanelW = 19
-	}
-	panelOuterW := maxInt(minPanelW, (totalW-gap*(n-1))/n)
-	boardOuterW := n*panelOuterW + (n-1)*gap
-	panelInnerW := panelOuterW - 2
-	panelInnerH := maxInt(10, totalH-4) // top bar (1) + column borders (2) + footer (1)
+	totalW, totalH, colGap, panelOuterW, panelInnerW, panelInnerH := m.boardDimensions(n)
+	boardOuterW := n*panelOuterW + (n-1)*colGap
 	panelOuterH := panelInnerH + 2
+	cm := cardMetrics(panelInnerW)
 
 	l := boardLayout{
 		totalW:      totalW,
 		totalH:      totalH,
 		boardOuterW: boardOuterW,
+		colGap:      colGap,
 		panelOuterW: panelOuterW,
 		panelInnerW: panelInnerW,
 		panelInnerH: panelInnerH,
@@ -128,25 +176,38 @@ func (m *Model) computeWideLayout(columns []pipeline.ColumnSpec, cols [][]pipeli
 	}
 
 	// Top bar ON / PAUSE / OFF switch segments + REFRESH + CLEAR action buttons on y = 0.
-	controls, switchWidths, refreshW, clearW := m.buildTopBarControls()
-	left := m.topBarLeftRendered(boardOuterW, lipgloss.Width(controls))
-	l.topBar = left + "   " + controls
-	curX := lipgloss.Width(left) + 3
+	ctrlBar := m.buildTopBarControls(boardOuterW)
+	controlsW := lipgloss.Width(ctrlBar.rendered)
+	midGap := 3
+	if boardOuterW-controlsW < 18 {
+		midGap = 1
+	}
+	left := m.topBarLeftRendered(boardOuterW, controlsW, midGap)
+	curX := 0
+	if left == "" {
+		l.topBar = ctrlBar.rendered
+	} else {
+		l.topBar = left + strings.Repeat(" ", midGap) + ctrlBar.rendered
+		curX = lipgloss.Width(left) + midGap
+	}
 	for i, seg := range lineSwitchSegments {
-		w := switchWidths[i]
+		w := ctrlBar.switchWidths[i]
 		l.switches = append(l.switches, switchHit{
 			state: seg.state,
 			box:   rect{x1: curX, y1: 0, x2: curX + w - 1, y2: 0},
 		})
-		curX += w + 1
+		curX += w
+		if i < len(lineSwitchSegments)-1 {
+			curX += ctrlBar.switchGap
+		}
 	}
-	curX++ // extra visual separation before action buttons
-	l.refreshBtn = rect{x1: curX, y1: 0, x2: curX + refreshW - 1, y2: 0}
-	curX += refreshW + 1
-	l.clearBtn = rect{x1: curX, y1: 0, x2: curX + clearW - 1, y2: 0}
+	curX += ctrlBar.actionGap
+	l.refreshBtn = rect{x1: curX, y1: 0, x2: curX + ctrlBar.refreshW - 1, y2: 0}
+	curX += ctrlBar.refreshW + ctrlBar.switchGap
+	l.clearBtn = rect{x1: curX, y1: 0, x2: curX + ctrlBar.clearW - 1, y2: 0}
 
 	for c := 0; c < n; c++ {
-		cx1 := c * (panelOuterW + gap)
+		cx1 := c * (panelOuterW + colGap)
 		cx2 := cx1 + panelOuterW - 1
 		l.colBoxes[c] = rect{x1: cx1, y1: 1, x2: cx2, y2: 1 + panelOuterH - 1}
 
@@ -157,19 +218,18 @@ func (m *Model) computeWideLayout(columns []pipeline.ColumnSpec, cols [][]pipeli
 		if len(tasks) == 0 {
 			continue
 		}
-		start, end := m.visibleWindow(c, len(tasks), panelInnerH)
+		start, end := m.visibleWindow(c, len(tasks), panelInnerH, cm.cardHeight)
 		curY := 4 // y=1 border, y=2 header, y=3 divider, y=4 first card
 		if start > 0 {
 			curY++
 		}
-		_, padX := cardLayoutWidth(panelInnerW)
 		for i := start; i < end; i++ {
 			l.cards = append(l.cards, cardHit{
 				col:  c,
 				task: tasks[i],
-				box:  rect{x1: cx1 + 1 + padX, y1: curY, x2: cx2 - 1 - padX, y2: curY + approxCardHeight - 1},
+				box:  rect{x1: cx1 + 1 + cm.padX, y1: curY, x2: cx2 - 1 - cm.padX, y2: curY + cm.cardHeight - 1},
 			})
-			curY += approxCardHeight
+			curY += cm.cardHeight
 		}
 	}
 
@@ -352,7 +412,8 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			if msg.Button == tea.MouseButtonWheelUp && m.colScroll[c] > 0 {
 				m.colScroll[c]--
 			} else if msg.Button == tea.MouseButtonWheelDown {
-				maxVisible := m.maxVisibleCards(len(cols[c]), l.panelInnerH)
+				cm := cardMetrics(l.panelInnerW)
+				maxVisible := m.maxVisibleCards(len(cols[c]), l.panelInnerH, cm.cardHeight)
 				if m.colScroll[c] < len(cols[c])-maxVisible {
 					m.colScroll[c]++
 				}

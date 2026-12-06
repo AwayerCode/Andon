@@ -16,14 +16,31 @@ import (
 )
 
 type lineSwitchSpec struct {
-	state pipeline.PipelineState
-	label string
+	state      pipeline.PipelineState
+	label      string
+	shortLabel string
 }
 
 var lineSwitchSegments = []lineSwitchSpec{
-	{state: pipeline.PipelineOn, label: "ON"},
-	{state: pipeline.PipelinePause, label: "PAUSE"},
-	{state: pipeline.PipelineOff, label: "OFF"},
+	{state: pipeline.PipelineOn, label: "ON", shortLabel: "ON"},
+	{state: pipeline.PipelinePause, label: "PAUSE", shortLabel: "P"},
+	{state: pipeline.PipelineOff, label: "OFF", shortLabel: "OFF"},
+}
+
+type topBarControlsLayout struct {
+	rendered     string
+	switchWidths []int
+	refreshW     int
+	clearW       int
+	switchGap    int
+	actionGap    int
+}
+
+type statusPillSpec struct {
+	label      string
+	shortLabel string
+	style      lipgloss.Style
+	dotStyle   lipgloss.Style
 }
 
 // Strict Andon observation visual system:
@@ -62,9 +79,12 @@ var (
 	styleLogErr      lipgloss.Style
 	styleLogWarn     lipgloss.Style
 	styleLogDone     lipgloss.Style
+	stylePillError   lipgloss.Style
 	stylePillBlocked lipgloss.Style
 	stylePillRunning lipgloss.Style
 	stylePillWaiting lipgloss.Style
+	stylePillIdle    lipgloss.Style
+	stylePillDone    lipgloss.Style
 	styleModalClose  lipgloss.Style
 	styleLogBox      lipgloss.Style
 	styleEmptyBox    lipgloss.Style
@@ -96,14 +116,17 @@ func initStyles() {
 	styleLogErr = lipgloss.NewStyle().Foreground(colorSignalRed)
 	styleLogWarn = lipgloss.NewStyle().Foreground(colorSignalAmber)
 	styleLogDone = lipgloss.NewStyle().Foreground(colorSignalGreen)
-	stylePillBlocked = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(colorSignalRed).Padding(0, 1)
+	stylePillError = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("255")).Background(colorSignalRed).Padding(0, 1)
+	stylePillBlocked = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalAmber).Padding(0, 1)
 	stylePillRunning = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalGreen).Padding(0, 1)
 	stylePillWaiting = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(colorSignalAmber).Padding(0, 1)
+	stylePillIdle = lipgloss.NewStyle().Foreground(lipgloss.Color("250")).Background(lipgloss.Color("237")).Padding(0, 1)
+	stylePillDone = lipgloss.NewStyle().Foreground(colorSignalGreen).Background(lipgloss.Color("237")).Padding(0, 1)
 	styleModalClose = lipgloss.NewStyle().Foreground(lipgloss.Color("252")).Background(lipgloss.Color("237"))
 	styleLogBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorModalBorder).Background(colorModalBg).Padding(0, 1)
 	styleEmptyBox = lipgloss.NewStyle().Align(lipgloss.Center, lipgloss.Center).Border(lipgloss.RoundedBorder()).BorderForeground(colorSurfaceBorder).Foreground(lipgloss.Color("242"))
 	styleColumnBox = lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(colorSurfaceBorder)
-	styleCardBox = lipgloss.NewStyle().Height(cardTitleLines + 1).MaxHeight(approxCardHeight).Padding(0, 1).Border(lipgloss.RoundedBorder()).BorderForeground(colorIdleBorder)
+	styleCardBox = lipgloss.NewStyle().Height(1).MaxHeight(compactCardHeight).Border(lipgloss.RoundedBorder()).BorderForeground(colorIdleBorder)
 }
 
 func (m *Model) repoDisplayLabel() string {
@@ -117,38 +140,69 @@ func (m *Model) repoDisplayLabel() string {
 	return repoName
 }
 
-func (m *Model) buildTopBarControls() (rendered string, switchWidths []int, refreshW, clearW int) {
+func (m *Model) buildTopBarControls(boardOuterW int) topBarControlsLayout {
+	padded := boardOuterW >= 62
+	compact := boardOuterW < 46
+	switchGap := 1
+	actionGap := 2
+	if compact {
+		actionGap = 1
+	}
+
 	swParts := make([]string, len(lineSwitchSegments))
-	switchWidths = make([]int, len(lineSwitchSegments))
+	switchWidths := make([]int, len(lineSwitchSegments))
 	for i, seg := range lineSwitchSegments {
-		s := m.renderSwitchSegment(seg)
+		s := m.renderSwitchSegment(seg, padded, compact)
 		swParts[i] = s
 		switchWidths[i] = lipgloss.Width(s)
 	}
-	refreshStr := m.renderRefreshButton()
-	refreshW = lipgloss.Width(refreshStr)
-	clearStr := m.renderClearButton()
-	clearW = lipgloss.Width(clearStr)
-	rendered = strings.Join(swParts, " ") + "  " + refreshStr + " " + clearStr
-	return rendered, switchWidths, refreshW, clearW
+	refreshStr := m.renderRefreshButton(padded, compact)
+	refreshW := lipgloss.Width(refreshStr)
+	clearStr := m.renderClearButton(padded, compact)
+	clearW := lipgloss.Width(clearStr)
+
+	rendered := strings.Join(swParts, strings.Repeat(" ", switchGap)) +
+		strings.Repeat(" ", actionGap) +
+		refreshStr +
+		strings.Repeat(" ", switchGap) +
+		clearStr
+
+	return topBarControlsLayout{
+		rendered:     rendered,
+		switchWidths: switchWidths,
+		refreshW:     refreshW,
+		clearW:       clearW,
+		switchGap:    switchGap,
+		actionGap:    actionGap,
+	}
 }
 
-func (m *Model) renderTopBarControls() string {
-	rendered, _, _, _ := m.buildTopBarControls()
-	return rendered
-}
-
-func (m *Model) topBarLeftRendered(boardOuterW, controlsW int) string {
+func (m *Model) topBarLeftRendered(boardOuterW, controlsW, midGap int) string {
 	repoLabel := m.repoDisplayLabel()
 	version := strings.TrimSpace(shared.BuildInfo().Version)
+	activeLabel := ""
+	if n := len(m.active); n > 0 {
+		activeLabel = fmt.Sprintf("%d active", n)
+	}
 
-	// Reserve 1 leading space + 3-space gap between title block and controls.
-	availLeft := maxInt(0, boardOuterW-1-controlsW-3)
+	// Reserve 1 leading space + midGap between title block and controls.
+	availLeft := boardOuterW - 1 - controlsW - midGap
+	if availLeft <= 0 {
+		return ""
+	}
 
 	var leftContent string
-	if version != "" && lipgloss.Width(repoLabel)+2+lipgloss.Width(version) <= availLeft {
+	repoW := lipgloss.Width(repoLabel)
+	verW := lipgloss.Width(version)
+	actW := lipgloss.Width(activeLabel)
+	switch {
+	case version != "" && activeLabel != "" && repoW+2+verW+2+actW <= availLeft:
+		leftContent = styleHeaderTitle.Render(repoLabel) + "  " + styleMuted.Render(version) + "  " + styleLogDone.Render(activeLabel)
+	case activeLabel != "" && repoW+2+actW <= availLeft:
+		leftContent = styleHeaderTitle.Render(repoLabel) + "  " + styleLogDone.Render(activeLabel)
+	case version != "" && repoW+2+verW <= availLeft:
 		leftContent = styleHeaderTitle.Render(repoLabel) + "  " + styleMuted.Render(version)
-	} else {
+	default:
 		leftContent = styleHeaderTitle.Render(truncateText(repoLabel, availLeft))
 	}
 	return " " + leftContent
@@ -156,36 +210,71 @@ func (m *Model) topBarLeftRendered(boardOuterW, controlsW int) string {
 
 func (m *Model) renderTopBar(boardOuterW int) string {
 	ensureStyles()
-	controls := m.renderTopBarControls()
-	return m.topBarLeftRendered(boardOuterW, lipgloss.Width(controls)) + "   " + controls
+	ctrlBar := m.buildTopBarControls(boardOuterW)
+	controlsW := lipgloss.Width(ctrlBar.rendered)
+	midGap := 3
+	if boardOuterW-controlsW < 18 {
+		midGap = 1
+	}
+	left := m.topBarLeftRendered(boardOuterW, controlsW, midGap)
+	if left == "" {
+		return ctrlBar.rendered
+	}
+	return left + strings.Repeat(" ", midGap) + ctrlBar.rendered
 }
 
-func (m *Model) renderSwitchSegment(seg lineSwitchSpec) string {
+func (m *Model) renderSwitchSegment(seg lineSwitchSpec, padded, compact bool) string {
+	label := seg.label
+	if compact {
+		label = seg.shortLabel
+	}
+	var st lipgloss.Style
 	if m.pipelineState() != seg.state {
-		return styleSwitchDim.Render(seg.label)
+		st = styleSwitchDim
+	} else {
+		switch seg.state {
+		case pipeline.PipelineOn:
+			st = styleSwitchOn
+		case pipeline.PipelinePause:
+			st = styleSwitchPause
+		default:
+			st = styleSwitchOff
+		}
 	}
-	switch seg.state {
-	case pipeline.PipelineOn:
-		return styleSwitchOn.Render(seg.label)
-	case pipeline.PipelinePause:
-		return styleSwitchPause.Render(seg.label)
-	default:
-		return styleSwitchOff.Render(seg.label)
+	if !padded {
+		st = st.Padding(0, 0)
 	}
+	return st.Render(label)
 }
 
-func (m *Model) renderRefreshButton() string {
+func (m *Model) renderRefreshButton(padded, compact bool) string {
+	label := "REFRESH"
+	if compact {
+		label = "R"
+	}
+	st := styleSwitchDim
 	if m.refreshing {
-		return styleBtnScanning.Render("REFRESH")
+		st = styleBtnScanning
 	}
-	return styleSwitchDim.Render("REFRESH")
+	if !padded {
+		st = st.Padding(0, 0)
+	}
+	return st.Render(label)
 }
 
-func (m *Model) renderClearButton() string {
-	if m.clearModal != nil {
-		return styleBtnDanger.Render("CLEAR")
+func (m *Model) renderClearButton(padded, compact bool) string {
+	label := "CLEAR"
+	if compact {
+		label = "C"
 	}
-	return styleSwitchDim.Render("CLEAR")
+	st := styleSwitchDim
+	if m.clearModal != nil {
+		st = styleBtnDanger
+	}
+	if !padded {
+		st = st.Padding(0, 0)
+	}
+	return st.Render(label)
 }
 
 // View renders the dynamic N-column Andon observation board derived from Snapshot.Columns.
@@ -225,8 +314,8 @@ func (m *Model) renderWideView(columns []pipeline.ColumnSpec, cols [][]pipeline.
 
 	parts := make([]string, 0, maxInt(0, len(columns)*2-1))
 	for c, col := range columns {
-		if c > 0 {
-			parts = append(parts, " ")
+		if c > 0 && l.colGap > 0 {
+			parts = append(parts, strings.Repeat(" ", l.colGap))
 		}
 		var tasks []pipeline.Task
 		if c < len(cols) {
@@ -238,34 +327,68 @@ func (m *Model) renderWideView(columns []pipeline.ColumnSpec, cols [][]pipeline.
 	boardRow := lipgloss.JoinHorizontal(lipgloss.Top, parts...)
 	b.WriteString(boardRow + "\n")
 
-	// Single-line monochrome status + minimal key hints aligned to boardOuterW.
+	// Single-line monochrome status + minimal key hints aligned strictly within boardOuterW.
 	statusText := m.effectiveStatusText()
-	const footerHint = "[r] refresh  [q] quit"
-	hintW := lipgloss.Width(footerHint)
-	availStatus := maxInt(0, l.boardOuterW-1-hintW-2)
-	leftStatus := truncateText(statusText, availStatus)
-	gapW := maxInt(2, l.boardOuterW-1-lipgloss.Width(leftStatus)-hintW)
-	if leftStatus == "" {
-		gapW = maxInt(0, l.boardOuterW-1-hintW)
+	footerHint := "[r] refresh  [q] quit"
+	if l.boardOuterW < 30 {
+		footerHint = "[r] [q]"
 	}
-	footerLine := " " + styleMuted.Render(leftStatus) + strings.Repeat(" ", gapW) + styleMuted.Render(footerHint)
+	if l.boardOuterW < 12 {
+		footerHint = ""
+	}
+	hintW := lipgloss.Width(footerHint)
+	var footerLine string
+	if hintW == 0 {
+		footerLine = styleMuted.Render(truncateText(statusText, l.boardOuterW))
+	} else if l.boardOuterW <= hintW+1 {
+		footerLine = styleMuted.Render(truncateText(footerHint, l.boardOuterW))
+	} else {
+		availStatus := maxInt(0, l.boardOuterW-1-hintW-2)
+		leftStatus := truncateText(statusText, availStatus)
+		if leftStatus == "" {
+			gapW := maxInt(0, l.boardOuterW-1-hintW)
+			footerLine = " " + strings.Repeat(" ", gapW) + styleMuted.Render(footerHint)
+		} else {
+			gapW := maxInt(1, l.boardOuterW-1-lipgloss.Width(leftStatus)-hintW)
+			footerLine = " " + styleMuted.Render(leftStatus) + strings.Repeat(" ", gapW) + styleMuted.Render(footerHint)
+		}
+	}
 	b.WriteString(footerLine)
 
 	return b.String()
 }
 
 func (m *Model) renderColumn(colIdx int, col pipeline.ColumnSpec, tasks []pipeline.Task, innerW, innerH int) string {
-	dividerW := maxInt(1, innerW-2)
-	badgeStr := styleCountBadge.Render(fmt.Sprintf("%d", len(tasks)))
-	maxTitleW := maxInt(1, dividerW-lipgloss.Width(badgeStr)-1)
-	titleStr := styleColTitle.Render(truncateText(columnTitle(col), maxTitleW))
-	headerGap := maxInt(1, dividerW-lipgloss.Width(titleStr)-lipgloss.Width(badgeStr))
-	header := " " + titleStr + strings.Repeat(" ", headerGap) + badgeStr
-	divider := styleMuted.Render(strings.Repeat("─", dividerW))
+	var header, divider string
+	countText := strconv.Itoa(len(tasks))
+	if innerW >= 6 {
+		dividerW := maxInt(1, innerW-2)
+		badgeStyle := styleCountBadge
+		if innerW < 12 {
+			badgeStyle = badgeStyle.Padding(0, 0)
+		}
+		badgeStr := badgeStyle.Render(countText)
+		badgeW := lipgloss.Width(badgeStr)
+		maxTitleW := maxInt(1, dividerW-badgeW-1)
+		titleStr := styleColTitle.Render(truncateText(columnTitle(col), maxTitleW))
+		headerGap := maxInt(1, dividerW-lipgloss.Width(titleStr)-badgeW)
+		header = " " + titleStr + strings.Repeat(" ", headerGap) + badgeStr
+		divider = " " + styleMuted.Render(strings.Repeat("─", dividerW))
+	} else {
+		badgeStr := styleCountBadge.Padding(0, 0).Render(countText)
+		badgeW := lipgloss.Width(badgeStr)
+		titleAvail := maxInt(0, innerW-badgeW)
+		if titleAvail > 0 {
+			header = styleColTitle.Render(truncateText(columnTitle(col), titleAvail)) + badgeStr
+		} else {
+			header = truncateText(countText, innerW)
+		}
+		divider = styleMuted.Render(strings.Repeat("─", maxInt(1, innerW)))
+	}
 
-	bodyLines := []string{header, " " + divider}
-	cardW, padX := cardLayoutWidth(innerW)
-	padStr := strings.Repeat(" ", padX)
+	bodyLines := []string{header, divider}
+	cm := cardMetrics(innerW)
+	padStr := strings.Repeat(" ", cm.padX)
 
 	if len(tasks) == 0 {
 		emptyText := "Empty"
@@ -276,21 +399,42 @@ func (m *Model) renderColumn(colIdx int, col pipeline.ColumnSpec, tasks []pipeli
 				emptyText = "Loading..."
 			}
 		}
-		emptyBox := styleEmptyBox.
-			Width(cardW - 2).
-			Height(cardTitleLines + 1).
-			Render(emptyText)
-		bodyLines = append(bodyLines, indentBlock(emptyBox, padStr))
+		if cm.bordered {
+			emptyH := 1
+			if strings.Contains(emptyText, "\n") {
+				emptyH = 2
+			}
+			clippedLines := strings.Split(emptyText, "\n")
+			for i, line := range clippedLines {
+				clippedLines[i] = truncateText(line, maxInt(1, cm.cardOuterW-2))
+			}
+			emptyBox := styleEmptyBox.
+				Width(cm.cardOuterW - 2).
+				Height(emptyH).
+				Render(strings.Join(clippedLines, "\n"))
+			bodyLines = append(bodyLines, indentBlock(emptyBox, padStr))
+		} else {
+			firstLine := strings.SplitN(emptyText, "\n", 2)[0]
+			bodyLines = append(bodyLines, styleMuted.Render(truncateText(firstLine, innerW)))
+		}
 	} else {
-		start, end := m.visibleWindow(colIdx, len(tasks), innerH)
+		start, end := m.visibleWindow(colIdx, len(tasks), innerH, cm.cardHeight)
 		if start > 0 {
-			bodyLines = append(bodyLines, styleMuted.Render(fmt.Sprintf("  ▲ %d more", start)))
+			upLabel := fmt.Sprintf("  ▲ %d more", start)
+			if innerW < 12 {
+				upLabel = fmt.Sprintf("▲%d", start)
+			}
+			bodyLines = append(bodyLines, styleMuted.Render(truncateText(upLabel, innerW)))
 		}
 		for i := start; i < end; i++ {
-			bodyLines = append(bodyLines, indentBlock(m.renderCard(col.ID, tasks[i], cardW), padStr))
+			bodyLines = append(bodyLines, indentBlock(m.renderCard(col.ID, tasks[i], cm), padStr))
 		}
 		if end < len(tasks) {
-			bodyLines = append(bodyLines, styleMuted.Render(fmt.Sprintf("  ▼ %d more", len(tasks)-end)))
+			downLabel := fmt.Sprintf("  ▼ %d more", len(tasks)-end)
+			if innerW < 12 {
+				downLabel = fmt.Sprintf("▼%d", len(tasks)-end)
+			}
+			bodyLines = append(bodyLines, styleMuted.Render(truncateText(downLabel, innerW)))
 		}
 	}
 
@@ -301,81 +445,163 @@ func (m *Model) renderColumn(colIdx int, col pipeline.ColumnSpec, tasks []pipeli
 		Render(strings.Join(bodyLines, "\n"))
 }
 
-func (m *Model) renderCard(stageID pipeline.StageID, t pipeline.Task, cardOuterW int) string {
-	textW := maxInt(10, cardOuterW-4)
+func (m *Model) renderCard(stageID pipeline.StageID, t pipeline.Task, cm cardLayoutMetrics) string {
 	w, running := m.active[t.IssueNumber]
-
-	// Line 1: monochrome issue ID on the left + 3-signal solid status pill on the right.
+	spec := cardStatusPillSpec(stageID, t, w, running, m.pipelineState(), m.now)
 	idRaw := fmt.Sprintf("#%d", t.IssueNumber)
-	metaLine := styleCardID.Render(truncateText(idRaw, textW))
-	if pill := renderCardStatusPill(stageID, t, w, running, m.now); pill != "" {
-		idW := lipgloss.Width(idRaw)
-		if textW-idW-lipgloss.Width(pill) < 1 {
-			if label, style, ok := cardStatusPillSpec(stageID, t, w, running, m.now); ok {
-				pill = style.Padding(0, 0).Render(label)
-			}
-		}
-		if pad := textW - idW - lipgloss.Width(pill); pad >= 1 {
-			metaLine = styleCardID.Render(idRaw) + strings.Repeat(" ", pad) + pill
-		}
+
+	if !cm.bordered {
+		return renderCompactCardRow(idRaw, spec, cm.cardOuterW)
 	}
 
-	// Lines 2..4: cleanly wrapped monochrome Issue title so brief content is readable even on narrow splits.
-	wrapped := wrapText(t.IssueTitle, textW, cardTitleLines)
-	cardLines := make([]string, 0, cardTitleLines+1)
-	cardLines = append(cardLines, metaLine)
-	for i := 0; i < cardTitleLines; i++ {
-		if i < len(wrapped) && wrapped[i] != "" {
-			cardLines = append(cardLines, styleCardTitle.Render(wrapped[i]))
-		} else {
-			cardLines = append(cardLines, "")
-		}
+	horizPad := 1
+	if cm.cardOuterW < 16 {
+		horizPad = 0
 	}
+	textW := maxInt(1, cm.cardOuterW-2-2*horizPad)
+	metaLine := renderCardMetaLine(idRaw, spec, textW)
 
 	return styleCardBox.
-		Width(cardOuterW - 2).
-		Render(strings.Join(cardLines, "\n"))
+		Padding(0, horizPad).
+		Width(cm.cardOuterW - 2).
+		Render(metaLine)
 }
 
-func cardStatusPillSpec(stageID pipeline.StageID, t pipeline.Task, w pipeline.ActiveWorkerInfo, running bool, now time.Time) (string, lipgloss.Style, bool) {
-	if stageID == pipeline.StageDone || t.State == pipeline.StateDone {
-		return "", lipgloss.Style{}, false
+func renderCardMetaLine(idRaw string, spec statusPillSpec, textW int) string {
+	idW := lipgloss.Width(idRaw)
+
+	// 1. Full padded pill.
+	if pill := spec.style.Render(spec.label); idW+1+lipgloss.Width(pill) <= textW {
+		pad := textW - idW - lipgloss.Width(pill)
+		return styleCardID.Render(idRaw) + strings.Repeat(" ", pad) + pill
+	}
+	// 2. Full unpadded pill.
+	if pill := spec.style.Padding(0, 0).Render(spec.label); idW+1+lipgloss.Width(pill) <= textW {
+		pad := textW - idW - lipgloss.Width(pill)
+		return styleCardID.Render(idRaw) + strings.Repeat(" ", pad) + pill
+	}
+	// 3. Compact dependency shorthand before falling back to shortLabel.
+	if strings.HasPrefix(spec.label, "wait dep #") {
+		alt := strings.TrimPrefix(spec.label, "wait ")
+		if pill := spec.style.Padding(0, 0).Render(alt); idW+1+lipgloss.Width(pill) <= textW {
+			pad := textW - idW - lipgloss.Width(pill)
+			return styleCardID.Render(idRaw) + strings.Repeat(" ", pad) + pill
+		}
+	}
+	// 4. Short unpadded pill.
+	if spec.shortLabel != "" {
+		if pill := spec.style.Padding(0, 0).Render(spec.shortLabel); idW+1+lipgloss.Width(pill) <= textW {
+			pad := textW - idW - lipgloss.Width(pill)
+			return styleCardID.Render(idRaw) + strings.Repeat(" ", pad) + pill
+		}
+	}
+	// 5. Colored status dot + #ID (status is never dropped).
+	if textW >= 3 {
+		return spec.dotStyle.Render("●") + " " + styleCardID.Render(truncateText(idRaw, textW-2))
+	}
+	if textW == 2 {
+		return spec.dotStyle.Render("●") + styleCardID.Render(truncateText(idRaw, 1))
+	}
+	return spec.dotStyle.Render("●")
+}
+
+func renderCompactCardRow(idRaw string, spec statusPillSpec, textW int) string {
+	if textW <= 1 {
+		return spec.dotStyle.Render("●")
+	}
+	idW := lipgloss.Width(idRaw)
+	if spec.shortLabel != "" {
+		if pill := spec.style.Padding(0, 0).Render(spec.shortLabel); idW+1+lipgloss.Width(pill) <= textW {
+			pad := textW - idW - lipgloss.Width(pill)
+			return styleCardID.Render(idRaw) + strings.Repeat(" ", pad) + pill
+		}
+	}
+	if textW >= idW+2 {
+		return spec.dotStyle.Render("●") + " " + styleCardID.Render(idRaw)
+	}
+	return spec.dotStyle.Render("●") + styleCardID.Render(truncateText(idRaw, textW-1))
+}
+
+func cardStatusPillSpec(stageID pipeline.StageID, t pipeline.Task, w pipeline.ActiveWorkerInfo, running bool, pipeState pipeline.PipelineState, now time.Time) statusPillSpec {
+	if t.State == pipeline.StateError {
+		return statusPillSpec{label: "error", shortLabel: "err", style: stylePillError, dotStyle: styleLogErr}
 	}
 	if t.State == pipeline.StateBlocked || t.PendingAction == pipeline.PendingActionBlock || t.BlockReason != "" {
-		return "blocked", stylePillBlocked, true
+		return statusPillSpec{label: "blocked", shortLabel: "blk", style: stylePillBlocked, dotStyle: styleLogWarn}
 	}
 	if running || t.SchedulerStatus == pipeline.SchedulerRunning {
 		if running && !w.StartedAt.IsZero() {
-			return formatDurationShort(now.Sub(w.StartedAt)), stylePillRunning, true
+			d := now.Sub(w.StartedAt)
+			return statusPillSpec{
+				label:      formatDurationShort(d),
+				shortLabel: formatDurationCompact(d),
+				style:      stylePillRunning,
+				dotStyle:   styleLogDone,
+			}
 		}
-		return "running", stylePillRunning, true
+		return statusPillSpec{label: "running", shortLabel: "run", style: stylePillRunning, dotStyle: styleLogDone}
+	}
+	if stageID == pipeline.StageDone || t.State == pipeline.StateDone {
+		return statusPillSpec{label: "done", shortLabel: "ok", style: stylePillDone, dotStyle: styleLogDone}
 	}
 	switch {
 	case t.ConflictWith > 0:
-		return fmt.Sprintf("wait #%d", t.ConflictWith), stylePillWaiting, true
+		return statusPillSpec{
+			label:      fmt.Sprintf("wait #%d", t.ConflictWith),
+			shortLabel: fmt.Sprintf("#%d", t.ConflictWith),
+			style:      stylePillWaiting,
+			dotStyle:   styleLogWarn,
+		}
 	case len(t.UnsatisfiedDeps) > 0:
-		return formatDepWaitPill(t.UnsatisfiedDeps), stylePillWaiting, true
+		return statusPillSpec{
+			label:      formatDepWaitPill(t.UnsatisfiedDeps),
+			shortLabel: fmt.Sprintf("#%d", t.UnsatisfiedDeps[0]),
+			style:      stylePillWaiting,
+			dotStyle:   styleLogWarn,
+		}
 	case t.PRIsDraft:
-		return "draft", stylePillWaiting, true
+		return statusPillSpec{label: "draft", shortLabel: "dft", style: stylePillWaiting, dotStyle: styleLogWarn}
 	case t.SchedulerStatus == pipeline.SchedulerWaiting:
 		lower := strings.ToLower(t.WaitReason)
 		switch {
 		case strings.Contains(lower, "depends_on"):
 			if refs := parseIssueRefsFromText(t.WaitReason); len(refs) > 0 {
-				return formatDepWaitPill(refs), stylePillWaiting, true
+				return statusPillSpec{
+					label:      formatDepWaitPill(refs),
+					shortLabel: fmt.Sprintf("#%d", refs[0]),
+					style:      stylePillWaiting,
+					dotStyle:   styleLogWarn,
+				}
 			}
-			return "wait dep", stylePillWaiting, true
+			return statusPillSpec{label: "wait dep", shortLabel: "dep", style: stylePillWaiting, dotStyle: styleLogWarn}
 		case strings.Contains(lower, "ci") || strings.Contains(lower, "check") || strings.Contains(lower, "pending"):
-			return "wait ci", stylePillWaiting, true
+			return statusPillSpec{label: "wait ci", shortLabel: "ci", style: stylePillWaiting, dotStyle: styleLogWarn}
 		case strings.Contains(lower, "retry"):
-			return "retry", stylePillWaiting, true
+			return statusPillSpec{label: "retry", shortLabel: "rty", style: stylePillWaiting, dotStyle: styleLogWarn}
 		case strings.Contains(lower, "draft"):
-			return "draft", stylePillWaiting, true
+			return statusPillSpec{label: "draft", shortLabel: "dft", style: stylePillWaiting, dotStyle: styleLogWarn}
 		default:
-			return "wait", stylePillWaiting, true
+			return statusPillSpec{label: "wait", shortLabel: "wt", style: stylePillWaiting, dotStyle: styleLogWarn}
 		}
+	case t.WorkKind == pipeline.WorkImplementRework || t.IsRework:
+		lower := strings.ToLower(t.Detail)
+		switch {
+		case strings.Contains(lower, "ci") || strings.Contains(lower, "check") || strings.Contains(lower, "fail"):
+			return statusPillSpec{label: "ci fail", shortLabel: "ci", style: stylePillError, dotStyle: styleLogErr}
+		case strings.Contains(lower, "conflict"):
+			return statusPillSpec{label: "conflict", shortLabel: "cnf", style: stylePillWaiting, dotStyle: styleLogWarn}
+		case strings.Contains(lower, "change") || strings.Contains(lower, "review"):
+			return statusPillSpec{label: "changes", shortLabel: "chg", style: stylePillWaiting, dotStyle: styleLogWarn}
+		default:
+			return statusPillSpec{label: "rework", shortLabel: "fix", style: stylePillWaiting, dotStyle: styleLogWarn}
+		}
+	case t.WorkKind != pipeline.WorkNone || t.State == pipeline.StateReady || t.State == pipeline.StateInProgress:
+		if pipeState == pipeline.PipelineOn {
+			return statusPillSpec{label: "queued", shortLabel: "q", style: stylePillIdle, dotStyle: styleMuted}
+		}
+		return statusPillSpec{label: "ready", shortLabel: "rdy", style: stylePillIdle, dotStyle: styleMuted}
 	default:
-		return "", lipgloss.Style{}, false
+		return statusPillSpec{label: "idle", shortLabel: "idl", style: stylePillIdle, dotStyle: styleMuted}
 	}
 }
 
@@ -416,14 +642,6 @@ func formatIssueRefs(nums []int) string {
 		parts[i] = fmt.Sprintf("#%d", n)
 	}
 	return strings.Join(parts, ", ")
-}
-
-func renderCardStatusPill(stageID pipeline.StageID, t pipeline.Task, w pipeline.ActiveWorkerInfo, running bool, now time.Time) string {
-	label, style, ok := cardStatusPillSpec(stageID, t, w, running, now)
-	if !ok {
-		return ""
-	}
-	return style.Render(label)
 }
 
 func (m *Model) buildBranchModal(totalW, totalH int) (string, rect, rect, rect) {
@@ -484,8 +702,8 @@ func (m *Model) buildConfirmModal(totalW, totalH int, heading string, bodyLines 
 	if desiredW > 80 {
 		desiredW = 80
 	}
-	outerW := minInt(desiredW, maxInt(18, totalW-2))
-	innerTextW := maxInt(10, outerW-4)
+	outerW := minInt(desiredW, maxInt(12, totalW-2))
+	innerTextW := maxInt(6, outerW-4)
 
 	bodyRendered := make([]string, len(bodyLines))
 	for i, l := range bodyLines {
@@ -592,6 +810,8 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
 				label = string(w.WorkKind)
 			}
 			metaParts = append(metaParts, "LIVE "+label)
+		} else if task.State == pipeline.StateError {
+			metaParts = append(metaParts, "ERROR "+string(taskCol))
 		} else if task.State == pipeline.StateBlocked || task.PendingAction == pipeline.PendingActionBlock || task.BlockReason != "" {
 			metaParts = append(metaParts, "BLOCKED "+string(taskCol))
 		} else if task.State == pipeline.StateDone {
@@ -703,8 +923,8 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
 	if desiredW > 104 {
 		desiredW = 104
 	}
-	outerW := minInt(desiredW, maxInt(18, totalW-2))
-	innerTextW := maxInt(10, outerW-4)
+	outerW := minInt(desiredW, maxInt(12, totalW-2))
+	innerTextW := maxInt(6, outerW-4)
 
 	var wipRows []string
 	if wipBanner != "" {
@@ -825,6 +1045,21 @@ func formatDurationShort(d time.Duration) string {
 		return fmt.Sprintf("%dm%02ds", min, sec%60)
 	}
 	return fmt.Sprintf("%dh%02dm", min/60, min%60)
+}
+
+func formatDurationCompact(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	sec := int(d.Seconds())
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	min := sec / 60
+	if min < 60 {
+		return fmt.Sprintf("%dm", min)
+	}
+	return fmt.Sprintf("%dh", min/60)
 }
 
 func maxInt(a, b int) int {

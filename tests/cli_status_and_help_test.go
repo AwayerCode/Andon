@@ -87,12 +87,15 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 			"ISSUE", "STATE", "STAGE", "PR", "SCOPE", "DETAIL",
 			"#10 Close ready issue", "in-progress", "verify", "#100", "APPROVE + CI green", "passed(1): ci(SUCCESS)",
 			"#20 Implement feature A", "ready", "implement", "source/featA",
-			"#21 Conflicting feature", "conflict:#20",
+			"#21 Conflicting feature", "source/featA/sub.go", "ready to implement",
 			"#30 Drifted design task", "design", "[-> state:blocked]",
 		} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("status output missing %q:\n%s", want, out)
 			}
+		}
+		if strings.Contains(out, "conflict:#20") {
+			t.Fatalf("overlapping scopes must no longer trigger pessimistic conflict locks:\n%s", out)
 		}
 		if strings.Contains(out, "#9 Unlabeled") {
 			t.Fatalf("unlabeled issue #9 must not appear in status output:\n%s", out)

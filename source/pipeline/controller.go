@@ -1179,9 +1179,12 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 		case OutcomeBlock:
 			rt.lastErr = outcome.Reason
 			c.startLabelMutation(num, StateBlocked, "", outcome.Reason, outcome.InspectWIP, true)
+		case OutcomeError:
+			rt.lastErr = outcome.Reason
+			c.startLabelMutation(num, StateError, "", outcome.Reason, outcome.InspectWIP, true)
 		case OutcomeNone:
 			// Confirmed with labels already aligned (e.g., APPROVE waiting for closeout,
-			// explicit state:blocked, or concurrent external push).
+			// explicit state:blocked/state:error, or concurrent external push).
 		}
 	}
 
@@ -1201,8 +1204,8 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 		if rt.done || (rt.postMutMinScanSeq > 0 && ev.seq < rt.postMutMinScanSeq) {
 			continue
 		}
-		// Human recovery: state:blocked -> state:ready resets in-memory counters.
-		if rt.lastObservedState == StateBlocked && t.State == StateReady {
+		// Human recovery: state:blocked or state:error -> state:ready resets in-memory counters.
+		if (rt.lastObservedState == StateBlocked || rt.lastObservedState == StateError) && t.State == StateReady {
 			rt.reworkAttempts = 0
 			rt.lastAgentHeadOID = ""
 			rt.lastErr = ""
@@ -1262,7 +1265,7 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 				}
 
 			case (t.IsRework || t.WorkKind == WorkImplementRework) &&
-				t.PendingAction == PendingActionNone && t.State != StateBlocked:
+				t.PendingAction == PendingActionNone && t.State != StateBlocked && t.State != StateError:
 				if rt.reworkAttempts >= c.maxRounds {
 					reason := formatDualReworkLimitReason(t.ReviewRounds, rt.reworkAttempts, c.maxRounds)
 					rt.lastErr = reason
@@ -1611,18 +1614,18 @@ func (c *Controller) handleWorkerDone(ev workerDoneEvent) {
 			return
 		}
 
-		// Permanent failure, watchdog timeout/stall, or retries exhausted -> persist state:blocked.
+		// Permanent execution failure, watchdog timeout/stall, or retries exhausted -> persist state:error (preserving stage:* and WIP).
 		c.clearIssueRetry(rt)
 		rt.lastErr = ev.err.Error()
 		rt.wip = ev.wip
 		if ev.wip != nil {
-			c.statusNote = fmt.Sprintf("ANDON: Issue #%d (%s) failed — WIP: %d dirty, %d unpushed (%s)",
+			c.statusNote = fmt.Sprintf("ERROR: Issue #%d (%s) failed — WIP: %d dirty, %d unpushed (%s)",
 				ev.issueNum, w.WorkKind, ev.wip.DirtyFiles, ev.wip.UnpushedCommits, ev.wip.Path)
 		} else {
-			c.statusNote = fmt.Sprintf("ANDON: Issue #%d (%s) failed: %v", ev.issueNum, w.WorkKind, ev.err)
+			c.statusNote = fmt.Sprintf("ERROR: Issue #%d (%s) failed: %v", ev.issueNum, w.WorkKind, ev.err)
 		}
 		if c.state == PipelineOn || c.state == PipelinePause {
-			c.startLabelMutation(ev.issueNum, StateBlocked, "", ev.err.Error(), false, true)
+			c.startLabelMutation(ev.issueNum, StateError, "", ev.err.Error(), false, true)
 		}
 		c.publishSnapshot()
 		return
@@ -1815,7 +1818,7 @@ func (c *Controller) handleLabelMutationDone(ev labelMutationDoneEvent) {
 		if ev.err == nil && ev.targetSt != "" {
 			rt.lastObservedState = ev.targetSt
 		}
-		if shouldScan && ev.targetSt != StateBlocked {
+		if shouldScan && !isHaltTargetState(ev.targetSt) {
 			rt.postMutMinScanSeq = rt.labelMinFreshScanSeq
 			rt.postMutTargetState = ev.targetSt
 			rt.postMutTargetStage = ev.targetSg
@@ -2049,7 +2052,7 @@ func (c *Controller) buildPublishedSnapshot() (Snapshot, []ActiveWorkerInfo, map
 					t.WaitReason = fmt.Sprintf("retry %d/%d scheduled", rt.retries.attempts, len(c.effectiveTransientBackoffs()))
 					t.Detail = t.WaitReason
 				}
-				if rt.lastErr != "" && t.State == StateBlocked && t.BlockReason == "" {
+				if rt.lastErr != "" && (t.State == StateBlocked || t.State == StateError) && t.BlockReason == "" {
 					t.BlockReason = rt.lastErr
 					t.Detail = rt.lastErr
 				}
@@ -2119,14 +2122,18 @@ func (c *Controller) buildPublishedSnapshot() (Snapshot, []ActiveWorkerInfo, map
 	return snap, activeInfo, wips
 }
 
+func isHaltTargetState(st TaskState) bool {
+	return st == StateBlocked || st == StateError
+}
+
 func (c *Controller) inFlightNonBlockTransition(rt *issueRuntime) (TaskState, StageID, bool) {
 	if rt == nil {
 		return "", "", false
 	}
-	if rt.mutating && rt.mutatingTargetState != StateBlocked {
+	if rt.mutating && !isHaltTargetState(rt.mutatingTargetState) {
 		return rt.mutatingTargetState, rt.mutatingTargetStage, true
 	}
-	if rt.postMutMinScanSeq > 0 && c.lastScanSeq < rt.postMutMinScanSeq && rt.postMutTargetState != StateBlocked {
+	if rt.postMutMinScanSeq > 0 && c.lastScanSeq < rt.postMutMinScanSeq && !isHaltTargetState(rt.postMutTargetState) {
 		return rt.postMutTargetState, rt.postMutTargetStage, true
 	}
 	return "", "", false

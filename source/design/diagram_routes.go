@@ -94,13 +94,17 @@ func routeDiagram(d *Architecture, layout diagramLayout) []viewEdge {
 		}
 	}
 
-	port := func(m viewModule, other string, ids []string) int {
+	outIndexMap := make(map[diagramEdgePair]int, len(moduleEdges))
+	for from, ids := range outgoing {
 		for i, id := range ids {
-			if id == other {
-				return m.X + 20 + (m.Width-40)*(i+1)/(len(ids)+1)
-			}
+			outIndexMap[diagramEdgePair{From: from, To: id}] = i
 		}
-		return m.X + m.Width/2
+	}
+	inIndexMap := make(map[diagramEdgePair]int, len(moduleEdges))
+	for to, ids := range incoming {
+		for i, id := range ids {
+			inIndexMap[diagramEdgePair{From: id, To: to}] = i
+		}
 	}
 
 	sameLane := make([]int, len(d.Layers))
@@ -108,19 +112,13 @@ func routeDiagram(d *Architecture, layout diagramLayout) []viewEdge {
 	for _, edge := range moduleEdges {
 		a, b := nodes[edge.from], nodes[edge.to]
 		ar, br := rowOf[edge.from], rowOf[edge.to]
-		tx := port(b, edge.from, incoming[edge.to])
-		outIndex, inIndex := 0, 0
-		for i, id := range outgoing[edge.from] {
-			if id == edge.to {
-				outIndex = i
-				break
-			}
-		}
-		for i, id := range incoming[edge.to] {
-			if id == edge.from {
-				inIndex = i
-				break
-			}
+		pair := diagramEdgePair{From: edge.from, To: edge.to}
+		outIndex := outIndexMap[pair]
+		inIndex, hasIn := inIndexMap[pair]
+		inIDs := incoming[edge.to]
+		tx := b.X + b.Width/2
+		if hasIn {
+			tx = b.X + 20 + (b.Width-40)*(inIndex+1)/(len(inIDs)+1)
 		}
 		// Reserve the left bottom ports for same-row arrivals, the right for departures.
 		sx := a.X + 84 + (a.Width-104)*(outIndex+1)/(len(outgoing[edge.from])+1)

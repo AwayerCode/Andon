@@ -392,3 +392,118 @@ func TestDesignRender_LiveAndonArchitecture(t *testing.T) {
 		}
 	}
 }
+
+func makeSyntheticLargeRenderInput(numModules int) (*design.Architecture, design.CheckReport) {
+	const numLayers = 5
+	layers := make([]design.Layer, numLayers)
+	for l := 0; l < numLayers; l++ {
+		var deps []string
+		for prev := 0; prev < l; prev++ {
+			deps = append(deps, fmt.Sprintf("layer-%d", prev))
+		}
+		layers[l] = design.Layer{
+			ID:                  fmt.Sprintf("layer-%d", l),
+			Responsibility:      fmt.Sprintf("Layer %d responsibility", l),
+			AllowedDependencies: deps,
+		}
+	}
+
+	modsPerLayer := numModules / numLayers
+	modules := make([]design.Module, numModules)
+	var declared []design.DeclaredEdge
+	var observed []design.ObservedEdge
+
+	for m := 0; m < numModules; m++ {
+		layerIdx := m / modsPerLayer
+		if layerIdx >= numLayers {
+			layerIdx = numLayers - 1
+		}
+		id := fmt.Sprintf("mod-%03d", m)
+		var deps []string
+		// Mix same-layer, adjacent-layer, and skip-layer edges (~900 edges for 200 modules).
+		for d := 1; d <= 5 && m-d >= 0; d++ {
+			target := m - d
+			deps = append(deps, fmt.Sprintf("mod-%03d", target))
+		}
+		if layerIdx >= 2 {
+			// Add a skip-layer dependency to layer-0 to exercise gutter routing.
+			skipTarget := fmt.Sprintf("mod-%03d", m%modsPerLayer)
+			hasSkip := false
+			for _, existing := range deps {
+				if existing == skipTarget {
+					hasSkip = true
+					break
+				}
+			}
+			if !hasSkip {
+				deps = append(deps, skipTarget)
+			}
+		}
+
+		modPath := fmt.Sprintf("g%d/m%03d", layerIdx, m)
+		modules[m] = design.Module{
+			ID:                  id,
+			Layer:               fmt.Sprintf("layer-%d", layerIdx),
+			Path:                modPath,
+			Responsibility:      fmt.Sprintf("Module %s responsibility", id),
+			RequiredFiles:       []string{"f00.go"},
+			AllowedDependencies: deps,
+		}
+		for _, dep := range deps {
+			declared = append(declared, design.DeclaredEdge{Kind: "module", From: id, To: dep})
+			observed = append(observed, design.ObservedEdge{
+				From: id,
+				To:   dep,
+				File: fmt.Sprintf("source/%s/f00.go", modPath),
+				Line: 4,
+			})
+		}
+	}
+
+	arch := &design.Architecture{
+		SchemaVersion: 1,
+		SourceRoot:    "source",
+		Layers:        layers,
+		Modules:       modules,
+	}
+	report := design.CheckReport{
+		SchemaVersion: 1,
+		DesignFile:    "design/architecture.yaml",
+		DesignSHA256:  strings.Repeat("b", 64),
+		Mode:          "check",
+		Status:        "passed",
+		ExitCode:      design.ExitPass,
+		DeclaredEdges: declared,
+		ObservedEdges: observed,
+		Violations:    []design.Violation{},
+	}
+	return arch, report
+}
+
+func TestDesignRender_LargeGraphDeterministic(t *testing.T) {
+	arch, report := makeSyntheticLargeRenderInput(60)
+	var b1, b2 bytes.Buffer
+	if err := design.RenderHTML(&b1, arch, report); err != nil {
+		t.Fatalf("RenderHTML 1 failed: %v", err)
+	}
+	if err := design.RenderHTML(&b2, arch, report); err != nil {
+		t.Fatalf("RenderHTML 2 failed: %v", err)
+	}
+	if b1.String() != b2.String() {
+		t.Fatal("large graph RenderHTML output is not byte-for-byte deterministic")
+	}
+	assertZeroExternalCDN(t, b1.String())
+}
+
+func BenchmarkRenderHTMLLarge(b *testing.B) {
+	arch, report := makeSyntheticLargeRenderInput(200)
+	var buf bytes.Buffer
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		buf.Reset()
+		if err := design.RenderHTML(&buf, arch, report); err != nil {
+			b.Fatalf("RenderHTML failed: %v", err)
+		}
+	}
+}

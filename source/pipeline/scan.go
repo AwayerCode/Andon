@@ -30,7 +30,7 @@ type ScanOptions struct {
 }
 
 // Scan queries live open Issues and open PRs from GitHub and evaluates dual-label integrity,
-// strict label-vs-fact consistency gates, 3-tier scope locks, and pull-based dispatch ordering.
+// strict label-vs-fact consistency gates, depends_on DAG prerequisites, and pull-based dispatch ordering.
 // Scan is strictly read-only and never performs any GitHub write mutations.
 func Scan(ctx context.Context, cfg *shared.Config, opts ScanOptions) (*Snapshot, error) {
 	if cfg == nil {
@@ -73,8 +73,10 @@ func Scan(ctx context.Context, cfg *shared.Config, opts ScanOptions) (*Snapshot,
 }
 
 // EvaluateSnapshot computes a deterministic, read-only pipeline Snapshot from fetched GitHub
-// Issues and PRs using dual-label integrity checks, strict consistency gates, 3-tier scope locks,
+// Issues and PRs using dual-label integrity checks, strict consistency gates, depends_on gating,
 // and pull-based priority sorting.
+// Tasks execute in isolated git worktrees and rely on explicit depends_on for ordering plus
+// automatic merge-conflict rework rather than pessimistic file-scope mutual-exclusion locks.
 func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []github.PRSummary, opts ScanOptions) *Snapshot {
 	pipe := opts.Pipeline
 	if pipe == nil {
@@ -236,11 +238,13 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			continue
 		}
 
-		// Gate 2: Already explicitly blocked on GitHub (awaiting human recovery).
-		if task.State == StateBlocked {
+		// Gate 2: Already halted on GitHub (state:blocked = external/decision blocker, state:error = execution fault).
+		if task.State == StateBlocked || task.State == StateError {
 			task.WorkKind = WorkNone
 			task.PendingAction = PendingActionNone
-			if len(linkedPRs) > 1 {
+			if task.State == StateError {
+				task.Detail = "error (execution failed; inspect logs or retry)"
+			} else if len(linkedPRs) > 1 {
 				task.Detail = fmt.Sprintf("blocked (%d open PRs linked to Issue #%d)", len(linkedPRs), iss.Number)
 			} else {
 				task.Detail = "blocked (awaiting human recovery)"
@@ -295,6 +299,7 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 		if r, ok := runningByIssue[t.IssueNumber]; ok {
 			if t.PendingAction == PendingActionNone &&
 				t.State != StateBlocked &&
+				t.State != StateError &&
 				t.State != StateDone &&
 				t.Stage == r.Stage &&
 				t.SchedulerStatus == SchedulerIdle {
@@ -302,9 +307,6 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			}
 		}
 	}
-
-	// Enforce 3-tier scope mutual-exclusion locks before final priority sorting.
-	pipe.ApplyScopeLocks(snap.Tasks, opts.Running)
 
 	// Sort deterministically by pull-based priority, then ascending IssueNumber.
 	sort.SliceStable(snap.Tasks, func(i, j int) bool {
@@ -608,7 +610,7 @@ func applyDependsOn(tasks []Task, openIssueSet map[int]bool) {
 				continue
 			}
 			if u, ok := nodeIdx[t.IssueNumber]; ok && cycleReasons[u] != "" {
-				if t.State != StateBlocked && t.PendingAction != PendingActionBlock {
+				if t.State != StateBlocked && t.State != StateError && t.PendingAction != PendingActionBlock {
 					markBlocked(t, cycleReasons[u])
 				}
 			}
@@ -617,7 +619,7 @@ func applyDependsOn(tasks []Task, openIssueSet map[int]bool) {
 
 	for i := range tasks {
 		t := &tasks[i]
-		if t.State == StateBlocked || t.State == StateDone || t.PendingAction == PendingActionBlock || len(t.DependsOn) == 0 {
+		if t.State == StateBlocked || t.State == StateError || t.State == StateDone || t.PendingAction == PendingActionBlock || len(t.DependsOn) == 0 {
 			continue
 		}
 		var unsatisfied []int

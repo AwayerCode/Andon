@@ -630,9 +630,14 @@ func (m *Model) columnBuckets(columns []pipeline.ColumnSpec) [][]pipeline.Task {
 
 func (m *Model) clampScrolls(columns []pipeline.ColumnSpec, cols [][]pipeline.Task) {
 	m.ensureColScrollLen(len(columns))
-	panelInnerH := maxInt(10, maxInt(20, m.height)-4)
+	n := len(columns)
+	if n == 0 {
+		return
+	}
+	_, _, _, _, panelInnerW, panelInnerH := m.boardDimensions(n)
+	cm := cardMetrics(panelInnerW)
 	for c := range columns {
-		maxVisible := m.maxVisibleCards(len(cols[c]), panelInnerH)
+		maxVisible := m.maxVisibleCards(len(cols[c]), panelInnerH, cm.cardHeight)
 		maxStart := len(cols[c]) - maxVisible
 		if maxStart < 0 {
 			maxStart = 0

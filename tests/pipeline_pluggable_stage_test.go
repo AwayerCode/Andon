@@ -280,24 +280,24 @@ func TestPipelinePluggable_WritesCodeScopeLocksTier2AndTier3(t *testing.T) {
 		})
 
 		t21 := testFindTask(t, snap, 21)
-		if t21.SchedulerStatus != pipeline.SchedulerWaiting || t21.ConflictWith != 20 {
-			t.Fatalf("#21 implement should wait on Tier 2 lock from running WritesCode stage #20, got %+v", t21)
+		if !t21.IsDispatchable() || t21.ConflictWith != 0 {
+			t.Fatalf("#21 implement should remain dispatchable without pessimistic scope lock, got %+v", t21)
 		}
 		t22 := testFindTask(t, snap, 22)
-		if t22.SchedulerStatus != pipeline.SchedulerWaiting || t22.ConflictWith != 20 {
-			t.Fatalf("#22 codegen should wait on Tier 2 lock from running WritesCode stage #20, got %+v", t22)
+		if !t22.IsDispatchable() || t22.ConflictWith != 0 {
+			t.Fatalf("#22 codegen should remain dispatchable without pessimistic scope lock, got %+v", t22)
 		}
 		t23 := testFindTask(t, snap, 23)
 		if !t23.IsDispatchable() || t23.ConflictWith != 0 {
-			t.Fatalf("#23 read-only audit stage must NOT wait on Tier 2 write lock, got %+v", t23)
+			t.Fatalf("#23 read-only audit stage must be dispatchable, got %+v", t23)
 		}
 		t25 := testFindTask(t, snap, 25)
 		if !t25.IsDispatchable() || t25.ConflictWith != 0 {
-			t.Fatalf("#25 implement must NOT wait on running read-only audit #24, got %+v", t25)
+			t.Fatalf("#25 implement must be dispatchable, got %+v", t25)
 		}
 	})
 
-	t.Run("tier3_pending_order_lock_for_custom_write_stage_only", func(t *testing.T) {
+	t.Run("overlapping_custom_write_stages_dispatch_in_parallel", func(t *testing.T) {
 		issues := []github.IssueSummary{
 			makeIssueSummary(t, 30, "Earlier codegen", testIssueContractBody("source/mod"), "OPEN", "state:ready", "stage:codegen"),
 			makeIssueSummary(t, 31, "Later codegen overlapping", testIssueContractBody("source/mod/sub.go"), "OPEN", "state:ready", "stage:codegen"),
@@ -309,25 +309,25 @@ func TestPipelinePluggable_WritesCodeScopeLocksTier2AndTier3(t *testing.T) {
 
 		t30 := testFindTask(t, snap, 30)
 		if !t30.IsDispatchable() || t30.ConflictWith != 0 {
-			t.Fatalf("#30 earliest codegen candidate should be dispatchable, got %+v", t30)
+			t.Fatalf("#30 codegen candidate should be dispatchable, got %+v", t30)
 		}
 		t31 := testFindTask(t, snap, 31)
-		if t31.SchedulerStatus != pipeline.SchedulerWaiting || t31.ConflictWith != 30 || t31.IsDispatchable() {
-			t.Fatalf("#31 overlapping codegen should wait on Tier 3 lock from #30, got %+v", t31)
+		if !t31.IsDispatchable() || t31.ConflictWith != 0 {
+			t.Fatalf("#31 overlapping codegen should also be dispatchable in parallel, got %+v", t31)
 		}
 		t32 := testFindTask(t, snap, 32)
 		t33 := testFindTask(t, snap, 33)
 		if !t32.IsDispatchable() || !t33.IsDispatchable() {
-			t.Fatalf("read-only audit stages (#32, #33) should both be dispatchable without Tier 3 lock: #32=%+v #33=%+v", t32, t33)
+			t.Fatalf("read-only audit stages (#32, #33) should both be dispatchable: #32=%+v #33=%+v", t32, t33)
 		}
 
-		// PlanDispatchWithPipeline serializes overlapping custom WritesCode stages while allowing read-only stages in parallel.
+		// PlanDispatchWithPipeline dispatches all eligible stages in pull-priority order up to maxParallel.
 		batch := pipeline.PlanDispatchWithPipeline(p, snap.Tasks, map[int]bool{}, nil, 4, true)
 		gotIDs := make([]int, len(batch))
 		for i, tk := range batch {
 			gotIDs[i] = tk.IssueNumber
 		}
-		wantIDs := []int{32, 33, 30}
+		wantIDs := []int{32, 33, 30, 31}
 		if !reflect.DeepEqual(gotIDs, wantIDs) {
 			t.Fatalf("PlanDispatchWithPipeline IDs = %v, want %v", gotIDs, wantIDs)
 		}
