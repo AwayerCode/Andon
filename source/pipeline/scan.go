@@ -180,14 +180,16 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			continue
 		}
 
+		latestBlockedComment := ExtractLatestBlockedReason(iss.Comments)
 		task := Task{
-			IssueNumber:     iss.Number,
-			IssueTitle:      iss.Title,
-			IssueURL:        iss.URL,
-			Labels:          labels,
-			State:           parsed.State,
-			Stage:           parsed.Stage,
-			SchedulerStatus: SchedulerIdle,
+			IssueNumber:          iss.Number,
+			IssueTitle:           iss.Title,
+			IssueURL:             iss.URL,
+			Labels:               labels,
+			State:                parsed.State,
+			Stage:                parsed.Stage,
+			SchedulerStatus:      SchedulerIdle,
+			LatestBlockedComment: latestBlockedComment,
 		}
 
 		issueFields, issueContractErr := shared.ValidateYAMLContract(iss.Body, issueRequiredKeys, "Issue")
@@ -244,6 +246,9 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			task.PendingAction = PendingActionNone
 			if task.State == StateError {
 				task.Detail = "error (execution failed; inspect logs or retry)"
+			} else if latestBlockedComment != "" {
+				task.BlockReason = latestBlockedComment
+				task.Detail = latestBlockedComment
 			} else if len(linkedPRs) > 1 {
 				task.Detail = fmt.Sprintf("blocked (%d open PRs linked to Issue #%d)", len(linkedPRs), iss.Number)
 			} else {
@@ -813,4 +818,128 @@ func isPRExempt(cfg *shared.Config, p github.PRSummary) bool {
 		return false
 	}
 	return cfg.IsPRExempt(p.LabelNames(), p.BaseRefName)
+}
+
+const (
+	blockedCommentMarker  = "<!-- andon:blocked -->"
+	blockedLinePrefix     = "**Andon blocked**"
+	maxBlockedReasonChars = 280
+)
+
+func normalizeBlockedReason(reason string) string {
+	clean := strings.Join(strings.Fields(reason), " ")
+	if clean == "" {
+		return ""
+	}
+	return clipLogSnippet(clean, maxBlockedReasonChars)
+}
+
+// FormatBlockedComment formats a concise, machine-parseable GitHub Issue comment
+// explaining why Andon transitioned an Issue to state:blocked.
+func FormatBlockedComment(stage StageID, reason string, wip *WorktreeWIP) string {
+	cleanReason := normalizeBlockedReason(reason)
+	if cleanReason == "" {
+		cleanReason = "blocked (awaiting human recovery)"
+	}
+	var b strings.Builder
+	b.WriteString(blockedCommentMarker)
+	b.WriteByte('\n')
+	if stageStr := strings.TrimSpace(string(stage)); stageStr != "" {
+		fmt.Fprintf(&b, "%s (`stage:%s`): %s\n", blockedLinePrefix, stageStr, cleanReason)
+	} else {
+		fmt.Fprintf(&b, "%s: %s\n", blockedLinePrefix, cleanReason)
+	}
+	if wip != nil {
+		pathLabel := strings.TrimSpace(wip.Path)
+		if pathLabel == "" {
+			pathLabel = "(unknown)"
+		}
+		branchLabel := strings.TrimSpace(wip.Branch)
+		if branchLabel == "" {
+			branchLabel = "(detached)"
+		}
+		fmt.Fprintf(&b, "- WIP: `%s` (`%s`, %d dirty file(s), %d unpushed commit(s))\n",
+			pathLabel, branchLabel, wip.DirtyFiles, wip.UnpushedCommits)
+	}
+	b.WriteString("- Recovery: fix the issue and change label `state:blocked` -> `state:ready`.")
+	return b.String()
+}
+
+// ExtractLatestBlockedReason scans Issue comments (newest by timestamp, breaking ties by
+// reverse slice order) for the latest structured `<!-- andon:blocked -->` comment and returns
+// its concise single-line block reason.
+func ExtractLatestBlockedReason(comments []github.ReviewRecord) string {
+	bestReason := ""
+	var bestTS int64
+	found := false
+	for i := len(comments) - 1; i >= 0; i-- {
+		reason := parseBlockedCommentReason(comments[i].Body)
+		if reason == "" {
+			continue
+		}
+		ts := parseBlockedCommentTime(comments[i])
+		if !found || ts > bestTS {
+			found = true
+			bestTS = ts
+			bestReason = reason
+		}
+	}
+	return bestReason
+}
+
+func parseBlockedCommentTime(c github.ReviewRecord) int64 {
+	raw := strings.TrimSpace(c.CreatedAt)
+	if raw == "" {
+		raw = strings.TrimSpace(c.SubmittedAt)
+	}
+	if raw == "" {
+		return 0
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return 0
+	}
+	return t.UnixNano()
+}
+
+func parseBlockedCommentReason(body string) string {
+	if !strings.Contains(body, blockedCommentMarker) {
+		return ""
+	}
+	sawMarker := false
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if !sawMarker {
+			idx := strings.Index(line, blockedCommentMarker)
+			if idx == -1 {
+				continue
+			}
+			sawMarker = true
+			line = strings.TrimSpace(line[idx+len(blockedCommentMarker):])
+			if line == "" {
+				continue
+			}
+		}
+		if !strings.HasPrefix(line, blockedLinePrefix) {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(line, blockedLinePrefix))
+		if strings.HasPrefix(rest, "(") {
+			closeIdx := strings.Index(rest, ")")
+			if closeIdx == -1 {
+				continue
+			}
+			rest = strings.TrimSpace(rest[closeIdx+1:])
+		}
+		if !strings.HasPrefix(rest, ":") {
+			continue
+		}
+		if reason := normalizeBlockedReason(strings.TrimPrefix(rest, ":")); reason != "" {
+			return reason
+		}
+	}
+	return ""
 }

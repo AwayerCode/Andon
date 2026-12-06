@@ -287,6 +287,22 @@ func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	return nil
 }
 
+// CommentIssue posts a markdown comment onto a GitHub Issue via `gh issue comment`.
+func CommentIssue(ctx context.Context, cfg *shared.Config, issueNum int, body string) error {
+	if cfg == nil {
+		return fmt.Errorf("config cannot be nil")
+	}
+	if issueNum <= 0 {
+		return fmt.Errorf("issue number must be positive, got %d", issueNum)
+	}
+	if strings.TrimSpace(body) == "" {
+		return fmt.Errorf("comment body cannot be empty")
+	}
+	_, _, err := shared.RunCommandWithStdin(ctx, cfg.RepoRoot, body, "gh",
+		"issue", "comment", strconv.Itoa(issueNum), "--body-file", "-")
+	return err
+}
+
 // TemplateOptions configures `andon issue template` and `andon pr template`.
 type TemplateOptions struct {
 	JSONOut bool

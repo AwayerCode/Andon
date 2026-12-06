@@ -331,16 +331,17 @@ type Task struct {
 	ReviewRounds int    `json:"reviewRounds,omitempty"`
 
 	// In-process scheduler state (non-domain; ephemeral).
-	WorkKind           WorkKind        `json:"workKind,omitempty"`
-	SchedulerStatus    SchedulerStatus `json:"schedulerStatus"`
-	WaitReason         string          `json:"waitReason,omitempty"`
-	BlockReason        string          `json:"blockReason,omitempty"`
-	PendingAction      PendingAction   `json:"pendingAction,omitempty"`
-	PendingRouteTarget StageID         `json:"pendingRouteTarget,omitempty"`
-	ConflictWith       int             `json:"conflictWith,omitempty"`
-	Detail             string          `json:"detail,omitempty"`
-	SubPriority        int             `json:"-"`
-	IsRework           bool            `json:"-"`
+	WorkKind             WorkKind        `json:"workKind,omitempty"`
+	SchedulerStatus      SchedulerStatus `json:"schedulerStatus"`
+	WaitReason           string          `json:"waitReason,omitempty"`
+	BlockReason          string          `json:"blockReason,omitempty"`
+	PendingAction        PendingAction   `json:"pendingAction,omitempty"`
+	PendingRouteTarget   StageID         `json:"pendingRouteTarget,omitempty"`
+	ConflictWith         int             `json:"conflictWith,omitempty"`
+	Detail               string          `json:"detail,omitempty"`
+	SubPriority          int             `json:"-"`
+	IsRework             bool            `json:"-"`
+	LatestBlockedComment string          `json:"-"`
 }
 
 // BoardColumn maps Task.Stage strictly 1:1 to one of the four default Kanban columns
@@ -532,4 +533,6 @@ type Snapshot struct {
 	Columns      []ColumnSpec  `json:"columns,omitempty"`
 	Tasks        []Task        `json:"tasks"`
 	Warnings     []string      `json:"warnings,omitempty"`
+	MaxParallel  int           `json:"maxParallel,omitempty"`
+	ActiveCount  int           `json:"activeCount,omitempty"`
 }
