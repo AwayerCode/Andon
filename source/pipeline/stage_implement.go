@@ -24,6 +24,10 @@ func (ImplementStage) WritesCode() bool { return true }
 
 // Evaluate validates stage:implement consistency and classifies initial vs rework implementation work.
 func (ImplementStage) Evaluate(in StageEvalInput) StageEvalResult {
+	return evaluateImplementStage(in, nil, false, nil)
+}
+
+func evaluateImplementStage(in StageEvalInput, precomputed *prFacts, prContractChecked bool, prContractErr error) StageEvalResult {
 	if in.IssueContractErr != nil {
 		return StageEvalResult{
 			BlockReason: fmt.Sprintf("stage:implement inconsistent: %v", in.IssueContractErr),
@@ -43,11 +47,12 @@ func (ImplementStage) Evaluate(in StageEvalInput) StageEvalResult {
 	}
 
 	p := in.LinkedPRs[0]
-	if !isPRExempt(in.Config, p) {
-		if _, prContractErr := shared.ValidateYAMLContract(p.Body, in.PRRequiredKeys, "PR"); prContractErr != nil {
-			return StageEvalResult{
-				BlockReason: fmt.Sprintf("stage:implement inconsistent: PR #%d contract invalid: %v", p.Number, prContractErr),
-			}
+	if !prContractChecked && !isPRExempt(in.Config, p) {
+		_, prContractErr = shared.ValidateYAMLContract(p.Body, in.PRRequiredKeys, "PR")
+	}
+	if prContractErr != nil {
+		return StageEvalResult{
+			BlockReason: fmt.Sprintf("stage:implement inconsistent: PR #%d contract invalid: %v", p.Number, prContractErr),
 		}
 	}
 
@@ -61,7 +66,12 @@ func (ImplementStage) Evaluate(in StageEvalInput) StageEvalResult {
 		}
 	}
 
-	facts := inspectPRFacts(p)
+	var facts prFacts
+	if precomputed != nil {
+		facts = *precomputed
+	} else {
+		facts = inspectPRFacts(p)
+	}
 	rounds := facts.rounds
 	if !facts.hasMergeConflict && !facts.ciFailed && !facts.requestChangesOnHead {
 		return StageEvalResult{

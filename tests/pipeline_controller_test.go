@@ -1205,3 +1205,132 @@ func TestPipelineController_ScanTimeoutAndRecovery(t *testing.T) {
 		t.Fatalf("expected recovered snapshot with task #91, got %+v", snap)
 	}
 }
+
+func TestPipelineController_ActiveWorkersLastNonEmptyLine(t *testing.T) {
+	sim := newSimGitHub()
+	sim.addIssue(101, "Active log test", testIssueContractBody("source/active"), "state:ready", "stage:implement")
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+		Config:        sim.cfg,
+		MaxParallel:   1,
+		Interval:      time.Hour,
+		ScanFn:        sim.scanFn(),
+		LabelMutator:  sim.mutator(),
+		CheckBranchFn: simOnDevCheck,
+		ExecFn: func(_ context.Context, _ *shared.Config, _ pipeline.AgentSpec, _ pipeline.Task, _ bool, logs *pipeline.LogBuffer) error {
+			for i := 0; i < 1100; i++ {
+				logs.Append("line-" + jsonInt(i))
+			}
+			logs.Append("latest-meaningful-line")
+			logs.Append("   ")
+			logs.Append("")
+			close(started)
+			<-release
+			return nil
+		},
+	})
+	defer ctrl.Close()
+
+	waitPipelineUntil(t, 2*time.Second, "initial scan", func() bool {
+		return len(ctrl.Snapshot().Tasks) == 1
+	})
+	if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
+		t.Fatalf("SetPipelineState(On) failed: %v", err)
+	}
+	<-started
+
+	active := ctrl.ActiveWorkers()
+	if len(active) != 1 || active[0].IssueNumber != 101 {
+		t.Fatalf("expected 1 active worker for #101, got %+v", active)
+	}
+	if active[0].LastLog != "latest-meaningful-line" {
+		t.Fatalf("ActiveWorkers()[0].LastLog = %q, want %q", active[0].LastLog, "latest-meaningful-line")
+	}
+	close(release)
+}
+
+type spyCurrentLabelMutator struct {
+	mu               sync.Mutex
+	withCurrentCalls int
+	fetchCalls       int
+	lastCurrent      []string
+	delegate         pipeline.LabelMutator
+}
+
+func (m *spyCurrentLabelMutator) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID) error {
+	m.mu.Lock()
+	m.fetchCalls++
+	m.mu.Unlock()
+	return m.delegate.SetIssueLabels(ctx, cfg, issueNum, newState, newStage)
+}
+
+func (m *spyCurrentLabelMutator) SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState pipeline.TaskState, newStage pipeline.StageID) error {
+	m.mu.Lock()
+	m.withCurrentCalls++
+	m.lastCurrent = slices.Clone(currentLabels)
+	m.mu.Unlock()
+	return m.delegate.SetIssueLabels(ctx, cfg, issueNum, newState, newStage)
+}
+
+func TestPipelineController_CurrentLabelMutatorReuseAndStaleFallback(t *testing.T) {
+	sim := newSimGitHub()
+	sim.addIssue(201, "Ready task", testIssueContractBody("source/m1"), "state:ready", "stage:implement")
+
+	spy := &spyCurrentLabelMutator{delegate: sim.mutator()}
+	var execCalls atomic.Int32
+
+	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+		Config:            sim.cfg,
+		MaxParallel:       1,
+		Interval:          time.Hour,
+		TransientBackoffs: []time.Duration{10 * time.Millisecond},
+		ScanFn:            sim.scanFn(),
+		LabelMutator:      spy,
+		CheckBranchFn:     simOnDevCheck,
+		ExecFn: func(ctx context.Context, _ *shared.Config, _ pipeline.AgentSpec, t pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
+			if t.WorkKind != pipeline.WorkImplementInitial {
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			n := execCalls.Add(1)
+			if n == 1 {
+				// Immediate startup failure -> triggers transient retry without an intervening scan.
+				return errors.New("unexpected EOF")
+			}
+			// Second attempt creates PR and succeeds.
+			sim.createPR(201, "h201", false, greenCIChecks())
+			return nil
+		},
+	})
+	defer ctrl.Close()
+
+	waitPipelineUntil(t, 2*time.Second, "initial scan", func() bool {
+		return len(ctrl.Snapshot().Tasks) == 1
+	})
+	if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
+		t.Fatalf("SetPipelineState(On) failed: %v", err)
+	}
+
+	waitPipelineUntil(t, 3*time.Second, "task #201 advances to stage:verify after retry", func() bool {
+		for _, tk := range ctrl.Snapshot().Tasks {
+			if tk.IssueNumber == 201 && tk.Stage == pipeline.StageVerify && tk.State == pipeline.StateInProgress {
+				return true
+			}
+		}
+		return false
+	})
+
+	spy.mu.Lock()
+	withCur := spy.withCurrentCalls
+	fetch := spy.fetchCalls
+	spy.mu.Unlock()
+
+	// Attempt 1 pre-dispatch (ready -> in-progress) AND post-exit verify advance (implement -> verify)
+	// used SetIssueLabelsWithCurrent (2 calls), while Attempt 2 retry (with stale c.lastScan) fell back
+	// safely to SetIssueLabels (1 call).
+	if withCur != 2 || fetch != 1 {
+		t.Fatalf("expected withCurrentCalls=2, fetchCalls=1, got withCurrent=%d fetch=%d", withCur, fetch)
+	}
+}

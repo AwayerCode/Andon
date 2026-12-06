@@ -93,18 +93,19 @@ type retryState struct {
 }
 
 type issueRuntime struct {
-	active            *activeWorker
-	pendingVerify     *pendingVerification
-	mutating          bool
-	reworkAttempts    int
-	lastAgentHeadOID  string
-	lastObservedState TaskState
-	retries           *retryState
-	done              bool
-	doneScanSeq       uint64
-	doneTask          Task
-	lastErr           string
-	wip               *WorktreeWIP
+	active                 *activeWorker
+	pendingVerify          *pendingVerification
+	mutating               bool
+	mutatedLabelsSinceScan bool
+	reworkAttempts         int
+	lastAgentHeadOID       string
+	lastObservedState      TaskState
+	retries                *retryState
+	done                   bool
+	doneScanSeq            uint64
+	doneTask               Task
+	lastErr                string
+	wip                    *WorktreeWIP
 }
 
 type subagentActivitySnapshot struct {
@@ -454,14 +455,13 @@ func (c *Controller) ActiveWorkers() []ActiveWorkerInfo {
 	c.latestSnapMu.RLock()
 	out := slices.Clone(c.latestActive)
 	c.latestSnapMu.RUnlock()
-	// Refresh latest log line for each active worker safely from thread-safe LogBuffer.
+	// Refresh latest log line for each active worker safely from thread-safe LogBuffer in O(1).
 	for i := range out {
-		lines := c.TaskLogs(out[i].IssueNumber)
-		for j := len(lines) - 1; j >= 0; j-- {
-			if s := strings.TrimSpace(lines[j]); s != "" {
-				out[i].LastLog = s
-				break
-			}
+		c.logsMu.RLock()
+		buf := c.logsByIssue[out[i].IssueNumber]
+		c.logsMu.RUnlock()
+		if buf != nil {
+			out[i].LastLog = buf.LastNonEmptyLine()
 		}
 	}
 	return out
@@ -1058,6 +1058,11 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 		}
 	}
 	c.lastScan = ev.snap
+	for _, rt := range c.runtime {
+		if rt.active == nil {
+			rt.mutatedLabelsSinceScan = false
+		}
+	}
 
 	byIssue := make(map[int]Task, len(ev.snap.Tasks))
 	for _, t := range ev.snap.Tasks {
@@ -1362,6 +1367,12 @@ func (c *Controller) launchWorker(t Task) {
 	rt.lastErr = ""
 	rt.wip = nil
 
+	var knownLabels []string
+	if !rt.mutatedLabelsSinceScan && len(t.Labels) > 0 {
+		knownLabels = slices.Clone(t.Labels)
+	}
+	rt.mutatedLabelsSinceScan = true
+
 	writesCode := c.pipeline.WritesCode(t.Stage)
 	cfg := c.cfg
 	autoClose := c.autoClose
@@ -1382,7 +1393,7 @@ func (c *Controller) launchWorker(t Task) {
 		// transition state:ready -> state:in-progress (preserving stage:*).
 		if t.State == StateReady {
 			logs.Append(fmt.Sprintf("Transitioning Issue #%d state:ready -> state:in-progress...", t.IssueNumber))
-			if err := mutator.SetIssueLabels(wctx, cfg, t.IssueNumber, StateInProgress, ""); err != nil {
+			if err := setIssueLabelsWithKnown(wctx, mutator, cfg, t.IssueNumber, knownLabels, StateInProgress, ""); err != nil {
 				logs.Append("ERROR: failed to transition state:ready -> state:in-progress: " + err.Error())
 				select {
 				case c.eventCh <- workerDoneEvent{issueNum: t.IssueNumber, runID: runID, workKind: t.WorkKind, err: err}:
@@ -1593,14 +1604,19 @@ func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newSta
 	mutator := c.labelMutator
 	inspectWIPFn := c.inspectWIPFn
 	prHeadRef := ""
+	var knownLabels []string
 	if c.lastScan != nil {
 		for _, t := range c.lastScan.Tasks {
 			if t.IssueNumber == issueNum {
 				prHeadRef = t.PRHeadRef
+				if !rt.mutatedLabelsSinceScan && len(t.Labels) > 0 {
+					knownLabels = slices.Clone(t.Labels)
+				}
 				break
 			}
 		}
 	}
+	rt.mutatedLabelsSinceScan = true
 	repoRoot := ""
 	if cfg != nil {
 		repoRoot = cfg.RepoRoot
@@ -1623,7 +1639,7 @@ func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newSta
 			}
 		}
 
-		err := mutator.SetIssueLabels(mutCtx, cfg, issueNum, newState, newStage)
+		err := setIssueLabelsWithKnown(mutCtx, mutator, cfg, issueNum, knownLabels, newState, newStage)
 		if err != nil {
 			logs.Append("ERROR: label transition failed: " + err.Error())
 		}
@@ -1998,6 +2014,15 @@ func cloneSnapshot(s Snapshot) Snapshot {
 		}
 	}
 	return out
+}
+
+func setIssueLabelsWithKnown(ctx context.Context, mutator LabelMutator, cfg *shared.Config, issueNum int, currentLabels []string, newState TaskState, newStage StageID) error {
+	if len(currentLabels) > 0 {
+		if cm, ok := mutator.(CurrentLabelMutator); ok {
+			return cm.SetIssueLabelsWithCurrent(ctx, cfg, issueNum, currentLabels, newState, newStage)
+		}
+	}
+	return mutator.SetIssueLabels(ctx, cfg, issueNum, newState, newStage)
 }
 
 func awaitWorkersShutdown(waitChs []chan struct{}, bound time.Duration) {
