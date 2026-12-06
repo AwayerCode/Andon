@@ -11,12 +11,13 @@ import (
 
 // IssueSummary represents an open GitHub Issue returned by `gh issue list`.
 type IssueSummary struct {
-	Number int       `json:"number"`
-	Title  string    `json:"title"`
-	Body   string    `json:"body"`
-	URL    string    `json:"url"`
-	State  string    `json:"state"`
-	Labels []ghLabel `json:"labels"`
+	Number   int            `json:"number"`
+	Title    string         `json:"title"`
+	Body     string         `json:"body"`
+	URL      string         `json:"url"`
+	State    string         `json:"state"`
+	Labels   []ghLabel      `json:"labels"`
+	Comments []ReviewRecord `json:"comments,omitempty"`
 }
 
 // LabelNames returns the plain label strings attached to the issue.
@@ -278,7 +279,7 @@ func ListOpenIssues(ctx context.Context, cfg *shared.Config) ([]IssueSummary, er
 func listOpenIssuesCLI(ctx context.Context, cfg *shared.Config) ([]IssueSummary, error) {
 	return shared.RunJSON[[]IssueSummary](ctx, cfg.RepoRoot, "gh",
 		"issue", "list", "--state", "open", "--limit", strconv.Itoa(ListLimit),
-		"--json", "number,title,body,url,state,labels")
+		"--json", "number,title,body,url,state,labels,comments")
 }
 
 // ListOpenPRs queries live open PRs targeting cfg.PR.TargetBranch without local caching.

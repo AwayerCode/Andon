@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -63,6 +64,7 @@ type ControllerOptions struct {
 	PlanClearFn    func(ctx context.Context, cfg *shared.Config, openPRBranches map[string]bool) ClearPlan
 	ExecClearFn    func(ctx context.Context, repoRoot string, plan ClearPlan) ClearResult
 	InspectWIPFn   func(ctx context.Context, repoRoot string, issueNumber int, prBranch string) *WorktreeWIP
+	CommentIssueFn func(ctx context.Context, cfg *shared.Config, issueNum int, body string) error
 }
 
 type activeWorker struct {
@@ -93,24 +95,25 @@ type retryState struct {
 }
 
 type issueRuntime struct {
-	active               *activeWorker
-	pendingVerify        *pendingVerification
-	mutating             bool
-	mutatingTargetState  TaskState
-	mutatingTargetStage  StageID
-	postMutMinScanSeq    uint64
-	postMutTargetState   TaskState
-	postMutTargetStage   StageID
-	labelMinFreshScanSeq uint64
-	reworkAttempts       int
-	lastAgentHeadOID     string
-	lastObservedState    TaskState
-	retries              *retryState
-	done                 bool
-	doneScanSeq          uint64
-	doneTask             Task
-	lastErr              string
-	wip                  *WorktreeWIP
+	active                   *activeWorker
+	pendingVerify            *pendingVerification
+	mutating                 bool
+	mutatingTargetState      TaskState
+	mutatingTargetStage      StageID
+	postMutMinScanSeq        uint64
+	postMutTargetState       TaskState
+	postMutTargetStage       StageID
+	labelMinFreshScanSeq     uint64
+	reworkAttempts           int
+	lastAgentHeadOID         string
+	lastObservedState        TaskState
+	retries                  *retryState
+	done                     bool
+	doneScanSeq              uint64
+	doneTask                 Task
+	lastErr                  string
+	lastBlockedCommentReason string
+	wip                      *WorktreeWIP
 }
 
 type subagentActivitySnapshot struct {
@@ -138,14 +141,15 @@ type (
 		wip      *WorktreeWIP
 	}
 	labelMutationDoneEvent struct {
-		issueNum    int
-		targetSt    TaskState
-		targetSg    StageID
-		err         error
-		wip         *WorktreeWIP
-		fromVerify  bool
-		fromUnblock bool
-		reply       chan error
+		issueNum            int
+		targetSt            TaskState
+		targetSg            StageID
+		err                 error
+		wip                 *WorktreeWIP
+		fromVerify          bool
+		fromUnblock         bool
+		reply               chan error
+		postedBlockedReason string
 	}
 	retryFiredEvent struct {
 		issueNum int
@@ -230,6 +234,7 @@ type Controller struct {
 	planClearFn    func(ctx context.Context, cfg *shared.Config, openPRBranches map[string]bool) ClearPlan
 	execClearFn    func(ctx context.Context, repoRoot string, plan ClearPlan) ClearResult
 	inspectWIPFn   func(ctx context.Context, repoRoot string, issueNumber int, prBranch string) *WorktreeWIP
+	commentIssueFn func(ctx context.Context, cfg *shared.Config, issueNum int, body string) error
 
 	// Channels owned by loop().
 	cmdCh    chan any
@@ -373,6 +378,12 @@ func NewController(ctx context.Context, opts ControllerOptions) *Controller {
 	if inspectWIPFn == nil {
 		inspectWIPFn = InspectIssueWorktreeWIP
 	}
+	commentIssueFn := opts.CommentIssueFn
+	if commentIssueFn == nil {
+		if _, isGH := mutator.(GitHubLabelMutator); isGH {
+			commentIssueFn = github.CommentIssue
+		}
+	}
 
 	repoRoot := ""
 	targetBranch := ""
@@ -415,6 +426,7 @@ func NewController(ctx context.Context, opts ControllerOptions) *Controller {
 		planClearFn:          planClearFn,
 		execClearFn:          execClearFn,
 		inspectWIPFn:         inspectWIPFn,
+		commentIssueFn:       commentIssueFn,
 		cmdCh:                make(chan any),
 		eventCh:              make(chan any, 64),
 		closedCh:             make(chan struct{}),
@@ -428,6 +440,7 @@ func NewController(ctx context.Context, opts ControllerOptions) *Controller {
 			Pipeline:     PipelineOff,
 			Columns:      pipe.Columns(),
 			Tasks:        []Task{},
+			MaxParallel:  maxParallel,
 		},
 		latestNote:  "Syncing GitHub...",
 		latestWIPs:  make(map[int]*WorktreeWIP),
@@ -1649,18 +1662,21 @@ func (c *Controller) handleWorkerDone(ev workerDoneEvent) {
 }
 
 type labelMutationParams struct {
-	issueNum    int
-	newState    TaskState
-	newStage    StageID
-	logLine     string
-	mutCtx      context.Context
-	cleanup     func()
-	prHeadRef   string
-	knownLabels []string
-	inspectWIP  bool
-	fromVerify  bool
-	fromUnblock bool
-	reply       chan error
+	issueNum                 int
+	newState                 TaskState
+	newStage                 StageID
+	commentStage             StageID
+	reason                   string
+	latestKnownBlockedReason string
+	logLine                  string
+	mutCtx                   context.Context
+	cleanup                  func()
+	prHeadRef                string
+	knownLabels              []string
+	inspectWIP               bool
+	fromVerify               bool
+	fromUnblock              bool
+	reply                    chan error
 }
 
 func (c *Controller) applyUnblockIssue(ctx context.Context, issueNum int, reply chan error) {
@@ -1716,11 +1732,17 @@ func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newSta
 		mutCtx = c.rootCtx
 	}
 	prHeadRef := ""
+	stage := newStage
+	latestKnownBlockedReason := ""
 	var knownLabels []string
 	if c.lastScan != nil {
 		for _, t := range c.lastScan.Tasks {
 			if t.IssueNumber == issueNum {
 				prHeadRef = t.PRHeadRef
+				if stage == "" {
+					stage = t.Stage
+				}
+				latestKnownBlockedReason = t.LatestBlockedComment
 				if canUseKnownLabels && len(t.Labels) > 0 {
 					knownLabels = slices.Clone(t.Labels)
 				}
@@ -1728,17 +1750,25 @@ func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newSta
 			}
 		}
 	}
+	if latestKnownBlockedReason == "" || c.lastScanSeq < rt.labelMinFreshScanSeq {
+		if rt.lastBlockedCommentReason != "" {
+			latestKnownBlockedReason = rt.lastBlockedCommentReason
+		}
+	}
 
 	c.launchLabelMutation(rt, labelMutationParams{
-		issueNum:    issueNum,
-		newState:    newState,
-		newStage:    newStage,
-		logLine:     logLine,
-		mutCtx:      mutCtx,
-		prHeadRef:   prHeadRef,
-		knownLabels: knownLabels,
-		inspectWIP:  inspectWIP,
-		fromVerify:  fromVerify,
+		issueNum:                 issueNum,
+		newState:                 newState,
+		newStage:                 newStage,
+		commentStage:             stage,
+		reason:                   reason,
+		latestKnownBlockedReason: latestKnownBlockedReason,
+		logLine:                  logLine,
+		mutCtx:                   mutCtx,
+		prHeadRef:                prHeadRef,
+		knownLabels:              knownLabels,
+		inspectWIP:               inspectWIP,
+		fromVerify:               fromVerify,
 	})
 }
 
@@ -1756,6 +1786,7 @@ func (c *Controller) launchLabelMutation(rt *issueRuntime, p labelMutationParams
 	cfg := c.cfg
 	mutator := c.labelMutator
 	inspectWIPFn := c.inspectWIPFn
+	commentIssueFn := c.commentIssueFn
 	repoRoot := ""
 	if cfg != nil {
 		repoRoot = cfg.RepoRoot
@@ -1785,16 +1816,29 @@ func (c *Controller) launchLabelMutation(rt *issueRuntime, p labelMutationParams
 		if err != nil {
 			logs.Append("ERROR: label transition failed: " + err.Error())
 		}
+		var postedBlockedReason string
+		if err == nil && p.newState == StateBlocked && strings.TrimSpace(p.reason) != "" && commentIssueFn != nil {
+			normReason := normalizeBlockedReason(p.reason)
+			if normReason != "" && normalizeBlockedReason(p.latestKnownBlockedReason) != normReason {
+				body := FormatBlockedComment(p.commentStage, p.reason, wip)
+				if cErr := commentIssueFn(p.mutCtx, cfg, p.issueNum, body); cErr != nil {
+					logs.Append("WARN: failed to post block comment: " + cErr.Error())
+				} else {
+					postedBlockedReason = normReason
+				}
+			}
+		}
 		select {
 		case c.eventCh <- labelMutationDoneEvent{
-			issueNum:    p.issueNum,
-			targetSt:    p.newState,
-			targetSg:    p.newStage,
-			err:         err,
-			wip:         wip,
-			fromVerify:  p.fromVerify,
-			fromUnblock: p.fromUnblock,
-			reply:       p.reply,
+			issueNum:            p.issueNum,
+			targetSt:            p.newState,
+			targetSg:            p.newStage,
+			err:                 err,
+			wip:                 wip,
+			fromVerify:          p.fromVerify,
+			fromUnblock:         p.fromUnblock,
+			reply:               p.reply,
+			postedBlockedReason: postedBlockedReason,
 		}:
 		case <-c.closedCh:
 		}
@@ -1821,6 +1865,9 @@ func (c *Controller) handleLabelMutationDone(ev labelMutationDoneEvent) {
 		}
 		if ev.err == nil && ev.targetSt != "" {
 			rt.lastObservedState = ev.targetSt
+		}
+		if ev.err == nil && ev.postedBlockedReason != "" {
+			rt.lastBlockedCommentReason = ev.postedBlockedReason
 		}
 		if shouldScan && !isHaltTargetState(ev.targetSt) {
 			rt.postMutMinScanSeq = rt.labelMinFreshScanSeq
@@ -2122,6 +2169,9 @@ func (c *Controller) buildPublishedSnapshot() (Snapshot, []ActiveWorkerInfo, map
 		}
 		return snap.Tasks[i].IssueNumber < snap.Tasks[j].IssueNumber
 	})
+
+	snap.MaxParallel = c.maxParallel
+	snap.ActiveCount = len(activeInfo)
 
 	return snap, activeInfo, wips
 }
