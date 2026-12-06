@@ -1662,7 +1662,7 @@ func (c *Controller) applyUnblockIssue(ctx context.Context, issueNum int, reply 
 		reply <- fmt.Errorf("issue #%d is already done", issueNum)
 		return
 	}
-	if rt.active != nil || rt.mutating {
+	if rt.active != nil || rt.pendingVerify != nil || rt.mutating {
 		reply <- fmt.Errorf("issue #%d is currently busy", issueNum)
 		return
 	}

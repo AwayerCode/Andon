@@ -1977,6 +1977,19 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 			return len(snap.Tasks) == 1 && snap.Tasks[0].State == pipeline.StateBlocked && snap.Tasks[0].BlockReason != ""
 		})
 
+		// First verify UnblockIssue resets reworkAttempts in-place while staying in PipelineOn
+		// (isolating handleLabelMutationDone's reset from PipelineOff -> PipelineOn's resetInMemoryTransientState).
+		if err := ctrl.UnblockIssue(context.Background(), 601); err != nil {
+			t.Fatalf("UnblockIssue(601) in PipelineOn failed: %v", err)
+		}
+		waitPipelineUntil(t, 3*time.Second, "#601 re-dispatches and re-blocks after in-On unblock counter reset", func() bool {
+			if reworkCalls.Load() < 2 {
+				return false
+			}
+			snap := ctrl.Snapshot()
+			return len(snap.Tasks) == 1 && snap.Tasks[0].State == pipeline.StateBlocked && snap.Tasks[0].BlockReason != ""
+		})
+
 		// Switch to PipelineOff; UnblockIssue must STILL work and trigger a fresh scan.
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOff); err != nil {
 			t.Fatalf("SetPipelineState(Off) failed: %v", err)
@@ -2018,14 +2031,14 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 				snap.Tasks[0].Stage == pipeline.StageVerify && snap.Tasks[0].BlockReason == ""
 		})
 
-		// Turning pipeline On now dispatches #601 again because reworkAttempts was reset to 0!
+		// Turning pipeline On now dispatches #601 again and advances to stage:verify with green CI!
 		allowGreen.Store(true)
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatalf("SetPipelineState(On) after unblock failed: %v", err)
 		}
 		waitPipelineUntil(t, 3*time.Second, "#601 advances to stage:verify after unblock counter reset", func() bool {
 			snap := ctrl.Snapshot()
-			return len(snap.Tasks) == 1 && snap.Tasks[0].Stage == pipeline.StageVerify && reworkCalls.Load() >= 2
+			return len(snap.Tasks) == 1 && snap.Tasks[0].Stage == pipeline.StageVerify && reworkCalls.Load() >= 3
 		})
 	})
 
@@ -2122,6 +2135,9 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 		if err := ctrl.UnblockIssue(context.Background(), 602); err != nil {
 			t.Fatalf("retry UnblockIssue(602) failed: %v", err)
 		}
+		if ctrl.LastErr() != "" {
+			t.Fatalf("expected Controller.LastErr() cleared immediately after UnblockIssue, got %q", ctrl.LastErr())
+		}
 		if ctrl.TaskWIP(602) != nil {
 			t.Fatalf("expected TaskWIP(602) cleared after UnblockIssue, got %+v", ctrl.TaskWIP(602))
 		}
@@ -2152,5 +2168,73 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 		if err := ctrl.UnblockIssue(context.Background(), 602); err == nil || !strings.Contains(err.Error(), "closed") {
 			t.Fatalf("expected closed error after Close(), got %v", err)
 		}
+	})
+
+	t.Run("BusyGuardDuringPendingVerifyPreservesStageTransition", func(t *testing.T) {
+		sim := newSimGitHub()
+		sim.addIssue(603, "Pending verify busy guard", testIssueContractBody("source/u3"), github.LabelStateReady, github.LabelStageImplement)
+
+		var (
+			execDone          atomic.Bool
+			verifyScanStarted = make(chan struct{})
+			allowVerifyScan   = make(chan struct{})
+			verifyScanOnce    sync.Once
+		)
+		baseScan := sim.scanFn()
+		scanFn := func(ctx context.Context, cfg *shared.Config, opts pipeline.ScanOptions) (*pipeline.Snapshot, error) {
+			if execDone.Load() {
+				verifyScanOnce.Do(func() { close(verifyScanStarted) })
+				select {
+				case <-allowVerifyScan:
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			return baseScan(ctx, cfg, opts)
+		}
+
+		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+			Config:            sim.cfg,
+			Agent:             pipeline.AgentSpec{Name: "sim-agent"},
+			MaxParallel:       1,
+			Interval:          time.Hour,
+			TransientBackoffs: []time.Duration{},
+			ScanFn:            scanFn,
+			LabelMutator:      sim.mutator(),
+			CheckBranchFn:     simOnDevCheck,
+			ExecFn: func(_ context.Context, _ *shared.Config, _ pipeline.AgentSpec, tk pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
+				if tk.WorkKind != pipeline.WorkImplementInitial {
+					return fmt.Errorf("unexpected workKind %q", tk.WorkKind)
+				}
+				// Pending CI keeps stage:verify in SchedulerWaiting once advanced.
+				sim.createPR(tk.IssueNumber, "sha-u3", false, pendingCIChecks())
+				execDone.Store(true)
+				return nil
+			},
+		})
+		defer ctrl.Close()
+
+		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
+			t.Fatalf("SetPipelineState(On) failed: %v", err)
+		}
+
+		select {
+		case <-verifyScanStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for post-exit verification scan to start")
+		}
+
+		// Worker has exited (rt.active == nil) and rt.mutating == false, but rt.pendingVerify != nil.
+		// UnblockIssue must reject with busy error rather than dropping the verified stage advance.
+		if err := ctrl.UnblockIssue(context.Background(), 603); err == nil || !strings.Contains(err.Error(), "busy") {
+			close(allowVerifyScan)
+			t.Fatalf("expected busy error during pendingVerify window, got %v", err)
+		}
+
+		close(allowVerifyScan)
+		waitPipelineUntil(t, 3*time.Second, "#603 advances to stage:verify after pendingVerify completes", func() bool {
+			lbls := sim.getIssueLabels(603)
+			return slices.Contains(lbls, github.LabelStageVerify) && slices.Contains(lbls, github.LabelStateInProgress)
+		})
 	})
 }
