@@ -19,25 +19,38 @@ const DefaultCommandTimeout = 5 * time.Minute
 type CommandExecutor func(ctx context.Context, dir, stdin, name string, args ...string) (string, string, error)
 
 var (
-	commandExecutorMu sync.RWMutex
-	commandExecutor   CommandExecutor = defaultRunCommand
+	commandExecutorMu     sync.RWMutex
+	commandExecutor       CommandExecutor = defaultRunCommand
+	customCommandExecutor bool
 )
 
 // SetCommandExecutor overrides the external command executor (used by unit tests) and returns a restore func.
 func SetCommandExecutor(fn CommandExecutor) func() {
 	commandExecutorMu.Lock()
 	prev := commandExecutor
+	prevCustom := customCommandExecutor
 	if fn == nil {
 		commandExecutor = defaultRunCommand
+		customCommandExecutor = false
 	} else {
 		commandExecutor = fn
+		customCommandExecutor = true
 	}
 	commandExecutorMu.Unlock()
 	return func() {
 		commandExecutorMu.Lock()
 		commandExecutor = prev
+		customCommandExecutor = prevCustom
 		commandExecutorMu.Unlock()
 	}
+}
+
+// HasCustomCommandExecutor reports whether a non-default CommandExecutor has been installed via SetCommandExecutor.
+func HasCustomCommandExecutor() bool {
+	commandExecutorMu.RLock()
+	custom := customCommandExecutor
+	commandExecutorMu.RUnlock()
+	return custom
 }
 
 func defaultRunCommand(ctx context.Context, dir, stdin, name string, args ...string) (string, string, error) {

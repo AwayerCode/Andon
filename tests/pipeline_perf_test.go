@@ -348,9 +348,12 @@ func TestPipelinePerf_GitHubLabelMutatorWithCurrentSkipsIssueView(t *testing.T) 
 		if strings.Contains(c, "issue view") {
 			t.Fatalf("expected zero gh issue view calls, saw: %v", cmds)
 		}
+		if strings.Contains(c, "label create") {
+			t.Fatalf("expected zero gh label create calls on optimistic happy path, saw: %v", cmds)
+		}
 	}
-	if len(cmds) < 2 {
-		t.Fatalf("expected label create + issue edit calls, got: %v", cmds)
+	if len(cmds) != 1 || cmds[0] != "gh issue edit 98 --remove-label state:ready --add-label state:in-progress" {
+		t.Fatalf("expected single optimistic gh issue edit call, got: %v", cmds)
 	}
 }
 

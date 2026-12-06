@@ -1147,10 +1147,16 @@ auto:
 		mu.Unlock()
 		t.Fatalf("expected CLOSED issue and MERGED PR after closeout, got issue=%s pr=%s", issueState, prState)
 	}
-	for _, lbl := range []string{github.LabelStateReady, github.LabelStageDesign, github.LabelStateInProgress, github.LabelStageImplement, github.LabelStageVerify, github.LabelStateDone, github.LabelStageDone} {
+	for _, lbl := range []string{github.LabelStateReady, github.LabelStageDesign} {
 		if !ensuredLbls[lbl] {
 			mu.Unlock()
-			t.Fatalf("expected canonical label %q to be ensured via gh label create --force", lbl)
+			t.Fatalf("expected initial create label %q to be ensured via gh label create --force", lbl)
+		}
+	}
+	for _, lbl := range []string{github.LabelStateInProgress, github.LabelStageImplement, github.LabelStageVerify, github.LabelStateDone, github.LabelStageDone} {
+		if ensuredLbls[lbl] {
+			mu.Unlock()
+			t.Fatalf("expected optimistic transition to skip gh label create --force for %q when edit succeeds", lbl)
 		}
 	}
 	mu.Unlock()
