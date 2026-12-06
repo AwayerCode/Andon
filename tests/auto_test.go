@@ -16,7 +16,7 @@ import (
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
-func TestAuto_ScopeNormalizationAndConflicts(t *testing.T) {
+func TestAuto_ScopeNormalization(t *testing.T) {
 	normCases := []struct {
 		in   string
 		want string
@@ -37,25 +37,15 @@ func TestAuto_ScopeNormalizationAndConflicts(t *testing.T) {
 		}
 	}
 
-	conflictCases := []struct {
-		name string
-		a, b []string
-		want bool
-	}{
-		{"disjoint_dirs", []string{"source/cli"}, []string{"source/github"}, false},
-		{"sibling_prefix_trap", []string{"source/git"}, []string{"source/github"}, false},
-		{"same_file", []string{"source/cli/auto.go"}, []string{"source/cli/auto.go"}, true},
-		{"ancestor_descendant", []string{"source/cli"}, []string{"source/cli/auto.go"}, true},
-		{"descendant_ancestor", []string{"source/cli/auto.go"}, []string{"source/cli/**"}, true},
-		{"repo_wildcard", []string{"."}, []string{"tests/auto_test.go"}, true},
-		{"empty_scope_conservative", nil, []string{"source/cli"}, true},
+	gotScope := pipeline.ExtractScope(map[string]any{
+		"scope": []any{"./source/cli/**", nil, "source/cli/*", "", "/tests/auto_test.go"},
+	})
+	wantScope := []string{"source/cli", "tests/auto_test.go"}
+	if strings.Join(gotScope, ",") != strings.Join(wantScope, ",") {
+		t.Fatalf("ExtractScope() = %v, want %v", gotScope, wantScope)
 	}
-	for _, tc := range conflictCases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := pipeline.ScopesConflict(tc.a, tc.b); got != tc.want {
-				t.Fatalf("ScopesConflict(%v, %v) = %v, want %v", tc.a, tc.b, got, tc.want)
-			}
-		})
+	if gotNil := pipeline.ExtractScope(nil); gotNil != nil {
+		t.Fatalf("ExtractScope(nil) = %v, want nil", gotNil)
 	}
 }
 

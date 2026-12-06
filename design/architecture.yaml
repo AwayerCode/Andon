@@ -19,10 +19,11 @@ modules:
   - id: shared
     layer: atomic
     path: shared
-    responsibility: "Strict andon.yaml parsing, YAML contract validation, gh/git wrappers, and embedded skill lookup"
+    responsibility: "Strict andon.yaml parsing, YAML contract validation, gh/git wrappers, CoW clone helpers, and embedded skill lookup"
     required_files:
       - config.go
       - contract.go
+      - cow.go
       - exec.go
       - fs.go
       - git.go
@@ -32,19 +33,26 @@ modules:
   - id: design
     layer: atomic
     path: design
-    responsibility: "Stateless architecture.yaml validator and Go AST import dependency checker"
+    responsibility: "Stateless architecture.yaml validator, Go AST import dependency checker, and HTML architecture diagram renderer"
     required_files:
-      - schema.go
-      - rules.go
-      - go_imports.go
+      - architecture.html.tmpl
       - check.go
+      - diagram_layout.go
+      - diagram_model.go
+      - diagram_order.go
+      - diagram_routes.go
+      - go_imports.go
+      - html.go
+      - rules.go
+      - schema.go
     allowed_dependencies: []
 
   - id: github
     layer: atomic
     path: github
-    responsibility: "GitHub Issue/PR lifecycle, dual-label transitions, and Review/CI gate evaluation"
+    responsibility: "HTTP/2 GraphQL and REST client, GitHub Issue/PR lifecycle, dual-label transitions, and Review/CI gate evaluation"
     required_files:
+      - client.go
       - gate.go
       - issue.go
       - labels.go

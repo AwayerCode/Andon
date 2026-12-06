@@ -289,8 +289,8 @@ func TestPipelineDependsOn_DiamondDAGLifecycle(t *testing.T) {
 	}
 }
 
-func TestPipelineDependsOn_Tier3ScopeNonStarvationAndTier1Retention(t *testing.T) {
-	t.Run("waiting_dep_does_not_hold_tier3_lock", func(t *testing.T) {
+func TestPipelineDependsOn_OverlappingScopesIsolatedByDependsOnOnly(t *testing.T) {
+	t.Run("waiting_dep_does_not_starve_later_overlapping_issue", func(t *testing.T) {
 		issues := []github.IssueSummary{
 			makeIssueSummary(t, 10, "Prereq", testIssueContractBodyWithDeps("", "source/prereq"), "OPEN", "state:ready", "stage:implement"),
 			makeIssueSummary(t, 11, "Dep-blocked earlier issue", testIssueContractBodyWithDeps("[10]", "source/shared"), "OPEN", "state:ready", "stage:implement"),
@@ -316,32 +316,6 @@ func TestPipelineDependsOn_Tier3ScopeNonStarvationAndTier1Retention(t *testing.T
 		}
 		if !reflect.DeepEqual(gotIDs, []int{10, 12}) {
 			t.Fatalf("expected #10 and #12 dispatched in parallel, got %v", gotIDs)
-		}
-	})
-
-	t.Run("direct_apply_scope_locks_skips_unsatisfied_deps", func(t *testing.T) {
-		tasks := []pipeline.Task{
-			{
-				IssueNumber:     11,
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageImplement,
-				Scope:           []string{"source/shared"},
-				UnsatisfiedDeps: []int{10},
-				WorkKind:        pipeline.WorkImplementInitial,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-			{
-				IssueNumber:     12,
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageImplement,
-				Scope:           []string{"source/shared/file.go"},
-				WorkKind:        pipeline.WorkImplementInitial,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-		}
-		pipeline.ApplyScopeLocks(tasks, nil)
-		if tasks[1].ConflictWith != 0 || tasks[1].SchedulerStatus != pipeline.SchedulerIdle {
-			t.Fatalf("expected #12 unaffected by Tier 3 when #11 has UnsatisfiedDeps, got %+v", tasks[1])
 		}
 	})
 

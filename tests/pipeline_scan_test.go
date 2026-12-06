@@ -766,24 +766,18 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 	}
 }
 
-func TestPipelineScan_ThreeTierScopeLocks(t *testing.T) {
+func TestPipelineScan_OverlappingScopesDispatchWithoutLocks(t *testing.T) {
 	_, cfg := setupTestRepo(t)
 
-	// Scope normalization & conflict edge cases
+	// Scope normalization edge cases
 	if got := pipeline.NormalizeScopePath(`./source\pipeline/**`); got != "source/pipeline" {
 		t.Fatalf("NormalizeScopePath = %q, want source/pipeline", got)
 	}
 	if got := pipeline.NormalizeScopePath("**"); got != "." {
 		t.Fatalf("NormalizeScopePath(**) = %q, want .", got)
 	}
-	if !pipeline.ScopesConflict(nil, []string{"source/a"}) {
-		t.Fatal("empty scope must conservatively conflict")
-	}
-	if !pipeline.ScopesConflict([]string{"source/a"}, []string{"source/a/sub.go"}) {
-		t.Fatal("parent/child scopes must conflict")
-	}
-	if pipeline.ScopesConflict([]string{"source/a"}, []string{"source/ab"}) {
-		t.Fatal("sibling prefix source/a vs source/ab must not conflict")
+	if got := pipeline.ExtractScope(map[string]any{"scope": "./source/pipeline/..."}); !reflect.DeepEqual(got, []string{"source/pipeline"}) {
+		t.Fatalf("ExtractScope = %v, want [source/pipeline]", got)
 	}
 
 	t.Run("open_pr_in_verify_or_blocked_does_not_block_implement", func(t *testing.T) {
@@ -990,140 +984,6 @@ func makeIssueSummary(t *testing.T, num int, title, body, state string, labels .
 		t.Fatalf("unmarshal issue #%d: %v", num, err)
 	}
 	return iss
-}
-
-func TestPipelineScan_ScopeTrieTieBreakingAndWildcards(t *testing.T) {
-	t.Run("tier1_self_exclusion_falls_back_to_second_smallest_owner", func(t *testing.T) {
-		// Issue #5 and #10 both own OpenPRCount=1 overlapping source/core.
-		// #5 is also a candidate? No, OpenPRCount=1 with WorkImplementRework only checks Tier 2.
-		// Instead test Tier 2 self-exclusion when #5 is running AND has OpenPRCount=0 candidate (or #5 and #10 both running):
-		// Here #5 (smallest in Tier 2) and #10 (second smallest in Tier 2) both own overlapping scopes;
-		// #5 must NOT self-conflict with #5, and MUST conflict with #10!
-		tasks := []pipeline.Task{
-			{
-				IssueNumber:     5,
-				State:           pipeline.StateInProgress,
-				Stage:           pipeline.StageImplement,
-				Scope:           []string{"source/core/a.go"},
-				WorkKind:        pipeline.WorkImplementInitial,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-			{
-				IssueNumber:     12,
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageImplement,
-				Scope:           []string{"./source\\core/**"},
-				WorkKind:        pipeline.WorkImplementInitial,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-		}
-		running := []pipeline.RunningTask{
-			{IssueNumber: 10, Stage: pipeline.StageImplement, Scope: []string{"source/core"}},
-			{IssueNumber: 5, Stage: pipeline.StageImplement, Scope: []string{"source/core/a.go"}},
-		}
-		pipeline.ApplyScopeLocks(tasks, running)
-		if tasks[0].ConflictWith != 10 || tasks[0].SchedulerStatus != pipeline.SchedulerWaiting {
-			t.Fatalf("expected #5 to skip self and conflict with #10, got %+v", tasks[0])
-		}
-		if tasks[1].ConflictWith != 5 || tasks[1].SchedulerStatus != pipeline.SchedulerWaiting {
-			t.Fatalf("expected #12 to conflict with smallest owner #5, got %+v", tasks[1])
-		}
-	})
-
-	t.Run("wildcard_and_unnormalized_paths_deterministic_min_owner", func(t *testing.T) {
-		tasks := []pipeline.Task{
-			{
-				IssueNumber:     20,
-				OpenPRCount:     1,
-				State:           pipeline.StateBlocked,
-				Stage:           pipeline.StageImplement,
-				Scope:           []string{"**"}, // wildcard conflicts with all
-				WorkKind:        pipeline.WorkNone,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-			{
-				IssueNumber:     15,
-				OpenPRCount:     1,
-				State:           pipeline.StateInProgress,
-				Stage:           pipeline.StageVerify,
-				Scope:           []string{"./docs/..."},
-				WorkKind:        pipeline.WorkVerifyReview,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-			{
-				IssueNumber:     30,
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageImplement,
-				Scope:           []string{"docs/guide.md"},
-				WorkKind:        pipeline.WorkImplementInitial,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-			{
-				IssueNumber:     31,
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageImplement,
-				Scope:           []string{"source/other"},
-				WorkKind:        pipeline.WorkImplementInitial,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-			{
-				IssueNumber:     32,
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageImplement,
-				Scope:           nil, // empty wildcard conflicts with smallest Tier 1 owner (#15)
-				WorkKind:        pipeline.WorkImplementInitial,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-		}
-		pipeline.ApplyScopeLocks(tasks, nil)
-		if tasks[2].ConflictWith != 15 {
-			t.Fatalf("expected #30 (docs/guide.md) to pick smallest Tier 1 owner #15 over #20, got %+v", tasks[2])
-		}
-		if tasks[3].ConflictWith != 20 {
-			t.Fatalf("expected #31 (source/other) to conflict with wildcard Tier 1 owner #20, got %+v", tasks[3])
-		}
-		if tasks[4].ConflictWith != 15 {
-			t.Fatalf("expected #32 (empty scope) to conflict with smallest Tier 1 owner #15, got %+v", tasks[4])
-		}
-	})
-
-	t.Run("tier3_ascending_issue_order_with_scrambled_input", func(t *testing.T) {
-		tasks := []pipeline.Task{
-			{
-				IssueNumber:     50,
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageImplement,
-				Scope:           []string{"source/pkg"},
-				WorkKind:        pipeline.WorkImplementInitial,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-			{
-				IssueNumber:     40,
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageImplement,
-				Scope:           []string{"source/pkg/sub/file.go"},
-				WorkKind:        pipeline.WorkImplementInitial,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-			{
-				IssueNumber:     45,
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageImplement,
-				Scope:           []string{"source/pkg/other.go"},
-				WorkKind:        pipeline.WorkImplementInitial,
-				SchedulerStatus: pipeline.SchedulerIdle,
-			},
-		}
-		pipeline.ApplyScopeLocks(tasks, nil)
-		// #40 claims source/pkg/sub/file.go; #45 (source/pkg/other.go) is disjoint so also runs;
-		// #50 (source/pkg) overlaps both #40 and #45 and must attribute conflict to smallest (#40).
-		if tasks[1].ConflictWith != 0 || tasks[2].ConflictWith != 0 {
-			t.Fatalf("expected #40 and #45 disjointly idle, got #40=%+v #45=%+v", tasks[1], tasks[2])
-		}
-		if tasks[0].ConflictWith != 40 || tasks[0].SchedulerStatus != pipeline.SchedulerWaiting {
-			t.Fatalf("expected #50 to wait on #40, got %+v", tasks[0])
-		}
-	})
 }
 
 func TestPipelineScan_SinglePassPRFactsMatchesDirectStageEval(t *testing.T) {
