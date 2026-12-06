@@ -1046,3 +1046,295 @@ func strconvQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
 }
+
+func TestDetectRole_PrefixFirstTruncationAndBoundedPreamble(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// 1. Truncated Verify prompt where "- Workspace Mode: isolated" was cut out -> falls back to transcript_full.jsonl -> RoleVerifyIsolated.
+	verifyCutDir := filepath.Join(tmpDir, "verify-cut-mode")
+	if err := os.MkdirAll(verifyCutDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	verifyCutCompactBytes, err := json.Marshal(map[string]any{
+		"step_index":       0,
+		"type":             "USER_INPUT",
+		"content":          "<USER_REQUEST>\n# Task: Verify PR #88 for Issue #54\n<truncated 12000 bytes>\n",
+		"truncated_fields": []string{"content"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyCutCompact := writeTranscriptJSONL(t, verifyCutDir, "transcript.jsonl", []string{string(verifyCutCompactBytes)})
+	_ = writeTranscriptJSONL(t, verifyCutDir, "transcript_full.jsonl", []string{
+		userInputLine(t, "<USER_REQUEST>\n# Task: Verify PR #88 for Issue #54\n- Workspace Mode: isolated (dedicated isolated worktree)\n\n## Authoritative Issue Snapshot\nbody"),
+	})
+	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: verifyCutCompact}); got != hook.RoleVerifyIsolated {
+		t.Fatalf("truncated verify missing mode: got %q, want %q", got, hook.RoleVerifyIsolated)
+	}
+
+	// 1b. Truncated Verify prompt where "- Workspace Mode: <truncated ...>" appears on the mode line -> falls back to transcript_full.jsonl.
+	verifyInlineCutDir := filepath.Join(tmpDir, "verify-inline-cut-mode")
+	if err := os.MkdirAll(verifyInlineCutDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	verifyInlineCutBytes, err := json.Marshal(map[string]any{
+		"step_index":       0,
+		"type":             "USER_INPUT",
+		"content":          "# Task: Verify PR #88 for Issue #54\n- Workspace Mode: <truncated 500 bytes>\n",
+		"truncated_fields": []string{"content"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyInlineCut := writeTranscriptJSONL(t, verifyInlineCutDir, "transcript.jsonl", []string{string(verifyInlineCutBytes)})
+	_ = writeTranscriptJSONL(t, verifyInlineCutDir, "transcript_full.jsonl", []string{
+		userInputLine(t, "# Task: Verify PR #88 for Issue #54\n- Workspace Mode: isolated"),
+	})
+	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: verifyInlineCut}); got != hook.RoleVerifyIsolated {
+		t.Fatalf("truncated verify inline mode cut: got %q, want %q", got, hook.RoleVerifyIsolated)
+	}
+
+	// 2. Compact prefix resolves RoleImplement, RoleDesign, explicit RoleVerifyIsolated, explicit RoleVerifyReadonly,
+	//    and complete non-task Coordinator prefix -> must SKIP transcript_full.jsonl (proven by conflicting sentinel in transcript_full.jsonl).
+	longNonTaskPrefix := strings.Repeat("ordinary coordinator line\n", 150) + "<truncated 500000 bytes>\n"
+	skipFullCases := []struct {
+		name           string
+		compactContent string
+		fullPoison     string
+		want           hook.Role
+	}{
+		{
+			name:           "implement resolved from compact prefix",
+			compactContent: "<USER_REQUEST>\n# Task: Implement Issue #99\n\n## Authoritative Issue Snapshot\n<truncated 500000 bytes>\n",
+			fullPoison:     "# Task: Verify PR #999 for Issue #99\n- Workspace Mode: readonly",
+			want:           hook.RoleImplement,
+		},
+		{
+			name:           "design resolved from compact prefix",
+			compactContent: "<USER_REQUEST>\n# Task: Design Issue #99\n\n## Current Issue Snapshot\n<truncated 500000 bytes>\n",
+			fullPoison:     "# Task: Verify PR #999 for Issue #99\n- Workspace Mode: readonly",
+			want:           hook.RoleDesign,
+		},
+		{
+			name:           "verify isolated resolved from compact prefix",
+			compactContent: "<USER_REQUEST>\n# Task: Verify PR #100 for Issue #99\n- Workspace Mode: isolated\n\n## Authoritative Issue Snapshot\n<truncated 500000 bytes>\n",
+			fullPoison:     "# Task: Verify PR #100 for Issue #99\n- Workspace Mode: readonly",
+			want:           hook.RoleVerifyIsolated,
+		},
+		{
+			name:           "verify readonly resolved from compact prefix",
+			compactContent: "<USER_REQUEST>\n# Task: Verify PR #100 for Issue #99\n- Workspace Mode: readonly\n\n## Authoritative Issue Snapshot\n<truncated 500000 bytes>\n",
+			fullPoison:     "# Task: Verify PR #100 for Issue #99\n- Workspace Mode: isolated",
+			want:           hook.RoleVerifyReadonly,
+		},
+		{
+			name:           "verify snapshot before truncation keeps readonly without opening full",
+			compactContent: "<USER_REQUEST>\n# Task: Verify PR #100 for Issue #99\n## Authoritative Issue Snapshot\n<truncated 500000 bytes>\n",
+			fullPoison:     "# Task: Verify PR #100 for Issue #99\n- Workspace Mode: isolated",
+			want:           hook.RoleVerifyReadonly,
+		},
+		{
+			name:           "coordinator complete header window skips full",
+			compactContent: longNonTaskPrefix,
+			fullPoison:     "# Task: Verify PR #999 for Issue #99\n- Workspace Mode: readonly",
+			want:           hook.RoleCoordinator,
+		},
+	}
+
+	for _, tc := range skipFullCases {
+		t.Run("skip_full/"+tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			compactBytes, err := json.Marshal(map[string]any{
+				"step_index":       0,
+				"type":             "USER_INPUT",
+				"content":          tc.compactContent,
+				"truncated_fields": []string{"content"},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			compactPath := writeTranscriptJSONL(t, dir, "transcript.jsonl", []string{string(compactBytes)})
+			_ = writeTranscriptJSONL(t, dir, "transcript_full.jsonl", []string{
+				userInputLine(t, tc.fullPoison),
+			})
+			got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: compactPath})
+			if got != tc.want {
+				t.Fatalf("got %q, want %q (transcript_full.jsonl should have been skipped)", got, tc.want)
+			}
+		})
+	}
+
+	// 3. Bounded preamble scanning: >64 lines or >256 KiB of non-USER entries stops before trailing USER_INPUT.
+	t.Run("preamble_line_bound", func(t *testing.T) {
+		lines := make([]string, 0, 80)
+		for i := 0; i < 75; i++ {
+			b, err := json.Marshal(map[string]any{
+				"step_index": i,
+				"type":       "PLANNER_RESPONSE",
+				"content":    "thinking...",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines = append(lines, string(b))
+		}
+		lines = append(lines, userInputLine(t, "# Task: Verify PR #88 for Issue #54\n- Workspace Mode: readonly"))
+		p := writeTranscriptJSONL(t, tmpDir, "many-preamble.jsonl", lines)
+		if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: p}); got != hook.RoleCoordinator {
+			t.Fatalf("expected preamble line bound to stop before line 75 USER_INPUT, got %q", got)
+		}
+	})
+
+	t.Run("preamble_byte_bound_10mb", func(t *testing.T) {
+		p := filepath.Join(tmpDir, "10mb-non-user.jsonl")
+		f, err := os.Create(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunk := strings.Repeat("a", 32*1024)
+		lineBytes, err := json.Marshal(map[string]any{
+			"step_index": 0,
+			"type":       "PLANNER_RESPONSE",
+			"content":    chunk,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		lineWithNL := append(lineBytes, '\n')
+		// Write ~10 MB of non-USER_INPUT entries, followed by a late USER_INPUT.
+		for i := 0; i < 320; i++ {
+			if _, err := f.Write(lineWithNL); err != nil {
+				t.Fatal(err)
+			}
+		}
+		lateUser := userInputLine(t, "# Task: Verify PR #88 for Issue #54\n- Workspace Mode: readonly") + "\n"
+		if _, err := f.WriteString(lateUser); err != nil {
+			t.Fatal(err)
+		}
+		_ = f.Close()
+
+		if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo", TranscriptPath: p}); got != hook.RoleCoordinator {
+			t.Fatalf("expected 10MB preamble byte bound to stop before trailing USER_INPUT, got %q", got)
+		}
+	})
+}
+
+func BenchmarkDetectRole_TranscriptScaling(b *testing.B) {
+	tmpDir := b.TempDir()
+
+	// 1. Small baseline transcript.
+	smallPath := filepath.Join(tmpDir, "small.jsonl")
+	smallLine, _ := json.Marshal(map[string]any{
+		"step_index": 0,
+		"type":       "USER_INPUT",
+		"content":    "# Task: Implement Issue #99\n\n- Target Issue: #99",
+	})
+	if err := os.WriteFile(smallPath, append(smallLine, '\n'), 0o644); err != nil {
+		b.Fatal(err)
+	}
+
+	// 2. 10 MB transcript with only non-USER_INPUT entries.
+	tenMBPath := filepath.Join(tmpDir, "10mb-non-user.jsonl")
+	f10, err := os.Create(tenMBPath)
+	if err != nil {
+		b.Fatal(err)
+	}
+	plannerLine, _ := json.Marshal(map[string]any{
+		"step_index": 0,
+		"type":       "PLANNER_RESPONSE",
+		"content":    strings.Repeat("output ", 4000),
+	})
+	plannerLine = append(plannerLine, '\n')
+	for i := 0; i < 360; i++ {
+		if _, err := f10.Write(plannerLine); err != nil {
+			b.Fatal(err)
+		}
+	}
+	_ = f10.Close()
+
+	// 3. 540 KB truncated Implement prompt (resolved from compact transcript.jsonl prefix without opening transcript_full.jsonl).
+	truncImplDir := filepath.Join(tmpDir, "trunc-540kb-impl")
+	if err := os.MkdirAll(truncImplDir, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	body540KB := strings.Repeat("line of issue snapshot body\n", 19000)
+	fullImplLine, _ := json.Marshal(map[string]any{
+		"step_index": 0,
+		"type":       "USER_INPUT",
+		"content":    "<USER_REQUEST>\n# Task: Implement Issue #99\n\n## Authoritative Issue Snapshot\n" + body540KB,
+	})
+	if err := os.WriteFile(filepath.Join(truncImplDir, "transcript_full.jsonl"), append(fullImplLine, '\n'), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	compactImplPath := filepath.Join(truncImplDir, "transcript.jsonl")
+	compactImplLine, _ := json.Marshal(map[string]any{
+		"step_index":       0,
+		"type":             "USER_INPUT",
+		"content":          "<USER_REQUEST>\n# Task: Implement Issue #99\n\n## Authoritative Issue Snapshot\n<truncated 530000 bytes>\n",
+		"truncated_fields": []string{"content"},
+	})
+	if err := os.WriteFile(compactImplPath, append(compactImplLine, '\n'), 0o644); err != nil {
+		b.Fatal(err)
+	}
+
+	// 4. 540 KB truncated Verify prompt where Workspace Mode was cut out (falls back to 540 KB transcript_full.jsonl, bounded header scan).
+	truncVerifyDir := filepath.Join(tmpDir, "trunc-540kb-verify")
+	if err := os.MkdirAll(truncVerifyDir, 0o755); err != nil {
+		b.Fatal(err)
+	}
+	fullVerifyLine, _ := json.Marshal(map[string]any{
+		"step_index": 0,
+		"type":       "USER_INPUT",
+		"content":    "<USER_REQUEST>\n# Task: Verify PR #100 for Issue #99\n- Workspace Mode: isolated\n\n## Authoritative Issue Snapshot\n" + body540KB,
+	})
+	if err := os.WriteFile(filepath.Join(truncVerifyDir, "transcript_full.jsonl"), append(fullVerifyLine, '\n'), 0o644); err != nil {
+		b.Fatal(err)
+	}
+	compactVerifyPath := filepath.Join(truncVerifyDir, "transcript.jsonl")
+	compactVerifyLine, _ := json.Marshal(map[string]any{
+		"step_index":       0,
+		"type":             "USER_INPUT",
+		"content":          "<USER_REQUEST>\n# Task: Verify PR #100 for Issue #99\n<truncated 530000 bytes>\n",
+		"truncated_fields": []string{"content"},
+	})
+	if err := os.WriteFile(compactVerifyPath, append(compactVerifyLine, '\n'), 0o644); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("small_transcript", func(b *testing.B) {
+		p := hook.Payload{Cwd: "/repo", TranscriptPath: smallPath}
+		b.ReportAllocs()
+		for b.Loop() {
+			if r := hook.DetectRole(p); r != hook.RoleImplement {
+				b.Fatalf("got %q", r)
+			}
+		}
+	})
+	b.Run("10mb_non_user_transcript", func(b *testing.B) {
+		p := hook.Payload{Cwd: "/repo", TranscriptPath: tenMBPath}
+		b.ReportAllocs()
+		for b.Loop() {
+			if r := hook.DetectRole(p); r != hook.RoleCoordinator {
+				b.Fatalf("got %q", r)
+			}
+		}
+	})
+	b.Run("540kb_truncated_implement_prefix_fastpath", func(b *testing.B) {
+		p := hook.Payload{Cwd: "/repo", TranscriptPath: compactImplPath}
+		b.ReportAllocs()
+		for b.Loop() {
+			if r := hook.DetectRole(p); r != hook.RoleImplement {
+				b.Fatalf("got %q", r)
+			}
+		}
+	})
+	b.Run("540kb_truncated_verify_fallback_bounded_header", func(b *testing.B) {
+		p := hook.Payload{Cwd: "/repo", TranscriptPath: compactVerifyPath}
+		b.ReportAllocs()
+		for b.Loop() {
+			if r := hook.DetectRole(p); r != hook.RoleVerifyIsolated {
+				b.Fatalf("got %q", r)
+			}
+		}
+	})
+}
