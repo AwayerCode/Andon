@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AwayerCode/Andon/source/hook"
 	"github.com/AwayerCode/Andon/source/pipeline"
 	"github.com/AwayerCode/Andon/source/shared"
 )
@@ -487,9 +488,9 @@ func TestPipelineStage_WorktreeAndCleanupRealGit(t *testing.T) {
 
 	// Use a unique issue number based on PID/time to avoid colliding with real /tmp worktrees.
 	issueNum := 900000 + (os.Getpid() % 50000)
-	wtPath := pipeline.ImplWorktreePath(issueNum)
+	wtPath := pipeline.TaskWorktreePath(issueNum)
 	defer func() {
-		pipeline.RemoveWorktreeForBranch(ctx, repo, "feat/issue-"+strings.TrimSpace(jsonInt(issueNum)))
+		pipeline.RemoveTaskWorktree(ctx, repo, issueNum, "feat/issue-"+strings.TrimSpace(jsonInt(issueNum)))
 		_ = os.RemoveAll(wtPath)
 	}()
 
@@ -610,5 +611,180 @@ func TestPipelineStage_RealProcessManualShutdownUnder3s(t *testing.T) {
 	// Despite 15s WaitDelay and trapped SIGTERM, watchFastShutdown must escalate to SIGKILL within <= 3s.
 	if elapsed > 2*time.Second {
 		t.Fatalf("manual process-group shutdown took %s, expected <= 2s (bound 400ms)", elapsed)
+	}
+}
+
+func TestPipelineWorktree_UnifiedReuseAcrossImplementVerifyReworkCloseout(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	wtTmp := t.TempDir()
+	t.Setenv("TMPDIR", wtTmp)
+	t.Setenv("TMP", wtTmp)
+	t.Setenv("TEMP", wtTmp)
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %s (dir=%q) failed: %v\n%s", strings.Join(args, " "), dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	remoteDir := filepath.Join(tmp, "origin.git")
+	mainRepo := filepath.Join(tmp, "repo")
+	runGit("", "init", "--bare", remoteDir)
+	runGit("", "clone", remoteDir, mainRepo)
+	runGit(mainRepo, "config", "user.name", "Andon Test")
+	runGit(mainRepo, "config", "user.email", "test@andon.local")
+	runGit(mainRepo, "checkout", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(mainRepo, ".gitignore"), []byte(".agents/hooks.json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "app.txt"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(mainRepo, "add", ".gitignore", "app.txt")
+	runGit(mainRepo, "commit", "-m", "initial")
+	runGit(mainRepo, "push", "-u", "origin", "dev")
+	runGit(remoteDir, "symbolic-ref", "HEAD", "refs/heads/dev")
+
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, ".agents", "hooks.json"), []byte(`{"hooks":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &shared.Config{
+		RepoRoot: mainRepo,
+		Branches: shared.BranchesConfig{Dev: "dev", Prod: "main"},
+		PR:       shared.PRConfig{TargetBranch: "dev"},
+	}
+	issueNum := 116
+	wantWT := pipeline.TaskWorktreePath(issueNum)
+	defer pipeline.RemoveTaskWorktree(ctx, mainRepo, issueNum, "feat/issue-116")
+
+	// 1. Implement: creates <tmp>/andon-worktrees/issue-116 on feat/issue-116.
+	implPath, err := pipeline.PrepareImplementWorktree(ctx, cfg, issueNum, nil)
+	if err != nil {
+		t.Fatalf("PrepareImplementWorktree failed: %v", err)
+	}
+	if implPath != wantWT {
+		t.Fatalf("implPath = %q, want %q", implPath, wantWT)
+	}
+	if got := hook.DetectRole(hook.Payload{Cwd: implPath}); got != hook.RoleImplement {
+		t.Fatalf("DetectRole during Implement = %q, want %q", got, hook.RoleImplement)
+	}
+	if err := os.WriteFile(filepath.Join(implPath, "app.txt"), []byte("v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(implPath, "add", "app.txt")
+	runGit(implPath, "commit", "-m", "feat: v1")
+	runGit(implPath, "push", "-u", "origin", "feat/issue-116")
+	headOID1 := runGit(implPath, "rev-parse", "HEAD")
+
+	// Leave dirty tracked + untracked leftovers before Verify.
+	if err := os.WriteFile(filepath.Join(implPath, "app.txt"), []byte("dirty-tracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(implPath, "untracked.tmp"), []byte("junk\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Verify: reuses exact same path, force-syncs to detached headOID1, cleans leftovers, keeps hook config.
+	verifyTask := pipeline.Task{
+		IssueNumber: issueNum,
+		PRNumber:    200,
+		PRHeadRef:   "feat/issue-116",
+		PRHeadOID:   headOID1,
+	}
+	verifyPath, err := pipeline.PrepareVerifyWorktree(ctx, cfg, verifyTask, nil)
+	if err != nil {
+		t.Fatalf("PrepareVerifyWorktree failed: %v", err)
+	}
+	if verifyPath != wantWT {
+		t.Fatalf("verifyPath = %q, want %q", verifyPath, wantWT)
+	}
+	if gotOID := runGit(verifyPath, "rev-parse", "HEAD"); gotOID != headOID1 {
+		t.Fatalf("verify HEAD = %q, want %q", gotOID, headOID1)
+	}
+	if status := runGit(verifyPath, "status", "--porcelain"); status != "" {
+		t.Fatalf("expected clean worktree after verify force-sync, got:\n%s", status)
+	}
+	if _, err := os.Stat(filepath.Join(verifyPath, "untracked.tmp")); !os.IsNotExist(err) {
+		t.Fatalf("expected untracked.tmp removed by verify force-sync, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(verifyPath, ".agents", "hooks.json")); err != nil {
+		t.Fatalf("expected gitignored .agents/hooks.json preserved/synced in verify worktree: %v", err)
+	}
+	if got := hook.DetectRole(hook.Payload{Cwd: verifyPath}); got != hook.RoleVerifyReadonly {
+		t.Fatalf("DetectRole during Verify (detached HEAD) = %q, want %q", got, hook.RoleVerifyReadonly)
+	}
+	if mainBranch := runGit(mainRepo, "branch", "--show-current"); mainBranch != "dev" {
+		t.Fatalf("mainRepo branch mutated to %q, want dev", mainBranch)
+	}
+	if mainStatus := runGit(mainRepo, "status", "--porcelain"); mainStatus != "" {
+		t.Fatalf("mainRepo working tree mutated:\n%s", mainStatus)
+	}
+
+	// 3. Rework: switches exact same path from detached HEAD back onto feat/issue-116.
+	reworkPath, err := pipeline.PrepareReworkWorktree(ctx, cfg, verifyTask, nil)
+	if err != nil {
+		t.Fatalf("PrepareReworkWorktree from detached HEAD failed: %v", err)
+	}
+	if reworkPath != wantWT {
+		t.Fatalf("reworkPath = %q, want %q", reworkPath, wantWT)
+	}
+	if curBranch := runGit(reworkPath, "branch", "--show-current"); curBranch != "feat/issue-116" {
+		t.Fatalf("rework branch = %q, want feat/issue-116", curBranch)
+	}
+	if got := hook.DetectRole(hook.Payload{Cwd: reworkPath}); got != hook.RoleImplement {
+		t.Fatalf("DetectRole during Rework = %q, want %q", got, hook.RoleImplement)
+	}
+	if err := os.WriteFile(filepath.Join(reworkPath, "app.txt"), []byte("v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(reworkPath, "add", "app.txt")
+	runGit(reworkPath, "commit", "-m", "fix: v2")
+	runGit(reworkPath, "push", "origin", "feat/issue-116")
+	headOID2 := runGit(reworkPath, "rev-parse", "HEAD")
+
+	// 4. Verify round 2: force-syncs to detached headOID2, then Closeout removes detached worktree.
+	verifyTask.PRHeadOID = headOID2
+	if _, err := pipeline.PrepareVerifyWorktree(ctx, cfg, verifyTask, nil); err != nil {
+		t.Fatalf("PrepareVerifyWorktree round 2 failed: %v", err)
+	}
+	if gotOID := runGit(verifyPath, "rev-parse", "HEAD"); gotOID != headOID2 {
+		t.Fatalf("verify round 2 HEAD = %q, want %q", gotOID, headOID2)
+	}
+	pipeline.RemoveTaskWorktree(ctx, mainRepo, issueNum, "feat/issue-116")
+	if _, err := os.Stat(wantWT); !os.IsNotExist(err) {
+		t.Fatalf("expected detached task worktree removed on closeout, stat err=%v", err)
+	}
+
+	// 5. Semi-auto PR (no existing worktree): PrepareVerifyWorktree initializes detached worktree from scratch,
+	// and PlanClear + ExecuteClear cleans it up.
+	freshVerifyPath, err := pipeline.PrepareVerifyWorktree(ctx, cfg, verifyTask, nil)
+	if err != nil {
+		t.Fatalf("PrepareVerifyWorktree (fresh) failed: %v", err)
+	}
+	if freshVerifyPath != wantWT {
+		t.Fatalf("freshVerifyPath = %q, want %q", freshVerifyPath, wantWT)
+	}
+	plan := pipeline.PlanClear(ctx, cfg, map[string]bool{"feat/issue-116": true})
+	if len(plan.Worktrees) != 1 {
+		t.Fatalf("expected PlanClear to find 1 detached worktree, got %+v", plan.Worktrees)
+	}
+	clearRes := pipeline.ExecuteClear(ctx, mainRepo, plan)
+	if clearRes.RemovedWorktrees != 1 {
+		t.Fatalf("expected ExecuteClear to remove 1 detached worktree, got %+v", clearRes)
+	}
+	if _, err := os.Stat(wantWT); !os.IsNotExist(err) {
+		t.Fatalf("expected ExecuteClear to remove detached worktree, stat err=%v", err)
 	}
 }

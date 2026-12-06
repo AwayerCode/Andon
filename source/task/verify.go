@@ -230,8 +230,8 @@ func prepareVerifyPacket(ctx context.Context, cfg *shared.Config, issueNum, prNu
 		workspaceLine = fmt.Sprintf("- Workspace Mode: isolated (dedicated isolated worktree: inspect directly via `gh pr diff %d`; only if you need to run adversarial samples or reproduce a suspected edge case, run `gh pr checkout %d` inside this isolated worktree and execute targeted unit tests)",
 			prInfo.Number, prInfo.Number)
 	} else {
-		workspaceLine = fmt.Sprintf("- Workspace Mode: readonly (read-only static/diff review: the current workspace may still be on `%s` rather than the PR branch — **never rely on reading working-tree files directly to judge PR code, never modify or create files, and never switch branches**; run `git fetch origin %s %s` first, then inspect read-only via `gh pr diff %d`, `%s`, and `git show %s:<path>`)",
-			prInfo.BaseRefName, prInfo.BaseRefName, prInfo.HeadRefName, prInfo.Number, diffHint, prInfo.HeadRefOID)
+		workspaceLine = fmt.Sprintf("- Workspace Mode: readonly (read-only static/diff review: `andon auto` syncs the isolated task worktree to `%s` while standalone callers may still be on `%s` — **never rely on reading working-tree files directly to judge PR code, never modify or create files, and never switch branches**; run `git fetch origin %s %s` first, then inspect read-only via `gh pr diff %d`, `%s`, and `git show %s:<path>`)",
+			prInfo.HeadRefOID, prInfo.BaseRefName, prInfo.BaseRefName, prInfo.HeadRefName, prInfo.Number, diffHint, prInfo.HeadRefOID)
 	}
 
 	verifyGuide, err := shared.ReadRoleSkill(cfg.RepoRoot, "verify")

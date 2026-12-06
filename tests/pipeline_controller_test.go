@@ -785,7 +785,7 @@ func TestPipelineController_ZeroProgressExitsMarkBlockedAndSurfaceWIP(t *testing
 			CheckBranchFn: simOnDevCheck,
 			InspectWIPFn: func(_ context.Context, _ string, issueNum int, _ string) *pipeline.WorktreeWIP {
 				return &pipeline.WorktreeWIP{
-					Path:            pipeline.ImplWorktreePath(issueNum),
+					Path:            pipeline.TaskWorktreePath(issueNum),
 					Branch:          fmt.Sprintf("feat/issue-%d", issueNum),
 					DirtyFiles:      2,
 					UnpushedCommits: 1,
@@ -1106,7 +1106,7 @@ func TestPipelineController_SessionDoneArchivalAndExecuteClearOrdering(t *testin
 		CheckBranchFn:       simOnDevCheck,
 		PlanClearFn: func(_ context.Context, _ *shared.Config, _ map[string]bool) pipeline.ClearPlan {
 			return pipeline.ClearPlan{
-				Worktrees: []pipeline.IsolatedWorktree{{Path: "/tmp/andon-worktrees/issue-61-impl", Branch: "feat/issue-61"}},
+				Worktrees: []pipeline.IsolatedWorktree{{Path: "/tmp/andon-worktrees/issue-61", Branch: "feat/issue-61"}},
 			}
 		},
 		ExecClearFn: func(_ context.Context, _ string, plan pipeline.ClearPlan) pipeline.ClearResult {
@@ -1981,7 +1981,7 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 			CheckBranchFn:     simOnDevCheck,
 			InspectWIPFn: func(_ context.Context, _ string, issueNum int, _ string) *pipeline.WorktreeWIP {
 				return &pipeline.WorktreeWIP{
-					Path:            pipeline.ImplWorktreePath(issueNum),
+					Path:            pipeline.TaskWorktreePath(issueNum),
 					Branch:          fmt.Sprintf("feat/issue-%d", issueNum),
 					DirtyFiles:      3,
 					UnpushedCommits: 1,
@@ -2097,7 +2097,7 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 			CheckBranchFn:     simOnDevCheck,
 			InspectWIPFn: func(_ context.Context, _ string, issueNum int, _ string) *pipeline.WorktreeWIP {
 				return &pipeline.WorktreeWIP{
-					Path:            pipeline.ImplWorktreePath(issueNum),
+					Path:            pipeline.TaskWorktreePath(issueNum),
 					Branch:          fmt.Sprintf("feat/issue-%d", issueNum),
 					DirtyFiles:      2,
 					UnpushedCommits: 1,
@@ -2302,7 +2302,7 @@ func TestPipelineController_ExecutionFailureMarksStateErrorAndRecovers(t *testin
 		CheckBranchFn: simOnDevCheck,
 		InspectWIPFn: func(_ context.Context, _ string, issueNum int, _ string) *pipeline.WorktreeWIP {
 			return &pipeline.WorktreeWIP{
-				Path:       pipeline.ImplWorktreePath(issueNum),
+				Path:       pipeline.TaskWorktreePath(issueNum),
 				Branch:     fmt.Sprintf("feat/issue-%d", issueNum),
 				DirtyFiles: 1,
 			}

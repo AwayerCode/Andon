@@ -49,8 +49,7 @@ var (
 	verifyTaskHeaderRe      = regexp.MustCompile(`^# Task: (?:Verify|Review) PR #[1-9]\d*(?:\b|$)`)
 	implementTaskHeaderRe   = regexp.MustCompile(`^# Task: Implement Issue #[1-9]\d*(?:\b|$)`)
 	messageEnvelopePrefixRe = regexp.MustCompile(`^\[Message\](?:\s+\S+)*\s+content=`)
-	verifyWorktreeSegmentRe = regexp.MustCompile(`^issue-[1-9]\d*-pr-[1-9]\d*-(?:verify|review)(?:-r[1-9]\d*)?$`)
-	implWorktreeSegmentRe   = regexp.MustCompile(`^issue-[1-9]\d*-impl$`)
+	taskWorktreeSegmentRe   = regexp.MustCompile(`^issue-[1-9]\d*$`)
 )
 
 // DetectRole infers the session role purely from PreToolUse payload metadata
@@ -435,16 +434,72 @@ func detectRoleFromCwd(cwd string) (Role, bool) {
 	normalized := strings.ReplaceAll(trimmed, "\\", "/")
 	parts := strings.Split(normalized, "/")
 
-	// Check verify/review worktree naming first, then implement worktree naming.
-	for i := len(parts) - 1; i >= 0; i-- {
-		if verifyWorktreeSegmentRe.MatchString(parts[i]) {
-			return RoleVerifyIsolated, true
+	// Pass 1: inspect real .git-bearing issue-<N> roots outermost-to-innermost.
+	// Return RoleImplement only when HEAD positively starts with `ref:`; detached OID
+	// or unreadable/malformed .git/HEAD fails closed to RoleVerifyReadonly.
+	for i := 0; i < len(parts); i++ {
+		if !taskWorktreeSegmentRe.MatchString(parts[i]) {
+			continue
+		}
+		wtRoot := filepath.FromSlash(strings.Join(parts[:i+1], "/"))
+		if wtRoot == "" {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(wtRoot, ".git")); err == nil {
+			if isWorktreeOnSymbolicBranch(wtRoot) {
+				return RoleImplement, true
+			}
+			return RoleVerifyReadonly, true
 		}
 	}
-	for i := len(parts) - 1; i >= 0; i-- {
-		if implWorktreeSegmentRe.MatchString(parts[i]) {
+
+	// Pass 2: if no .git-bearing issue-<N> root exists, fall back to synthetic
+	// RoleImplement only when the parent segment is `andon-worktrees`.
+	for i := 1; i < len(parts); i++ {
+		if parts[i-1] == "andon-worktrees" && taskWorktreeSegmentRe.MatchString(parts[i]) {
 			return RoleImplement, true
 		}
 	}
 	return "", false
+}
+
+func isWorktreeOnSymbolicBranch(wtRoot string) bool {
+	resolvedRoot := wtRoot
+	if eval, err := filepath.EvalSymlinks(wtRoot); err == nil && eval != "" {
+		resolvedRoot = eval
+	}
+	gitPath := filepath.Join(resolvedRoot, ".git")
+	info, err := os.Stat(gitPath)
+	if err != nil {
+		return false
+	}
+	var gitDir string
+	if info.IsDir() {
+		gitDir = gitPath
+	} else {
+		data, readErr := os.ReadFile(gitPath)
+		if readErr != nil {
+			return false
+		}
+		firstLine := strings.TrimSpace(strings.SplitN(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n", 2)[0])
+		if !strings.HasPrefix(firstLine, "gitdir:") {
+			return false
+		}
+		rawDir := strings.TrimSpace(strings.TrimPrefix(firstLine, "gitdir:"))
+		if rawDir == "" {
+			return false
+		}
+		if filepath.IsAbs(rawDir) {
+			gitDir = filepath.FromSlash(rawDir)
+		} else {
+			gitDir = filepath.Join(resolvedRoot, filepath.FromSlash(rawDir))
+		}
+	}
+
+	headBytes, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return false
+	}
+	headLine := strings.TrimSpace(strings.SplitN(strings.ReplaceAll(string(headBytes), "\r\n", "\n"), "\n", 2)[0])
+	return strings.HasPrefix(headLine, "ref:") && strings.TrimSpace(strings.TrimPrefix(headLine, "ref:")) != ""
 }

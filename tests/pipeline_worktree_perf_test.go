@@ -736,8 +736,8 @@ func BenchmarkPrepareImplementWorktreeReuse(b *testing.B) {
 	b.Setenv("TMP", tmp)
 	b.Setenv("TEMP", tmp)
 
-	// Point ImplWorktreePath(42) to existing directory by placing it at <tmp>/andon-worktrees/issue-42-impl.
-	implWT := pipeline.ImplWorktreePath(42)
+	// Point TaskWorktreePath(42) to existing directory by placing it at <tmp>/andon-worktrees/issue-42.
+	implWT := pipeline.TaskWorktreePath(42)
 	if err := os.MkdirAll(filepath.Join(implWT, ".agents"), 0o755); err != nil {
 		b.Fatal(err)
 	}
