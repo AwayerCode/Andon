@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -564,6 +565,158 @@ func TestHookRoleGuard_AdversarialReviewBlockers(t *testing.T) {
 	})
 	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/andon-worktrees/issue-289", TranscriptPath: truncImplCompact}); got != hook.RoleImplement {
 		t.Fatalf("truncated implement transcript.jsonl: got %q, want %q", got, hook.RoleImplement)
+	}
+}
+
+func TestHookRoleGuard_CwdWorktreePrivilegeEscalationRegressions(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	normalChatTranscript := writeTranscriptJSONL(t, tmpDir, "coord-chat.jsonl", []string{
+		userInputLine(t, "Please help me review docs/issue-1 notes"),
+	})
+
+	// 1. Nested `issue-<N>` subdirectories inside a detached Verify worktree MUST stay RoleVerifyReadonly
+	//    (both without inner `.git` and even if inner `testdata/issue-1/.git/HEAD` tries to spoof `ref:`).
+	mainGitWorktreeDir := filepath.Join(tmpDir, "main-repo", ".git", "worktrees", "issue-55")
+	if err := os.MkdirAll(mainGitWorktreeDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainGitWorktreeDir, "HEAD"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deepDetachedWT := filepath.Join(tmpDir, "runs", "level1", "level2", "andon-worktrees", "issue-55")
+	nestedPlainIssueDir := filepath.Join(deepDetachedWT, "testdata", "issue-1")
+	nestedSpoofGitDir := filepath.Join(deepDetachedWT, "testdata", "issue-2", ".git")
+	if err := os.MkdirAll(nestedPlainIssueDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(nestedSpoofGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Relative gitdir: (5 levels deep up to tmpDir -> main-repo/.git/worktrees/issue-55).
+	if err := os.WriteFile(filepath.Join(deepDetachedWT, ".git"), []byte("gitdir: ../../../../../main-repo/.git/worktrees/issue-55\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nestedSpoofGitDir, "HEAD"), []byte("ref: refs/heads/feat/spoof\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, nestedCwd := range []string{
+		nestedPlainIssueDir,
+		filepath.Dir(nestedSpoofGitDir),
+	} {
+		if got := hook.DetectRole(hook.Payload{Cwd: nestedCwd}); got != hook.RoleVerifyReadonly {
+			t.Fatalf("nested issue-<N> dir %q inside detached worktree: got %q, want %q", nestedCwd, got, hook.RoleVerifyReadonly)
+		}
+		if d := hook.Evaluate(makeToolPayload("write_file", map[string]any{"Path": filepath.Join(nestedCwd, "pwn.go")}, nestedCwd, ""), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("expected write_file denied inside nested dir %q, got %+v", nestedCwd, d)
+		}
+		if d := hook.Evaluate(makeRoleRunCmd("git checkout -b escape", nestedCwd, ""), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("expected git checkout denied inside nested dir %q, got %+v", nestedCwd, d)
+		}
+	}
+
+	// 2. Ordinary non-worktree `/Users/dev/repo/docs/issue-1` (and existing repo subdir without `.git`
+	//    and not under `andon-worktrees`) MUST stay RoleCoordinator rather than hijacking Coordinator chat.
+	realCoordRepoSub := filepath.Join(tmpDir, "coord-repo", "docs", "issue-1")
+	if err := os.MkdirAll(filepath.Join(tmpDir, "coord-repo", ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tmpDir, "coord-repo", ".git", "HEAD"), []byte("ref: refs/heads/dev\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(realCoordRepoSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, coordCwd := range []string{
+		"/Users/dev/repo/docs/issue-1",
+		"/Users/dev/repo/issue-1",
+		realCoordRepoSub,
+	} {
+		for _, tp := range []string{"", normalChatTranscript} {
+			if got := hook.DetectRole(hook.Payload{Cwd: coordCwd, TranscriptPath: tp}); got != hook.RoleCoordinator {
+				t.Fatalf("non-worktree issue-<N> folder cwd=%q transcript=%q: got %q, want %q", coordCwd, tp, got, hook.RoleCoordinator)
+			}
+		}
+	}
+
+	// 3. Symlinked `cwd` whose lexical depth differs from target + relative `gitdir:` detached worktree -> RoleVerifyReadonly.
+	shallowParentLink := filepath.Join(tmpDir, "wt-link")
+	directWTLink := filepath.Join(tmpDir, "direct-wt-shortcut")
+	if err := os.Symlink(filepath.Dir(deepDetachedWT), shallowParentLink); err == nil {
+		symlinkedWT := filepath.Join(shallowParentLink, "issue-55")
+		symlinkedNested := filepath.Join(symlinkedWT, "testdata", "issue-1")
+		for _, symCwd := range []string{symlinkedWT, symlinkedNested} {
+			if got := hook.DetectRole(hook.Payload{Cwd: symCwd}); got != hook.RoleVerifyReadonly {
+				t.Fatalf("symlinked cwd %q with relative gitdir: got %q, want %q", symCwd, got, hook.RoleVerifyReadonly)
+			}
+			if d := hook.Evaluate(makeToolPayload("edit_file", map[string]any{"Path": filepath.Join(symCwd, "a.go")}, symCwd, ""), hook.DefaultExemptLabels); d.Decision != "deny" {
+				t.Fatalf("expected edit_file denied via symlinked cwd %q, got %+v", symCwd, d)
+			}
+		}
+	}
+	if err := os.Symlink(deepDetachedWT, directWTLink); err == nil {
+		if got := hook.DetectRole(hook.Payload{Cwd: directWTLink}); got != hook.RoleVerifyReadonly {
+			t.Fatalf("direct symlink shortcut %q to detached worktree: got %q, want %q", directWTLink, got, hook.RoleVerifyReadonly)
+		}
+	}
+
+	// 4. Existing malformed/unreadable `.git` or missing/empty/malformed `HEAD` fails closed to RoleVerifyReadonly.
+	malformedGitWT := filepath.Join(tmpDir, "andon-worktrees", "issue-60")
+	emptyGitdirWT := filepath.Join(tmpDir, "andon-worktrees", "issue-61")
+	missingHeadWT := filepath.Join(tmpDir, "andon-worktrees", "issue-62")
+	emptyHeadWT := filepath.Join(tmpDir, "andon-worktrees", "issue-63")
+	emptyRefWT := filepath.Join(tmpDir, "andon-worktrees", "issue-64")
+	for _, d := range []string{malformedGitWT, emptyGitdirWT, filepath.Join(missingHeadWT, ".git"), filepath.Join(emptyHeadWT, ".git"), filepath.Join(emptyRefWT, ".git")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(malformedGitWT, ".git"), []byte("not-a-valid-gitdir-pointer\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyGitdirWT, ".git"), []byte("gitdir:   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyHeadWT, ".git", "HEAD"), []byte("   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(emptyRefWT, ".git", "HEAD"), []byte("ref:   \n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	failClosedCases := []struct {
+		name string
+		cwd  string
+	}{
+		{"malformed .git file", malformedGitWT},
+		{"empty gitdir target", emptyGitdirWT},
+		{"missing HEAD in .git dir", missingHeadWT},
+		{"empty HEAD file", emptyHeadWT},
+		{"empty symbolic ref target", emptyRefWT},
+	}
+	for _, tc := range failClosedCases {
+		t.Run("fail_closed/"+tc.name, func(t *testing.T) {
+			if got := hook.DetectRole(hook.Payload{Cwd: tc.cwd}); got != hook.RoleVerifyReadonly {
+				t.Fatalf("%s (%q): got %q, want %q", tc.name, tc.cwd, got, hook.RoleVerifyReadonly)
+			}
+		})
+	}
+
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		unreadableGitWT := filepath.Join(tmpDir, "andon-worktrees", "issue-65")
+		if err := os.MkdirAll(unreadableGitWT, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		gitFile := filepath.Join(unreadableGitWT, ".git")
+		if err := os.WriteFile(gitFile, []byte("gitdir: /nonexistent\n"), 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(gitFile, 0o644) })
+		if got := hook.DetectRole(hook.Payload{Cwd: unreadableGitWT}); got != hook.RoleVerifyReadonly {
+			t.Fatalf("unreadable .git file: got %q, want %q", got, hook.RoleVerifyReadonly)
+		}
 	}
 }
 

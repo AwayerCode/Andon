@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -426,6 +427,34 @@ func classifyVerifyWorkspaceModeWindow(rest string, checkTruncated bool) (role R
 	return RoleVerifyReadonly, false, false, false
 }
 
+func buildSegmentRoot(normalized string, parts []string, idx int) string {
+	wtRoot := strings.Join(parts[:idx+1], "/")
+	if strings.HasPrefix(normalized, "/") && !strings.HasPrefix(wtRoot, "/") {
+		wtRoot = "/" + wtRoot
+	}
+	return filepath.FromSlash(wtRoot)
+}
+
+func scanExistingGitWorktreeInSegments(normalized string, parts []string) (Role, bool) {
+	// Prefer an enclosing `andon-worktrees/issue-<N>` `.git` worktree root first (outermost to innermost)
+	// so nested subdirectories like `testdata/issue-1` (even with fixture `.git`) cannot override it.
+	for i := 1; i < len(parts); i++ {
+		if parts[i-1] == "andon-worktrees" && taskWorktreeSegmentRe.MatchString(parts[i]) {
+			if role, ok := classifyExistingGitWorktree(buildSegmentRoot(normalized, parts, i)); ok {
+				return role, true
+			}
+		}
+	}
+	for i := 0; i < len(parts); i++ {
+		if taskWorktreeSegmentRe.MatchString(parts[i]) {
+			if role, ok := classifyExistingGitWorktree(buildSegmentRoot(normalized, parts, i)); ok {
+				return role, true
+			}
+		}
+	}
+	return "", false
+}
+
 func detectRoleFromCwd(cwd string) (Role, bool) {
 	trimmed := strings.TrimSpace(cwd)
 	if trimmed == "" {
@@ -434,59 +463,82 @@ func detectRoleFromCwd(cwd string) (Role, bool) {
 	normalized := strings.ReplaceAll(trimmed, "\\", "/")
 	parts := strings.Split(normalized, "/")
 
-	for i := len(parts) - 1; i >= 0; i-- {
-		if taskWorktreeSegmentRe.MatchString(parts[i]) {
-			wtRoot := strings.Join(parts[:i+1], "/")
-			if strings.HasPrefix(normalized, "/") && !strings.HasPrefix(wtRoot, "/") {
-				wtRoot = "/" + wtRoot
+	// 1. Resolve real `.git`-bearing `issue-<N>` worktree roots first (on raw cwd and canonicalized cwd).
+	if role, ok := scanExistingGitWorktreeInSegments(normalized, parts); ok {
+		return role, true
+	}
+	osCwd := filepath.FromSlash(normalized)
+	if absCwd, err := filepath.Abs(osCwd); err == nil {
+		canonNorm := filepath.ToSlash(canonicalizePath(absCwd))
+		if canonNorm != "" && canonNorm != normalized {
+			canonParts := strings.Split(canonNorm, "/")
+			if role, ok := scanExistingGitWorktreeInSegments(canonNorm, canonParts); ok {
+				return role, true
 			}
-			if isDetachedGitHead(filepath.FromSlash(wtRoot)) {
-				return RoleVerifyReadonly, true
-			}
+		}
+	}
+
+	// 2. Synthetic `.git`-less fallback ONLY when directly under `andon-worktrees/issue-<N>`,
+	// so ordinary repository subdirectories like `/repo/docs/issue-1` stay RoleCoordinator.
+	for i := len(parts) - 1; i >= 1; i-- {
+		if parts[i-1] == "andon-worktrees" && taskWorktreeSegmentRe.MatchString(parts[i]) {
 			return RoleImplement, true
 		}
 	}
 	return "", false
 }
 
-// isDetachedGitHead inspects `<wtRoot>/.git` (regular `gitdir:` file or `.git/` directory)
-// with zero subprocesses and returns true when HEAD is detached (raw commit OID rather than `ref:`).
-func isDetachedGitHead(wtRoot string) bool {
+// classifyExistingGitWorktree inspects `<wtRoot>/.git` (regular `gitdir:` file or `.git/` directory)
+// with zero subprocesses after canonicalizing `wtRoot` so symlinked CWDs + relative `gitdir:` paths
+// resolve accurately. Returns (_, false) only when `<wtRoot>/.git` does not exist; once `.git` exists
+// on disk, fails closed to RoleVerifyReadonly unless HEAD is positively read as `ref: <non-empty>`.
+func classifyExistingGitWorktree(wtRoot string) (Role, bool) {
 	if wtRoot == "" {
-		return false
+		return "", false
 	}
-	gitEntry := filepath.Join(wtRoot, ".git")
+	if absRoot, err := filepath.Abs(wtRoot); err == nil {
+		wtRoot = absRoot
+	}
+	canonRoot := canonicalizePath(wtRoot)
+	gitEntry := filepath.Join(canonRoot, ".git")
+	if _, lstatErr := os.Lstat(gitEntry); errors.Is(lstatErr, os.ErrNotExist) {
+		return "", false
+	}
+
 	info, err := os.Stat(gitEntry)
 	if err != nil {
-		return false
+		return RoleVerifyReadonly, true
 	}
 	gitDir := gitEntry
 	if !info.IsDir() {
+		if !info.Mode().IsRegular() {
+			return RoleVerifyReadonly, true
+		}
 		raw, err := os.ReadFile(gitEntry)
 		if err != nil {
-			return false
+			return RoleVerifyReadonly, true
 		}
 		line := strings.TrimSpace(string(raw))
 		if !strings.HasPrefix(line, "gitdir:") {
-			return false
+			return RoleVerifyReadonly, true
 		}
 		gitDir = strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
 		if gitDir == "" {
-			return false
+			return RoleVerifyReadonly, true
 		}
 		gitDir = filepath.FromSlash(gitDir)
 		if !filepath.IsAbs(gitDir) {
-			gitDir = filepath.Join(wtRoot, gitDir)
+			gitDir = filepath.Join(canonRoot, gitDir)
 		}
-		gitDir = filepath.Clean(gitDir)
+		gitDir = canonicalizePath(gitDir)
 	}
 	headRaw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
 	if err != nil {
-		return false
+		return RoleVerifyReadonly, true
 	}
 	headLine := strings.TrimSpace(string(headRaw))
-	if headLine == "" || strings.HasPrefix(headLine, "ref:") {
-		return false
+	if strings.HasPrefix(headLine, "ref:") && strings.TrimSpace(strings.TrimPrefix(headLine, "ref:")) != "" {
+		return RoleImplement, true
 	}
-	return true
+	return RoleVerifyReadonly, true
 }
