@@ -438,3 +438,68 @@ func TestPipelineDependsOn_ZeroExtraAPICallsAndStatusJSON(t *testing.T) {
 		t.Fatalf("expected strictly 4 gh list calls across 2 scans (zero extra per-task API calls), got %d: %v", len(ghCalls), ghCalls)
 	}
 }
+
+func TestPipelineDependsOn_MultiSCCAndDenseCycles(t *testing.T) {
+	t.Run("multiple_disjoint_cycles_bridge_and_downstream", func(t *testing.T) {
+		// SCC1: #1 <-> #2
+		// Acyclic bridge: #3 -> #1 (waiting, NOT in cycle)
+		// SCC2: #4 -> #5 -> #6 -> #4, plus #4 -> #3 (edge exiting SCC2 to SCC1/bridge)
+		// Acyclic downstream: #7 -> #6 (waiting, NOT in cycle)
+		issues := []github.IssueSummary{
+			makeIssueSummary(t, 7, "Downstream 7", testIssueContractBodyWithDeps("[6]", "source/n7"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 6, "SCC2 6", testIssueContractBodyWithDeps("[4]", "source/n6"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 5, "SCC2 5", testIssueContractBodyWithDeps("[6]", "source/n5"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 4, "SCC2 4", testIssueContractBodyWithDeps("[3, 5]", "source/n4"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 3, "Bridge 3", testIssueContractBodyWithDeps("[1]", "source/n3"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 2, "SCC1 2", testIssueContractBodyWithDeps("[1]", "source/n2"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 1, "SCC1 1", testIssueContractBodyWithDeps("[2]", "source/n1"), "OPEN", "state:ready", "stage:implement"),
+		}
+		snap := pipeline.EvaluateSnapshot(nil, issues, nil, pipeline.ScanOptions{})
+
+		for _, num := range []int{1, 2, 4, 5, 6} {
+			tk := testFindTask(t, snap, num)
+			if tk.PendingAction != pipeline.PendingActionBlock || !strings.HasPrefix(tk.BlockReason, "dependency cycle detected:") {
+				t.Fatalf("expected cyclic node #%d blocked with cycle path, got %+v", num, tk)
+			}
+		}
+		for _, num := range []int{3, 7} {
+			tk := testFindTask(t, snap, num)
+			if tk.PendingAction != pipeline.PendingActionNone || tk.SchedulerStatus != pipeline.SchedulerWaiting {
+				t.Fatalf("expected acyclic dependent #%d waiting (not blocked as cycle), got %+v", num, tk)
+			}
+		}
+	})
+
+	t.Run("hub_and_spokes_dense_scc_elementary_cycles", func(t *testing.T) {
+		const nSpokes = 40
+		allSpokes := make([]string, 0, nSpokes)
+		issues := make([]github.IssueSummary, 0, nSpokes+1)
+		for i := 2; i <= nSpokes+1; i++ {
+			allSpokes = append(allSpokes, strings.TrimSpace(jsonInt(i)))
+			issues = append(issues, makeIssueSummary(t, i, "Spoke", testIssueContractBodyWithDeps("[1]", "source/s"+jsonInt(i)), "OPEN", "state:ready", "stage:implement"))
+		}
+		issues = append(issues, makeIssueSummary(t, 1, "Hub", testIssueContractBodyWithDeps("["+strings.Join(allSpokes, ",")+"]", "source/hub"), "OPEN", "state:ready", "stage:implement"))
+
+		snap := pipeline.EvaluateSnapshot(nil, issues, nil, pipeline.ScanOptions{})
+		for i := 1; i <= nSpokes+1; i++ {
+			tk := testFindTask(t, snap, i)
+			if tk.PendingAction != pipeline.PendingActionBlock || !strings.HasPrefix(tk.BlockReason, "dependency cycle detected: #") {
+				t.Fatalf("expected hub/spoke node #%d flagged cycle, got %+v", i, tk)
+			}
+			// Verify cycle starts and ends with #<i_num> and has no duplicate intermediate nodes.
+			rawPath := strings.TrimPrefix(tk.BlockReason, "dependency cycle detected: ")
+			parts := strings.Split(rawPath, " -> ")
+			wantEnd := "#" + jsonInt(i)
+			if len(parts) < 3 || parts[0] != wantEnd || parts[len(parts)-1] != wantEnd {
+				t.Fatalf("invalid cycle endpoints for #%d: %q", i, tk.BlockReason)
+			}
+			seen := make(map[string]bool, len(parts))
+			for _, p := range parts[:len(parts)-1] {
+				if seen[p] {
+					t.Fatalf("non-elementary cycle for #%d: %q", i, tk.BlockReason)
+				}
+				seen[p] = true
+			}
+		}
+	})
+}

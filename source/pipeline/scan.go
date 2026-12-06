@@ -119,7 +119,11 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 	}
 
 	// Map open PRs to linked Issue numbers via the PR top YAML `issue` field.
-	prsByIssue := make(map[int][]github.PRSummary)
+	type linkedPR struct {
+		summary github.PRSummary
+		fields  map[string]any
+	}
+	prsByIssue := make(map[int][]linkedPR)
 	for _, p := range prs {
 		if st := strings.ToUpper(strings.TrimSpace(p.State)); st != "" && st != "OPEN" {
 			continue
@@ -129,7 +133,10 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			continue
 		}
 		if issueNum, ok := shared.ExtractLinkedIssueNumber(fields); ok {
-			prsByIssue[issueNum] = append(prsByIssue[issueNum], p)
+			prsByIssue[issueNum] = append(prsByIssue[issueNum], linkedPR{
+				summary: p,
+				fields:  fields,
+			})
 		}
 	}
 
@@ -188,20 +195,38 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			task.DependsOn, dependsOnErr = ExtractDependsOn(issueFields, iss.Number)
 		}
 
-		linkedPRs := prsByIssue[iss.Number]
+		linkedEntries := prsByIssue[iss.Number]
+		var linkedPRs []github.PRSummary
+		if len(linkedEntries) > 0 {
+			linkedPRs = make([]github.PRSummary, len(linkedEntries))
+			for i, entry := range linkedEntries {
+				linkedPRs[i] = entry.summary
+			}
+		}
 		task.OpenPRCount = len(linkedPRs)
-		if len(linkedPRs) == 1 {
-			p := linkedPRs[0]
+		var (
+			singlePRFacts           *prFacts
+			singlePRContractChecked bool
+			singlePRContractErr     error
+		)
+		if len(linkedEntries) == 1 {
+			p := linkedEntries[0].summary
 			task.PRNumber = p.Number
 			task.PRTitle = p.Title
 			task.PRURL = p.URL
 			task.PRHeadRef = p.HeadRefName
 			task.PRHeadOID = p.HeadRefOID
 			task.PRIsDraft = p.IsDraft
-			task.CISummary = github.FormatCIChecksSummary(p.StatusCheckRollup)
-			task.ReviewRounds = countRequestChangesRounds(p.Reviews, p.Comments)
-		} else if len(linkedPRs) > 1 {
-			snap.Warnings = append(snap.Warnings, fmt.Sprintf("%d open PRs linked to Issue #%d", len(linkedPRs), iss.Number))
+			facts := inspectPRFacts(p)
+			singlePRFacts = &facts
+			task.CISummary = formatCIChecksSummaryFromResult(p.StatusCheckRollup, facts.ci)
+			task.ReviewRounds = facts.rounds
+			if !isPRExempt(cfg, p) {
+				singlePRContractErr = validateRequiredContractFields(linkedEntries[0].fields, prRequiredKeys, "PR")
+			}
+			singlePRContractChecked = true
+		} else if len(linkedEntries) > 1 {
+			snap.Warnings = append(snap.Warnings, fmt.Sprintf("%d open PRs linked to Issue #%d", len(linkedEntries), iss.Number))
 		}
 
 		// Gate 1: Label integrity (missing dimension, duplicate labels, unknown label, terminal mismatch).
@@ -228,7 +253,7 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 		if task.Stage == StageDone {
 			evaluateDoneStage(&task, iss, linkedPRs)
 		} else if st, ok := pipe.Stage(task.Stage); ok {
-			res := st.Evaluate(StageEvalInput{
+			evalIn := StageEvalInput{
 				Task:             task,
 				Issue:            iss,
 				IssueContractErr: issueContractErr,
@@ -238,7 +263,16 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 				TargetBranch:     targetBranch,
 				MaxRounds:        maxRounds,
 				AutoClose:        autoClose,
-			})
+			}
+			var res StageEvalResult
+			switch st.(type) {
+			case ImplementStage, *ImplementStage:
+				res = evaluateImplementStage(evalIn, singlePRFacts, singlePRContractChecked, singlePRContractErr)
+			case VerifyStage, *VerifyStage:
+				res = evaluateVerifyStage(evalIn, singlePRFacts, singlePRContractChecked, singlePRContractErr)
+			default:
+				res = st.Evaluate(evalIn)
+			}
 			applyStageEvalResult(&task, res)
 		} else {
 			markBlocked(&task, fmt.Sprintf("unknown stage %q", task.Stage))
@@ -320,29 +354,263 @@ func markBlocked(task *Task, reason string) {
 	task.PendingAction = PendingActionBlock
 }
 
-// applyDependsOn performs deterministic DFS cycle detection across open enrolled tasks'
-// depends_on edges and holds active tasks whose prerequisite issues are still OPEN.
+// applyDependsOn performs O(V + E) single-pass Tarjan SCC cycle detection across open
+// enrolled tasks' depends_on edges and holds active tasks whose prerequisite issues are still OPEN.
 func applyDependsOn(tasks []Task, openIssueSet map[int]bool) {
 	if len(tasks) == 0 {
 		return
 	}
 
-	adj := make(map[int][]int, len(tasks))
+	nodeIdx := make(map[int]int, len(tasks))
+	nodes := make([]int, 0, len(tasks))
+	depsByNode := make([][]int, 0, len(tasks))
 	for _, t := range tasks {
 		if !openIssueSet[t.IssueNumber] || len(t.DependsOn) == 0 {
 			continue
 		}
-		adj[t.IssueNumber] = t.DependsOn
-	}
-
-	for i := range tasks {
-		t := &tasks[i]
-		if !openIssueSet[t.IssueNumber] || len(t.DependsOn) == 0 {
+		if idx, exists := nodeIdx[t.IssueNumber]; exists {
+			depsByNode[idx] = t.DependsOn
 			continue
 		}
-		if cycle := findDependencyCycle(t.IssueNumber, adj); len(cycle) > 0 {
-			if t.State != StateBlocked && t.PendingAction != PendingActionBlock {
-				markBlocked(t, formatCyclePath(cycle))
+		nodeIdx[t.IssueNumber] = len(nodes)
+		nodes = append(nodes, t.IssueNumber)
+		depsByNode = append(depsByNode, t.DependsOn)
+	}
+
+	vCount := len(nodes)
+	if vCount > 0 {
+		// Sort graph nodes by ascending IssueNumber for deterministic Tarjan traversal regardless of input order.
+		order := make([]int, vCount)
+		for i := range order {
+			order[i] = i
+		}
+		sort.Slice(order, func(i, j int) bool {
+			return nodes[order[i]] < nodes[order[j]]
+		})
+		sortedNodes := make([]int, vCount)
+		sortedDeps := make([][]int, vCount)
+		for newIdx, oldIdx := range order {
+			sortedNodes[newIdx] = nodes[oldIdx]
+			sortedDeps[newIdx] = depsByNode[oldIdx]
+			nodeIdx[nodes[oldIdx]] = newIdx
+		}
+		nodes = sortedNodes
+
+		adj := make([][]int, vCount)
+		hasSelfLoop := make([]bool, vCount)
+		for u := 0; u < vCount; u++ {
+			deps := sortedDeps[u]
+			edges := make([]int, 0, len(deps))
+			for _, dep := range deps {
+				if dep == nodes[u] {
+					hasSelfLoop[u] = true
+					continue
+				}
+				if v, ok := nodeIdx[dep]; ok {
+					edges = append(edges, v)
+				}
+			}
+			adj[u] = edges
+		}
+
+		// Iterative Tarjan Strongly Connected Components in O(V + E).
+		type tarjanFrame struct {
+			u       int
+			edgeIdx int
+		}
+		index := make([]int, vCount)
+		lowlink := make([]int, vCount)
+		onStack := make([]bool, vCount)
+		stack := make([]int, 0, vCount)
+		callStack := make([]tarjanFrame, 0, 32)
+		nextIndex := 1
+
+		sccID := make([]int, vCount)
+		var cyclicSCCs [][]int
+		var selfLoopNodes []int
+
+		for start := 0; start < vCount; start++ {
+			if index[start] != 0 {
+				continue
+			}
+			index[start] = nextIndex
+			lowlink[start] = nextIndex
+			nextIndex++
+			onStack[start] = true
+			stack = append(stack, start)
+			callStack = append(callStack, tarjanFrame{u: start, edgeIdx: 0})
+
+			for len(callStack) > 0 {
+				top := &callStack[len(callStack)-1]
+				u := top.u
+				if top.edgeIdx < len(adj[u]) {
+					v := adj[u][top.edgeIdx]
+					top.edgeIdx++
+					if index[v] == 0 {
+						index[v] = nextIndex
+						lowlink[v] = nextIndex
+						nextIndex++
+						onStack[v] = true
+						stack = append(stack, v)
+						callStack = append(callStack, tarjanFrame{u: v, edgeIdx: 0})
+					} else if onStack[v] && index[v] < lowlink[u] {
+						lowlink[u] = index[v]
+					}
+					continue
+				}
+
+				callStack = callStack[:len(callStack)-1]
+				if len(callStack) > 0 {
+					parent := callStack[len(callStack)-1].u
+					if lowlink[u] < lowlink[parent] {
+						lowlink[parent] = lowlink[u]
+					}
+				}
+
+				if lowlink[u] == index[u] {
+					var scc []int
+					for {
+						w := stack[len(stack)-1]
+						stack = stack[:len(stack)-1]
+						onStack[w] = false
+						scc = append(scc, w)
+						if w == u {
+							break
+						}
+					}
+					if len(scc) > 1 {
+						id := len(cyclicSCCs) + 1
+						for _, w := range scc {
+							sccID[w] = id
+						}
+						cyclicSCCs = append(cyclicSCCs, scc)
+					} else if len(scc) == 1 && hasSelfLoop[scc[0]] {
+						selfLoopNodes = append(selfLoopNodes, scc[0])
+					}
+				}
+			}
+		}
+
+		cycleReasons := make([]string, vCount)
+		for _, u := range selfLoopNodes {
+			cycleReasons[u] = formatCyclePath([]int{nodes[u], nodes[u]})
+		}
+
+		if len(cyclicSCCs) > 0 {
+			revAdj := make([][]int, vCount)
+			for _, scc := range cyclicSCCs {
+				for _, u := range scc {
+					id := sccID[u]
+					for _, v := range adj[u] {
+						if sccID[v] == id {
+							revAdj[v] = append(revAdj[v], u)
+						}
+					}
+				}
+			}
+
+			fwdParent := make([]int, vCount)
+			revNext := make([]int, vCount)
+			visited := make([]int, vCount)
+			mark := make([]int, vCount)
+			visitStamp := 0
+			markStamp := 0
+			var queue []int
+			var cycleIssues []int
+			var suffix []int
+
+			for sccIdx, scc := range cyclicSCCs {
+				id := sccIdx + 1
+				sort.Ints(scc)
+				root := scc[0]
+				for _, w := range scc {
+					fwdParent[w] = -1
+					revNext[w] = -1
+				}
+
+				// Forward BFS from root within the SCC -> shortest path from root to every node.
+				visitStamp++
+				visited[root] = visitStamp
+				queue = append(queue[:0], root)
+				for head := 0; head < len(queue); head++ {
+					u := queue[head]
+					for _, v := range adj[u] {
+						if sccID[v] == id && visited[v] != visitStamp {
+							visited[v] = visitStamp
+							fwdParent[v] = u
+							queue = append(queue, v)
+						}
+					}
+				}
+
+				// Reverse BFS from root within the SCC -> shortest path from every node to root.
+				visitStamp++
+				visited[root] = visitStamp
+				queue = append(queue[:0], root)
+				for head := 0; head < len(queue); head++ {
+					v := queue[head]
+					for _, u := range revAdj[v] {
+						if sccID[u] == id && visited[u] != visitStamp {
+							visited[u] = visitStamp
+							revNext[u] = v
+							queue = append(queue, u)
+						}
+					}
+				}
+
+				// Extract an elementary deterministic cycle starting/ending at each node in the SCC.
+				for _, u := range scc {
+					cycleIssues = cycleIssues[:0]
+					if u == root {
+						cycleIssues = append(cycleIssues, nodes[root])
+						firstNext := -1
+						for _, w := range adj[root] {
+							if sccID[w] == id {
+								firstNext = w
+								break
+							}
+						}
+						for cur := firstNext; cur != -1; cur = revNext[cur] {
+							cycleIssues = append(cycleIssues, nodes[cur])
+						}
+					} else {
+						markStamp++
+						for x := u; x != -1; x = fwdParent[x] {
+							mark[x] = markStamp
+						}
+						cycleIssues = append(cycleIssues, nodes[u])
+						meet := revNext[u]
+						for meet != -1 && mark[meet] != markStamp {
+							cycleIssues = append(cycleIssues, nodes[meet])
+							meet = revNext[meet]
+						}
+						if meet != -1 {
+							cycleIssues = append(cycleIssues, nodes[meet])
+							suffix = suffix[:0]
+							for x := u; x != meet && x != -1; x = fwdParent[x] {
+								suffix = append(suffix, nodes[x])
+							}
+							for k := len(suffix) - 1; k >= 0; k-- {
+								cycleIssues = append(cycleIssues, suffix[k])
+							}
+						}
+					}
+					if len(cycleIssues) >= 2 {
+						cycleReasons[u] = formatCyclePath(cycleIssues)
+					}
+				}
+			}
+		}
+
+		for i := range tasks {
+			t := &tasks[i]
+			if !openIssueSet[t.IssueNumber] || len(t.DependsOn) == 0 {
+				continue
+			}
+			if u, ok := nodeIdx[t.IssueNumber]; ok && cycleReasons[u] != "" {
+				if t.State != StateBlocked && t.PendingAction != PendingActionBlock {
+					markBlocked(t, cycleReasons[u])
+				}
 			}
 		}
 	}
@@ -367,39 +635,6 @@ func applyDependsOn(tasks []Task, openIssueSet map[int]bool) {
 			t.Detail = t.WaitReason
 		}
 	}
-}
-
-func findDependencyCycle(start int, adj map[int][]int) []int {
-	visited := make(map[int]bool)
-	path := []int{start}
-
-	var dfs func(u int) []int
-	dfs = func(u int) []int {
-		for _, next := range adj[u] {
-			if next == start {
-				cycle := make([]int, len(path)+1)
-				copy(cycle, path)
-				cycle[len(path)] = start
-				return cycle
-			}
-			if visited[next] {
-				continue
-			}
-			if len(adj[next]) == 0 {
-				visited[next] = true
-				continue
-			}
-			visited[next] = true
-			path = append(path, next)
-			if cycle := dfs(next); cycle != nil {
-				return cycle
-			}
-			path = path[:len(path)-1]
-		}
-		return nil
-	}
-
-	return dfs(start)
 }
 
 func formatCyclePath(cycle []int) string {
@@ -462,7 +697,7 @@ func inspectPRFacts(p github.PRSummary) prFacts {
 
 	hasMergeConflict := strings.EqualFold(strings.TrimSpace(p.Mergeable), "CONFLICTING") ||
 		strings.EqualFold(strings.TrimSpace(p.MergeStateStatus), "DIRTY")
-	approved, _ := github.EvaluateReviewApproval(p.HeadRefOID, p.ReviewDecision, p.Reviews, p.Comments)
+	approved := evaluateReviewApprovalFromTimeline(p.HeadRefOID, p.ReviewDecision, timeline)
 	ci := github.EvaluateCIChecks(p.StatusCheckRollup)
 	headOID := strings.TrimSpace(p.HeadRefOID)
 	requestChangesOnHead := latestVerdict == "REQUEST_CHANGES" &&
@@ -478,14 +713,79 @@ func inspectPRFacts(p github.PRSummary) prFacts {
 	}
 }
 
-func countRequestChangesRounds(reviews, comments []github.ReviewRecord) int {
-	rounds := 0
-	for _, entry := range github.BuildReviewTimeline(reviews, comments) {
-		if entry.Verdict == "REQUEST_CHANGES" {
-			rounds++
+func evaluateReviewApprovalFromTimeline(headRefOID, reviewDecision string, timeline []github.ReviewTimelineEntry) bool {
+	if strings.EqualFold(strings.TrimSpace(reviewDecision), "CHANGES_REQUESTED") {
+		return false
+	}
+	if len(timeline) == 0 {
+		return false
+	}
+	latest := timeline[len(timeline)-1]
+	if latest.Verdict != "APPROVE" || !latest.FromReview {
+		return false
+	}
+	headRefOID = strings.TrimSpace(headRefOID)
+	if headRefOID != "" {
+		if latest.CommitOID == "" || latest.CommitOID != headRefOID {
+			return false
 		}
 	}
-	return rounds
+	return true
+}
+
+func formatCIChecksSummaryFromResult(checks []github.StatusCheckRecord, res github.CICheckResult) string {
+	if len(checks) == 0 {
+		return "no CI check records"
+	}
+	var parts []string
+	if len(res.Passed) > 0 {
+		parts = append(parts, fmt.Sprintf("passed(%d): %s", len(res.Passed), strings.Join(res.Passed, ", ")))
+	}
+	if len(res.Pending) > 0 {
+		parts = append(parts, fmt.Sprintf("pending(%d): %s", len(res.Pending), strings.Join(res.Pending, ", ")))
+	}
+	if len(res.Failed) > 0 {
+		parts = append(parts, fmt.Sprintf("failed(%d): %s", len(res.Failed), strings.Join(res.Failed, ", ")))
+	}
+	return strings.Join(parts, " | ")
+}
+
+func validateRequiredContractFields(fields map[string]any, requiredKeys []string, kind string) error {
+	var missing []string
+	for _, key := range requiredKeys {
+		val, exists := fields[key]
+		if !exists || isEmptyContractValue(val) {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("%s top YAML contract has missing or empty required fields: %s.", kind, strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func isEmptyContractValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x) == ""
+	case []any:
+		if len(x) == 0 {
+			return true
+		}
+		for _, item := range x {
+			if !isEmptyContractValue(item) {
+				return false
+			}
+		}
+		return true
+	case map[string]any:
+		return len(x) == 0
+	default:
+		return strings.TrimSpace(fmt.Sprint(v)) == ""
+	}
 }
 
 func formatReworkDetail(facts prFacts, p github.PRSummary, targetBranch string, maxRounds int) string {

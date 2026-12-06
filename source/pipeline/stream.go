@@ -15,7 +15,10 @@ import (
 	"time"
 )
 
-const maxLogBufferLines = 1000
+const (
+	maxLogBufferLines      = 1000
+	maxRetainedWriterBufCap = 64 * 1024
+)
 
 var uuidPattern = regexp.MustCompile(`[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}`)
 
@@ -29,7 +32,9 @@ type SubagentRef struct {
 // along with any sub-agent conversations spawned during execution.
 type LogBuffer struct {
 	mu           sync.Mutex
-	lines        []string
+	lines        [maxLogBufferLines]string
+	head         int
+	count        int
 	subagents    []SubagentRef
 	lastActivity atomic.Int64
 }
@@ -55,17 +60,20 @@ func (l *LogBuffer) LastActivity() time.Time {
 	return time.Unix(0, ns)
 }
 
-// Append adds a line to the ring buffer, keeping at most maxLogBufferLines entries.
+// Append adds a line to the circular ring buffer in O(1), keeping at most maxLogBufferLines entries.
 func (l *LogBuffer) Append(line string) {
 	if l == nil {
 		return
 	}
-	l.mu.Lock()
 	trimmed := strings.TrimRight(line, "\r\n")
-	if len(l.lines) >= maxLogBufferLines {
-		l.lines = append(l.lines[1:], trimmed)
+	l.mu.Lock()
+	if l.count < maxLogBufferLines {
+		idx := (l.head + l.count) % maxLogBufferLines
+		l.lines[idx] = trimmed
+		l.count++
 	} else {
-		l.lines = append(l.lines, trimmed)
+		l.lines[l.head] = trimmed
+		l.head = (l.head + 1) % maxLogBufferLines
 	}
 	l.mu.Unlock()
 	l.TouchActivity()
@@ -78,9 +86,35 @@ func (l *LogBuffer) Lines() []string {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	out := make([]string, len(l.lines))
-	copy(out, l.lines)
+	out := make([]string, l.count)
+	if l.count == 0 {
+		return out
+	}
+	first := maxLogBufferLines - l.head
+	if first >= l.count {
+		copy(out, l.lines[l.head:l.head+l.count])
+	} else {
+		copy(out, l.lines[l.head:])
+		copy(out[first:], l.lines[:l.count-first])
+	}
 	return out
+}
+
+// LastNonEmptyLine returns the most recent non-whitespace line in O(1) amortized time
+// without allocating a snapshot copy of the ring buffer.
+func (l *LogBuffer) LastNonEmptyLine() string {
+	if l == nil {
+		return ""
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for i := l.count - 1; i >= 0; i-- {
+		idx := (l.head + i) % maxLogBufferLines
+		if s := strings.TrimSpace(l.lines[idx]); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 // AddSubagent records a spawned sub-agent conversation ID and optional role.
@@ -144,6 +178,216 @@ func (l *LogBuffer) ClearSubagents() {
 	l.subagents = nil
 }
 
+// flexString decodes JSON string values and ignores non-string JSON types (mirroring .(string) assertions).
+type flexString string
+
+func (f *flexString) UnmarshalJSON(data []byte) error {
+	if len(data) >= 2 && data[0] == '"' {
+		var s string
+		if err := json.Unmarshal(data, &s); err != nil {
+			return err
+		}
+		*f = flexString(s)
+		return nil
+	}
+	*f = ""
+	return nil
+}
+
+// flexBool decodes JSON booleans and ignores non-bool JSON types (mirroring .(bool) assertions).
+type flexBool bool
+
+func (f *flexBool) UnmarshalJSON(data []byte) error {
+	*f = flexBool(bytes.Equal(bytes.TrimSpace(data), []byte("true")))
+	return nil
+}
+
+// flexFloat decodes JSON numbers and ignores non-number JSON types (mirroring .(float64) assertions).
+type flexFloat float64
+
+func (f *flexFloat) UnmarshalJSON(data []byte) error {
+	var v float64
+	if err := json.Unmarshal(data, &v); err == nil {
+		*f = flexFloat(v)
+	} else {
+		*f = 0
+	}
+	return nil
+}
+
+// flexOptInt decodes an optional JSON integer and ignores non-number JSON types.
+type flexOptInt struct {
+	Set bool
+	Val int
+}
+
+func (f *flexOptInt) UnmarshalJSON(data []byte) error {
+	var v float64
+	if err := json.Unmarshal(data, &v); err == nil {
+		f.Set = true
+		f.Val = int(v)
+	} else {
+		f.Set = false
+		f.Val = 0
+	}
+	return nil
+}
+
+func decodeJSONObject[T any](raw json.RawMessage) *T {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var out T
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil
+	}
+	return &out
+}
+
+type streamEnvelope struct {
+	Event      flexString      `json:"event"`
+	Type       flexString      `json:"type"`
+	IsError    flexBool        `json:"is_error"`
+	Text       flexString      `json:"text"`
+	Delta      flexString      `json:"delta"`
+	Content    flexString      `json:"content"`
+	Error      flexString      `json:"error"`
+	Init       json.RawMessage `json:"init"`
+	StepUpdate json.RawMessage `json:"step_update"`
+	Result     json.RawMessage `json:"result"`
+	Message    json.RawMessage `json:"message"`
+	Name       flexString      `json:"name"`
+	ToolName   flexString      `json:"tool_name"`
+	Input      json.RawMessage `json:"input"`
+	Args       json.RawMessage `json:"args"`
+	Item       json.RawMessage `json:"item"`
+}
+
+type agyInitPayload struct {
+	Model flexString `json:"model"`
+}
+
+type agyStepUpdatePayload struct {
+	StepType        flexString      `json:"step_type"`
+	State           flexString      `json:"state"`
+	TextDelta       flexString      `json:"text_delta"`
+	ToolName        flexString      `json:"tool_name"`
+	Name            flexString      `json:"name"`
+	DurationSeconds flexFloat       `json:"duration_seconds"`
+	Command         flexString      `json:"command"`
+	CommandLine     flexString      `json:"CommandLine"`
+	Path            flexString      `json:"path"`
+	PathCap         flexString      `json:"Path"`
+	Summary         flexString      `json:"summary"`
+	ToolInfo        json.RawMessage `json:"tool_info"`
+}
+
+type agyToolInfoPayload struct {
+	Parameters json.RawMessage `json:"parameters"`
+	Output     json.RawMessage `json:"output"`
+	Result     json.RawMessage `json:"result"`
+	Stderr     json.RawMessage `json:"stderr"`
+	Error      json.RawMessage `json:"error"`
+}
+
+type toolParamsPayload struct {
+	CommandLine  flexString `json:"CommandLine"`
+	Command      flexString `json:"command"`
+	PathCap      flexString `json:"Path"`
+	TargetFile   flexString `json:"TargetFile"`
+	AbsolutePath flexString `json:"AbsolutePath"`
+	Path         flexString `json:"path"`
+	FilePath     flexString `json:"file_path"`
+	QueryCap     flexString `json:"Query"`
+	PatternCap   flexString `json:"Pattern"`
+	Query        flexString `json:"query"`
+	Pattern      flexString `json:"pattern"`
+	RoleCap      flexString `json:"Role"`
+	Role         flexString `json:"role"`
+	Description  flexString `json:"description"`
+	PromptCap    flexString `json:"Prompt"`
+	Prompt       flexString `json:"prompt"`
+}
+
+type agyResultPayload struct {
+	Status          flexString      `json:"status"`
+	Response        flexString      `json:"response"`
+	Error           flexString      `json:"error"`
+	DurationSeconds flexFloat       `json:"duration_seconds"`
+	Usage           json.RawMessage `json:"usage"`
+}
+
+type agyUsagePayload struct {
+	TotalTokens flexFloat `json:"total_tokens"`
+}
+
+type claudeMessagePayload struct {
+	Content json.RawMessage `json:"content"`
+}
+
+type claudeContentBlock struct {
+	Type     flexString      `json:"type"`
+	Name     flexString      `json:"name"`
+	ToolName flexString      `json:"tool_name"`
+	Input    json.RawMessage `json:"input"`
+	Args     json.RawMessage `json:"args"`
+	Text     flexString      `json:"text"`
+	IsError  flexBool        `json:"is_error"`
+	Content  json.RawMessage `json:"content"`
+}
+
+type codexItemPayload struct {
+	Type             flexString      `json:"type"`
+	Command          flexString      `json:"command"`
+	AggregatedOutput json.RawMessage `json:"aggregated_output"`
+	Output           json.RawMessage `json:"output"`
+	ExitCode         flexOptInt      `json:"exit_code"`
+	Path             flexString      `json:"path"`
+	FilePath         flexString      `json:"file_path"`
+	Text             flexString      `json:"text"`
+	Message          flexString      `json:"message"`
+	Error            flexString      `json:"error"`
+}
+
+func decodeRawJSONString(raw json.RawMessage) string {
+	if len(raw) < 2 || raw[0] != '"' {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+func firstNonEmptyFlex(vals ...flexString) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(string(v)); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func firstNonEmptyRawStrings(raws ...json.RawMessage) string {
+	for _, raw := range raws {
+		if s := decodeRawJSONString(raw); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func firstNonEmptyTrimmed(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
 type logLineWriter struct {
 	mu          sync.Mutex
 	buf         []byte
@@ -183,26 +427,28 @@ func (w *logLineWriter) flushDelta() {
 	}
 }
 
-func (w *logLineWriter) emitLine(raw string) {
+func (w *logLineWriter) emitLineBytes(rawBytes []byte) {
 	if !w.parseStream {
-		w.logs.Append(raw)
+		w.logs.Append(string(rawBytes))
 		return
 	}
 
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	trimmed := bytes.TrimSpace(rawBytes)
+	if len(trimmed) == 0 {
 		return
 	}
 
-	if strings.HasPrefix(trimmed, "{") {
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(trimmed), &obj); err == nil {
-			if agyEv, ok := obj["event"].(string); ok && agyEv == "step_update" {
-				if su, ok := obj["step_update"].(map[string]any); ok {
-					stepType := firstNonEmptyString(su, "step_type")
-					state := firstNonEmptyString(su, "state")
+	if trimmed[0] == '{' {
+		var env streamEnvelope
+		if err := json.Unmarshal(trimmed, &env); err == nil {
+			var su *agyStepUpdatePayload
+			if string(env.Event) == "step_update" {
+				su = decodeJSONObject[agyStepUpdatePayload](env.StepUpdate)
+				if su != nil {
+					stepType := strings.TrimSpace(string(su.StepType))
+					state := strings.TrimSpace(string(su.State))
 					if stepType == "agent_response" {
-						if delta, _ := su["text_delta"].(string); delta != "" {
+						if delta := string(su.TextDelta); delta != "" {
 							w.deltaBuf.WriteString(delta)
 							s := w.deltaBuf.String()
 							if idx := strings.LastIndexByte(s, '\n'); idx >= 0 {
@@ -223,34 +469,41 @@ func (w *logLineWriter) emitLine(raw string) {
 						}
 						return
 					}
-
 					w.trackAgySubagent(su)
 				}
 			}
+
+			w.flushDelta()
+			for _, formatted := range formatStreamEnvelope(&env, su) {
+				w.appendTimestamped(formatted)
+			}
+			return
 		}
 	}
 
 	w.flushDelta()
-	for _, formatted := range FormatStreamLogLine(raw) {
-		w.appendTimestamped(formatted)
-	}
+	w.appendTimestamped(string(rawBytes))
 }
 
-func (w *logLineWriter) trackAgySubagent(su map[string]any) {
-	toolName := firstNonEmptyString(su, "tool_name", "name")
+func (w *logLineWriter) trackAgySubagent(su *agyStepUpdatePayload) {
+	toolName := firstNonEmptyFlex(su.ToolName, su.Name)
 	if toolName != "invoke_subagent" {
 		return
 	}
-	state, _ := su["state"].(string)
+	state := string(su.State)
 	if state == "ERROR" || state == "FAILED" {
 		return
 	}
-	toolInfo, _ := su["tool_info"].(map[string]any)
-	params, _ := toolInfo["parameters"].(map[string]any)
-	if role := firstNonEmptyString(params, "Role", "role"); role != "" {
-		w.lastSubRole = role
+	toolInfo := decodeJSONObject[agyToolInfoPayload](su.ToolInfo)
+	if toolInfo == nil {
+		return
 	}
-	output := firstNonEmptyString(toolInfo, "output", "result")
+	if params := decodeJSONObject[toolParamsPayload](toolInfo.Parameters); params != nil {
+		if role := firstNonEmptyFlex(params.RoleCap, params.Role); role != "" {
+			w.lastSubRole = role
+		}
+	}
+	output := firstNonEmptyRawStrings(toolInfo.Output, toolInfo.Result)
 	if convID := uuidPattern.FindString(output); convID != "" {
 		w.logs.AddSubagent(convID, w.lastSubRole)
 		w.lastSubRole = ""
@@ -265,14 +518,32 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 		w.logs.TouchActivity()
 	}
 	w.buf = append(w.buf, p...)
+	consumed := 0
 	for {
-		idx := bytes.IndexByte(w.buf, '\n')
+		idx := bytes.IndexByte(w.buf[consumed:], '\n')
 		if idx < 0 {
 			break
 		}
-		line := strings.TrimRight(string(w.buf[:idx]), "\r")
-		w.emitLine(line)
-		w.buf = w.buf[idx+1:]
+		lineBytes := bytes.TrimRight(w.buf[consumed:consumed+idx], "\r")
+		w.emitLineBytes(lineBytes)
+		consumed += idx + 1
+	}
+	if consumed > 0 {
+		rem := len(w.buf) - consumed
+		if rem == 0 {
+			if cap(w.buf) > maxRetainedWriterBufCap {
+				w.buf = nil
+			} else {
+				w.buf = w.buf[:0]
+			}
+		} else if cap(w.buf) > maxRetainedWriterBufCap && rem <= maxRetainedWriterBufCap {
+			fresh := make([]byte, rem)
+			copy(fresh, w.buf[consumed:])
+			w.buf = fresh
+		} else {
+			copy(w.buf, w.buf[consumed:])
+			w.buf = w.buf[:rem]
+		}
 	}
 	return len(p), nil
 }
@@ -281,10 +552,38 @@ func (w *logLineWriter) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if len(w.buf) > 0 {
-		w.emitLine(strings.TrimRight(string(w.buf), "\r\n"))
-		w.buf = nil
+		w.emitLineBytes(bytes.TrimRight(w.buf, "\r\n"))
 	}
+	w.buf = nil
 	w.flushDelta()
+}
+
+// StreamLogWriter wraps logLineWriter for external callers/benchmarks to stream
+// JSONL or raw agent output into a LogBuffer.
+type StreamLogWriter struct {
+	inner logLineWriter
+}
+
+// NewStreamLogWriter creates a thread-safe streaming writer backed by logs.
+func NewStreamLogWriter(logs *LogBuffer, parseStream bool) *StreamLogWriter {
+	return &StreamLogWriter{inner: logLineWriter{logs: logs, parseStream: parseStream}}
+}
+
+// Write buffers and parses incoming line-delimited bytes into the underlying LogBuffer.
+func (w *StreamLogWriter) Write(p []byte) (int, error) {
+	return w.inner.Write(p)
+}
+
+// Flush emits any remaining buffered partial line and accumulated agent response delta.
+func (w *StreamLogWriter) Flush() {
+	w.inner.Flush()
+}
+
+// BufferCap returns the current internal line-buffer capacity in bytes.
+func (w *StreamLogWriter) BufferCap() int {
+	w.inner.mu.Lock()
+	defer w.inner.mu.Unlock()
+	return cap(w.inner.buf)
 }
 
 // FormatStreamLogLine extracts concise human-readable progress lines from JSONL events
@@ -298,80 +597,92 @@ func FormatStreamLogLine(raw string) []string {
 	if !strings.HasPrefix(trimmed, "{") {
 		return []string{raw}
 	}
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+	var env streamEnvelope
+	if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
 		return []string{raw}
 	}
+	return formatStreamEnvelope(&env, nil)
+}
 
+func formatStreamEnvelope(env *streamEnvelope, predecodedSU *agyStepUpdatePayload) []string {
 	// Antigravity (`agy --output-format stream-json`) uses top-level `"event": "init" | "step_update" | "result"`.
-	if agyEvent, ok := obj["event"].(string); ok && agyEvent != "" {
-		return extractAgyStreamLines(agyEvent, obj)
+	if agyEvent := string(env.Event); agyEvent != "" {
+		return extractAgyStreamLines(agyEvent, env, predecodedSU)
 	}
 
-	evType, _ := obj["type"].(string)
+	evType := string(env.Type)
 	switch evType {
 	case "assistant":
-		return extractAssistantStreamLines(obj)
+		return extractAssistantStreamLines(env)
 	case "tool_use", "tool_call":
-		if line := formatToolCallEvent(obj); line != "" {
+		if line := formatToolCallEvent(env.Name, env.ToolName, env.Input, env.Args); line != "" {
 			return []string{line}
 		}
 		return nil
 	case "result":
-		if isErr, _ := obj["is_error"].(bool); isErr {
-			if msg := firstNonEmptyString(obj, "result", "error", "message"); msg != "" {
+		resStr := decodeRawJSONString(env.Result)
+		msgStr := decodeRawJSONString(env.Message)
+		if bool(env.IsError) {
+			if msg := firstNonEmptyTrimmed(resStr, string(env.Error), msgStr); msg != "" {
 				return []string{"[error] " + clipLogSnippet(msg, 140)}
 			}
 		}
-		if res := firstNonEmptyString(obj, "result", "text"); res != "" {
+		if res := firstNonEmptyTrimmed(resStr, string(env.Text)); res != "" {
 			return []string{"[done] " + clipLogSnippet(res, 140)}
 		}
 		return nil
 	case "item.started", "item.completed":
-		return extractCodexItemLines(obj)
+		return extractCodexItemLines(evType, decodeJSONObject[codexItemPayload](env.Item))
 	case "error":
-		if msg := firstNonEmptyString(obj, "message", "error"); msg != "" {
+		msgStr := decodeRawJSONString(env.Message)
+		if msg := firstNonEmptyTrimmed(msgStr, string(env.Error)); msg != "" {
 			return []string{"[error] " + clipLogSnippet(msg, 140)}
 		}
 		return nil
 	case "user":
-		return extractClaudeUserToolError(obj)
+		return extractClaudeUserToolError(env.Message)
 	case "system", "thread.started", "turn.started", "turn.completed":
 		return nil
 	default:
-		if text := firstNonEmptyString(obj, "text", "delta", "message"); text != "" {
+		msgStr := decodeRawJSONString(env.Message)
+		if text := firstNonEmptyTrimmed(string(env.Text), string(env.Delta), msgStr); text != "" {
 			return []string{clipLogSnippet(text, 140)}
 		}
 		return nil
 	}
 }
 
-func extractAgyStreamLines(ev string, obj map[string]any) []string {
+func extractAgyStreamLines(ev string, env *streamEnvelope, predecodedSU *agyStepUpdatePayload) []string {
 	switch ev {
 	case "init":
-		if initObj, ok := obj["init"].(map[string]any); ok {
-			if model := firstNonEmptyString(initObj, "model"); model != "" {
+		if initObj := decodeJSONObject[agyInitPayload](env.Init); initObj != nil {
+			if model := strings.TrimSpace(string(initObj.Model)); model != "" {
 				return []string{"[session] model=" + model}
 			}
 		}
 		return nil
 	case "step_update":
-		su, ok := obj["step_update"].(map[string]any)
-		if !ok {
+		su := predecodedSU
+		if su == nil {
+			su = decodeJSONObject[agyStepUpdatePayload](env.StepUpdate)
+		}
+		if su == nil {
 			return nil
 		}
-		stepType := firstNonEmptyString(su, "step_type")
-		state := firstNonEmptyString(su, "state")
+		stepType := strings.TrimSpace(string(su.StepType))
+		state := strings.TrimSpace(string(su.State))
 		if stepType == "user_input" {
 			return nil
 		}
-		if delta := firstNonEmptyString(su, "text_delta"); delta != "" {
+		if delta := strings.TrimSpace(string(su.TextDelta)); delta != "" {
 			return []string{"[agent] " + clipLogSnippet(delta, 140)}
 		}
-		if toolName := firstNonEmptyString(su, "tool_name", "name"); toolName != "" {
-			toolInfo, _ := su["tool_info"].(map[string]any)
-			params, _ := toolInfo["parameters"].(map[string]any)
-
+		if toolName := firstNonEmptyFlex(su.ToolName, su.Name); toolName != "" {
+			toolInfo := decodeJSONObject[agyToolInfoPayload](su.ToolInfo)
+			var params *toolParamsPayload
+			if toolInfo != nil {
+				params = decodeJSONObject[toolParamsPayload](toolInfo.Parameters)
+			}
 			if state == "" || state == "ACTIVE" || state == "RUNNING" {
 				return []string{formatAgyToolStart(toolName, params, su)}
 			}
@@ -385,9 +696,9 @@ func extractAgyStreamLines(ev string, obj map[string]any) []string {
 		}
 		return nil
 	case "result":
-		if resObj, ok := obj["result"].(map[string]any); ok {
-			status := firstNonEmptyString(resObj, "status")
-			resp := firstNonEmptyString(resObj, "response", "error")
+		if resObj := decodeJSONObject[agyResultPayload](env.Result); resObj != nil {
+			status := strings.TrimSpace(string(resObj.Status))
+			resp := firstNonEmptyFlex(resObj.Response, resObj.Error)
 			meta := formatAgyResultMeta(resObj)
 			prefix := "[done]"
 			if status != "" {
@@ -409,52 +720,65 @@ func extractAgyStreamLines(ev string, obj map[string]any) []string {
 	}
 }
 
-func formatAgyToolStart(toolName string, params, su map[string]any) string {
-	switch toolName {
-	case "run_command":
-		if cmd := firstNonEmptyString(params, "CommandLine", "command"); cmd != "" {
-			return "$ " + clipLogSnippet(cmd, 120)
+func formatAgyToolStart(toolName string, params *toolParamsPayload, su *agyStepUpdatePayload) string {
+	if params != nil {
+		switch toolName {
+		case "run_command":
+			if cmd := firstNonEmptyFlex(params.CommandLine, params.Command); cmd != "" {
+				return "$ " + clipLogSnippet(cmd, 120)
+			}
+		case "edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file":
+			if p := firstNonEmptyFlex(params.PathCap, params.TargetFile, params.Path, params.FilePath); p != "" {
+				return "edit " + shortLogPath(p)
+			}
+		case "read_file", "view_file":
+			if p := firstNonEmptyFlex(params.PathCap, params.AbsolutePath, params.Path, params.FilePath); p != "" {
+				return "read " + shortLogPath(p)
+			}
+		case "grep_search", "find_by_name", "search_web":
+			if q := firstNonEmptyFlex(params.QueryCap, params.PatternCap, params.Query, params.Pattern); q != "" {
+				return fmt.Sprintf("search %q", clipLogSnippet(q, 80))
+			}
+		case "invoke_subagent":
+			if role := firstNonEmptyFlex(params.RoleCap, params.Role); role != "" {
+				return fmt.Sprintf("[subagent] spawning %s...", role)
+			}
+			return "[subagent] spawning..."
 		}
-	case "edit_file", "write_file", "replace_file_content", "multi_replace_file_content", "write_to_file":
-		if p := firstNonEmptyString(params, "Path", "TargetFile", "path", "file_path"); p != "" {
-			return "edit " + shortLogPath(p)
+
+		if summary := firstNonEmptyFlex(params.CommandLine, params.Command, params.PathCap, params.Path, params.RoleCap, params.QueryCap, params.Description); summary != "" {
+			return fmt.Sprintf("[tool] %s: %s", toolName, clipLogSnippet(summary, 110))
 		}
-	case "read_file", "view_file":
-		if p := firstNonEmptyString(params, "Path", "AbsolutePath", "path", "file_path"); p != "" {
-			return "read " + shortLogPath(p)
-		}
-	case "grep_search", "find_by_name", "search_web":
-		if q := firstNonEmptyString(params, "Query", "Pattern", "query", "pattern"); q != "" {
-			return fmt.Sprintf("search %q", clipLogSnippet(q, 80))
-		}
-	case "invoke_subagent":
-		if role := firstNonEmptyString(params, "Role", "role"); role != "" {
-			return fmt.Sprintf("[subagent] spawning %s...", role)
-		}
+	} else if toolName == "invoke_subagent" {
 		return "[subagent] spawning..."
 	}
 
-	if summary := firstNonEmptyString(params, "CommandLine", "command", "Path", "path", "Role", "Query", "description"); summary != "" {
-		return fmt.Sprintf("[tool] %s: %s", toolName, clipLogSnippet(summary, 110))
-	}
-	if summary := firstNonEmptyString(su, "command", "CommandLine", "path", "Path", "summary"); summary != "" {
-		return fmt.Sprintf("[tool] %s: %s", toolName, clipLogSnippet(summary, 110))
+	if su != nil {
+		if summary := firstNonEmptyFlex(su.Command, su.CommandLine, su.Path, su.PathCap, su.Summary); summary != "" {
+			return fmt.Sprintf("[tool] %s: %s", toolName, clipLogSnippet(summary, 110))
+		}
 	}
 	return "[tool] " + toolName
 }
 
-func formatAgyToolDone(toolName, state string, su, toolInfo map[string]any) []string {
+func formatAgyToolDone(toolName, state string, su *agyStepUpdatePayload, toolInfo *agyToolInfoPayload) []string {
 	isErr := state == "ERROR" || state == "FAILED"
 	durSuffix := formatDurationSuffix(su)
-	output := firstNonEmptyString(toolInfo, "output", "stderr", "error")
 
 	if toolName == "invoke_subagent" && !isErr {
-		if convID := uuidPattern.FindString(output); convID != "" {
-			return []string{fmt.Sprintf("[subagent] active (%s)%s", convID[:8], durSuffix)}
+		if toolInfo != nil {
+			output := firstNonEmptyRawStrings(toolInfo.Output, toolInfo.Stderr, toolInfo.Error)
+			if convID := uuidPattern.FindString(output); convID != "" {
+				return []string{fmt.Sprintf("[subagent] active (%s)%s", convID[:8], durSuffix)}
+			}
 		}
 	}
 
 	if toolName == "run_command" || isErr {
+		var output string
+		if toolInfo != nil {
+			output = firstNonEmptyRawStrings(toolInfo.Output, toolInfo.Stderr, toolInfo.Error)
+		}
 		var out []string
 		for _, line := range trailingNonEmptyLines(output, 3) {
 			out = append(out, "| "+clipLogSnippet(line, 120))
@@ -469,18 +793,20 @@ func formatAgyToolDone(toolName, state string, su, toolInfo map[string]any) []st
 	return nil
 }
 
-func formatAgyResultMeta(resObj map[string]any) string {
-	var parts []string
-	if dur, ok := resObj["duration_seconds"].(float64); ok && dur > 0 {
-		parts = append(parts, formatSecondsCompact(dur))
+func formatAgyResultMeta(resObj *agyResultPayload) string {
+	if resObj == nil {
+		return ""
 	}
-	if usage, ok := resObj["usage"].(map[string]any); ok {
-		if tok, ok := usage["total_tokens"].(float64); ok && tok > 0 {
-			if tok >= 1000 {
-				parts = append(parts, fmt.Sprintf("%.1fk tok", tok/1000))
-			} else {
-				parts = append(parts, fmt.Sprintf("%.0f tok", tok))
-			}
+	var parts []string
+	if resObj.DurationSeconds > 0 {
+		parts = append(parts, formatSecondsCompact(float64(resObj.DurationSeconds)))
+	}
+	if usage := decodeJSONObject[agyUsagePayload](resObj.Usage); usage != nil && usage.TotalTokens > 0 {
+		tok := float64(usage.TotalTokens)
+		if tok >= 1000 {
+			parts = append(parts, fmt.Sprintf("%.1fk tok", tok/1000))
+		} else {
+			parts = append(parts, fmt.Sprintf("%.0f tok", tok))
 		}
 	}
 	if len(parts) == 0 {
@@ -489,9 +815,9 @@ func formatAgyResultMeta(resObj map[string]any) string {
 	return "(" + strings.Join(parts, " · ") + ")"
 }
 
-func formatDurationSuffix(su map[string]any) string {
-	if dur, ok := su["duration_seconds"].(float64); ok && dur > 0 {
-		return " (" + formatSecondsCompact(dur) + ")"
+func formatDurationSuffix(su *agyStepUpdatePayload) string {
+	if su != nil && su.DurationSeconds > 0 {
+		return " (" + formatSecondsCompact(float64(su.DurationSeconds)) + ")"
 	}
 	return ""
 }
@@ -532,29 +858,40 @@ func shortLogPath(p string) string {
 	return "…/" + strings.Join(parts[len(parts)-3:], "/")
 }
 
-func extractAssistantStreamLines(obj map[string]any) []string {
-	msg, _ := obj["message"].(map[string]any)
-	content, _ := msg["content"].([]any)
-	if len(content) == 0 {
-		if text := firstNonEmptyString(obj, "text", "content"); text != "" {
+func decodeClaudeContentBlocks(messageRaw json.RawMessage) []claudeContentBlock {
+	msg := decodeJSONObject[claudeMessagePayload](messageRaw)
+	if msg == nil {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(msg.Content)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil
+	}
+	var blocks []claudeContentBlock
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
+		return nil
+	}
+	return blocks
+}
+
+func extractAssistantStreamLines(env *streamEnvelope) []string {
+	blocks := decodeClaudeContentBlocks(env.Message)
+	if len(blocks) == 0 {
+		if text := firstNonEmptyFlex(env.Text, env.Content); text != "" {
 			return []string{"[agent] " + clipLogSnippet(text, 140)}
 		}
 		return nil
 	}
 	var out []string
-	for _, block := range content {
-		m, ok := block.(map[string]any)
-		if !ok {
-			continue
-		}
-		bType, _ := m["type"].(string)
-		switch bType {
+	for i := range blocks {
+		b := &blocks[i]
+		switch string(b.Type) {
 		case "tool_use":
-			if line := formatToolCallEvent(m); line != "" {
+			if line := formatToolCallEvent(b.Name, b.ToolName, b.Input, b.Args); line != "" {
 				out = append(out, line)
 			}
 		case "text":
-			if text, _ := m["text"].(string); strings.TrimSpace(text) != "" {
+			if text := string(b.Text); strings.TrimSpace(text) != "" {
 				out = append(out, "[agent] "+clipLogSnippet(text, 140))
 			}
 		}
@@ -562,88 +899,92 @@ func extractAssistantStreamLines(obj map[string]any) []string {
 	return out
 }
 
-func extractClaudeUserToolError(obj map[string]any) []string {
-	msg, _ := obj["message"].(map[string]any)
-	content, _ := msg["content"].([]any)
+func extractClaudeUserToolError(messageRaw json.RawMessage) []string {
+	blocks := decodeClaudeContentBlocks(messageRaw)
+	if len(blocks) == 0 {
+		return nil
+	}
 	var out []string
-	for _, block := range content {
-		m, ok := block.(map[string]any)
-		if !ok {
-			continue
-		}
-		if bType, _ := m["type"].(string); bType == "tool_result" {
-			if isErr, _ := m["is_error"].(bool); isErr {
-				if text := firstNonEmptyString(m, "content", "text"); text != "" {
-					out = append(out, "[error] "+clipLogSnippet(text, 140))
-				}
+	for i := range blocks {
+		b := &blocks[i]
+		if string(b.Type) == "tool_result" && bool(b.IsError) {
+			if text := firstNonEmptyTrimmed(decodeRawJSONString(b.Content), string(b.Text)); text != "" {
+				out = append(out, "[error] "+clipLogSnippet(text, 140))
 			}
 		}
 	}
 	return out
 }
 
-func formatToolCallEvent(m map[string]any) string {
-	name := firstNonEmptyString(m, "name", "tool_name")
+func formatToolCallEvent(nameFlex, toolNameFlex flexString, inputRaw, argsRaw json.RawMessage) string {
+	name := firstNonEmptyFlex(nameFlex, toolNameFlex)
 	if name == "" {
 		return ""
 	}
-	var input map[string]any
-	if v, ok := m["input"].(map[string]any); ok {
-		input = v
-	} else if v, ok := m["args"].(map[string]any); ok {
-		input = v
+	params := decodeJSONObject[toolParamsPayload](inputRaw)
+	if params == nil {
+		params = decodeJSONObject[toolParamsPayload](argsRaw)
 	}
-	summary := firstNonEmptyString(input, "CommandLine", "command", "Path", "file_path", "path", "description", "Prompt", "prompt", "query")
-	if summary != "" {
-		return fmt.Sprintf("[tool] %s: %s", name, clipLogSnippet(summary, 110))
+	if params != nil {
+		summary := firstNonEmptyFlex(
+			params.CommandLine,
+			params.Command,
+			params.PathCap,
+			params.FilePath,
+			params.Path,
+			params.Description,
+			params.PromptCap,
+			params.Prompt,
+			params.Query,
+		)
+		if summary != "" {
+			return fmt.Sprintf("[tool] %s: %s", name, clipLogSnippet(summary, 110))
+		}
 	}
 	return "[tool] " + name
 }
 
-func extractCodexItemLines(obj map[string]any) []string {
-	item, ok := obj["item"].(map[string]any)
-	if !ok {
+func extractCodexItemLines(evType string, item *codexItemPayload) []string {
+	if item == nil {
 		return nil
 	}
 
-	evType, _ := obj["type"].(string)
-	iType, _ := item["type"].(string)
-	switch iType {
+	switch string(item.Type) {
 	case "command_execution":
 		if evType == "item.started" {
-			if cmd := firstNonEmptyString(item, "command"); cmd != "" {
+			if cmd := strings.TrimSpace(string(item.Command)); cmd != "" {
 				return []string{"[cmd] " + clipLogSnippet(cmd, 120)}
 			}
 		}
 		if evType == "item.completed" {
 			var out []string
-			output := firstNonEmptyString(item, "aggregated_output", "output")
+			output := firstNonEmptyRawStrings(item.AggregatedOutput, item.Output)
 			for _, line := range trailingNonEmptyLines(output, 3) {
 				out = append(out, "| "+clipLogSnippet(line, 120))
 			}
-			if exitCode, ok := item["exit_code"].(float64); ok && int(exitCode) != 0 {
-				out = append(out, fmt.Sprintf("[error] exit code %d", int(exitCode)))
+			if item.ExitCode.Set && item.ExitCode.Val != 0 {
+				out = append(out, fmt.Sprintf("[error] exit code %d", item.ExitCode.Val))
 			}
 			return out
 		}
 		return nil
 	case "file_change":
-		if p := firstNonEmptyString(item, "path", "file_path"); p != "" {
+		if p := firstNonEmptyFlex(item.Path, item.FilePath); p != "" {
 			return []string{"edit " + shortLogPath(p)}
 		}
 		return nil
 	case "agent_message":
-		if text := firstNonEmptyString(item, "text"); text != "" {
+		if text := strings.TrimSpace(string(item.Text)); text != "" {
 			return []string{"[agent] " + clipLogSnippet(text, 140)}
 		}
 		return nil
 	case "reasoning":
-		if text := firstNonEmptyString(item, "text"); text != "" {
+		if text := strings.TrimSpace(string(item.Text)); text != "" {
 			return []string{"[think] " + clipLogSnippet(text, 120)}
 		}
 		return nil
 	case "error":
-		if msg := firstNonEmptyString(item, "message", "error"); msg != "" {
+		if msg := firstNonEmptyFlex(item.Message, item.Error); msg != "" {
 			return []string{"[error] " + clipLogSnippet(msg, 140)}
 		}
 		return nil
@@ -667,6 +1008,9 @@ func firstNonEmptyString(m map[string]any, keys ...string) string {
 
 func clipLogSnippet(s string, maxChars int) string {
 	clean := strings.Join(strings.Fields(s), " ")
+	if len(clean) <= maxChars {
+		return clean
+	}
 	runes := []rune(clean)
 	if len(runes) <= maxChars {
 		return clean

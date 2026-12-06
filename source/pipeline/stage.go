@@ -169,6 +169,13 @@ type LabelMutator interface {
 	SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error
 }
 
+// CurrentLabelMutator is an optional extension of LabelMutator that accepts already-scanned
+// current labels to avoid an extra `gh issue view` round-trip.
+type CurrentLabelMutator interface {
+	LabelMutator
+	SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState TaskState, newStage StageID) error
+}
+
 // LabelMutatorFunc adapts a function to the LabelMutator interface.
 type LabelMutatorFunc func(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error
 
@@ -183,6 +190,13 @@ type GitHubLabelMutator struct{}
 // SetIssueLabels applies an atomic mutually exclusive label transition on GitHub.
 func (GitHubLabelMutator) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error {
 	_, err := github.SetIssueLabels(ctx, cfg, issueNum, newState.Label(), newStage.Label())
+	return err
+}
+
+// SetIssueLabelsWithCurrent applies an atomic mutually exclusive label transition on GitHub
+// using already-scanned currentLabels without an extra `gh issue view` round-trip.
+func (GitHubLabelMutator) SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState TaskState, newStage StageID) error {
+	_, err := github.SetIssueLabelsWithCurrent(ctx, cfg, issueNum, currentLabels, newState.Label(), newStage.Label())
 	return err
 }
 
