@@ -6,7 +6,7 @@ layers:
     responsibility: "Stateless atomic capabilities, contracts, GitHub/Git wrappers, workspace governance, role guardrails, and design verification"
     allowed_dependencies: []
   - id: pipeline
-    responsibility: "Headless pipeline orchestration engine, read-only GitHub scan, scope locks, and stage execution (zero UI dependencies)"
+    responsibility: "Headless pipeline orchestration engine, read-only GitHub scan, dependency gating, and stage execution (zero UI dependencies)"
     allowed_dependencies: [atomic]
   - id: ui
     responsibility: "Peer UI observers consuming immutable pipeline snapshots and dispatching idempotent control commands"
@@ -92,7 +92,7 @@ modules:
   - id: pipeline
     layer: pipeline
     path: pipeline
-    responsibility: "Single-goroutine pipeline controller, pluggable stages, read-only scan, scope locks, and worktree lifecycle"
+    responsibility: "Single-goroutine pipeline controller, pluggable stages, read-only scan, depends_on gating, and worktree lifecycle"
     required_files:
       - cleanup.go
       - controller.go
