@@ -163,40 +163,41 @@ type ScanFunc func(ctx context.Context, cfg *shared.Config, opts ScanOptions) (*
 // ExecFunc executes a single stage work unit for a task, streaming progress into logs.
 type ExecFunc func(ctx context.Context, cfg *shared.Config, agent AgentSpec, t Task, autoClose bool, logs *LogBuffer) error
 
-// LabelMutator applies mutually exclusive GitHub state:* / stage:* label transitions on an Issue.
-// Passing an empty TaskState or StageID preserves that dimension.
+// LabelMutator applies mutually exclusive GitHub task::* / stage::<name>::<state> label transitions on an Issue.
+// Passing an empty TaskState preserves task::*; passing an empty StageID or StageState preserves stage::*
+// (except when newState == StateDone, which atomically removes all stage::* labels).
 type LabelMutator interface {
-	SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error
+	SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID, newStageState StageState) error
 }
 
 // CurrentLabelMutator is an optional extension of LabelMutator that accepts already-scanned
 // current labels to avoid an extra `gh issue view` round-trip.
 type CurrentLabelMutator interface {
 	LabelMutator
-	SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState TaskState, newStage StageID) error
+	SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState TaskState, newStage StageID, newStageState StageState) error
 }
 
 // LabelMutatorFunc adapts a function to the LabelMutator interface.
-type LabelMutatorFunc func(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error
+type LabelMutatorFunc func(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID, newStageState StageState) error
 
 // SetIssueLabels invokes f.
-func (f LabelMutatorFunc) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error {
-	return f(ctx, cfg, issueNum, newState, newStage)
+func (f LabelMutatorFunc) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID, newStageState StageState) error {
+	return f(ctx, cfg, issueNum, newState, newStage, newStageState)
 }
 
 // GitHubLabelMutator applies label transitions against live GitHub via `github.SetIssueLabels`.
 type GitHubLabelMutator struct{}
 
 // SetIssueLabels applies an atomic mutually exclusive label transition on GitHub.
-func (GitHubLabelMutator) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID) error {
-	_, err := github.SetIssueLabels(ctx, cfg, issueNum, newState.Label(), newStage.Label())
+func (GitHubLabelMutator) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState TaskState, newStage StageID, newStageState StageState) error {
+	_, err := github.SetIssueLabels(ctx, cfg, issueNum, newState.Label(), newStage.Label(newStageState))
 	return err
 }
 
 // SetIssueLabelsWithCurrent applies an atomic mutually exclusive label transition on GitHub
 // using already-scanned currentLabels without an extra `gh issue view` round-trip.
-func (GitHubLabelMutator) SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState TaskState, newStage StageID) error {
-	_, err := github.SetIssueLabelsWithCurrent(ctx, cfg, issueNum, currentLabels, newState.Label(), newStage.Label())
+func (GitHubLabelMutator) SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState TaskState, newStage StageID, newStageState StageState) error {
+	_, err := github.SetIssueLabelsWithCurrent(ctx, cfg, issueNum, currentLabels, newState.Label(), newStage.Label(newStageState))
 	return err
 }
 
@@ -682,7 +683,6 @@ const (
 	OutcomeAdvance  OutcomeAction = "advance"
 	OutcomeReject   OutcomeAction = "reject"
 	OutcomeComplete OutcomeAction = "complete"
-	OutcomeBlock    OutcomeAction = "block"
 	OutcomeError    OutcomeAction = "error"
 )
 
@@ -703,7 +703,7 @@ func VerifyStageOutcome(kind WorkKind, startTask, postTask Task, found bool, max
 }
 
 // VerifyStageOutcomeWithPipeline enforces the core pipeline invariant that exit code 0 alone never advances a stage:
-// it delegates post-exit Scan verification to the registered Stage on p, returning OutcomeBlock if the stage is unknown.
+// it delegates post-exit Scan verification to the registered Stage on p, returning OutcomeError if the stage is unknown.
 func VerifyStageOutcomeWithPipeline(p *Pipeline, kind WorkKind, startTask, postTask Task, found bool, maxRounds, reworkAttempts int) StageOutcome {
 	if p == nil {
 		p = DefaultPipeline()
@@ -714,7 +714,7 @@ func VerifyStageOutcomeWithPipeline(p *Pipeline, kind WorkKind, startTask, postT
 	st, ok := p.Stage(startTask.Stage)
 	if !ok {
 		return StageOutcome{
-			Action: OutcomeBlock,
+			Action: OutcomeError,
 			Reason: fmt.Sprintf("unknown stage %q", startTask.Stage),
 		}
 	}

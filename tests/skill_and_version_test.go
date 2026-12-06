@@ -484,9 +484,9 @@ func TestSkillEmbedded_DualLabelAlignmentAndZeroLegacyDrift(t *testing.T) {
 
 	requiredTokensByRole := map[string][]string{
 		"design": {
-			"stage:design",
-			"stage:implement",
-			"state:blocked",
+			"stage::design::*",
+			"stage::implement::pending",
+			"stage::design::error",
 			"andon issue create",
 			"andon issue update",
 			"scope",
@@ -495,16 +495,15 @@ func TestSkillEmbedded_DualLabelAlignmentAndZeroLegacyDrift(t *testing.T) {
 			"acceptance",
 		},
 		"implement": {
-			"stage:implement",
-			"stage:verify",
-			"state:blocked",
+			"stage::implement::*",
+			"stage::verify::pending",
+			"stage::implement::error",
 			"andon pr create",
 		},
 		"verify": {
-			"stage:verify",
-			"stage:implement",
-			"state:done",
-			"stage:done",
+			"stage::verify::*",
+			"stage::implement::pending",
+			"task::done",
 			"REQUEST_CHANGES",
 			"APPROVE",
 			"andon task verify",

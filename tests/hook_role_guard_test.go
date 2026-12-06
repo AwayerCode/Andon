@@ -775,7 +775,7 @@ func TestHookRoleGuard_DesignRoleLabelAntiBypassAndWireFormats(t *testing.T) {
 		})
 	}
 
-	// 3. RoleDesign shell command boundary (git, gh, andon, admin commands, and state:blocked vs unauthorized labels).
+	// 3. RoleDesign shell command boundary (git, gh, andon, admin commands, and stage::design::error vs unauthorized labels).
 	designCmdCases := []struct {
 		name string
 		cmd  string
@@ -828,33 +828,33 @@ func TestHookRoleGuard_DesignRoleLabelAntiBypassAndWireFormats(t *testing.T) {
 		{"allow andon auto --help", "andon auto --help", "allow"},
 		{"allow andon task design --help", "andon task design --help", "allow"},
 		{"allow andon init --help", "andon init --help", "allow"},
-		// Allowed gh issue edit for bound Issue #67 state:blocked
-		{"allow gh issue edit bound issue add state:blocked", "gh issue edit 67 --add-label state:blocked", "allow"},
-		{"allow gh issue edit hash-prefixed bound issue add state:blocked", "gh issue edit #67 --add-label state:blocked", "allow"},
-		{"allow gh issue edit URL bound issue add state:blocked", "gh issue edit https://github.com/AwayerCode/Andon/issues/67 --add-label state:blocked", "allow"},
-		{"allow gh issue edit flag before issue num", "gh issue edit --add-label=state:blocked 67", "allow"},
-		{"allow gh issue edit add state:blocked and remove conflicting state:*", "gh issue edit 67 --add-label state:blocked --remove-label state:in-progress", "allow"},
-		{"allow gh issue edit add state:blocked and remove multiple conflicting state:*", "gh issue edit 67 --add-label state:blocked --remove-label state:ready,state:in-progress", "allow"},
+		// Allowed gh issue edit for bound Issue #67 stage::design::error
+		{"allow gh issue edit bound issue add stage::design::error", "gh issue edit 67 --add-label stage::design::error", "allow"},
+		{"allow gh issue edit hash-prefixed bound issue add stage::design::error", "gh issue edit #67 --add-label stage::design::error", "allow"},
+		{"allow gh issue edit URL bound issue add stage::design::error", "gh issue edit https://github.com/AwayerCode/Andon/issues/67 --add-label stage::design::error", "allow"},
+		{"allow gh issue edit flag before issue num", "gh issue edit --add-label=stage::design::error 67", "allow"},
+		{"allow gh issue edit add stage::design::error and remove conflicting stage::design::*", "gh issue edit 67 --add-label stage::design::error --remove-label stage::design::running", "allow"},
+		{"allow gh issue edit add stage::design::error and remove multiple conflicting stage::design::*", "gh issue edit 67 --add-label stage::design::error --remove-label stage::design::pending,stage::design::running", "allow"},
 		{"allow gh issue edit non-pipeline label", "gh issue edit 67 --add-label P1", "allow"},
 		{"allow gh issue comment", "gh issue comment 67 --body 'ambiguous requirement'", "allow"},
 		// Blocked gh issue edit pipeline label tampering for RoleDesign
-		{"deny gh issue edit add stage:implement", "gh issue edit 67 --add-label stage:implement", "deny"},
-		{"deny gh issue edit add stage:verify", "gh issue edit 67 --add-label=stage:verify", "deny"},
-		{"deny gh issue edit remove stage:design", "gh issue edit 67 --remove-label stage:design", "deny"},
-		{"deny gh issue edit add state:blocked with remove stage:design", "gh issue edit 67 --add-label state:blocked --remove-label stage:design", "deny"},
-		{"deny gh issue edit add state:ready", "gh issue edit 67 --add-label state:ready", "deny"},
-		{"deny gh issue edit add state:in-progress", "gh issue edit 67 --add-label state:in-progress", "deny"},
-		{"deny gh issue edit add state:done", "gh issue edit 67 --add-label state:done", "deny"},
-		{"deny gh issue edit case bypass State:Done", "gh issue edit 67 --add-label State:Done", "deny"},
-		{"deny gh issue edit comma list sneaking stage:implement", "gh issue edit 67 --add-label state:blocked,stage:implement", "deny"},
-		{"deny gh issue edit comma list sneaking state:done", "gh issue edit 67 --add-label state:blocked,state:done", "deny"},
-		{"deny gh issue edit remove state:blocked", "gh issue edit 67 --remove-label state:blocked", "deny"},
-		{"deny gh issue edit add and remove state:blocked", "gh issue edit 67 --add-label state:blocked --remove-label state:blocked", "deny"},
-		{"deny gh issue edit remove state:in-progress without adding state:blocked", "gh issue edit 67 --remove-label state:in-progress", "deny"},
-		{"deny gh issue edit state:blocked on unbound issue", "gh issue edit 99 --add-label state:blocked", "deny"},
-		{"deny gh issue edit state:blocked on multiple issues", "gh issue edit 67 99 --add-label state:blocked", "deny"},
-		{"deny gh issue edit state:blocked with body flag", "gh issue edit 67 --add-label state:blocked --body 'bypass'", "deny"},
-		{"deny compound state:blocked then git commit", "gh issue edit 67 --add-label state:blocked && git commit -m x", "deny"},
+		{"deny gh issue edit add stage::implement::pending", "gh issue edit 67 --add-label stage::implement::pending", "deny"},
+		{"deny gh issue edit add stage::verify::pending", "gh issue edit 67 --add-label=stage::verify::pending", "deny"},
+		{"deny gh issue edit remove stage::design::pending without adding error", "gh issue edit 67 --remove-label stage::design::pending", "deny"},
+		{"deny gh issue edit add stage::design::error with remove stage::implement::pending", "gh issue edit 67 --add-label stage::design::error --remove-label stage::implement::pending", "deny"},
+		{"deny gh issue edit add task::ready", "gh issue edit 67 --add-label task::ready", "deny"},
+		{"deny gh issue edit add task::in-progress", "gh issue edit 67 --add-label task::in-progress", "deny"},
+		{"deny gh issue edit add task::done", "gh issue edit 67 --add-label task::done", "deny"},
+		{"deny gh issue edit case bypass Task::Done", "gh issue edit 67 --add-label Task::Done", "deny"},
+		{"deny gh issue edit comma list sneaking stage::implement::pending", "gh issue edit 67 --add-label stage::design::error,stage::implement::pending", "deny"},
+		{"deny gh issue edit comma list sneaking task::done", "gh issue edit 67 --add-label stage::design::error,task::done", "deny"},
+		{"deny gh issue edit remove stage::design::error", "gh issue edit 67 --remove-label stage::design::error", "deny"},
+		{"deny gh issue edit add and remove stage::design::error", "gh issue edit 67 --add-label stage::design::error --remove-label stage::design::error", "deny"},
+		{"deny gh issue edit remove task::in-progress", "gh issue edit 67 --remove-label task::in-progress", "deny"},
+		{"deny gh issue edit stage::design::error on unbound issue", "gh issue edit 99 --add-label stage::design::error", "deny"},
+		{"deny gh issue edit stage::design::error on multiple issues", "gh issue edit 67 99 --add-label stage::design::error", "deny"},
+		{"deny gh issue edit stage::design::error with body flag", "gh issue edit 67 --add-label stage::design::error --body 'bypass'", "deny"},
+		{"deny compound stage::design::error then git commit", "gh issue edit 67 --add-label stage::design::error && git commit -m x", "deny"},
 	}
 	for _, tc := range designCmdCases {
 		t.Run("design_cmd/"+tc.name, func(t *testing.T) {
@@ -886,13 +886,13 @@ func TestHookRoleGuard_DesignRoleLabelAntiBypassAndWireFormats(t *testing.T) {
 		{"review_isolated", "/tmp/andon-worktrees/issue-67", reviewIsolatedTranscript},
 	}
 	nonCoordBlocked := []string{
-		"gh issue edit 67 --add-label state:done",
-		"gh issue edit 67 --add-label stage:verify",
-		"gh issue edit 67 --add-label state:blocked",
-		"gh issue edit 67 --remove-label stage:implement",
-		"gh issue edit 67 --add-label=State:Ready",
-		"gh -R owner/repo issue edit 67 --remove-label state:in-progress",
-		"env GH_PAGER=cat gh issue edit 67 --add-label P1,stage:done",
+		"gh issue edit 67 --add-label task::done",
+		"gh issue edit 67 --add-label stage::verify::pending",
+		"gh issue edit 67 --add-label stage::implement::error",
+		"gh issue edit 67 --remove-label stage::implement::running",
+		"gh issue edit 67 --add-label=Task::Ready",
+		"gh -R owner/repo issue edit 67 --remove-label task::in-progress",
+		"env GH_PAGER=cat gh issue edit 67 --add-label P1,task::done",
 		"andon task design 67",
 		"andon auto",
 		"andon init",
@@ -932,7 +932,7 @@ func TestHookRoleGuard_DesignRoleLabelAntiBypassAndWireFormats(t *testing.T) {
 		"andon clear",
 		"andon update",
 		"andon skill install",
-		"gh issue edit 67 --add-label state:ready --remove-label state:blocked",
+		"gh issue edit 67 --add-label stage::implement::pending --remove-label stage::implement::error",
 	} {
 		t.Run("coordinator/allow_"+coordCmd, func(t *testing.T) {
 			got := hook.Evaluate(makeRoleRunCmd(coordCmd, repoRoot, ""), hook.DefaultExemptLabels)
@@ -949,13 +949,13 @@ func TestHookRoleGuard_DesignRoleLabelAntiBypassAndWireFormats(t *testing.T) {
 		want string
 	}{
 		{
-			name: "antigravity design deny stage:implement",
-			raw:  `{"cwd":` + strconvQuote(repoRoot) + `,"transcriptPath":` + strconvQuote(designTranscript) + `,"toolCall":{"name":"run_command","args":{"CommandLine":"gh issue edit 67 --add-label stage:implement"}}}`,
+			name: "antigravity design deny stage::implement::pending",
+			raw:  `{"cwd":` + strconvQuote(repoRoot) + `,"transcriptPath":` + strconvQuote(designTranscript) + `,"toolCall":{"name":"run_command","args":{"CommandLine":"gh issue edit 67 --add-label stage::implement::pending"}}}`,
 			want: "deny",
 		},
 		{
-			name: "antigravity design allow state:blocked",
-			raw:  `{"cwd":` + strconvQuote(repoRoot) + `,"transcriptPath":` + strconvQuote(designTranscript) + `,"toolCall":{"name":"run_command","args":{"CommandLine":"gh issue edit 67 --add-label state:blocked"}}}`,
+			name: "antigravity design allow stage::design::error",
+			raw:  `{"cwd":` + strconvQuote(repoRoot) + `,"transcriptPath":` + strconvQuote(designTranscript) + `,"toolCall":{"name":"run_command","args":{"CommandLine":"gh issue edit 67 --add-label stage::design::error"}}}`,
 			want: "allow",
 		},
 		{
@@ -996,13 +996,13 @@ func TestHookRoleGuard_DesignRoleLabelAntiBypassAndWireFormats(t *testing.T) {
 			wantPerm: "",
 		},
 		{
-			name:     "claude design deny gh issue edit stage:implement",
-			raw:      `{"hook_event_name":"PreToolUse","cwd":` + strconvQuote(repoRoot) + `,"transcript_path":` + strconvQuote(claudeDesignTranscript) + `,"tool_name":"Bash","tool_input":{"command":"gh issue edit 67 --add-label stage:implement"}}`,
+			name:     "claude design deny gh issue edit stage::implement::pending",
+			raw:      `{"hook_event_name":"PreToolUse","cwd":` + strconvQuote(repoRoot) + `,"transcript_path":` + strconvQuote(claudeDesignTranscript) + `,"tool_name":"Bash","tool_input":{"command":"gh issue edit 67 --add-label stage::implement::pending"}}`,
 			wantPerm: "deny",
 		},
 		{
-			name:     "claude design allow gh issue edit state:blocked",
-			raw:      `{"hook_event_name":"PreToolUse","cwd":` + strconvQuote(repoRoot) + `,"transcript_path":` + strconvQuote(claudeDesignTranscript) + `,"tool_name":"Bash","tool_input":{"command":"gh issue edit 67 --add-label state:blocked"}}`,
+			name:     "claude design allow gh issue edit stage::design::error",
+			raw:      `{"hook_event_name":"PreToolUse","cwd":` + strconvQuote(repoRoot) + `,"transcript_path":` + strconvQuote(claudeDesignTranscript) + `,"tool_name":"Bash","tool_input":{"command":"gh issue edit 67 --add-label stage::design::error"}}`,
 			wantPerm: "",
 		},
 		{

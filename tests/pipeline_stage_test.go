@@ -150,8 +150,9 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 			IssueNumber:   1,
 			State:         pipeline.StateInProgress,
 			Stage:         pipeline.StageDesign,
-			PendingAction: pipeline.PendingActionBlock,
-			BlockReason:   "stage:design inconsistent: Issue already has a valid YAML contract",
+			StageState:    pipeline.StageError,
+			PendingAction: pipeline.PendingActionError,
+			BlockReason:   "stage::design inconsistent: Issue already has a valid YAML contract",
 		}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkDesign, start, post, true, 3, 0)
 		if out.Action != pipeline.OutcomeAdvance {
@@ -161,16 +162,16 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 
 	t.Run("Design_AlreadyAdvancedByAndonIssueUpdate_Confirmed", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 1, Stage: pipeline.StageDesign, WorkKind: pipeline.WorkDesign}
-		post := pipeline.Task{IssueNumber: 1, State: pipeline.StateInProgress, Stage: pipeline.StageImplement, WorkKind: pipeline.WorkImplementInitial}
+		post := pipeline.Task{IssueNumber: 1, State: pipeline.StateInProgress, Stage: pipeline.StageImplement, StageState: pipeline.StagePending, WorkKind: pipeline.WorkImplementInitial}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkDesign, start, post, true, 3, 0)
 		if out.Action != pipeline.OutcomeNone {
 			t.Fatalf("got %+v, want OutcomeNone", out)
 		}
 	})
 
-	t.Run("Design_ExplicitBlocked_Respected", func(t *testing.T) {
+	t.Run("Design_ExplicitError_Respected", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 1, Stage: pipeline.StageDesign, WorkKind: pipeline.WorkDesign}
-		post := pipeline.Task{IssueNumber: 1, State: pipeline.StateBlocked, Stage: pipeline.StageDesign}
+		post := pipeline.Task{IssueNumber: 1, State: pipeline.StateInProgress, Stage: pipeline.StageDesign, StageState: pipeline.StageError}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkDesign, start, post, true, 3, 0)
 		if out.Action != pipeline.OutcomeNone {
 			t.Fatalf("got %+v, want OutcomeNone", out)
@@ -179,7 +180,7 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 
 	t.Run("Design_ZeroProgress_Errors", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 1, Stage: pipeline.StageDesign, WorkKind: pipeline.WorkDesign}
-		post := pipeline.Task{IssueNumber: 1, State: pipeline.StateInProgress, Stage: pipeline.StageDesign, WorkKind: pipeline.WorkDesign}
+		post := pipeline.Task{IssueNumber: 1, State: pipeline.StateInProgress, Stage: pipeline.StageDesign, StageState: pipeline.StagePending, WorkKind: pipeline.WorkDesign}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkDesign, start, post, true, 3, 0)
 		if out.Action != pipeline.OutcomeError {
 			t.Fatalf("got %+v, want OutcomeError", out)
@@ -192,11 +193,12 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 			IssueNumber:   2,
 			State:         pipeline.StateInProgress,
 			Stage:         pipeline.StageImplement,
+			StageState:    pipeline.StageError,
 			OpenPRCount:   1,
 			PRNumber:      20,
 			PRHeadOID:     "abc111",
-			PendingAction: pipeline.PendingActionBlock,
-			BlockReason:   "stage:implement inconsistent: PR #20 does not require implementation work",
+			PendingAction: pipeline.PendingActionError,
+			BlockReason:   "stage::implement inconsistent: PR #20 does not require implementation work",
 		}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkImplementInitial, start, post, true, 3, 0)
 		if out.Action != pipeline.OutcomeAdvance {
@@ -207,13 +209,13 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 	t.Run("ImplementInitial_DraftPR_ErrorsWithWIP", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 2, Stage: pipeline.StageImplement, WorkKind: pipeline.WorkImplementInitial}
 		post := pipeline.Task{
-			IssueNumber:     2,
-			State:           pipeline.StateInProgress,
-			Stage:           pipeline.StageImplement,
-			OpenPRCount:     1,
-			PRNumber:        20,
-			PRIsDraft:       true,
-			SchedulerStatus: pipeline.SchedulerWaiting,
+			IssueNumber: 2,
+			State:       pipeline.StateInProgress,
+			Stage:       pipeline.StageImplement,
+			StageState:  pipeline.StageWaiting,
+			OpenPRCount: 1,
+			PRNumber:    20,
+			PRIsDraft:   true,
 		}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkImplementInitial, start, post, true, 3, 0)
 		if out.Action != pipeline.OutcomeError || !out.InspectWIP {
@@ -223,7 +225,7 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 
 	t.Run("ImplementInitial_ZeroProgress_ErrorsWithWIP", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 2, Stage: pipeline.StageImplement, WorkKind: pipeline.WorkImplementInitial}
-		post := pipeline.Task{IssueNumber: 2, State: pipeline.StateInProgress, Stage: pipeline.StageImplement, WorkKind: pipeline.WorkImplementInitial}
+		post := pipeline.Task{IssueNumber: 2, State: pipeline.StateInProgress, Stage: pipeline.StageImplement, StageState: pipeline.StagePending, WorkKind: pipeline.WorkImplementInitial}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkImplementInitial, start, post, true, 3, 0)
 		if out.Action != pipeline.OutcomeError || !out.InspectWIP {
 			t.Fatalf("got %+v, want OutcomeError + InspectWIP", out)
@@ -236,11 +238,12 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 			IssueNumber:   3,
 			State:         pipeline.StateInProgress,
 			Stage:         pipeline.StageImplement,
+			StageState:    pipeline.StageError,
 			OpenPRCount:   1,
 			PRNumber:      30,
 			PRHeadOID:     "sha2",
-			PendingAction: pipeline.PendingActionBlock,
-			BlockReason:   "stage:implement inconsistent: PR #30 does not require implementation work",
+			PendingAction: pipeline.PendingActionError,
+			BlockReason:   "stage::implement inconsistent: PR #30 does not require implementation work",
 		}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkImplementRework, start, post, true, 3, 0)
 		if out.Action != pipeline.OutcomeAdvance || !out.RecordRework || out.NewHeadOID != "sha2" {
@@ -259,7 +262,7 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 
 	t.Run("VerifyReview_ApproveBoundToHead_Confirmed", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 4, Stage: pipeline.StageVerify, OpenPRCount: 1, PRNumber: 40, PRHeadOID: "sha1", WorkKind: pipeline.WorkVerifyReview}
-		post := pipeline.Task{IssueNumber: 4, State: pipeline.StateInProgress, Stage: pipeline.StageVerify, OpenPRCount: 1, PRNumber: 40, PRHeadOID: "sha1", WorkKind: pipeline.WorkVerifyCloseout}
+		post := pipeline.Task{IssueNumber: 4, State: pipeline.StateInProgress, Stage: pipeline.StageVerify, StageState: pipeline.StagePending, OpenPRCount: 1, PRNumber: 40, PRHeadOID: "sha1", WorkKind: pipeline.WorkVerifyCloseout}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkVerifyReview, start, post, true, 3, 0)
 		if out.Action != pipeline.OutcomeNone {
 			t.Fatalf("got %+v, want OutcomeNone", out)
@@ -269,15 +272,15 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 	t.Run("VerifyReview_ApproveBoundToHead_CIPendingWaits", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 4, Stage: pipeline.StageVerify, OpenPRCount: 1, PRNumber: 40, PRHeadOID: "sha1", WorkKind: pipeline.WorkVerifyReview}
 		post := pipeline.Task{
-			IssueNumber:     4,
-			State:           pipeline.StateInProgress,
-			Stage:           pipeline.StageVerify,
-			OpenPRCount:     1,
-			PRNumber:        40,
-			PRHeadOID:       "sha1",
-			WorkKind:        pipeline.WorkNone,
-			SchedulerStatus: pipeline.SchedulerWaiting,
-			WaitReason:      "pending CI check(s): ci(IN_PROGRESS)",
+			IssueNumber: 4,
+			State:       pipeline.StateInProgress,
+			Stage:       pipeline.StageVerify,
+			StageState:  pipeline.StageWaiting,
+			OpenPRCount: 1,
+			PRNumber:    40,
+			PRHeadOID:   "sha1",
+			WorkKind:    pipeline.WorkNone,
+			WaitReason:  "pending CI check(s): ci(IN_PROGRESS)",
 		}
 		out := pipeline.VerifyStageOutcome(pipeline.WorkVerifyReview, start, post, true, 3, 0)
 		if out.Action != pipeline.OutcomeNone {
@@ -285,12 +288,13 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 		}
 	})
 
-	t.Run("VerifyReview_RequestChanges_RoutesOrBlocksAtLimit", func(t *testing.T) {
+	t.Run("VerifyReview_RequestChanges_RoutesOrErrorsAtLimit", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 4, Stage: pipeline.StageVerify, OpenPRCount: 1, PRNumber: 40, PRHeadOID: "sha1", WorkKind: pipeline.WorkVerifyReview}
 		post := pipeline.Task{
 			IssueNumber:   4,
 			State:         pipeline.StateInProgress,
 			Stage:         pipeline.StageVerify,
+			StageState:    pipeline.StagePending,
 			OpenPRCount:   1,
 			PRNumber:      40,
 			PRHeadOID:     "sha1",
@@ -302,10 +306,10 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 		if out.Action != pipeline.OutcomeReject || out.TargetStage != pipeline.StageImplement {
 			t.Fatalf("under limit: got %+v, want OutcomeReject(implement)", out)
 		}
-		// At in-memory rework limit -> blocks even though ReviewRounds < maxRounds!
+		// At in-memory rework limit -> errors even though ReviewRounds < maxRounds!
 		outLimit := pipeline.VerifyStageOutcome(pipeline.WorkVerifyReview, start, post, true, 3, 3)
-		if outLimit.Action != pipeline.OutcomeBlock {
-			t.Fatalf("at rework limit: got %+v, want OutcomeBlock", outLimit)
+		if outLimit.Action != pipeline.OutcomeError {
+			t.Fatalf("at rework limit: got %+v, want OutcomeError", outLimit)
 		}
 	})
 
@@ -342,12 +346,12 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 
 func TestPipelineStage_PlanDispatch(t *testing.T) {
 	tasks := []pipeline.Task{
-		{IssueNumber: 1, State: pipeline.StateInProgress, Stage: pipeline.StageVerify, OpenPRCount: 1, Scope: []string{"source/a"}, WorkKind: pipeline.WorkVerifyCloseout, SchedulerStatus: pipeline.SchedulerIdle},
-		{IssueNumber: 2, State: pipeline.StateInProgress, Stage: pipeline.StageVerify, OpenPRCount: 1, Scope: []string{"source/b"}, WorkKind: pipeline.WorkVerifyReview, SchedulerStatus: pipeline.SchedulerIdle},
-		{IssueNumber: 3, State: pipeline.StateInProgress, Stage: pipeline.StageImplement, OpenPRCount: 1, Scope: []string{"source/c"}, WorkKind: pipeline.WorkImplementRework, SchedulerStatus: pipeline.SchedulerIdle},
-		{IssueNumber: 4, State: pipeline.StateReady, Stage: pipeline.StageImplement, OpenPRCount: 0, Scope: []string{"source/c/sub"}, WorkKind: pipeline.WorkImplementInitial, SchedulerStatus: pipeline.SchedulerIdle},
-		{IssueNumber: 5, State: pipeline.StateReady, Stage: pipeline.StageImplement, OpenPRCount: 0, Scope: []string{"source/d"}, WorkKind: pipeline.WorkImplementInitial, SchedulerStatus: pipeline.SchedulerIdle},
-		{IssueNumber: 6, State: pipeline.StateReady, Stage: pipeline.StageDesign, Scope: []string{"source/d"}, WorkKind: pipeline.WorkDesign, SchedulerStatus: pipeline.SchedulerIdle},
+		{IssueNumber: 1, State: pipeline.StateInProgress, Stage: pipeline.StageVerify, StageState: pipeline.StagePending, OpenPRCount: 1, Scope: []string{"source/a"}, WorkKind: pipeline.WorkVerifyCloseout},
+		{IssueNumber: 2, State: pipeline.StateInProgress, Stage: pipeline.StageVerify, StageState: pipeline.StagePending, OpenPRCount: 1, Scope: []string{"source/b"}, WorkKind: pipeline.WorkVerifyReview},
+		{IssueNumber: 3, State: pipeline.StateInProgress, Stage: pipeline.StageImplement, StageState: pipeline.StagePending, OpenPRCount: 1, Scope: []string{"source/c"}, WorkKind: pipeline.WorkImplementRework},
+		{IssueNumber: 4, State: pipeline.StateReady, Stage: pipeline.StageImplement, StageState: pipeline.StagePending, OpenPRCount: 0, Scope: []string{"source/c/sub"}, WorkKind: pipeline.WorkImplementInitial},
+		{IssueNumber: 5, State: pipeline.StateReady, Stage: pipeline.StageImplement, StageState: pipeline.StagePending, OpenPRCount: 0, Scope: []string{"source/d"}, WorkKind: pipeline.WorkImplementInitial},
+		{IssueNumber: 6, State: pipeline.StateReady, Stage: pipeline.StageDesign, StageState: pipeline.StagePending, Scope: []string{"source/d"}, WorkKind: pipeline.WorkDesign},
 	}
 
 	// autoClose=false skips #1; #2 (review), #3 (rework), #4 (overlapping scope — allowed in isolated worktree),
@@ -555,7 +559,7 @@ func TestPipelineStage_RealProcessManualShutdownUnder3s(t *testing.T) {
 	// traps SIGTERM and spawns a sleeping child in its process group.
 	binDir := t.TempDir()
 	ghStub := filepath.Join(binDir, "gh")
-	ghScript := "#!/bin/sh\necho '{\"number\":77,\"title\":\"Test\",\"body\":\"draft\",\"url\":\"https://example.com/77\",\"state\":\"OPEN\",\"labels\":[{\"name\":\"state:in-progress\"},{\"name\":\"stage:design\"}]}'\n"
+	ghScript := "#!/bin/sh\necho '{\"number\":77,\"title\":\"Test\",\"body\":\"draft\",\"url\":\"https://example.com/77\",\"state\":\"OPEN\",\"labels\":[{\"name\":\"task::in-progress\"},{\"name\":\"stage::design::running\"}]}'\n"
 	if err := os.WriteFile(ghStub, []byte(ghScript), 0o755); err != nil {
 		t.Fatal(err)
 	}

@@ -388,7 +388,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.localNote = fmt.Sprintf("Unblock #%d failed: %v", msg.issueNum, msg.err)
 			return m, nil
 		}
-		m.localNote = fmt.Sprintf("Unblocked Issue #%d (-> state:ready)", msg.issueNum)
+		m.localNote = fmt.Sprintf("Recovered Issue #%d (-> pending)", msg.issueNum)
 		return m, nil
 
 	case tea.MouseMsg:
@@ -575,13 +575,10 @@ func (m *Model) confirmClearCmd() tea.Cmd {
 }
 
 func (m *Model) isTaskUnblockable(task pipeline.Task) bool {
-	if task.State != pipeline.StateBlocked {
+	if task.StageState != pipeline.StageError {
 		return false
 	}
 	if _, running := m.active[task.IssueNumber]; running {
-		return false
-	}
-	if task.SchedulerStatus == pipeline.SchedulerRunning {
 		return false
 	}
 	return true
@@ -653,7 +650,11 @@ func taskColumnID(columns []pipeline.ColumnSpec, t pipeline.Task) pipeline.Stage
 	if len(columns) == 0 {
 		return t.BoardColumn()
 	}
-	return columns[stageColumnIndex(columns, t.Stage)].ID
+	stage := t.Stage
+	if stage == "" && t.State == pipeline.StateDone && t.IsConsistent() {
+		stage = pipeline.StageDone
+	}
+	return columns[stageColumnIndex(columns, stage)].ID
 }
 
 func (m *Model) ensureColScrollLen(n int) {
@@ -677,7 +678,11 @@ func (m *Model) ensureColScrollLen(n int) {
 func (m *Model) columnBuckets(columns []pipeline.ColumnSpec) [][]pipeline.Task {
 	cols := make([][]pipeline.Task, len(columns))
 	for _, t := range m.snapshot.Tasks {
-		idx := stageColumnIndex(columns, t.Stage)
+		stage := t.Stage
+		if stage == "" && t.State == pipeline.StateDone && t.IsConsistent() {
+			stage = pipeline.StageDone
+		}
+		idx := stageColumnIndex(columns, stage)
 		if idx >= 0 && idx < len(cols) {
 			cols[idx] = append(cols[idx], t)
 		}

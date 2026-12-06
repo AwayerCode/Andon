@@ -9,7 +9,7 @@ import (
 	"github.com/AwayerCode/Andon/source/task"
 )
 
-// ImplementStage implements the built-in code-writing Implement stage (`stage:implement`),
+// ImplementStage implements the built-in code-writing Implement stage (`stage::implement::*`),
 // handling both initial implementation and rework fixes in isolated external worktrees.
 type ImplementStage struct{}
 
@@ -22,7 +22,7 @@ func (ImplementStage) Title() string { return "Implement" }
 // WritesCode returns true because Implement commits code to branches and requires write scope locks.
 func (ImplementStage) WritesCode() bool { return true }
 
-// Evaluate validates stage:implement consistency and classifies initial vs rework implementation work.
+// Evaluate validates stage::implement::* consistency and classifies initial vs rework implementation work.
 func (ImplementStage) Evaluate(in StageEvalInput) StageEvalResult {
 	return evaluateImplementStage(in, nil, false, nil)
 }
@@ -30,18 +30,19 @@ func (ImplementStage) Evaluate(in StageEvalInput) StageEvalResult {
 func evaluateImplementStage(in StageEvalInput, precomputed *prFacts, prContractChecked bool, prContractErr error) StageEvalResult {
 	if in.IssueContractErr != nil {
 		return StageEvalResult{
-			BlockReason: fmt.Sprintf("stage:implement inconsistent: %v", in.IssueContractErr),
+			BlockReason: fmt.Sprintf("stage::implement inconsistent: %v", in.IssueContractErr),
 		}
 	}
 	if len(in.LinkedPRs) > 1 {
 		return StageEvalResult{
-			BlockReason: fmt.Sprintf("stage:implement inconsistent: %d open PRs linked to Issue #%d", len(in.LinkedPRs), in.Issue.Number),
+			BlockReason: fmt.Sprintf("stage::implement inconsistent: %d open PRs linked to Issue #%d", len(in.LinkedPRs), in.Issue.Number),
 		}
 	}
 	if len(in.LinkedPRs) == 0 {
 		return StageEvalResult{
 			WorkKind:    WorkImplementInitial,
 			SubPriority: 1,
+			StageState:  StagePending,
 			Detail:      "ready to implement",
 		}
 	}
@@ -52,17 +53,17 @@ func evaluateImplementStage(in StageEvalInput, precomputed *prFacts, prContractC
 	}
 	if prContractErr != nil {
 		return StageEvalResult{
-			BlockReason: fmt.Sprintf("stage:implement inconsistent: PR #%d contract invalid: %v", p.Number, prContractErr),
+			BlockReason: fmt.Sprintf("stage::implement inconsistent: PR #%d contract invalid: %v", p.Number, prContractErr),
 		}
 	}
 
 	if p.IsDraft {
 		reason := fmt.Sprintf("PR #%d is Draft", p.Number)
 		return StageEvalResult{
-			WorkKind:        WorkNone,
-			SchedulerStatus: SchedulerWaiting,
-			WaitReason:      reason,
-			Detail:          reason,
+			WorkKind:   WorkNone,
+			StageState: StageWaiting,
+			WaitReason: reason,
+			Detail:     reason,
 		}
 	}
 
@@ -75,7 +76,7 @@ func evaluateImplementStage(in StageEvalInput, precomputed *prFacts, prContractC
 	rounds := facts.rounds
 	if !facts.hasMergeConflict && !facts.ciFailed && !facts.requestChangesOnHead {
 		return StageEvalResult{
-			BlockReason:  fmt.Sprintf("stage:implement inconsistent: PR #%d does not require implementation work", p.Number),
+			BlockReason:  fmt.Sprintf("stage::implement inconsistent: PR #%d does not require implementation work", p.Number),
 			ReviewRounds: &rounds,
 		}
 	}
@@ -89,6 +90,7 @@ func evaluateImplementStage(in StageEvalInput, precomputed *prFacts, prContractC
 	return StageEvalResult{
 		WorkKind:     WorkImplementRework,
 		SubPriority:  0,
+		StageState:   StagePending,
 		IsRework:     true,
 		ReviewRounds: &rounds,
 		Detail:       formatReworkDetail(facts, p, in.TargetBranch, in.MaxRounds),
@@ -147,7 +149,7 @@ func (ImplementStage) Verify(in StageVerifyInput) StageOutcome {
 	if !in.Found {
 		return StageOutcome{Action: OutcomeNone}
 	}
-	if in.PostTask.State == StateBlocked || in.PostTask.State == StateError {
+	if in.PostTask.StageState == StageError && in.PostTask.PendingAction == PendingActionNone {
 		return StageOutcome{Action: OutcomeNone}
 	}
 	nextStage := in.NextStage
@@ -218,7 +220,7 @@ func isValidImplementDeliverable(postTask Task, nextStage StageID) bool {
 	if postTask.BlockReason == "" {
 		return true
 	}
-	// When labels have not yet been transitioned from stage:implement -> next stage,
+	// When labels have not yet been transitioned from stage::implement -> next stage,
 	// Scan's consistency check reports "does not require implementation work" for a healthy PR.
 	if postTask.Stage == StageImplement && strings.Contains(postTask.BlockReason, "does not require implementation work") {
 		return true

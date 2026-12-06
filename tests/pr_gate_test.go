@@ -209,7 +209,7 @@ func TestPRGate_CloseLabelSyncRespectsGatesAndForce(t *testing.T) {
 			mu.Unlock()
 			switch args[0] + " " + args[1] {
 			case "issue view":
-				return `{"number":55,"url":"https://github.com/o/r/issues/55","state":"OPEN","labels":[{"name":"state:in-progress"},{"name":"stage:verify"}]}`, "", nil
+				return `{"number":55,"url":"https://github.com/o/r/issues/55","state":"OPEN","labels":[{"name":"task::in-progress"},{"name":"stage::verify::running"}]}`, "", nil
 			case "pr view":
 				return `{"number":99,"url":"https://github.com/o/r/pull/99","body":"` + prBody + `","state":"OPEN","isDraft":false,"isCrossRepository":false,"baseRefName":"dev","headRefName":"feat/issue-55","headRefOid":"abc1234","reviewDecision":"","reviews":` + revSnap + `,"comments":[],"statusCheckRollup":` + chkSnap + `}`, "", nil
 			case "pr merge", "label create", "issue edit":
@@ -263,7 +263,7 @@ func TestPRGate_CloseLabelSyncRespectsGatesAndForce(t *testing.T) {
 	}
 	assertNoLabelMutations(t, ghCalls)
 
-	// 3. Issue close failure aborts before transitioning labels to state:done + stage:done
+	// 3. Issue close failure aborts before transitioning labels to task::done
 	ghCalls = nil
 	checksJSON = `[{"name":"CI","status":"COMPLETED","conclusion":"SUCCESS"}]`
 	failCloseIss = true
@@ -277,7 +277,7 @@ func TestPRGate_CloseLabelSyncRespectsGatesAndForce(t *testing.T) {
 	}
 	assertNoLabelMutations(t, ghCalls)
 
-	// 4. --force bypasses gates and transitions stage:verify -> state:done + stage:done
+	// 4. --force bypasses gates and transitions stage::verify::running -> task::done (removing stage::*)
 	ghCalls = nil
 	reviewsJSON = `[]`
 	checksJSON = `[{"name":"CI","status":"COMPLETED","conclusion":"FAILURE"}]`
@@ -292,11 +292,11 @@ func TestPRGate_CloseLabelSyncRespectsGatesAndForce(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("force ClosePR failed: %v", err)
 	}
-	wantEdit := "gh issue edit 55 --remove-label state:in-progress --remove-label stage:verify --add-label state:done --add-label stage:done"
+	wantEdit := "gh issue edit 55 --remove-label task::in-progress --remove-label stage::verify::running --add-label task::done"
 	if !slices.Contains(ghCalls, wantEdit) {
 		t.Fatalf("expected force close to apply %q, got calls: %v", wantEdit, ghCalls)
 	}
-	if !strings.Contains(outBuf.String(), "state:done, stage:done") {
-		t.Fatalf("expected force close text output to report state:done/stage:done, got:\n%s", outBuf.String())
+	if !strings.Contains(outBuf.String(), "task::done") {
+		t.Fatalf("expected force close text output to report task::done, got:\n%s", outBuf.String())
 	}
 }

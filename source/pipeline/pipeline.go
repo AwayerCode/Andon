@@ -31,7 +31,7 @@ type StageEvalInput struct {
 type StageEvalResult struct {
 	WorkKind           WorkKind
 	SubPriority        int
-	SchedulerStatus    SchedulerStatus
+	StageState         StageState
 	WaitReason         string
 	BlockReason        string
 	PendingAction      PendingAction
@@ -227,6 +227,32 @@ func (p *Pipeline) Stages() []Stage {
 	return slices.Clone(p.stages)
 }
 
+// FirstStage returns the first registered active StageID, or StageDesign if empty.
+func (p *Pipeline) FirstStage() StageID {
+	if p == nil {
+		return StageDesign
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.stages) == 0 {
+		return StageDesign
+	}
+	return p.stages[0].Name()
+}
+
+// LastStage returns the last registered active StageID, or StageVerify if empty.
+func (p *Pipeline) LastStage() StageID {
+	if p == nil {
+		return StageVerify
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.stages) == 0 {
+		return StageVerify
+	}
+	return p.stages[len(p.stages)-1].Name()
+}
+
 // NextStage returns the StageID immediately following name in the pipeline,
 // returning StageDone for the final active stage and "" if name is not registered.
 func (p *Pipeline) NextStage(name StageID) StageID {
@@ -306,10 +332,10 @@ func (p *Pipeline) TaskPriority(t Task) int {
 	if t.State == StateDone && t.PendingAction == PendingActionNone {
 		return base + 40
 	}
-	if t.State == StateBlocked || t.State == StateError || t.PendingAction == PendingActionBlock {
+	if t.StageState == StageError || t.PendingAction == PendingActionError {
 		return base + 30
 	}
-	if t.SchedulerStatus == SchedulerWaiting {
+	if t.StageState == StageWaiting {
 		return base + 20
 	}
 	if t.PendingAction == PendingActionRoute || t.PendingAction == PendingActionRouteToImplement {

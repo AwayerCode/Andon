@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -75,7 +74,7 @@ type CreateIssueOptions struct {
 }
 
 // CreateIssue validates the Issue YAML contract (unless exempt or --design) and creates the issue on GitHub
-// with canonical state:*/stage:* pipeline labels.
+// with canonical task::*/stage::* pipeline labels.
 func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
@@ -103,11 +102,11 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 			if !opts.Design {
 				return fmt.Errorf("[andon-issue] %w (run `andon guide design` to inspect the design specification, or pass --design to create a raw design-stage issue)", err)
 			}
-			targetState = LabelStateReady
-			targetStage = LabelStageDesign
+			targetState = LabelTaskReady
+			targetStage = LabelStageDesignPending
 		} else {
-			targetState = LabelStateReady
-			targetStage = LabelStageImplement
+			targetState = LabelTaskReady
+			targetStage = LabelStageImplementPending
 		}
 	}
 
@@ -191,7 +190,7 @@ type UpdateIssueOptions struct {
 }
 
 // UpdateIssue validates the Issue YAML contract, updates an existing Issue body,
-// and advances stage:design issues to stage:implement once converged.
+// and advances stage::design::* issues to stage::implement::pending once converged.
 func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
@@ -226,12 +225,8 @@ func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	var labelPlan LabelTransitionPlan
 	if !exempt {
 		parsed := ParsePipelineLabels(currentLabels)
-		if parsed.Stage == LabelStageDesign {
-			targetState := LabelStateInProgress
-			if slices.Contains(parsed.States, LabelStateBlocked) {
-				targetState = LabelStateBlocked
-			}
-			labelPlan, err = PlanIssueLabelTransition(info.Number, currentLabels, targetState, LabelStageImplement)
+		if stageName, _, ok := ParseStageLabelParts(parsed.Stage); ok && stageName == "design" {
+			labelPlan, err = PlanIssueLabelTransition(info.Number, currentLabels, LabelTaskInProgress, LabelStageImplementPending)
 			if err != nil {
 				return fmt.Errorf("[andon-issue] %w", err)
 			}

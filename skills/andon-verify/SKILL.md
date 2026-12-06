@@ -5,19 +5,19 @@ description: "AI-native engineering pipeline verification-stage workflow: unify 
 
 # Task Verification (Verify)
 
-Operate in the `Verify` (`stage:verify`) stage of the `Design -> Implement ⇄ Verify -> Done` pipeline, combining **two complementary lines of defense**:
+Operate in the `Verify` (`stage::verify::*`) stage of the `Design -> Implement ⇄ Verify -> Done` pipeline, combining **two complementary lines of defense**:
 1. **First Line — Mechanical CI**: deterministic automated checks in a clean cloud environment (`.github/workflows/ci.yml`).
 2. **Second Line — Independent Adversarial Review**: clean-context human/agent review against the authoritative Issue contract, final PR diff, and empirical evidence.
 
-**Strict role boundaries**: Never conduct final review inside the same session that implemented the code, never merge PRs directly, and never mutate `state:*`/`stage:*` labels via raw `gh issue edit`. Only when both 1st-line CI is green **and** 2nd-line review posts `APPROVE` bound to current `HEAD` can the coordinator or `andon auto` closeout via `andon pr close <issue#> <pr#>` (merging the PR, closing the Issue, and transitioning labels to `state:done` + `stage:done`).
+**Strict role boundaries**: Never conduct final review inside the same session that implemented the code, never merge PRs directly, and never mutate `task::*`/`stage::*` labels via raw `gh issue edit`. Only when both 1st-line CI is green **and** 2nd-line review posts `APPROVE` bound to current `HEAD` can the coordinator or `andon auto` closeout via `andon pr close <issue#> <pr#>` (merging the PR, closing the Issue, removing all `stage::*` labels, and transitioning to `task::done`).
 
 ---
 
 ## Part 1: First Line — Mechanical CI Quality Gate
 
 Routine PR CI runs automatically on GitHub Actions and is enforced by `andon pr close`:
-- While required CI checks are `pending`, the task stays waiting in `stage:verify`.
-- When CI fails or merge conflicts appear, `Verify` routes the task back to `stage:implement` for root-cause fixes and regression tests (or transitions to `state:blocked` once rework limits are reached).
+- While required CI checks are `pending` after `APPROVE`, the task stays waiting in `stage::verify::waiting`.
+- When CI fails or merge conflicts appear, `Verify` routes the task back to `stage::implement::pending` for root-cause fixes and regression tests (or transitions to `stage::verify::error` once rework limits are reached).
 
 Apply these rules when designing/editing CI, debugging red builds, or codifying new lessons into CI:
 
@@ -67,7 +67,7 @@ Submit a structured review via `gh pr review` (binding the review to the commit 
 - **Blocker (blocks merge)**: Violated `invariants`, unmet `acceptance`, real bugs/races, out-of-`scope` edits, or missing critical evidence. Cite exact file locations and reproduction or reasoning.
 - **Suggestion (non-blocking)**: Optional improvements that do not block merge.
 - **Verdict & stage routing**: Explicitly include a structured verdict line (`## Verdict: \`APPROVE\`` or `## Verdict: \`REQUEST_CHANGES\``) and report the verdict and any blockers to the coordinator:
-  - `REQUEST_CHANGES` routes the task from `stage:verify` back to `stage:implement` for fixes and regression tests (exceeding rework limits transitions the Issue to `state:blocked` until human recovery).
-  - `APPROVE` (bound to current `HEAD`) paired with green CI unlocks closeout via `andon pr close <issue#> <pr#>`, which merges the PR, closes the Issue, and transitions pipeline labels to `state:done` + `stage:done`.
+  - `REQUEST_CHANGES` routes the task from `stage::verify::*` back to `stage::implement::pending` for fixes and regression tests (exceeding rework limits transitions the Issue to `stage::verify::error` until human recovery).
+  - `APPROVE` (bound to current `HEAD`) paired with green CI unlocks closeout via `andon pr close <issue#> <pr#>`, which merges the PR, closes the Issue, removes all `stage::*` labels, and transitions the task to `task::done`.
 
 > After fixes for a rejected PR, re-review must run in a fresh clean context; never self-approve inside the implementation session.

@@ -22,8 +22,8 @@ func TestTaskDesign_PacketFlagsIsolationAndHookRoleRoundTrip(t *testing.T) {
 	issueState := "CLOSED"
 	issueBody := "Need a headless Design task packet without an existing YAML contract yet."
 	issueLabels := []map[string]string{
-		{"name": "state:ready"},
-		{"name": "stage:design"},
+		{"name": "task::ready"},
+		{"name": "stage::design::pending"},
 	}
 
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
@@ -94,9 +94,9 @@ func TestTaskDesign_PacketFlagsIsolationAndHookRoleRoundTrip(t *testing.T) {
 	for _, want := range []string{
 		"- Target Issue: #67 (https://github.com/TestOwner/Repo/issues/67)",
 		"- Issue Title: feat(task,hook): add Design task packet",
-		"- Current Labels: state:ready, stage:design",
+		"- Current Labels: task::ready, stage::design::pending",
 		"andon issue update 67",
-		"state:blocked",
+		"stage::design::error",
 		"Need a headless Design task packet without an existing YAML contract yet.",
 		"# Role design",
 	} {
@@ -121,13 +121,13 @@ func TestTaskDesign_PacketFlagsIsolationAndHookRoleRoundTrip(t *testing.T) {
 		t.Fatalf("DetectRole on generated design packet = %q, want %q", role, hook.RoleDesign)
 	}
 	// Verify bound issue #67 is extracted and enforced end-to-end
-	allowBlocked := hook.Evaluate(makeRoleRunCmd("gh issue edit 67 --add-label state:blocked", repoRoot, agyTranscript), hook.DefaultExemptLabels)
+	allowBlocked := hook.Evaluate(makeRoleRunCmd("gh issue edit 67 --add-label stage::design::error --remove-label stage::design::running", repoRoot, agyTranscript), hook.DefaultExemptLabels)
 	if allowBlocked.Decision != "allow" {
-		t.Fatalf("expected bound issue state:blocked allow, got %+v", allowBlocked)
+		t.Fatalf("expected bound issue stage::design::error allow, got %+v", allowBlocked)
 	}
-	denyOther := hook.Evaluate(makeRoleRunCmd("gh issue edit 99 --add-label state:blocked", repoRoot, agyTranscript), hook.DefaultExemptLabels)
+	denyOther := hook.Evaluate(makeRoleRunCmd("gh issue edit 99 --add-label stage::design::error", repoRoot, agyTranscript), hook.DefaultExemptLabels)
 	if denyOther.Decision != "deny" {
-		t.Fatalf("expected unbound issue state:blocked deny, got %+v", denyOther)
+		t.Fatalf("expected unbound issue stage::design::error deny, got %+v", denyOther)
 	}
 
 	// 4. --dry-run previews JSON without writing --out file
@@ -160,7 +160,7 @@ func TestTaskDesign_PacketFlagsIsolationAndHookRoleRoundTrip(t *testing.T) {
 	if !dryRes.DryRun || dryRes.Issue != 67 || dryRes.OutPath != dryOutFile || dryRes.PromptBytes != len(prompt) || dryRes.Prompt != prompt {
 		t.Fatalf("unexpected --dry-run JSON payload: %+v", dryRes)
 	}
-	if len(dryRes.Labels) != 2 || dryRes.Labels[0] != "state:ready" || dryRes.Labels[1] != "stage:design" {
+	if len(dryRes.Labels) != 2 || dryRes.Labels[0] != "task::ready" || dryRes.Labels[1] != "stage::design::pending" {
 		t.Fatalf("unexpected labels in --dry-run JSON: %+v", dryRes.Labels)
 	}
 
