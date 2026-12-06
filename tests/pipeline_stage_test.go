@@ -265,6 +265,25 @@ func TestPipelineStage_VerifyStageOutcome(t *testing.T) {
 		}
 	})
 
+	t.Run("VerifyReview_ApproveBoundToHead_CIPendingWaits", func(t *testing.T) {
+		start := pipeline.Task{IssueNumber: 4, Stage: pipeline.StageVerify, OpenPRCount: 1, PRNumber: 40, PRHeadOID: "sha1", WorkKind: pipeline.WorkVerifyReview}
+		post := pipeline.Task{
+			IssueNumber:     4,
+			State:           pipeline.StateInProgress,
+			Stage:           pipeline.StageVerify,
+			OpenPRCount:     1,
+			PRNumber:        40,
+			PRHeadOID:       "sha1",
+			WorkKind:        pipeline.WorkNone,
+			SchedulerStatus: pipeline.SchedulerWaiting,
+			WaitReason:      "pending CI check(s): ci(IN_PROGRESS)",
+		}
+		out := pipeline.VerifyStageOutcome(pipeline.WorkVerifyReview, start, post, true, 3, 0)
+		if out.Action != pipeline.OutcomeNone {
+			t.Fatalf("got %+v, want OutcomeNone", out)
+		}
+	})
+
 	t.Run("VerifyReview_RequestChanges_RoutesOrBlocksAtLimit", func(t *testing.T) {
 		start := pipeline.Task{IssueNumber: 4, Stage: pipeline.StageVerify, OpenPRCount: 1, PRNumber: 40, PRHeadOID: "sha1", WorkKind: pipeline.WorkVerifyReview}
 		post := pipeline.Task{
@@ -344,10 +363,22 @@ func TestPipelineStage_PlanDispatch(t *testing.T) {
 		}
 	}
 
-	// With autoClose=true and maxParallel=2, VerifyCloseout (#1) and VerifyReview (#2) take priority.
+	// With autoClose=true and maxParallel=2, VerifyCloseout (#1) is exempt from LLM slots so #1, #2 (review), and #3 (rework) all dispatch.
 	batch2 := pipeline.PlanDispatch(tasks, map[int]bool{}, nil, 2, true)
-	if len(batch2) != 2 || batch2[0].IssueNumber != 1 || batch2[1].IssueNumber != 2 {
-		t.Fatalf("expected [#1, #2] with autoClose=true, got %+v", batch2)
+	if len(batch2) != 3 || batch2[0].IssueNumber != 1 || batch2[1].IssueNumber != 2 || batch2[2].IssueNumber != 3 {
+		t.Fatalf("expected [#1, #2, #3] with autoClose=true and closeout slot exemption, got %+v", batch2)
+	}
+
+	// Even when all maxParallel=2 LLM slots are occupied (#10, #11), ready VerifyCloseout (#1) still dispatches immediately.
+	batch3 := pipeline.PlanDispatch(tasks, map[int]bool{10: true, 11: true}, nil, 2, true)
+	if len(batch3) != 1 || batch3[0].IssueNumber != 1 {
+		t.Fatalf("expected [#1] closeout dispatched while maxParallel LLM slots full, got %+v", batch3)
+	}
+
+	// Already-active closeout (#1) must never be double-dispatched.
+	batch4 := pipeline.PlanDispatch(tasks, map[int]bool{1: true, 10: true}, nil, 2, true)
+	if len(batch4) != 0 {
+		t.Fatalf("expected no duplicate dispatch for active closeout #1, got %+v", batch4)
 	}
 }
 

@@ -1328,10 +1328,14 @@ func (c *Controller) dispatchEligible() {
 
 	now := time.Now()
 	activeIssues := make(map[int]bool)
+	activeAgentCount := 0
 	var activeWriteScopes [][]string
 	for num, rt := range c.runtime {
 		if rt.active != nil {
 			activeIssues[num] = true
+			if rt.active.WorkKind != WorkVerifyCloseout {
+				activeAgentCount++
+			}
 			if c.pipeline.WritesCode(rt.active.Stage) {
 				activeWriteScopes = append(activeWriteScopes, rt.active.StartTask.Scope)
 			}
@@ -1361,7 +1365,7 @@ func (c *Controller) dispatchEligible() {
 		candidates = append(candidates, t)
 	}
 
-	batch := PlanDispatchWithPipeline(c.pipeline, candidates, activeIssues, activeWriteScopes, c.maxParallel, c.autoClose)
+	batch := planDispatchWithPipeline(c.pipeline, candidates, activeIssues, activeWriteScopes, activeAgentCount, c.maxParallel, c.autoClose)
 	for _, t := range batch {
 		c.launchWorker(t)
 	}

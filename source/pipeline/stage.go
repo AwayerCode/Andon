@@ -630,35 +630,46 @@ func PlanDispatch(tasks []Task, activeIssues map[int]bool, activeWriteScopes [][
 	return PlanDispatchWithPipeline(DefaultPipeline(), tasks, activeIssues, activeWriteScopes, maxParallel, autoClose)
 }
 
-// PlanDispatchWithPipeline selects the next batch of tasks eligible to launch right now, enforcing maxParallel,
-// pull-based priority order (already reflected in tasks), and autoClose gating.
+// PlanDispatchWithPipeline selects the next batch of tasks eligible to launch right now, enforcing maxParallel
+// for LLM worker slots, pull-based priority order (already reflected in tasks), and autoClose gating.
+// Deterministic non-LLM closeout tasks (WorkVerifyCloseout) do not consume maxParallel LLM slots.
 // Because each task runs in an isolated git worktree (with automatic merge-conflict rework if needed),
 // overlapping Issue scopes do not pessimistically block concurrent dispatch; use explicit `depends_on`
 // in the Issue YAML contract when strict sequential ordering is required.
-func PlanDispatchWithPipeline(p *Pipeline, tasks []Task, activeIssues map[int]bool, _ [][]string, maxParallel int, autoClose bool) []Task {
+func PlanDispatchWithPipeline(p *Pipeline, tasks []Task, activeIssues map[int]bool, activeWriteScopes [][]string, maxParallel int, autoClose bool) []Task {
+	return planDispatchWithPipeline(p, tasks, activeIssues, activeWriteScopes, len(activeIssues), maxParallel, autoClose)
+}
+
+func planDispatchWithPipeline(p *Pipeline, tasks []Task, activeIssues map[int]bool, _ [][]string, activeAgentCount, maxParallel int, autoClose bool) []Task {
 	if p == nil {
 		p = DefaultPipeline()
 	}
 	if maxParallel <= 0 {
 		maxParallel = 1
 	}
-	slots := maxParallel - len(activeIssues)
-	if slots <= 0 {
-		return nil
+	if activeAgentCount < 0 {
+		activeAgentCount = 0
 	}
+	agentSlots := maxParallel - activeAgentCount
 
 	var batch []Task
+	agentPlanned := 0
 	for _, t := range tasks {
-		if len(batch) >= slots {
-			break
-		}
 		if activeIssues[t.IssueNumber] || !t.IsDispatchable() {
 			continue
 		}
-		if t.WorkKind == WorkVerifyCloseout && !autoClose {
+		if t.WorkKind == WorkVerifyCloseout {
+			if !autoClose {
+				continue
+			}
+			batch = append(batch, t)
+			continue
+		}
+		if agentPlanned >= agentSlots {
 			continue
 		}
 		batch = append(batch, t)
+		agentPlanned++
 	}
 	return batch
 }
