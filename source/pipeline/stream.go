@@ -194,23 +194,74 @@ func (f *flexString) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// flexBool decodes JSON booleans and ignores non-bool JSON types (mirroring .(bool) assertions).
+type flexBool bool
+
+func (f *flexBool) UnmarshalJSON(data []byte) error {
+	*f = flexBool(bytes.Equal(bytes.TrimSpace(data), []byte("true")))
+	return nil
+}
+
+// flexFloat decodes JSON numbers and ignores non-number JSON types (mirroring .(float64) assertions).
+type flexFloat float64
+
+func (f *flexFloat) UnmarshalJSON(data []byte) error {
+	var v float64
+	if err := json.Unmarshal(data, &v); err == nil {
+		*f = flexFloat(v)
+	} else {
+		*f = 0
+	}
+	return nil
+}
+
+// flexOptInt decodes an optional JSON integer and ignores non-number JSON types.
+type flexOptInt struct {
+	Set bool
+	Val int
+}
+
+func (f *flexOptInt) UnmarshalJSON(data []byte) error {
+	var v float64
+	if err := json.Unmarshal(data, &v); err == nil {
+		f.Set = true
+		f.Val = int(v)
+	} else {
+		f.Set = false
+		f.Val = 0
+	}
+	return nil
+}
+
+func decodeJSONObject[T any](raw json.RawMessage) *T {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil
+	}
+	var out T
+	if err := json.Unmarshal(trimmed, &out); err != nil {
+		return nil
+	}
+	return &out
+}
+
 type streamEnvelope struct {
-	Event      flexString            `json:"event"`
-	Type       flexString            `json:"type"`
-	IsError    bool                  `json:"is_error"`
-	Text       flexString            `json:"text"`
-	Delta      flexString            `json:"delta"`
-	Content    flexString            `json:"content"`
-	Error      flexString            `json:"error"`
-	Init       *agyInitPayload       `json:"init"`
-	StepUpdate *agyStepUpdatePayload `json:"step_update"`
-	Result     json.RawMessage       `json:"result"`
-	Message    json.RawMessage       `json:"message"`
-	Name       flexString            `json:"name"`
-	ToolName   flexString            `json:"tool_name"`
-	Input      *toolParamsPayload    `json:"input"`
-	Args       *toolParamsPayload    `json:"args"`
-	Item       *codexItemPayload     `json:"item"`
+	Event      flexString      `json:"event"`
+	Type       flexString      `json:"type"`
+	IsError    flexBool        `json:"is_error"`
+	Text       flexString      `json:"text"`
+	Delta      flexString      `json:"delta"`
+	Content    flexString      `json:"content"`
+	Error      flexString      `json:"error"`
+	Init       json.RawMessage `json:"init"`
+	StepUpdate json.RawMessage `json:"step_update"`
+	Result     json.RawMessage `json:"result"`
+	Message    json.RawMessage `json:"message"`
+	Name       flexString      `json:"name"`
+	ToolName   flexString      `json:"tool_name"`
+	Input      json.RawMessage `json:"input"`
+	Args       json.RawMessage `json:"args"`
+	Item       json.RawMessage `json:"item"`
 }
 
 type agyInitPayload struct {
@@ -218,26 +269,26 @@ type agyInitPayload struct {
 }
 
 type agyStepUpdatePayload struct {
-	StepType        flexString          `json:"step_type"`
-	State           flexString          `json:"state"`
-	TextDelta       flexString          `json:"text_delta"`
-	ToolName        flexString          `json:"tool_name"`
-	Name            flexString          `json:"name"`
-	DurationSeconds float64             `json:"duration_seconds"`
-	Command         flexString          `json:"command"`
-	CommandLine     flexString          `json:"CommandLine"`
-	Path            flexString          `json:"path"`
-	PathCap         flexString          `json:"Path"`
-	Summary         flexString          `json:"summary"`
-	ToolInfo        *agyToolInfoPayload `json:"tool_info"`
+	StepType        flexString      `json:"step_type"`
+	State           flexString      `json:"state"`
+	TextDelta       flexString      `json:"text_delta"`
+	ToolName        flexString      `json:"tool_name"`
+	Name            flexString      `json:"name"`
+	DurationSeconds flexFloat       `json:"duration_seconds"`
+	Command         flexString      `json:"command"`
+	CommandLine     flexString      `json:"CommandLine"`
+	Path            flexString      `json:"path"`
+	PathCap         flexString      `json:"Path"`
+	Summary         flexString      `json:"summary"`
+	ToolInfo        json.RawMessage `json:"tool_info"`
 }
 
 type agyToolInfoPayload struct {
-	Parameters *toolParamsPayload `json:"parameters"`
-	Output     json.RawMessage    `json:"output"`
-	Result     json.RawMessage    `json:"result"`
-	Stderr     json.RawMessage    `json:"stderr"`
-	Error      json.RawMessage    `json:"error"`
+	Parameters json.RawMessage `json:"parameters"`
+	Output     json.RawMessage `json:"output"`
+	Result     json.RawMessage `json:"result"`
+	Stderr     json.RawMessage `json:"stderr"`
+	Error      json.RawMessage `json:"error"`
 }
 
 type toolParamsPayload struct {
@@ -260,30 +311,30 @@ type toolParamsPayload struct {
 }
 
 type agyResultPayload struct {
-	Status          flexString       `json:"status"`
-	Response        flexString       `json:"response"`
-	Error           flexString       `json:"error"`
-	DurationSeconds float64          `json:"duration_seconds"`
-	Usage           *agyUsagePayload `json:"usage"`
+	Status          flexString      `json:"status"`
+	Response        flexString      `json:"response"`
+	Error           flexString      `json:"error"`
+	DurationSeconds flexFloat       `json:"duration_seconds"`
+	Usage           json.RawMessage `json:"usage"`
 }
 
 type agyUsagePayload struct {
-	TotalTokens float64 `json:"total_tokens"`
+	TotalTokens flexFloat `json:"total_tokens"`
 }
 
 type claudeMessagePayload struct {
-	Content []claudeContentBlock `json:"content"`
+	Content json.RawMessage `json:"content"`
 }
 
 type claudeContentBlock struct {
-	Type     flexString         `json:"type"`
-	Name     flexString         `json:"name"`
-	ToolName flexString         `json:"tool_name"`
-	Input    *toolParamsPayload `json:"input"`
-	Args     *toolParamsPayload `json:"args"`
-	Text     flexString         `json:"text"`
-	IsError  bool               `json:"is_error"`
-	Content  json.RawMessage    `json:"content"`
+	Type     flexString      `json:"type"`
+	Name     flexString      `json:"name"`
+	ToolName flexString      `json:"tool_name"`
+	Input    json.RawMessage `json:"input"`
+	Args     json.RawMessage `json:"args"`
+	Text     flexString      `json:"text"`
+	IsError  flexBool        `json:"is_error"`
+	Content  json.RawMessage `json:"content"`
 }
 
 type codexItemPayload struct {
@@ -291,7 +342,7 @@ type codexItemPayload struct {
 	Command          flexString      `json:"command"`
 	AggregatedOutput json.RawMessage `json:"aggregated_output"`
 	Output           json.RawMessage `json:"output"`
-	ExitCode         *float64        `json:"exit_code"`
+	ExitCode         flexOptInt      `json:"exit_code"`
 	Path             flexString      `json:"path"`
 	FilePath         flexString      `json:"file_path"`
 	Text             flexString      `json:"text"`
@@ -390,37 +441,40 @@ func (w *logLineWriter) emitLineBytes(rawBytes []byte) {
 	if trimmed[0] == '{' {
 		var env streamEnvelope
 		if err := json.Unmarshal(trimmed, &env); err == nil {
-			if string(env.Event) == "step_update" && env.StepUpdate != nil {
-				su := env.StepUpdate
-				stepType := strings.TrimSpace(string(su.StepType))
-				state := strings.TrimSpace(string(su.State))
-				if stepType == "agent_response" {
-					if delta := string(su.TextDelta); delta != "" {
-						w.deltaBuf.WriteString(delta)
-						s := w.deltaBuf.String()
-						if idx := strings.LastIndexByte(s, '\n'); idx >= 0 {
-							complete := s[:idx]
-							rem := s[idx+1:]
-							w.deltaBuf.Reset()
-							w.deltaBuf.WriteString(rem)
-							for _, line := range strings.Split(complete, "\n") {
-								clean := strings.TrimSpace(strings.TrimRight(line, "\r"))
-								if clean != "" {
-									w.appendTimestamped("[agent] " + clipLogSnippet(clean, 140))
+			var su *agyStepUpdatePayload
+			if string(env.Event) == "step_update" {
+				su = decodeJSONObject[agyStepUpdatePayload](env.StepUpdate)
+				if su != nil {
+					stepType := strings.TrimSpace(string(su.StepType))
+					state := strings.TrimSpace(string(su.State))
+					if stepType == "agent_response" {
+						if delta := string(su.TextDelta); delta != "" {
+							w.deltaBuf.WriteString(delta)
+							s := w.deltaBuf.String()
+							if idx := strings.LastIndexByte(s, '\n'); idx >= 0 {
+								complete := s[:idx]
+								rem := s[idx+1:]
+								w.deltaBuf.Reset()
+								w.deltaBuf.WriteString(rem)
+								for _, line := range strings.Split(complete, "\n") {
+									clean := strings.TrimSpace(strings.TrimRight(line, "\r"))
+									if clean != "" {
+										w.appendTimestamped("[agent] " + clipLogSnippet(clean, 140))
+									}
 								}
 							}
 						}
+						if state == "DONE" || state == "COMPLETED" {
+							w.flushDelta()
+						}
+						return
 					}
-					if state == "DONE" || state == "COMPLETED" {
-						w.flushDelta()
-					}
-					return
+					w.trackAgySubagent(su)
 				}
-				w.trackAgySubagent(su)
 			}
 
 			w.flushDelta()
-			for _, formatted := range formatStreamEnvelope(&env) {
+			for _, formatted := range formatStreamEnvelope(&env, su) {
 				w.appendTimestamped(formatted)
 			}
 			return
@@ -440,15 +494,16 @@ func (w *logLineWriter) trackAgySubagent(su *agyStepUpdatePayload) {
 	if state == "ERROR" || state == "FAILED" {
 		return
 	}
-	if su.ToolInfo == nil {
+	toolInfo := decodeJSONObject[agyToolInfoPayload](su.ToolInfo)
+	if toolInfo == nil {
 		return
 	}
-	if su.ToolInfo.Parameters != nil {
-		if role := firstNonEmptyFlex(su.ToolInfo.Parameters.RoleCap, su.ToolInfo.Parameters.Role); role != "" {
+	if params := decodeJSONObject[toolParamsPayload](toolInfo.Parameters); params != nil {
+		if role := firstNonEmptyFlex(params.RoleCap, params.Role); role != "" {
 			w.lastSubRole = role
 		}
 	}
-	output := firstNonEmptyRawStrings(su.ToolInfo.Output, su.ToolInfo.Result)
+	output := firstNonEmptyRawStrings(toolInfo.Output, toolInfo.Result)
 	if convID := uuidPattern.FindString(output); convID != "" {
 		w.logs.AddSubagent(convID, w.lastSubRole)
 		w.lastSubRole = ""
@@ -481,6 +536,10 @@ func (w *logLineWriter) Write(p []byte) (int, error) {
 			} else {
 				w.buf = w.buf[:0]
 			}
+		} else if cap(w.buf) > maxRetainedWriterBufCap && rem <= maxRetainedWriterBufCap {
+			fresh := make([]byte, rem)
+			copy(fresh, w.buf[consumed:])
+			w.buf = fresh
 		} else {
 			copy(w.buf, w.buf[consumed:])
 			w.buf = w.buf[:rem]
@@ -542,13 +601,13 @@ func FormatStreamLogLine(raw string) []string {
 	if err := json.Unmarshal([]byte(trimmed), &env); err != nil {
 		return []string{raw}
 	}
-	return formatStreamEnvelope(&env)
+	return formatStreamEnvelope(&env, nil)
 }
 
-func formatStreamEnvelope(env *streamEnvelope) []string {
+func formatStreamEnvelope(env *streamEnvelope, predecodedSU *agyStepUpdatePayload) []string {
 	// Antigravity (`agy --output-format stream-json`) uses top-level `"event": "init" | "step_update" | "result"`.
 	if agyEvent := string(env.Event); agyEvent != "" {
-		return extractAgyStreamLines(agyEvent, env)
+		return extractAgyStreamLines(agyEvent, env, predecodedSU)
 	}
 
 	evType := string(env.Type)
@@ -563,7 +622,7 @@ func formatStreamEnvelope(env *streamEnvelope) []string {
 	case "result":
 		resStr := decodeRawJSONString(env.Result)
 		msgStr := decodeRawJSONString(env.Message)
-		if env.IsError {
+		if bool(env.IsError) {
 			if msg := firstNonEmptyTrimmed(resStr, string(env.Error), msgStr); msg != "" {
 				return []string{"[error] " + clipLogSnippet(msg, 140)}
 			}
@@ -573,7 +632,7 @@ func formatStreamEnvelope(env *streamEnvelope) []string {
 		}
 		return nil
 	case "item.started", "item.completed":
-		return extractCodexItemLines(evType, env.Item)
+		return extractCodexItemLines(evType, decodeJSONObject[codexItemPayload](env.Item))
 	case "error":
 		msgStr := decodeRawJSONString(env.Message)
 		if msg := firstNonEmptyTrimmed(msgStr, string(env.Error)); msg != "" {
@@ -593,17 +652,20 @@ func formatStreamEnvelope(env *streamEnvelope) []string {
 	}
 }
 
-func extractAgyStreamLines(ev string, env *streamEnvelope) []string {
+func extractAgyStreamLines(ev string, env *streamEnvelope, predecodedSU *agyStepUpdatePayload) []string {
 	switch ev {
 	case "init":
-		if env.Init != nil {
-			if model := strings.TrimSpace(string(env.Init.Model)); model != "" {
+		if initObj := decodeJSONObject[agyInitPayload](env.Init); initObj != nil {
+			if model := strings.TrimSpace(string(initObj.Model)); model != "" {
 				return []string{"[session] model=" + model}
 			}
 		}
 		return nil
 	case "step_update":
-		su := env.StepUpdate
+		su := predecodedSU
+		if su == nil {
+			su = decodeJSONObject[agyStepUpdatePayload](env.StepUpdate)
+		}
 		if su == nil {
 			return nil
 		}
@@ -616,15 +678,16 @@ func extractAgyStreamLines(ev string, env *streamEnvelope) []string {
 			return []string{"[agent] " + clipLogSnippet(delta, 140)}
 		}
 		if toolName := firstNonEmptyFlex(su.ToolName, su.Name); toolName != "" {
+			toolInfo := decodeJSONObject[agyToolInfoPayload](su.ToolInfo)
 			var params *toolParamsPayload
-			if su.ToolInfo != nil {
-				params = su.ToolInfo.Parameters
+			if toolInfo != nil {
+				params = decodeJSONObject[toolParamsPayload](toolInfo.Parameters)
 			}
 			if state == "" || state == "ACTIVE" || state == "RUNNING" {
 				return []string{formatAgyToolStart(toolName, params, su)}
 			}
 			if state == "DONE" || state == "COMPLETED" || state == "ERROR" || state == "FAILED" {
-				return formatAgyToolDone(toolName, state, su, su.ToolInfo)
+				return formatAgyToolDone(toolName, state, su, toolInfo)
 			}
 			return nil
 		}
@@ -633,25 +696,22 @@ func extractAgyStreamLines(ev string, env *streamEnvelope) []string {
 		}
 		return nil
 	case "result":
-		if len(env.Result) > 0 && env.Result[0] == '{' {
-			var resObj agyResultPayload
-			if err := json.Unmarshal(env.Result, &resObj); err == nil {
-				status := strings.TrimSpace(string(resObj.Status))
-				resp := firstNonEmptyFlex(resObj.Response, resObj.Error)
-				meta := formatAgyResultMeta(&resObj)
-				prefix := "[done]"
-				if status != "" {
-					prefix += " " + status
-				}
-				if meta != "" {
-					prefix += " " + meta
-				}
-				if resp != "" {
-					return []string{fmt.Sprintf("%s: %s", prefix, clipLogSnippet(resp, 120))}
-				}
-				if status != "" || meta != "" {
-					return []string{prefix}
-				}
+		if resObj := decodeJSONObject[agyResultPayload](env.Result); resObj != nil {
+			status := strings.TrimSpace(string(resObj.Status))
+			resp := firstNonEmptyFlex(resObj.Response, resObj.Error)
+			meta := formatAgyResultMeta(resObj)
+			prefix := "[done]"
+			if status != "" {
+				prefix += " " + status
+			}
+			if meta != "" {
+				prefix += " " + meta
+			}
+			if resp != "" {
+				return []string{fmt.Sprintf("%s: %s", prefix, clipLogSnippet(resp, 120))}
+			}
+			if status != "" || meta != "" {
+				return []string{prefix}
 			}
 		}
 		return nil
@@ -739,10 +799,10 @@ func formatAgyResultMeta(resObj *agyResultPayload) string {
 	}
 	var parts []string
 	if resObj.DurationSeconds > 0 {
-		parts = append(parts, formatSecondsCompact(resObj.DurationSeconds))
+		parts = append(parts, formatSecondsCompact(float64(resObj.DurationSeconds)))
 	}
-	if resObj.Usage != nil && resObj.Usage.TotalTokens > 0 {
-		tok := resObj.Usage.TotalTokens
+	if usage := decodeJSONObject[agyUsagePayload](resObj.Usage); usage != nil && usage.TotalTokens > 0 {
+		tok := float64(usage.TotalTokens)
 		if tok >= 1000 {
 			parts = append(parts, fmt.Sprintf("%.1fk tok", tok/1000))
 		} else {
@@ -757,7 +817,7 @@ func formatAgyResultMeta(resObj *agyResultPayload) string {
 
 func formatDurationSuffix(su *agyStepUpdatePayload) string {
 	if su != nil && su.DurationSeconds > 0 {
-		return " (" + formatSecondsCompact(su.DurationSeconds) + ")"
+		return " (" + formatSecondsCompact(float64(su.DurationSeconds)) + ")"
 	}
 	return ""
 }
@@ -798,20 +858,33 @@ func shortLogPath(p string) string {
 	return "…/" + strings.Join(parts[len(parts)-3:], "/")
 }
 
-func extractAssistantStreamLines(env *streamEnvelope) []string {
-	var msg claudeMessagePayload
-	if len(env.Message) > 0 && env.Message[0] == '{' {
-		_ = json.Unmarshal(env.Message, &msg)
+func decodeClaudeContentBlocks(messageRaw json.RawMessage) []claudeContentBlock {
+	msg := decodeJSONObject[claudeMessagePayload](messageRaw)
+	if msg == nil {
+		return nil
 	}
-	if len(msg.Content) == 0 {
+	trimmed := bytes.TrimSpace(msg.Content)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil
+	}
+	var blocks []claudeContentBlock
+	if err := json.Unmarshal(trimmed, &blocks); err != nil {
+		return nil
+	}
+	return blocks
+}
+
+func extractAssistantStreamLines(env *streamEnvelope) []string {
+	blocks := decodeClaudeContentBlocks(env.Message)
+	if len(blocks) == 0 {
 		if text := firstNonEmptyFlex(env.Text, env.Content); text != "" {
 			return []string{"[agent] " + clipLogSnippet(text, 140)}
 		}
 		return nil
 	}
 	var out []string
-	for i := range msg.Content {
-		b := &msg.Content[i]
+	for i := range blocks {
+		b := &blocks[i]
 		switch string(b.Type) {
 		case "tool_use":
 			if line := formatToolCallEvent(b.Name, b.ToolName, b.Input, b.Args); line != "" {
@@ -827,17 +900,14 @@ func extractAssistantStreamLines(env *streamEnvelope) []string {
 }
 
 func extractClaudeUserToolError(messageRaw json.RawMessage) []string {
-	if len(messageRaw) == 0 || messageRaw[0] != '{' {
-		return nil
-	}
-	var msg claudeMessagePayload
-	if err := json.Unmarshal(messageRaw, &msg); err != nil {
+	blocks := decodeClaudeContentBlocks(messageRaw)
+	if len(blocks) == 0 {
 		return nil
 	}
 	var out []string
-	for i := range msg.Content {
-		b := &msg.Content[i]
-		if string(b.Type) == "tool_result" && b.IsError {
+	for i := range blocks {
+		b := &blocks[i]
+		if string(b.Type) == "tool_result" && bool(b.IsError) {
 			if text := firstNonEmptyTrimmed(decodeRawJSONString(b.Content), string(b.Text)); text != "" {
 				out = append(out, "[error] "+clipLogSnippet(text, 140))
 			}
@@ -846,14 +916,14 @@ func extractClaudeUserToolError(messageRaw json.RawMessage) []string {
 	return out
 }
 
-func formatToolCallEvent(nameFlex, toolNameFlex flexString, input, args *toolParamsPayload) string {
+func formatToolCallEvent(nameFlex, toolNameFlex flexString, inputRaw, argsRaw json.RawMessage) string {
 	name := firstNonEmptyFlex(nameFlex, toolNameFlex)
 	if name == "" {
 		return ""
 	}
-	params := input
+	params := decodeJSONObject[toolParamsPayload](inputRaw)
 	if params == nil {
-		params = args
+		params = decodeJSONObject[toolParamsPayload](argsRaw)
 	}
 	if params != nil {
 		summary := firstNonEmptyFlex(
@@ -892,8 +962,8 @@ func extractCodexItemLines(evType string, item *codexItemPayload) []string {
 			for _, line := range trailingNonEmptyLines(output, 3) {
 				out = append(out, "| "+clipLogSnippet(line, 120))
 			}
-			if item.ExitCode != nil && int(*item.ExitCode) != 0 {
-				out = append(out, fmt.Sprintf("[error] exit code %d", int(*item.ExitCode)))
+			if item.ExitCode.Set && item.ExitCode.Val != 0 {
+				out = append(out, fmt.Sprintf("[error] exit code %d", item.ExitCode.Val))
 			}
 			return out
 		}

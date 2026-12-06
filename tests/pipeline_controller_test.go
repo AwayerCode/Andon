@@ -189,6 +189,38 @@ func (s *simGitHub) scanFn() pipeline.ScanFunc {
 	}
 }
 
+func (s *simGitHub) applyLabelsWithCurrent(issueNum int, currentLabels []string, newState pipeline.TaskState, newStage pipeline.StageID) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.labelMutations = append(s.labelMutations, simLabelMutation{
+		IssueNum: issueNum,
+		NewState: newState,
+		NewStage: newStage,
+	})
+	iss, ok := s.issues[issueNum]
+	if !ok {
+		return nil, nil
+	}
+	actualBefore := slices.Clone(iss.labels)
+	plan, err := github.PlanIssueLabelTransition(issueNum, currentLabels, newState.Label(), newStage.Label())
+	if err != nil {
+		return actualBefore, err
+	}
+	removeSet := make(map[string]bool, len(plan.Remove))
+	for _, r := range plan.Remove {
+		removeSet[strings.ToLower(r)] = true
+	}
+	var updated []string
+	for _, l := range iss.labels {
+		if !removeSet[strings.ToLower(l)] {
+			updated = append(updated, l)
+		}
+	}
+	updated = append(updated, plan.Add...)
+	iss.labels = updated
+	return actualBefore, nil
+}
+
 func (s *simGitHub) mutator() pipeline.LabelMutator {
 	return pipeline.LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID) error {
 		s.mu.Lock()
@@ -1256,10 +1288,16 @@ type spyCurrentLabelMutator struct {
 	withCurrentCalls int
 	fetchCalls       int
 	lastCurrent      []string
+	staleMismatch    []string
+	sim              *simGitHub
 	delegate         pipeline.LabelMutator
+	hook             func(issueNum int, viaCurrent bool, newState pipeline.TaskState, newStage pipeline.StageID)
 }
 
 func (m *spyCurrentLabelMutator) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID) error {
+	if m.hook != nil {
+		m.hook(issueNum, false, newState, newStage)
+	}
 	m.mu.Lock()
 	m.fetchCalls++
 	m.mu.Unlock()
@@ -1267,18 +1305,55 @@ func (m *spyCurrentLabelMutator) SetIssueLabels(ctx context.Context, cfg *shared
 }
 
 func (m *spyCurrentLabelMutator) SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState pipeline.TaskState, newStage pipeline.StageID) error {
+	if m.hook != nil {
+		m.hook(issueNum, true, newState, newStage)
+	}
+	var err error
+	var actualBefore []string
+	if m.sim != nil {
+		actualBefore, err = m.sim.applyLabelsWithCurrent(issueNum, currentLabels, newState, newStage)
+	} else {
+		err = m.delegate.SetIssueLabels(ctx, cfg, issueNum, newState, newStage)
+	}
+
 	m.mu.Lock()
 	m.withCurrentCalls++
 	m.lastCurrent = slices.Clone(currentLabels)
+	if m.sim != nil {
+		got := slices.Clone(currentLabels)
+		want := slices.Clone(actualBefore)
+		slices.Sort(got)
+		slices.Sort(want)
+		if !slices.Equal(got, want) {
+			m.staleMismatch = append(m.staleMismatch, fmt.Sprintf("issue #%d: passed %v, actual %v", issueNum, currentLabels, actualBefore))
+		}
+	}
 	m.mu.Unlock()
-	return m.delegate.SetIssueLabels(ctx, cfg, issueNum, newState, newStage)
+	return err
+}
+
+func assertSingleDualLabels(t *testing.T, issueNum int, labels []string) {
+	t.Helper()
+	stateCount := 0
+	stageCount := 0
+	for _, l := range labels {
+		if github.HasStatePrefix(l) {
+			stateCount++
+		}
+		if github.HasStagePrefix(l) {
+			stageCount++
+		}
+	}
+	if stateCount > 1 || stageCount > 1 {
+		t.Fatalf("issue #%d has duplicate dual labels (state=%d stage=%d): %v", issueNum, stateCount, stageCount, labels)
+	}
 }
 
 func TestPipelineController_CurrentLabelMutatorReuseAndStaleFallback(t *testing.T) {
 	sim := newSimGitHub()
 	sim.addIssue(201, "Ready task", testIssueContractBody("source/m1"), "state:ready", "stage:implement")
 
-	spy := &spyCurrentLabelMutator{delegate: sim.mutator()}
+	spy := &spyCurrentLabelMutator{sim: sim, delegate: sim.mutator()}
 	var execCalls atomic.Int32
 
 	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
@@ -1325,7 +1400,13 @@ func TestPipelineController_CurrentLabelMutatorReuseAndStaleFallback(t *testing.
 	spy.mu.Lock()
 	withCur := spy.withCurrentCalls
 	fetch := spy.fetchCalls
+	mismatches := slices.Clone(spy.staleMismatch)
 	spy.mu.Unlock()
+
+	if len(mismatches) > 0 {
+		t.Fatalf("unexpected stale currentLabels passed to SetIssueLabelsWithCurrent: %v", mismatches)
+	}
+	assertSingleDualLabels(t, 201, sim.getIssueLabels(201))
 
 	// Attempt 1 pre-dispatch (ready -> in-progress) AND post-exit verify advance (implement -> verify)
 	// used SetIssueLabelsWithCurrent (2 calls), while Attempt 2 retry (with stale c.lastScan) fell back
@@ -1333,4 +1414,279 @@ func TestPipelineController_CurrentLabelMutatorReuseAndStaleFallback(t *testing.
 	if withCur != 2 || fetch != 1 {
 		t.Fatalf("expected withCurrentCalls=2, fetchCalls=1, got withCurrent=%d fetch=%d", withCur, fetch)
 	}
+}
+
+func TestPipelineController_InFlightScanOverlappingLabelMutationDoesNotReuseStaleLabels(t *testing.T) {
+	sim := newSimGitHub()
+	// #301 triggers a transient retry whose handleRetryFired calls dispatchEligible().
+	sim.addIssue(301, "Retry helper", testIssueContractBody("source/m1"), "state:ready", "stage:implement")
+	// #302 starts with a self-dependency cycle so Scan 2 queues startLabelMutation(StateBlocked).
+	sim.addIssue(302, "Mutating task", testIssueContractBodyWithDeps("[302]", "source/m2"), "state:ready", "stage:implement")
+
+	var (
+		scanCount          atomic.Int32
+		gate302Mut         atomic.Bool
+		gateFollowupScan   atomic.Bool
+		mut302Started      = make(chan struct{})
+		releaseMut302      = make(chan struct{})
+		followupScanIn     = make(chan struct{})
+		releaseFollowup    = make(chan struct{})
+		retry301Fired      atomic.Bool
+		dispatched302Again = make(chan struct{})
+		exec301Count       atomic.Int32
+	)
+	var mut302Once, followupOnce, dispatched302Once sync.Once
+
+	spy := &spyCurrentLabelMutator{
+		sim:      sim,
+		delegate: sim.mutator(),
+		hook: func(issueNum int, _ bool, newState pipeline.TaskState, _ pipeline.StageID) {
+			if issueNum == 302 && newState == pipeline.StateBlocked && gate302Mut.Load() {
+				mut302Once.Do(func() { close(mut302Started) })
+				<-releaseMut302
+			}
+		},
+	}
+
+	baseScan := sim.scanFn()
+	scanFn := func(ctx context.Context, cfg *shared.Config, opts pipeline.ScanOptions) (*pipeline.Snapshot, error) {
+		n := scanCount.Add(1)
+		if n >= 4 && gateFollowupScan.Load() {
+			followupOnce.Do(func() { close(followupScanIn) })
+			<-releaseFollowup
+		}
+		return baseScan(ctx, cfg, opts)
+	}
+
+	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+		Config:            sim.cfg,
+		MaxParallel:       2,
+		Interval:          time.Hour,
+		TransientBackoffs: []time.Duration{80 * time.Millisecond},
+		ScanFn:            scanFn,
+		LabelMutator:      spy,
+		CheckBranchFn:     simOnDevCheck,
+		ExecFn: func(ctx context.Context, _ *shared.Config, _ pipeline.AgentSpec, tk pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
+			if tk.IssueNumber == 301 {
+				if exec301Count.Add(1) == 1 {
+					return errors.New("unexpected EOF")
+				}
+				sim.createPR(301, "h301", false, greenCIChecks())
+				return nil
+			}
+			if tk.IssueNumber == 302 {
+				dispatched302Once.Do(func() { close(dispatched302Again) })
+				sim.createPR(302, "h302", false, greenCIChecks())
+				return nil
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	defer ctrl.Close()
+
+	waitPipelineUntil(t, 2*time.Second, "initial scan", func() bool {
+		return len(ctrl.Snapshot().Tasks) == 2
+	})
+
+	gate302Mut.Store(true)
+	if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
+		t.Fatalf("SetPipelineState(On) failed: %v", err)
+	}
+
+	// Wait until #302 is mid-mutation (rt.mutating == true, rt.active == nil).
+	select {
+	case <-mut302Started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for #302 label mutation to start")
+	}
+
+	// Clear #302's cycle and run Scan 3 while #302's StateBlocked mutation is still in flight.
+	// Scan 3 carries pre-mutation labels ["state:ready", "stage:implement"] for #302.
+	sim.setIssueBody(302, testIssueContractBody("source/m2"))
+	if err := ctrl.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh (scan 3) failed: %v", err)
+	}
+
+	// Hold the follow-up scan triggered after #302's StateBlocked mutation completes,
+	// so #301's retry timer calls dispatchEligible() against Scan 3's stale snapshot.
+	gateFollowupScan.Store(true)
+	close(releaseMut302)
+
+	select {
+	case <-followupScanIn:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for post-mutation follow-up scan to begin")
+	}
+
+	select {
+	case <-dispatched302Again:
+		retry301Fired.Store(true)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for #302 dispatch from Scan 3 before follow-up scan")
+	}
+	_ = retry301Fired.Load()
+
+	// Before follow-up scan even finishes, #302 must NOT have duplicate state:* labels.
+	assertSingleDualLabels(t, 302, sim.getIssueLabels(302))
+
+	gateFollowupScan.Store(false)
+	close(releaseFollowup)
+
+	waitPipelineUntil(t, 3*time.Second, "both tasks advance cleanly", func() bool {
+		t301, t302 := false, false
+		for _, tk := range ctrl.Snapshot().Tasks {
+			if tk.IssueNumber == 301 && tk.Stage == pipeline.StageVerify {
+				t301 = true
+			}
+			if tk.IssueNumber == 302 && tk.Stage == pipeline.StageVerify {
+				t302 = true
+			}
+		}
+		return t301 && t302
+	})
+
+	spy.mu.Lock()
+	mismatches := slices.Clone(spy.staleMismatch)
+	spy.mu.Unlock()
+	if len(mismatches) > 0 {
+		t.Fatalf("stale currentLabels passed to SetIssueLabelsWithCurrent: %v", mismatches)
+	}
+	assertSingleDualLabels(t, 301, sim.getIssueLabels(301))
+	assertSingleDualLabels(t, 302, sim.getIssueLabels(302))
+}
+
+func TestPipelineController_InFlightScanStartedBeforeWorkerExitDoesNotReuseStaleLabels(t *testing.T) {
+	sim := newSimGitHub()
+	sim.addIssue(401, "Race task", testIssueContractBody("source/m1"), "state:ready", "stage:implement")
+
+	var (
+		scanCount          atomic.Int32
+		gatePreDispatch    atomic.Bool
+		preDispatchArrived = make(chan struct{})
+		releasePreDispatch = make(chan struct{})
+		scan3Read          = make(chan struct{})
+		releaseScan3       = make(chan struct{})
+		attemptCount       atomic.Int32
+		secondAttemptRan   = make(chan struct{})
+	)
+	var preOnce, scan3Once, secondOnce sync.Once
+
+	spy := &spyCurrentLabelMutator{
+		sim:      sim,
+		delegate: sim.mutator(),
+		hook: func(issueNum int, _ bool, newState pipeline.TaskState, _ pipeline.StageID) {
+			if issueNum == 401 && newState == pipeline.StateInProgress && gatePreDispatch.Load() {
+				preOnce.Do(func() { close(preDispatchArrived) })
+				<-releasePreDispatch
+			}
+		},
+	}
+
+	baseScan := sim.scanFn()
+	scanFn := func(ctx context.Context, cfg *shared.Config, opts pipeline.ScanOptions) (*pipeline.Snapshot, error) {
+		n := scanCount.Add(1)
+		snap, err := baseScan(ctx, cfg, opts)
+		if n == 3 {
+			// Scan 3 captured pre-mutation labels ["state:ready", "stage:implement"];
+			// hold its completion until after worker attempt 1 exits (rt.active == nil).
+			scan3Once.Do(func() { close(scan3Read) })
+			<-releaseScan3
+		}
+		return snap, err
+	}
+
+	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+		Config:            sim.cfg,
+		MaxParallel:       1,
+		Interval:          time.Hour,
+		TransientBackoffs: []time.Duration{40 * time.Millisecond},
+		ScanFn:            scanFn,
+		LabelMutator:      spy,
+		CheckBranchFn:     simOnDevCheck,
+		ExecFn: func(_ context.Context, _ *shared.Config, _ pipeline.AgentSpec, tk pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
+			n := attemptCount.Add(1)
+			if n == 1 {
+				// Simulate concurrent label mutation during worker run before transient exit.
+				sim.setIssueLabelsDirect(401, "state:blocked", "stage:implement")
+				return errors.New("unexpected EOF")
+			}
+			secondOnce.Do(func() { close(secondAttemptRan) })
+			sim.createPR(401, "h401", false, greenCIChecks())
+			return nil
+		},
+	})
+	defer ctrl.Close()
+
+	waitPipelineUntil(t, 2*time.Second, "initial scan", func() bool {
+		return len(ctrl.Snapshot().Tasks) == 1
+	})
+
+	gatePreDispatch.Store(true)
+	if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
+		t.Fatalf("SetPipelineState(On) failed: %v", err)
+	}
+
+	// Wait until Attempt 1 is inside pre-dispatch label mutation (before sim labels change).
+	select {
+	case <-preDispatchArrived:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for pre-dispatch mutation")
+	}
+	gatePreDispatch.Store(false)
+
+	// Start Scan 3 while pre-dispatch has not yet mutated GitHub, so Scan 3 captures stale state:ready.
+	refreshDone := make(chan error, 1)
+	go func() {
+		refreshDone <- ctrl.Refresh(context.Background())
+	}()
+
+	select {
+	case <-scan3Read:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for Scan 3 to read pre-mutation snapshot")
+	}
+
+	// Release Attempt 1 pre-dispatch and wait for Attempt 1 to exit with transient error (rt.active == nil).
+	close(releasePreDispatch)
+	waitPipelineUntil(t, 2*time.Second, "attempt 1 transient failure recorded", func() bool {
+		for _, tk := range ctrl.Snapshot().Tasks {
+			if tk.IssueNumber == 401 && tk.SchedulerStatus == pipeline.SchedulerWaiting {
+				return true
+			}
+		}
+		return false
+	})
+
+	// Complete Scan 3 AFTER rt.active == nil. Scan 3 carries seq=3 < rt.labelMinFreshScanSeq (4).
+	close(releaseScan3)
+	if err := <-refreshDone; err != nil {
+		t.Fatalf("Refresh (scan 3) failed: %v", err)
+	}
+
+	// Retry fires and launches Attempt 2 against Scan 3's Task; it must NOT pass Scan 3's stale labels.
+	select {
+	case <-secondAttemptRan:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for retry attempt 2")
+	}
+
+	assertSingleDualLabels(t, 401, sim.getIssueLabels(401))
+
+	waitPipelineUntil(t, 2*time.Second, "task #401 advances to stage:verify", func() bool {
+		for _, tk := range ctrl.Snapshot().Tasks {
+			if tk.IssueNumber == 401 && tk.Stage == pipeline.StageVerify {
+				return true
+			}
+		}
+		return false
+	})
+
+	spy.mu.Lock()
+	mismatches := slices.Clone(spy.staleMismatch)
+	spy.mu.Unlock()
+	if len(mismatches) > 0 {
+		t.Fatalf("stale currentLabels passed to SetIssueLabelsWithCurrent: %v", mismatches)
+	}
+	assertSingleDualLabels(t, 401, sim.getIssueLabels(401))
 }

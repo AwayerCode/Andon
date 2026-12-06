@@ -251,6 +251,18 @@ func TestPipelinePerf_StreamLogWriterCompactionAndFormats(t *testing.T) {
 		t.Fatalf("expected writer buffer backing array released after draining oversized line, got cap=%d", capBytes)
 	}
 
+	// 1b. Oversized line followed by a small partial line in the same Write chunk must also release the huge backing array.
+	partialTail := `{"type":"assistant","message":{"content":[{"type":"text","text":"tail-after-oversized"}]`
+	if _, err := w.Write([]byte(hugeLine + partialTail)); err != nil {
+		t.Fatalf("Write huge line + partial tail failed: %v", err)
+	}
+	if capBytes := w.BufferCap(); capBytes > 64*1024 {
+		t.Fatalf("expected oversized writer buffer compacted when rem=%d <= 64KiB, got cap=%d", len(partialTail), capBytes)
+	}
+	if _, err := w.Write([]byte("}}\n")); err != nil {
+		t.Fatalf("Write tail completion failed: %v", err)
+	}
+
 	// 2. Verify claude assistant/user/result, codex items, agy events, and polymorphic non-string JSON fields.
 	inputs := []string{
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"Checking tests"},{"type":"tool_use","name":"bash","input":{"command":"make test"}}]}}`,
@@ -271,6 +283,7 @@ func TestPipelinePerf_StreamLogWriterCompactionAndFormats(t *testing.T) {
 
 	joined := strings.Join(logs.Lines(), "\n")
 	for _, want := range []string{
+		"[agent] tail-after-oversized",
 		"[agent] Checking tests",
 		"[tool] bash: make test",
 		"[error] permission denied",
@@ -285,9 +298,24 @@ func TestPipelinePerf_StreamLogWriterCompactionAndFormats(t *testing.T) {
 		}
 	}
 
-	// Polymorphic non-string JSON field must not fail FormatStreamLogLine.
+	// Polymorphic non-string / non-object / non-bool JSON fields must not fail FormatStreamLogLine or fall back to raw JSON.
 	if got := pipeline.FormatStreamLogLine(`{"type":"custom","text":123,"message":{"nested":true}}`); len(got) != 0 {
 		t.Fatalf("expected nil for non-string polymorphic custom event, got %#v", got)
+	}
+	if got := pipeline.FormatStreamLogLine(`{"type":"tool_call","name":"x","args":"raw"}`); len(got) != 1 || got[0] != "[tool] x" {
+		t.Fatalf("expected [tool] x for non-object args, got %#v", got)
+	}
+	if got := pipeline.FormatStreamLogLine(`{"type":"result","is_error":"not-a-bool","result":"Done"}`); len(got) != 1 || got[0] != "[done] Done" {
+		t.Fatalf("expected [done] Done for non-bool is_error, got %#v", got)
+	}
+	if got := pipeline.FormatStreamLogLine(`{"event":"init","init":"not-an-object"}`); len(got) != 0 {
+		t.Fatalf("expected nil for non-object init, got %#v", got)
+	}
+	if got := pipeline.FormatStreamLogLine(`{"type":"item.completed","item":"raw-item"}`); len(got) != 0 {
+		t.Fatalf("expected nil for non-object item, got %#v", got)
+	}
+	if got := pipeline.FormatStreamLogLine(`{"type":"assistant","message":{"content":"plain-string"},"text":"fallback-text"}`); len(got) != 1 || got[0] != "[agent] fallback-text" {
+		t.Fatalf("expected [agent] fallback-text for non-array message.content, got %#v", got)
 	}
 }
 

@@ -93,11 +93,11 @@ type retryState struct {
 }
 
 type issueRuntime struct {
-	active                 *activeWorker
-	pendingVerify          *pendingVerification
-	mutating               bool
-	mutatedLabelsSinceScan bool
-	reworkAttempts         int
+	active               *activeWorker
+	pendingVerify        *pendingVerification
+	mutating             bool
+	labelMinFreshScanSeq uint64
+	reworkAttempts       int
 	lastAgentHeadOID       string
 	lastObservedState      TaskState
 	retries                *retryState
@@ -232,6 +232,7 @@ type Controller struct {
 	runCtx              context.Context
 	runCancel           context.CancelCauseFunc
 	lastScan            *Snapshot
+	lastScanSeq         uint64
 	scanSeq             uint64
 	scanning            bool
 	scanQueued          bool
@@ -1058,11 +1059,7 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 		}
 	}
 	c.lastScan = ev.snap
-	for _, rt := range c.runtime {
-		if rt.active == nil {
-			rt.mutatedLabelsSinceScan = false
-		}
-	}
+	c.lastScanSeq = ev.seq
 
 	byIssue := make(map[int]Task, len(ev.snap.Tasks))
 	for _, t := range ev.snap.Tasks {
@@ -1350,6 +1347,13 @@ func (c *Controller) launchWorker(t Task) {
 	startedAt := time.Now()
 	logs.TouchActivity()
 
+	var knownLabels []string
+	if rt.active == nil && !rt.mutating && rt.pendingVerify == nil &&
+		c.lastScanSeq > 0 && c.lastScanSeq >= rt.labelMinFreshScanSeq && len(t.Labels) > 0 {
+		knownLabels = slices.Clone(t.Labels)
+	}
+	rt.labelMinFreshScanSeq = c.scanSeq + 1
+
 	c.nextRunSeq++
 	runID := c.nextRunSeq
 	doneCh := make(chan struct{})
@@ -1366,12 +1370,6 @@ func (c *Controller) launchWorker(t Task) {
 	}
 	rt.lastErr = ""
 	rt.wip = nil
-
-	var knownLabels []string
-	if !rt.mutatedLabelsSinceScan && len(t.Labels) > 0 {
-		knownLabels = slices.Clone(t.Labels)
-	}
-	rt.mutatedLabelsSinceScan = true
 
 	writesCode := c.pipeline.WritesCode(t.Stage)
 	cfg := c.cfg
@@ -1512,6 +1510,7 @@ func (c *Controller) handleWorkerDone(ev workerDoneEvent) {
 	}
 	w := rt.active
 	rt.active = nil
+	rt.labelMinFreshScanSeq = c.scanSeq + 1
 	if w.Cancel != nil {
 		w.Cancel()
 	}
@@ -1587,7 +1586,10 @@ func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newSta
 	if rt.mutating {
 		return
 	}
+	canUseKnownLabels := rt.active == nil && !rt.mutating && rt.pendingVerify == nil &&
+		c.lastScanSeq > 0 && c.lastScanSeq >= rt.labelMinFreshScanSeq
 	rt.mutating = true
+	rt.labelMinFreshScanSeq = c.scanSeq + 1
 
 	logs := c.ensureLogBuffer(issueNum)
 	if strings.TrimSpace(reason) != "" {
@@ -1609,14 +1611,13 @@ func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newSta
 		for _, t := range c.lastScan.Tasks {
 			if t.IssueNumber == issueNum {
 				prHeadRef = t.PRHeadRef
-				if !rt.mutatedLabelsSinceScan && len(t.Labels) > 0 {
+				if canUseKnownLabels && len(t.Labels) > 0 {
 					knownLabels = slices.Clone(t.Labels)
 				}
 				break
 			}
 		}
 	}
-	rt.mutatedLabelsSinceScan = true
 	repoRoot := ""
 	if cfg != nil {
 		repoRoot = cfg.RepoRoot
@@ -1661,6 +1662,7 @@ func (c *Controller) handleLabelMutationDone(ev labelMutationDoneEvent) {
 	rt, ok := c.runtime[ev.issueNum]
 	if ok {
 		rt.mutating = false
+		rt.labelMinFreshScanSeq = c.scanSeq + 1
 		if ev.wip != nil {
 			rt.wip = ev.wip
 		}
@@ -1705,6 +1707,7 @@ func (c *Controller) stopAllWorkersLocked(logLine string) []chan struct{} {
 		}
 		w := rt.active
 		rt.active = nil
+		rt.labelMinFreshScanSeq = c.scanSeq + 1
 		if w.Cancel != nil {
 			w.Cancel()
 		}
