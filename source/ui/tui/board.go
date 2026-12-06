@@ -29,6 +29,7 @@ type Controller interface {
 	Refresh(ctx context.Context) error
 	PlanClear(ctx context.Context) (pipeline.ClearPlan, error)
 	ExecuteClear(ctx context.Context, plan pipeline.ClearPlan) (pipeline.ClearResult, error)
+	UnblockIssue(ctx context.Context, issueNum int) error
 	Close() error
 }
 
@@ -75,6 +76,10 @@ type (
 		res pipeline.ClearResult
 		err error
 	}
+	unblockResultMsg struct {
+		issueNum int
+		err      error
+	}
 )
 
 // Model implements tea.Model as a pure observer of pipeline.Controller.
@@ -106,8 +111,9 @@ type Model struct {
 	subagentTailLines   []string
 	subagentTailLoading bool
 
-	refreshing  bool
-	hasSnapshot bool
+	refreshing      bool
+	unblockingIssue int
+	hasSnapshot     bool
 	snapshot    pipeline.Snapshot
 	active      map[int]pipeline.ActiveWorkerInfo
 	statusNote  string
@@ -371,6 +377,20 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.localNote = ""
 		return m, nil
 
+	case unblockResultMsg:
+		if m.unblockingIssue == msg.issueNum {
+			m.unblockingIssue = 0
+		}
+		if m.ctrl != nil {
+			m.syncFromController(m.ctrl.Snapshot())
+		}
+		if msg.err != nil {
+			m.localNote = fmt.Sprintf("Unblock #%d failed: %v", msg.issueNum, msg.err)
+			return m, nil
+		}
+		m.localNote = fmt.Sprintf("Unblocked Issue #%d (-> state:ready)", msg.issueNum)
+		return m, nil
+
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
 
@@ -554,6 +574,43 @@ func (m *Model) confirmClearCmd() tea.Cmd {
 	}
 }
 
+func (m *Model) isTaskUnblockable(task pipeline.Task) bool {
+	if task.State != pipeline.StateBlocked {
+		return false
+	}
+	if _, running := m.active[task.IssueNumber]; running {
+		return false
+	}
+	if task.SchedulerStatus == pipeline.SchedulerRunning {
+		return false
+	}
+	return true
+}
+
+func (m *Model) unblockModalIssueCmd(issueNum int) tea.Cmd {
+	if m.ctrl == nil || issueNum <= 0 {
+		return nil
+	}
+	if m.unblockingIssue != 0 {
+		if m.unblockingIssue != issueNum {
+			m.localNote = fmt.Sprintf("Unblock #%d already in progress...", m.unblockingIssue)
+		}
+		return nil
+	}
+	task, ok := m.findTask(issueNum)
+	if !ok || !m.isTaskUnblockable(task) {
+		return nil
+	}
+	m.unblockingIssue = issueNum
+	m.localNote = fmt.Sprintf("Unblocking Issue #%d...", issueNum)
+	ctrl := m.ctrl
+	ctx := m.ctx
+	return func() tea.Msg {
+		err := ctrl.UnblockIssue(ctx, issueNum)
+		return unblockResultMsg{issueNum: issueNum, err: err}
+	}
+}
+
 func (m *Model) quitCmd() tea.Cmd {
 	m.unsubscribe()
 	if m.ctrl == nil {
@@ -651,13 +708,20 @@ func (m *Model) clampScrolls(columns []pipeline.ColumnSpec, cols [][]pipeline.Ta
 	}
 }
 
-func (m *Model) findModalTask() (pipeline.Task, bool) {
+func (m *Model) findTask(issueNum int) (pipeline.Task, bool) {
+	if issueNum <= 0 {
+		return pipeline.Task{}, false
+	}
 	for _, t := range m.snapshot.Tasks {
-		if t.IssueNumber == m.modalIssue {
+		if t.IssueNumber == issueNum {
 			return t, true
 		}
 	}
 	return pipeline.Task{}, false
+}
+
+func (m *Model) findModalTask() (pipeline.Task, bool) {
+	return m.findTask(m.modalIssue)
 }
 
 func (m *Model) effectiveStatusText() string {

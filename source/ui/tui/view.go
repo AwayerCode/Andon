@@ -296,7 +296,7 @@ func (m *Model) View() string {
 		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
 	}
 	if m.modalIssue != 0 {
-		modal, modalBox := m.buildLogModal(l.totalW, l.totalH)
+		modal, modalBox, _ := m.buildLogModal(l.totalW, l.totalH)
 		return overlayModal(baseView, modal, modalBox.x1, modalBox.y1, l.totalW)
 	}
 	return baseView
@@ -775,7 +775,7 @@ func (m *Model) buildConfirmModal(totalW, totalH int, heading string, bodyLines 
 	return modal, modalBox, confirmBox, cancelBox
 }
 
-func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
+func (m *Model) buildLogModal(totalW, totalH int) (string, rect, rect) {
 	ensureStyles()
 	task, ok := m.findModalTask()
 	var lines []string
@@ -953,11 +953,27 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
 	titleRow := stylePrimaryText.Render(headText) + strings.Repeat(" ", headPad) + styleModalClose.Render(closeLabel)
 	metaRow := styleMuted.Render(truncateText(strings.Join(metaParts, " · "), innerTextW))
 	divider := styleMuted.Render(strings.Repeat("─", innerTextW))
-	footerHint := "Click outside / [×] / Esc to close"
-	if totalLines > maxBodyLines {
-		footerHint = fmt.Sprintf("Lines %d-%d/%d (scroll/↑↓) · Click outside / [×] / Esc to close", startIdx+1, endIdx, totalLines)
+
+	canUnblock := ok && m.isTaskUnblockable(task)
+	retryBtn := rect{x1: 0, y1: 0, x2: -1, y2: -1}
+	var footerRow string
+	var btnW int
+	if canUnblock {
+		var btnRendered string
+		btnRendered, btnW = m.renderModalRetryButton(task.IssueNumber, innerTextW)
+		hintStr := buildModalRetryFooterHint(innerTextW, btnW, m.unblockingIssue == task.IssueNumber, totalLines > maxBodyLines, startIdx+1, endIdx, totalLines)
+		if hintStr != "" {
+			footerRow = btnRendered + "  " + styleMuted.Render(hintStr)
+		} else {
+			footerRow = btnRendered
+		}
+	} else {
+		footerHint := "Click outside / [×] / Esc to close"
+		if totalLines > maxBodyLines {
+			footerHint = fmt.Sprintf("Lines %d-%d/%d (scroll/↑↓) · Click outside / [×] / Esc to close", startIdx+1, endIdx, totalLines)
+		}
+		footerRow = styleMuted.Render(truncateText(footerHint, innerTextW))
 	}
-	footerRow := styleMuted.Render(truncateText(footerHint, innerTextW))
 
 	headerParts := []string{titleRow, metaRow}
 	headerParts = append(headerParts, wipRows...)
@@ -976,7 +992,79 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect) {
 
 	x1 := maxInt(0, (totalW-actualW)/2)
 	y1 := maxInt(0, (totalH-actualH)/2)
-	return modal, rect{x1: x1, y1: y1, x2: x1 + actualW - 1, y2: y1 + actualH - 1}
+	modalBox := rect{x1: x1, y1: y1, x2: x1 + actualW - 1, y2: y1 + actualH - 1}
+	if canUnblock && btnW > 0 {
+		btnStartX := x1 + 2
+		btnY := y1 + actualH - 2
+		retryBtn = rect{x1: btnStartX, y1: btnY, x2: btnStartX + btnW - 1, y2: btnY}
+	}
+	return modal, modalBox, retryBtn
+}
+
+func (m *Model) renderModalRetryButton(issueNum int, innerTextW int) (string, int) {
+	btnStyle := styleBtnConfirm
+	btnLabel := "[Retry / Unblock]"
+	if m.unblockingIssue == issueNum {
+		btnStyle = styleBtnScanning
+		btnLabel = "Unblocking..."
+	} else if innerTextW < 42 {
+		btnLabel = "[Retry]"
+	}
+	rendered := btnStyle.Render(btnLabel)
+	if lipgloss.Width(rendered) > innerTextW {
+		rendered = btnStyle.Padding(0, 0).Render(truncateText(btnLabel, innerTextW))
+	}
+	return rendered, lipgloss.Width(rendered)
+}
+
+func buildModalRetryFooterHint(innerTextW, btnW int, unblocking, scrollable bool, startLine, endLine, totalLines int) string {
+	avail := innerTextW - btnW - 2
+	if avail <= 0 {
+		return ""
+	}
+	var candidates []string
+	if scrollable {
+		lineRange := fmt.Sprintf("Lines %d-%d/%d", startLine, endLine, totalLines)
+		if !unblocking {
+			candidates = append(candidates,
+				lineRange+" (scroll/↑↓) · [u] unblock · Click outside / [×] / Esc to close",
+				lineRange+" · [u] unblock · Esc/[×]",
+			)
+		} else {
+			candidates = append(candidates,
+				lineRange+" (scroll/↑↓) · Click outside / [×] / Esc to close",
+				lineRange+" · Esc / [×] close",
+			)
+		}
+		candidates = append(candidates, lineRange+" · Esc/[×]")
+		if unblocking {
+			candidates = append(candidates, lineRange)
+		}
+	}
+	if !unblocking {
+		candidates = append(candidates,
+			"[u] unblock · Click outside / [×] / Esc to close",
+			"[u] unblock · Esc / [×] close",
+			"[u] unblock · Esc/[×]",
+			"[u] · Esc/[×]",
+		)
+	} else {
+		candidates = append(candidates,
+			"Click outside / [×] / Esc to close",
+			"Esc / [×] close",
+		)
+	}
+	candidates = append(candidates, "Esc/[×]")
+
+	for _, c := range candidates {
+		if lipgloss.Width(c) <= avail {
+			return c
+		}
+	}
+	if avail >= 5 {
+		return truncateText(candidates[len(candidates)-1], avail)
+	}
+	return ""
 }
 
 func renderModalLogLine(line string, width int) string {
