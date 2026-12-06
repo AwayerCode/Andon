@@ -58,7 +58,9 @@ func NormalizeScopePath(raw string) string {
 	if s == "" {
 		return ""
 	}
-	s = strings.ReplaceAll(s, "\\", "/")
+	if strings.IndexByte(s, '\\') >= 0 {
+		s = strings.ReplaceAll(s, "\\", "/")
+	}
 	for strings.HasPrefix(s, "./") {
 		s = strings.TrimPrefix(s, "./")
 	}
@@ -91,24 +93,51 @@ doneStrip:
 	return cleaned
 }
 
+type normalizedScope struct {
+	paths    []string
+	wildcard bool
+}
+
+func normalizeScopeList(raw []string) normalizedScope {
+	if len(raw) == 0 {
+		return normalizedScope{wildcard: true}
+	}
+	paths := make([]string, 0, len(raw))
+	for _, p := range raw {
+		np := NormalizeScopePath(p)
+		if np == "" || np == "." {
+			return normalizedScope{wildcard: true}
+		}
+		paths = append(paths, np)
+	}
+	return normalizedScope{paths: paths}
+}
+
+func normalizedPathsConflict(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if len(b) > len(a) && b[len(a)] == '/' && strings.HasPrefix(b, a) {
+		return true
+	}
+	return len(a) > len(b) && a[len(b)] == '/' && strings.HasPrefix(a, b)
+}
+
 // ScopesConflict reports whether two normalized scope lists overlap and therefore
 // must not run concurrently against the same target branch.
 // Empty scopes conservatively conflict so unscoped tasks never race.
 func ScopesConflict(a, b []string) bool {
-	if len(a) == 0 || len(b) == 0 {
+	na := normalizeScopeList(a)
+	if na.wildcard {
 		return true
 	}
-	for _, pa := range a {
-		na := NormalizeScopePath(pa)
-		if na == "" || na == "." {
-			return true
-		}
-		for _, pb := range b {
-			nb := NormalizeScopePath(pb)
-			if nb == "" || nb == "." {
-				return true
-			}
-			if na == nb || strings.HasPrefix(nb, na+"/") || strings.HasPrefix(na, nb+"/") {
+	nb := normalizeScopeList(b)
+	if nb.wildcard {
+		return true
+	}
+	for _, pa := range na.paths {
+		for _, pb := range nb.paths {
+			if normalizedPathsConflict(pa, pb) {
 				return true
 			}
 		}
@@ -116,9 +145,131 @@ func ScopesConflict(a, b []string) bool {
 	return false
 }
 
-type scopeOwner struct {
-	issueNumber int
-	scope       []string
+// minOwnerPair tracks the two smallest distinct positive IssueNumbers in a set so
+// conflict queries can exclude the querying issue itself in O(1) while preserving
+// ascending IssueNumber tie-breaking.
+type minOwnerPair struct {
+	min1 int
+	min2 int
+}
+
+func (m *minOwnerPair) add(issueNum int) {
+	if issueNum <= 0 {
+		return
+	}
+	if m.min1 == 0 || issueNum < m.min1 {
+		if m.min1 != issueNum {
+			m.min2 = m.min1
+			m.min1 = issueNum
+		}
+		return
+	}
+	if issueNum != m.min1 && (m.min2 == 0 || issueNum < m.min2) {
+		m.min2 = issueNum
+	}
+}
+
+func (m minOwnerPair) minExcluding(excludeIssue int) int {
+	if m.min1 == 0 {
+		return 0
+	}
+	if m.min1 != excludeIssue {
+		return m.min1
+	}
+	return m.min2
+}
+
+type scopeTrieNode struct {
+	exact    minOwnerPair
+	subtree  minOwnerPair
+	children map[string]*scopeTrieNode
+}
+
+// scopeTrie indexes repository-relative scope paths by path segment for O(depth)
+// bidirectional prefix conflict detection across Tier 1/2/3 scope owners.
+type scopeTrie struct {
+	root           scopeTrieNode
+	allOwners      minOwnerPair
+	wildcardOwners minOwnerPair
+}
+
+func (t *scopeTrie) insert(issueNum int, ns normalizedScope) {
+	if issueNum <= 0 {
+		return
+	}
+	t.allOwners.add(issueNum)
+	if ns.wildcard {
+		t.wildcardOwners.add(issueNum)
+		return
+	}
+	for _, p := range ns.paths {
+		cur := &t.root
+		rem := p
+		for {
+			var seg string
+			if idx := strings.IndexByte(rem, '/'); idx >= 0 {
+				seg = rem[:idx]
+				rem = rem[idx+1:]
+			} else {
+				seg = rem
+				rem = ""
+			}
+			if cur.children == nil {
+				cur.children = make(map[string]*scopeTrieNode, 2)
+			}
+			child := cur.children[seg]
+			if child == nil {
+				child = &scopeTrieNode{}
+				cur.children[seg] = child
+			}
+			child.subtree.add(issueNum)
+			cur = child
+			if rem == "" {
+				break
+			}
+		}
+		cur.exact.add(issueNum)
+	}
+}
+
+func (t *scopeTrie) findConflict(excludeIssue int, ns normalizedScope) int {
+	if t.allOwners.min1 == 0 {
+		return 0
+	}
+	if ns.wildcard {
+		return t.allOwners.minExcluding(excludeIssue)
+	}
+	best := t.wildcardOwners.minExcluding(excludeIssue)
+	for _, p := range ns.paths {
+		cur := &t.root
+		rem := p
+		for {
+			var seg string
+			if idx := strings.IndexByte(rem, '/'); idx >= 0 {
+				seg = rem[:idx]
+				rem = rem[idx+1:]
+			} else {
+				seg = rem
+				rem = ""
+			}
+			child := cur.children[seg]
+			if child == nil {
+				break
+			}
+			cur = child
+			if rem != "" {
+				if cand := cur.exact.minExcluding(excludeIssue); cand > 0 && (best == 0 || cand < best) {
+					best = cand
+				}
+			} else {
+				if cand := cur.subtree.minExcluding(excludeIssue); cand > 0 && (best == 0 || cand < best) {
+					best = cand
+				}
+				break
+			}
+		}
+	}
+	return best
 }
 
 // ApplyScopeLocks enforces the 3-tier scope mutual-exclusion model across scanned tasks
@@ -143,50 +294,35 @@ func (p *Pipeline) ApplyScopeLocks(tasks []Task, running []RunningTask) {
 		p = DefaultPipeline()
 	}
 
-	taskScopeByIssue := make(map[int][]string, len(tasks))
-	var tier1Owners []scopeOwner
-	for _, t := range tasks {
-		taskScopeByIssue[t.IssueNumber] = t.Scope
+	normTaskScopes := make([]normalizedScope, len(tasks))
+	taskNormByIssue := make(map[int]normalizedScope, len(tasks))
+	var tier1Trie scopeTrie
+	for i := range tasks {
+		t := &tasks[i]
+		ns := normalizeScopeList(t.Scope)
+		normTaskScopes[i] = ns
+		taskNormByIssue[t.IssueNumber] = ns
 		if t.OpenPRCount > 0 {
-			tier1Owners = append(tier1Owners, scopeOwner{
-				issueNumber: t.IssueNumber,
-				scope:       t.Scope,
-			})
+			tier1Trie.insert(t.IssueNumber, ns)
 		}
 	}
-	sort.Slice(tier1Owners, func(i, j int) bool {
-		return tier1Owners[i].issueNumber < tier1Owners[j].issueNumber
-	})
 
-	var tier2Owners []scopeOwner
-	seenRunningWrite := make(map[int]bool)
+	var tier2Trie scopeTrie
+	seenRunningWrite := make(map[int]bool, len(running))
 	for _, r := range running {
 		if r.IssueNumber <= 0 || !p.WritesCode(r.Stage) || seenRunningWrite[r.IssueNumber] {
 			continue
 		}
 		seenRunningWrite[r.IssueNumber] = true
-		scope := r.Scope
-		if len(scope) == 0 {
-			if scanned, ok := taskScopeByIssue[r.IssueNumber]; ok {
-				scope = scanned
-			}
+		var ns normalizedScope
+		if len(r.Scope) > 0 {
+			ns = normalizeScopeList(r.Scope)
+		} else if scanned, ok := taskNormByIssue[r.IssueNumber]; ok {
+			ns = scanned
+		} else {
+			ns = normalizedScope{wildcard: true}
 		}
-		tier2Owners = append(tier2Owners, scopeOwner{
-			issueNumber: r.IssueNumber,
-			scope:       scope,
-		})
-	}
-	sort.Slice(tier2Owners, func(i, j int) bool {
-		return tier2Owners[i].issueNumber < tier2Owners[j].issueNumber
-	})
-
-	findConflict := func(issueNum int, scope []string, owners []scopeOwner) int {
-		for _, o := range owners {
-			if o.issueNumber != issueNum && ScopesConflict(scope, o.scope) {
-				return o.issueNumber
-			}
-		}
-		return 0
+		tier2Trie.insert(r.IssueNumber, ns)
 	}
 
 	// Pass 1: Tier 1 (open-PR strong lock for OpenPRCount == 0) and Tier 2 (concurrent write lock for all WritesCode() stages).
@@ -198,15 +334,16 @@ func (p *Pipeline) ApplyScopeLocks(tasks []Task, running []RunningTask) {
 			len(t.UnsatisfiedDeps) > 0 {
 			continue
 		}
+		ns := normTaskScopes[i]
 		if t.OpenPRCount == 0 {
-			if owner := findConflict(t.IssueNumber, t.Scope, tier1Owners); owner > 0 {
+			if owner := tier1Trie.findConflict(t.IssueNumber, ns); owner > 0 {
 				t.ConflictWith = owner
 				t.SchedulerStatus = SchedulerWaiting
 				t.WaitReason = fmt.Sprintf("scope conflict with #%d (open PR)", owner)
 				t.Detail = t.WaitReason
 				continue
 			}
-			if owner := findConflict(t.IssueNumber, t.Scope, tier2Owners); owner > 0 {
+			if owner := tier2Trie.findConflict(t.IssueNumber, ns); owner > 0 {
 				t.ConflictWith = owner
 				t.SchedulerStatus = SchedulerWaiting
 				t.WaitReason = fmt.Sprintf("scope conflict with #%d (running)", owner)
@@ -215,7 +352,7 @@ func (p *Pipeline) ApplyScopeLocks(tasks []Task, running []RunningTask) {
 			}
 			tier3CandidateIdx = append(tier3CandidateIdx, i)
 		} else {
-			if owner := findConflict(t.IssueNumber, t.Scope, tier2Owners); owner > 0 {
+			if owner := tier2Trie.findConflict(t.IssueNumber, ns); owner > 0 {
 				t.ConflictWith = owner
 				t.SchedulerStatus = SchedulerWaiting
 				t.WaitReason = fmt.Sprintf("scope conflict with #%d (running)", owner)
@@ -228,19 +365,17 @@ func (p *Pipeline) ApplyScopeLocks(tasks []Task, running []RunningTask) {
 	sort.Slice(tier3CandidateIdx, func(i, j int) bool {
 		return tasks[tier3CandidateIdx[i]].IssueNumber < tasks[tier3CandidateIdx[j]].IssueNumber
 	})
-	var tier3Owners []scopeOwner
+	var tier3Trie scopeTrie
 	for _, idx := range tier3CandidateIdx {
 		t := &tasks[idx]
-		if owner := findConflict(t.IssueNumber, t.Scope, tier3Owners); owner > 0 {
+		ns := normTaskScopes[idx]
+		if owner := tier3Trie.findConflict(t.IssueNumber, ns); owner > 0 {
 			t.ConflictWith = owner
 			t.SchedulerStatus = SchedulerWaiting
 			t.WaitReason = fmt.Sprintf("scope conflict with #%d", owner)
 			t.Detail = t.WaitReason
 			continue
 		}
-		tier3Owners = append(tier3Owners, scopeOwner{
-			issueNumber: t.IssueNumber,
-			scope:       t.Scope,
-		})
+		tier3Trie.insert(t.IssueNumber, ns)
 	}
 }

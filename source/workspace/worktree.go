@@ -2,13 +2,9 @@ package workspace
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"os"
-	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -28,37 +24,11 @@ func canonicalPath(p string) string {
 	return normalized
 }
 
-func normalizeWindowsPath(p string) string {
-	s := strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
-	if s == "" {
-		return ""
-	}
-	unc := strings.HasPrefix(s, "//")
-	cleaned := path.Clean(s)
-	if unc && !strings.HasPrefix(cleaned, "//") {
-		cleaned = "/" + cleaned
-	}
-	return cleaned
-}
-
 // SamePath reports whether two non-empty paths refer to the same location under the given GOOS.
 // On Windows, path separators are normalized and comparison is case-insensitive.
 // On other operating systems, cleaned paths are compared with exact case equality.
 func SamePath(goos, a, b string) bool {
-	if goos == "windows" {
-		na := normalizeWindowsPath(a)
-		nb := normalizeWindowsPath(b)
-		if na == "" || nb == "" {
-			return false
-		}
-		return strings.EqualFold(na, nb)
-	}
-	na := strings.TrimSpace(a)
-	nb := strings.TrimSpace(b)
-	if na == "" || nb == "" {
-		return false
-	}
-	return path.Clean(na) == path.Clean(nb)
+	return shared.SamePath(goos, a, b)
 }
 
 // ParseMainWorktreeRoot extracts the first worktree path from `git worktree list --porcelain` output.
@@ -72,24 +42,9 @@ func ParseMainWorktreeRoot(porcelain string) string {
 	return ""
 }
 
-func randomHex(nBytes int) string {
-	b := make([]byte, nBytes)
-	if _, err := rand.Read(b); err != nil {
-		return "000000"
-	}
-	return hex.EncodeToString(b)
-}
-
 // CowCloneArgs returns platform-specific cp arguments for atomic CoW cloning, or an error if unsupported.
 func CowCloneArgs(goos, src, tmp string) ([]string, error) {
-	switch goos {
-	case "darwin":
-		return []string{"-Rc", src, tmp}, nil
-	case "linux":
-		return []string{"-a", "--reflink=always", src, tmp}, nil
-	default:
-		return nil, fmt.Errorf("atomic CoW cloning is not supported on OS %s", goos)
-	}
+	return shared.CowCloneArgs(goos, src, tmp)
 }
 
 // WorktreeSetupOptions configures `andon worktree setup`.
@@ -147,25 +102,7 @@ func SetupWorktreeWithOptions(ctx context.Context, opts WorktreeSetupOptions) er
 		return nil
 	}
 
-	planned := make([]string, 0, len(cfg.Worktree.CloneDirs))
-	for _, rel := range cfg.Worktree.CloneDirs {
-		relOS := filepath.FromSlash(rel)
-		src := filepath.Join(mainRoot, relOS)
-		dst := filepath.Join(repoRoot, relOS)
-		dstParent := filepath.Dir(dst)
-
-		if _, err := os.Stat(src); err != nil {
-			continue
-		}
-		parentInfo, err := os.Stat(dstParent)
-		if err != nil || !parentInfo.IsDir() {
-			continue
-		}
-		if _, err := os.Lstat(dst); !errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		planned = append(planned, rel)
-	}
+	planned := shared.PlanCowCloneDirs(mainRoot, repoRoot, cfg.Worktree.CloneDirs)
 
 	if opts.DryRun {
 		return shared.WriteJSON(outW, map[string]any{
@@ -192,51 +129,9 @@ func SetupWorktreeWithOptions(ctx context.Context, opts WorktreeSetupOptions) er
 		return nil
 	}
 
-	type cloneResult struct {
-		rel     string
-		warning string
-	}
-	results := shared.RunWithConcurrency(planned, len(planned), func(rel string) cloneResult {
-		relOS := filepath.FromSlash(rel)
-		src := filepath.Join(mainRoot, relOS)
-		dst := filepath.Join(repoRoot, relOS)
-		dstParent := filepath.Dir(dst)
-		tmp := filepath.Join(dstParent, fmt.Sprintf(".%s.andon-tmp.%d.%s", filepath.Base(dst), os.Getpid(), randomHex(6)))
-
-		_ = os.RemoveAll(tmp)
-		cpArgs, err := CowCloneArgs(runtime.GOOS, src, tmp)
-		if err != nil {
-			return cloneResult{
-				rel:     rel,
-				warning: fmt.Sprintf("CoW clone of %s failed; skipped (will not fall back to full copy or symlink to preserve workspace isolation): %v", rel, err),
-			}
-		}
-		if _, _, err := shared.RunCommand(ctx, repoRoot, "cp", cpArgs...); err != nil {
-			_ = os.RemoveAll(tmp)
-			return cloneResult{
-				rel:     rel,
-				warning: fmt.Sprintf("CoW clone of %s failed; skipped (will not fall back to full copy or symlink to preserve workspace isolation): %v", rel, err),
-			}
-		}
-		if err := os.Rename(tmp, dst); err != nil {
-			_ = os.RemoveAll(tmp)
-			return cloneResult{
-				rel:     rel,
-				warning: fmt.Sprintf("atomic rename after CoW clone of %s failed; temporary directory cleaned up: %v", rel, err),
-			}
-		}
-		return cloneResult{rel: rel}
-	})
-
-	cloned := make([]string, 0, len(results))
-	warnings := make([]string, 0)
-	for _, r := range results {
-		if r.warning != "" {
-			warnings = append(warnings, r.warning)
-			fmt.Fprintf(errW, "[andon-worktree][warn] %s\n", r.warning)
-		} else {
-			cloned = append(cloned, r.rel)
-		}
+	cloned, warnings := shared.CloneDirsAtomicCoW(ctx, mainRoot, repoRoot, planned)
+	for _, w := range warnings {
+		fmt.Fprintf(errW, "[andon-worktree][warn] %s\n", w)
 	}
 	if opts.JSONOut {
 		return shared.WriteJSON(outW, map[string]any{
