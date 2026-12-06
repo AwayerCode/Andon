@@ -311,7 +311,7 @@ func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 			return nil
 
 		case pipeline.WorkImplementInitial:
-			// Create PR with pending CI first to verify Verify holds in Waiting.
+			// Create PR with pending CI: Verify Review runs immediately in parallel with CI.
 			prNum := sim.createPR(1, "sha-v1", false, pendingCIChecks())
 			mu.Lock()
 			createdPRNum = prNum
@@ -325,7 +325,7 @@ func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 			prNum := createdPRNum
 			mu.Unlock()
 			if round == 1 {
-				// First review requests changes on sha-v1.
+				// First review requests changes on sha-v1 while CI is still pending.
 				sim.updatePR(prNum, func(p *github.PRSummary) {
 					p.Reviews = append(p.Reviews, github.ReviewRecord{
 						State:       "CHANGES_REQUESTED",
@@ -335,7 +335,7 @@ func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 					})
 				})
 			} else {
-				// Second review approves sha-v2.
+				// Second review approves sha-v2 while CI is still pending; Verify must hold in Waiting until CI turns green.
 				sim.updatePR(prNum, func(p *github.PRSummary) {
 					p.ReviewDecision = "APPROVED"
 					p.Reviews = append(p.Reviews, github.ReviewRecord{
@@ -354,7 +354,7 @@ func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 			mu.Unlock()
 			sim.updatePR(prNum, func(p *github.PRSummary) {
 				p.HeadRefOID = "sha-v2"
-				p.StatusCheckRollup = greenCIChecks()
+				p.StatusCheckRollup = pendingCIChecks()
 			})
 			return nil
 
@@ -394,12 +394,12 @@ func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 		t.Fatalf("expected 0 label mutations while Off, got %+v", sim.mutations())
 	}
 
-	// Start pipeline -> Design -> Implement -> Verify (CI pending Waiting).
+	// Start pipeline -> Design -> Implement -> Review(pending CI, REQUEST_CHANGES) -> Rework -> Review(pending CI, APPROVE) -> Verify Waiting on pending CI.
 	if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 		t.Fatalf("SetPipelineState(On) failed: %v", err)
 	}
 
-	waitPipelineUntil(t, 3*time.Second, "task reaches Verify Waiting on pending CI", func() bool {
+	waitPipelineUntil(t, 3*time.Second, "approved task reaches Verify Waiting on pending CI", func() bool {
 		snap := ctrl.Snapshot()
 		if len(snap.Tasks) != 1 {
 			return false
@@ -416,7 +416,7 @@ func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 	})
 	<-ciPendingHitCh
 
-	// Turn CI green and refresh -> Review (REQUEST_CHANGES) -> Implement rework -> Verify -> Review (APPROVE) -> Closeout -> Done!
+	// Turn CI green and refresh -> Closeout -> Done!
 	mu.Lock()
 	prNum := createdPRNum
 	mu.Unlock()
@@ -587,21 +587,38 @@ func TestPipelineController_PauseDrainsAndPersistsWithoutNewDispatches(t *testin
 		launched []int
 	)
 
+	var workerStartedOnce sync.Once
 	execFn := func(ctx context.Context, _ *shared.Config, _ pipeline.AgentSpec, task pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
 		mu.Lock()
 		launched = append(launched, task.IssueNumber)
 		mu.Unlock()
-		if task.IssueNumber == 10 {
-			close(workerStarted)
-			select {
-			case <-releaseWorker:
-				sim.createPR(10, "sha-10", false, pendingCIChecks())
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
+		switch task.WorkKind {
+		case pipeline.WorkImplementInitial:
+			if task.IssueNumber == 10 {
+				workerStartedOnce.Do(func() { close(workerStarted) })
+				select {
+				case <-releaseWorker:
+					sim.createPR(10, "sha-10", false, pendingCIChecks())
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
+			sim.createPR(task.IssueNumber, "sha-11", false, pendingCIChecks())
+			return nil
+		case pipeline.WorkVerifyReview:
+			// Approve PR #10 while CI is still pending so it waits in SchedulerWaiting and frees the slot for #11.
+			sim.updatePR(task.PRNumber, func(p *github.PRSummary) {
+				p.ReviewDecision = "APPROVED"
+				p.Reviews = append(p.Reviews, github.ReviewRecord{
+					State:       "APPROVED",
+					Body:        "APPROVE",
+					SubmittedAt: "2026-01-01T00:02:00Z",
+					Commit:      &github.ReviewCommit{OID: p.HeadRefOID},
+				})
+			})
+			return nil
 		}
-		sim.createPR(task.IssueNumber, "sha-11", false, pendingCIChecks())
 		return nil
 	}
 
@@ -2325,5 +2342,182 @@ func TestPipelineController_ExecutionFailureMarksStateErrorAndRecovers(t *testin
 	waitPipelineUntil(t, 3*time.Second, "#701 recovers from state:error and advances to stage:verify", func() bool {
 		lbls := sim.getIssueLabels(701)
 		return slices.Contains(lbls, github.LabelStageVerify) && attempts701.Load() >= 2
+	})
+}
+
+func TestPipelineController_CloseoutBypassesMaxParallelWithoutDoubleDispatch(t *testing.T) {
+	t.Run("ReadyCloseoutDispatchesWhileMaxParallelLLMSlotsAreFull", func(t *testing.T) {
+		sim := newSimGitHub()
+		sim.addIssue(801, "LLM worker 1", testIssueContractBody("source/llm1"), github.LabelStateReady, github.LabelStageImplement)
+		sim.addIssue(802, "LLM worker 2", testIssueContractBody("source/llm2"), github.LabelStateReady, github.LabelStageImplement)
+
+		llmStarted := make(chan int, 4)
+		releaseLLM := make(chan struct{})
+		var closeoutCount atomic.Int32
+
+		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+			Config:            sim.cfg,
+			Agent:             pipeline.AgentSpec{Name: "sim-agent"},
+			MaxParallel:       2,
+			Interval:          5 * time.Second,
+			TransientBackoffs: []time.Duration{},
+			ScanFn:            sim.scanFn(),
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ pipeline.AgentSpec, task pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
+				switch task.WorkKind {
+				case pipeline.WorkImplementInitial:
+					llmStarted <- task.IssueNumber
+					select {
+					case <-releaseLLM:
+						sim.createPR(task.IssueNumber, fmt.Sprintf("sha-%d", task.IssueNumber), false, greenCIChecks())
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				case pipeline.WorkVerifyCloseout:
+					closeoutCount.Add(1)
+					sim.closeIssueAndPR(task.IssueNumber, task.PRNumber)
+					return nil
+				default:
+					return nil
+				}
+			},
+			LabelMutator:  sim.mutator(),
+			CheckBranchFn: simOnDevCheck,
+		})
+		defer ctrl.Close()
+
+		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
+			t.Fatal(err)
+		}
+
+		// Wait until both maxParallel=2 LLM slots are actively occupied by #801 and #802.
+		for i := 0; i < 2; i++ {
+			select {
+			case <-llmStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for LLM workers to occupy both maxParallel slots")
+			}
+		}
+
+		// Add #803 ready for WorkVerifyCloseout while both LLM slots are still blocked.
+		sim.addIssue(803, "Ready closeout", testIssueContractBody("source/c803"), github.LabelStateInProgress, github.LabelStageVerify)
+		pr803 := sim.createPR(803, "sha-803", false, greenCIChecks())
+		sim.updatePR(pr803, func(p *github.PRSummary) {
+			p.ReviewDecision = "APPROVED"
+			p.Reviews = append(p.Reviews, github.ReviewRecord{
+				State:       "APPROVED",
+				Body:        "APPROVE",
+				SubmittedAt: "2026-01-01T00:01:00Z",
+				Commit:      &github.ReviewCommit{OID: p.HeadRefOID},
+			})
+		})
+		if err := ctrl.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		// #803 closeout must dispatch and complete immediately even with 2/2 LLM workers still blocked.
+		waitPipelineUntil(t, 2*time.Second, "ready closeout #803 completes while LLM slots are full", func() bool {
+			return closeoutCount.Load() == 1 && slices.Contains(sim.getIssueLabels(803), github.LabelStateDone)
+		})
+
+		close(releaseLLM)
+	})
+
+	t.Run("ActiveCloseoutNeverBlocksLLMSlotsAndNeverDoubleDispatches", func(t *testing.T) {
+		sim := newSimGitHub()
+		sim.addIssue(811, "Active closeout", testIssueContractBody("source/c811"), github.LabelStateInProgress, github.LabelStageVerify)
+		pr811 := sim.createPR(811, "sha-811", false, greenCIChecks())
+		sim.updatePR(pr811, func(p *github.PRSummary) {
+			p.ReviewDecision = "APPROVED"
+			p.Reviews = append(p.Reviews, github.ReviewRecord{
+				State:       "APPROVED",
+				Body:        "APPROVE",
+				SubmittedAt: "2026-01-01T00:01:00Z",
+				Commit:      &github.ReviewCommit{OID: p.HeadRefOID},
+			})
+		})
+
+		closeoutStarted := make(chan struct{})
+		releaseCloseout := make(chan struct{})
+		var closeoutStarts atomic.Int32
+		llmStarted := make(chan int, 4)
+		releaseLLM := make(chan struct{})
+
+		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+			Config:            sim.cfg,
+			Agent:             pipeline.AgentSpec{Name: "sim-agent"},
+			MaxParallel:       2,
+			Interval:          5 * time.Second,
+			TransientBackoffs: []time.Duration{},
+			ScanFn:            sim.scanFn(),
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ pipeline.AgentSpec, task pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
+				switch task.WorkKind {
+				case pipeline.WorkVerifyCloseout:
+					if closeoutStarts.Add(1) == 1 {
+						close(closeoutStarted)
+					}
+					select {
+					case <-releaseCloseout:
+						sim.closeIssueAndPR(task.IssueNumber, task.PRNumber)
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				case pipeline.WorkImplementInitial:
+					llmStarted <- task.IssueNumber
+					select {
+					case <-releaseLLM:
+						sim.createPR(task.IssueNumber, fmt.Sprintf("sha-%d", task.IssueNumber), false, greenCIChecks())
+						return nil
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				default:
+					return nil
+				}
+			},
+			LabelMutator:  sim.mutator(),
+			CheckBranchFn: simOnDevCheck,
+		})
+		defer ctrl.Close()
+
+		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-closeoutStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for closeout #811 to start")
+		}
+
+		// Add two LLM tasks while #811 closeout is still in-flight; also trigger Refresh to exercise activeIssues guard.
+		sim.addIssue(812, "LLM task 1", testIssueContractBody("source/l812"), github.LabelStateReady, github.LabelStageImplement)
+		sim.addIssue(813, "LLM task 2", testIssueContractBody("source/l813"), github.LabelStateReady, github.LabelStageImplement)
+		if err := ctrl.Refresh(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+
+		startedIDs := make(map[int]bool)
+		for i := 0; i < 2; i++ {
+			select {
+			case id := <-llmStarted:
+				startedIDs[id] = true
+			case <-time.After(2 * time.Second):
+				t.Fatal("active closeout #811 blocked maxParallel=2 LLM workers from launching")
+			}
+		}
+		if !startedIDs[812] || !startedIDs[813] {
+			t.Fatalf("expected both LLM tasks #812 and #813 to launch alongside active closeout, got %v", startedIDs)
+		}
+		if got := closeoutStarts.Load(); got != 1 {
+			t.Fatalf("closeout #811 launched %d times, want exactly 1 (zero double-dispatch)", got)
+		}
+
+		close(releaseCloseout)
+		close(releaseLLM)
+		waitPipelineUntil(t, 2*time.Second, "closeout #811 reaches Done", func() bool {
+			return slices.Contains(sim.getIssueLabels(811), github.LabelStateDone)
+		})
 	})
 }

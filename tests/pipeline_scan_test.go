@@ -344,8 +344,9 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 		wantWork      pipeline.WorkKind
 		wantSched     pipeline.SchedulerStatus
 		wantPending   pipeline.PendingAction
-		wantBlockPart string
-		wantWaitPart  string
+		wantBlockPart  string
+		wantWaitPart   string
+		wantDetailPart string
 	}{
 		// stage:design
 		{
@@ -551,10 +552,39 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 			wantBlockPart: "PR #1305 is Draft",
 		},
 		{
-			name:  "verify_ci_pending_waits",
-			issue: makeIssueSummary(t, 306, "Verify CI pending waits", testIssueContractBody("source/v6"), "OPEN", "state:in-progress", "stage:verify"),
+			name:  "verify_unreviewed_ci_pending_dispatches_review",
+			issue: makeIssueSummary(t, 306, "Verify unreviewed CI pending dispatches review", testIssueContractBody("source/v6"), "OPEN", "state:in-progress", "stage:verify"),
 			prs: []github.PRSummary{{
 				Number: 1306, Body: testPRContractBody("306"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa306",
+				StatusCheckRollup: []github.StatusCheckRecord{{Name: "ci", Status: "IN_PROGRESS"}},
+			}},
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkVerifyReview,
+			wantSched:      pipeline.SchedulerIdle,
+			wantPending:    pipeline.PendingActionNone,
+			wantDetailPart: "CI pending",
+		},
+		{
+			name:  "verify_rereview_ci_pending_dispatches_review",
+			issue: makeIssueSummary(t, 316, "Verify incremental re-review CI pending dispatches review", testIssueContractBody("source/v16"), "OPEN", "state:in-progress", "stage:verify"),
+			prs: []github.PRSummary{{
+				Number: 1316, Body: testPRContractBody("316"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "new316",
+				Reviews:           []github.ReviewRecord{{State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-01T00:00:00Z", Commit: &github.ReviewCommit{OID: "old316"}}},
+				StatusCheckRollup: []github.StatusCheckRecord{{Name: "ci", Status: "IN_PROGRESS"}},
+			}},
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkVerifyReview,
+			wantSched:      pipeline.SchedulerIdle,
+			wantPending:    pipeline.PendingActionNone,
+			wantDetailPart: "round 2, CI pending",
+		},
+		{
+			name:  "verify_approved_ci_pending_waits",
+			issue: makeIssueSummary(t, 317, "Verify approved CI pending waits", testIssueContractBody("source/v17"), "OPEN", "state:in-progress", "stage:verify"),
+			prs: []github.PRSummary{{
+				Number: 1317, Body: testPRContractBody("317"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa317",
+				ReviewDecision:    "APPROVED",
+				Reviews:           []github.ReviewRecord{{State: "APPROVED", SubmittedAt: "2026-01-01T00:00:00Z", Commit: &github.ReviewCommit{OID: "aaa317"}}},
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "ci", Status: "IN_PROGRESS"}},
 			}},
 			wantStage:    pipeline.StageVerify,
@@ -729,6 +759,9 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 			if tc.wantWaitPart != "" && !strings.Contains(task.WaitReason, tc.wantWaitPart) {
 				t.Errorf("WaitReason = %q, want substring %q", task.WaitReason, tc.wantWaitPart)
 			}
+			if tc.wantDetailPart != "" && !strings.Contains(task.Detail, tc.wantDetailPart) {
+				t.Errorf("Detail = %q, want substring %q", task.Detail, tc.wantDetailPart)
+			}
 		})
 	}
 }
@@ -895,6 +928,8 @@ func TestPipelineScan_PullPriorityAndZeroGitHubWrites(t *testing.T) {
 		{
 			"number": 700, "title": "PR 700", "body": testPRContractBody("7"), "url": "https://gh/p/700", "state": "OPEN",
 			"baseRefName": "dev", "headRefName": "feat/issue-7", "headRefOid": "oid7",
+			"reviewDecision":    "APPROVED",
+			"reviews":           []map[string]any{{"state": "APPROVED", "submittedAt": "2026-01-01T00:00:00Z", "commit": map[string]string{"oid": "oid7"}}},
 			"statusCheckRollup": []map[string]any{{"name": "ci", "status": "IN_PROGRESS"}},
 		},
 	})
