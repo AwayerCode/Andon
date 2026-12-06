@@ -10,7 +10,7 @@ type diagramPosition struct {
 }
 
 type diagramLink struct {
-	from, to string
+	from, to int
 }
 
 type diagramRowPair struct {
@@ -21,41 +21,63 @@ type diagramLinkEndpoints struct {
 	upper, lower int
 }
 
-// diagramOrderState keeps node positions and edge adjacency stable so an
-// adjacent swap can update the exact score without rebuilding every edge pair.
+// diagramOrderState keeps node positions and edge adjacency indexed by dense
+// integer IDs so an adjacent swap can evaluate its crossing delta without map lookups.
 type diagramOrderState struct {
-	positions map[string]diagramPosition
+	nodeID    map[string]int
+	positions []diagramPosition
 	links     []diagramLink
-	incident  map[string][]int
+	incident  [][]int
+	onlyU     []int
+	onlyV     []int
+	bothUV    []int
 }
 
-func newDiagramOrderState(rows [][]Module, modules []Module, extraLinks []diagramEdgePair) *diagramOrderState {
+func newDiagramOrderState(rows [][]Module, modules []Module, extraLinks []diagramEdgePair) (*diagramOrderState, [][]int) {
+	totalNodes := 0
+	for _, rowMods := range rows {
+		totalNodes += len(rowMods)
+	}
 	state := &diagramOrderState{
-		positions: map[string]diagramPosition{},
-		incident:  map[string][]int{},
+		nodeID:    make(map[string]int, totalNodes),
+		positions: make([]diagramPosition, totalNodes),
+		incident:  make([][]int, totalNodes),
 	}
+	rowIDs := make([][]int, len(rows))
+	nextID := 0
 	for row, rowMods := range rows {
+		ids := make([]int, len(rowMods))
 		for col, module := range rowMods {
-			state.positions[module.ID] = diagramPosition{row: row, col: col}
+			id := nextID
+			nextID++
+			state.nodeID[module.ID] = id
+			state.positions[id] = diagramPosition{row: row, col: col}
+			ids[col] = id
 		}
+		rowIDs[row] = ids
 	}
-	seen := map[diagramEdgePair]bool{}
+
+	seen := make(map[uint64]bool, totalNodes*2)
 	addLink := func(from, to string) {
-		if _, ok := state.positions[from]; !ok {
+		fromID, okFrom := state.nodeID[from]
+		if !okFrom {
 			return
 		}
-		if _, ok := state.positions[to]; !ok {
+		toID, okTo := state.nodeID[to]
+		if !okTo {
 			return
 		}
-		pair := diagramEdgePair{From: from, To: to}
-		if seen[pair] {
+		key := (uint64(uint32(fromID)) << 32) | uint64(uint32(toID))
+		if seen[key] {
 			return
 		}
-		seen[pair] = true
+		seen[key] = true
 		index := len(state.links)
-		state.links = append(state.links, diagramLink{from: from, to: to})
-		state.incident[from] = append(state.incident[from], index)
-		state.incident[to] = append(state.incident[to], index)
+		state.links = append(state.links, diagramLink{from: fromID, to: toID})
+		state.incident[fromID] = append(state.incident[fromID], index)
+		if toID != fromID {
+			state.incident[toID] = append(state.incident[toID], index)
+		}
 	}
 	for _, module := range modules {
 		for _, dependency := range module.AllowedDependencies {
@@ -65,7 +87,7 @@ func newDiagramOrderState(rows [][]Module, modules []Module, extraLinks []diagra
 	for _, extra := range extraLinks {
 		addLink(extra.From, extra.To)
 	}
-	return state
+	return state, rowIDs
 }
 
 func edgeDistance(from, to diagramPosition) float64 {
@@ -75,7 +97,7 @@ func edgeDistance(from, to diagramPosition) float64 {
 	return math.Abs(float64(from.col-to.col)) * 0.15
 }
 
-func edgeCrosses(left, right diagramLink, positions map[string]diagramPosition) bool {
+func edgeCrosses(left, right diagramLink, positions []diagramPosition) bool {
 	a, b := positions[left.from], positions[left.to]
 	c, d := positions[right.from], positions[right.to]
 	if a.row > b.row {
@@ -149,28 +171,65 @@ func (state *diagramOrderState) fullScore() float64 {
 	return score
 }
 
-// only incident edges can change after swapping two adjacent nodes. Their
-// distances and mutual crossings therefore form the complete score delta.
-func (state *diagramOrderState) localScore(first, second string) float64 {
-	seen := map[int]bool{}
-	indexes := make([]int, 0, len(state.incident[first])+len(state.incident[second]))
-	for _, name := range []string{first, second} {
-		for _, index := range state.incident[name] {
-			if seen[index] {
-				continue
-			}
-			seen[index] = true
-			indexes = append(indexes, index)
+func (state *diagramOrderState) preparePair(u, v int) {
+	state.onlyU = state.onlyU[:0]
+	state.onlyV = state.onlyV[:0]
+	state.bothUV = state.bothUV[:0]
+
+	for _, idx := range state.incident[u] {
+		l := state.links[idx]
+		if l.from == v || l.to == v {
+			state.bothUV = append(state.bothUV, idx)
+		} else {
+			state.onlyU = append(state.onlyU, idx)
 		}
 	}
-	score := 0.0
-	for _, index := range indexes {
-		link := state.links[index]
-		score += edgeDistance(state.positions[link.from], state.positions[link.to])
+	for _, idx := range state.incident[v] {
+		l := state.links[idx]
+		if l.from != u && l.to != u {
+			state.onlyV = append(state.onlyV, idx)
+		}
 	}
-	for i, left := range indexes {
-		for _, right := range indexes[i+1:] {
-			if edgeCrosses(state.links[left], state.links[right], state.positions) {
+}
+
+// evalPairScore computes the distance and crossing terms that can change when u and v swap.
+// Crossings between two edges both incident only to u (or both only to v) are invariant under
+// an adjacent swap and are excluded from both before and after evaluations.
+func (state *diagramOrderState) evalPairScore() float64 {
+	positions := state.positions
+	links := state.links
+	score := 0.0
+
+	for _, idx := range state.onlyU {
+		l := links[idx]
+		score += edgeDistance(positions[l.from], positions[l.to])
+	}
+	for _, idx := range state.onlyV {
+		l := links[idx]
+		score += edgeDistance(positions[l.from], positions[l.to])
+	}
+	for _, idx := range state.bothUV {
+		l := links[idx]
+		score += edgeDistance(positions[l.from], positions[l.to])
+	}
+
+	for _, left := range state.onlyU {
+		ll := links[left]
+		for _, right := range state.onlyV {
+			if edgeCrosses(ll, links[right], positions) {
+				score += 10
+			}
+		}
+	}
+	for _, b := range state.bothUV {
+		lb := links[b]
+		for _, idx := range state.onlyU {
+			if edgeCrosses(lb, links[idx], positions) {
+				score += 10
+			}
+		}
+		for _, idx := range state.onlyV {
+			if edgeCrosses(lb, links[idx], positions) {
 				score += 10
 			}
 		}
@@ -178,34 +237,45 @@ func (state *diagramOrderState) localScore(first, second string) float64 {
 	return score
 }
 
-func (state *diagramOrderState) swap(first, second string) {
-	state.positions[first], state.positions[second] = state.positions[second], state.positions[first]
+func (state *diagramOrderState) swap(u, v int) {
+	state.positions[u], state.positions[v] = state.positions[v], state.positions[u]
 }
 
 // orderDiagramModules orders modules within each layer to reduce edge crossings while preserving layer order.
 func orderDiagramModules(d *Architecture, extraLinks []diagramEdgePair) [][]Module {
 	rows := make([][]Module, len(d.Layers))
+	layerIdx := make(map[string]int, len(d.Layers))
 	for i, layer := range d.Layers {
-		for _, module := range d.Modules {
-			if module.Layer == layer.ID {
-				rows[i] = append(rows[i], module)
-			}
+		if _, exists := layerIdx[layer.ID]; !exists {
+			layerIdx[layer.ID] = i
 		}
 	}
-	state := newDiagramOrderState(rows, d.Modules, extraLinks)
+	for _, module := range d.Modules {
+		if i, ok := layerIdx[module.Layer]; ok {
+			rows[i] = append(rows[i], module)
+		}
+	}
+	state, rowIDs := newDiagramOrderState(rows, d.Modules, extraLinks)
 	for pass := 0; pass < 12; pass++ {
 		changed := false
 		for row := range rows {
-			for col := 0; col+1 < len(rows[row]); col++ {
-				first, second := rows[row][col], rows[row][col+1]
-				before := state.localScore(first.ID, second.ID)
-				state.swap(first.ID, second.ID)
-				after := state.localScore(first.ID, second.ID)
+			ids := rowIDs[row]
+			modRow := rows[row]
+			for col := 0; col+1 < len(modRow); col++ {
+				u, v := ids[col], ids[col+1]
+				if len(state.incident[u]) == 0 && len(state.incident[v]) == 0 {
+					continue
+				}
+				state.preparePair(u, v)
+				before := state.evalPairScore()
+				state.swap(u, v)
+				after := state.evalPairScore()
 				if after < before-0.001 {
-					rows[row][col], rows[row][col+1] = second, first
+					modRow[col], modRow[col+1] = modRow[col+1], modRow[col]
+					ids[col], ids[col+1] = v, u
 					changed = true
 				} else {
-					state.swap(first.ID, second.ID)
+					state.swap(u, v)
 				}
 			}
 		}

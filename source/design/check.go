@@ -170,12 +170,38 @@ func readLimitedFile(absPath string) ([]byte, error) {
 
 // regularPath rejects symlinks in every path component below root.
 func regularPath(root, rel string) (fs.FileInfo, error) {
+	return regularPathWithDirs(root, rel, nil)
+}
+
+func regularPathWithDirs(root, rel string, verifiedDirs map[string]bool) (fs.FileInfo, error) {
 	if !SafePath(rel) {
 		return nil, fmt.Errorf("unsafe path: %s", rel)
 	}
+	startIdx := 0
 	current := root
+	if len(verifiedDirs) > 0 {
+		for i := len(rel) - 1; i > 0; i-- {
+			if rel[i] == '/' {
+				prefix := rel[:i]
+				if verifiedDirs[prefix] {
+					current = filepath.Join(root, filepath.FromSlash(prefix))
+					startIdx = i + 1
+					break
+				}
+			}
+		}
+	}
+
 	var info fs.FileInfo
-	for _, part := range strings.Split(rel, "/") {
+	for startIdx < len(rel) {
+		slash := strings.IndexByte(rel[startIdx:], '/')
+		var endIdx int
+		if slash < 0 {
+			endIdx = len(rel)
+		} else {
+			endIdx = startIdx + slash
+		}
+		part := rel[startIdx:endIdx]
 		current = filepath.Join(current, part)
 		var err error
 		info, err = os.Lstat(current)
@@ -185,13 +211,21 @@ func regularPath(root, rel string) (fs.FileInfo, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("symlink not supported: %s", current)
 		}
+		if verifiedDirs != nil && info.IsDir() {
+			verifiedDirs[rel[:endIdx]] = true
+		}
+		startIdx = endIdx + 1
 	}
 	return info, nil
 }
 
 func checkRequiredPaths(root string, arch *Architecture, report *CheckReport) (bool, error) {
+	verifiedDirs := make(map[string]bool, len(arch.Modules)+8)
 	checkDir := func(rel string) (bool, error) {
-		info, err := regularPath(root, rel)
+		if verifiedDirs[rel] {
+			return true, nil
+		}
+		info, err := regularPathWithDirs(root, rel, verifiedDirs)
 		if os.IsNotExist(err) {
 			report.addFileViolation("structure.missing", rel, 0, "required directory missing")
 			return false, nil
@@ -220,7 +254,7 @@ func checkRequiredPaths(root string, arch *Architecture, report *CheckReport) (b
 		}
 		for _, f := range m.RequiredFiles {
 			rel := path.Join(modRel, f)
-			info, err := regularPath(root, rel)
+			info, err := regularPathWithDirs(root, rel, verifiedDirs)
 			if os.IsNotExist(err) {
 				report.addFileViolation("structure.missing", rel, 0, "required file missing")
 				continue
