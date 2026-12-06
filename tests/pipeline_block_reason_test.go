@@ -23,13 +23,13 @@ func TestBlockReason_CommentFormatAndExtraction(t *testing.T) {
 		if !strings.HasPrefix(noWIP, "<!-- andon:blocked -->\n") {
 			t.Fatalf("missing marker prefix:\n%s", noWIP)
 		}
-		if !strings.Contains(noWIP, "**Andon blocked** (`stage:implement`): failed CI check(s): unit(FAILURE)") {
+		if !strings.Contains(noWIP, "**Andon blocked** (`stage::implement::error`): failed CI check(s): unit(FAILURE)") {
 			t.Fatalf("unexpected header line:\n%s", noWIP)
 		}
 		if strings.Contains(noWIP, "- WIP:") {
 			t.Fatalf("did not expect WIP line when wip == nil:\n%s", noWIP)
 		}
-		if !strings.Contains(noWIP, "state:blocked` -> `state:ready`") {
+		if !strings.Contains(noWIP, "stage::implement::error` -> `stage::implement::pending`") {
 			t.Fatalf("missing recovery hint:\n%s", noWIP)
 		}
 
@@ -73,7 +73,7 @@ func TestBlockReason_CommentFormatAndExtraction(t *testing.T) {
 				CreatedAt: "2026-01-02T10:00:00Z",
 			},
 			{
-				Body:      "Human comment without marker: **Andon blocked** (`stage:done`): ignore me",
+				Body:      "Human comment without marker: **Andon blocked** (`stage::verify::error`): ignore me",
 				CreatedAt: "2026-01-04T10:00:00Z",
 			},
 		}
@@ -123,7 +123,7 @@ func TestBlockReason_GitHubListAndCommentIssue(t *testing.T) {
 		recordedCmd = append([]string{name}, args...)
 		stdinBody = stdin
 		if name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "list" {
-			iss := makeTestIssueJSON(42, "Blocked issue", testIssueContractBody("source/a"), "OPEN", github.LabelStateBlocked, github.LabelStageImplement)
+			iss := makeTestIssueJSON(42, "Blocked issue", testIssueContractBody("source/a"), "OPEN", github.LabelTaskInProgress, github.LabelStageImplementError)
 			iss["comments"] = []map[string]any{
 				{
 					"body":      pipeline.FormatBlockedComment(pipeline.StageImplement, "rework limit reached (3/3)", nil),
@@ -199,14 +199,14 @@ func TestBlockReason_EvaluateSnapshotRestoresReasonAndFallbacks(t *testing.T) {
 		return iss
 	}
 
-	iss1 := makeIssue(1, github.LabelStateBlocked, github.LabelStageImplement, []github.ReviewRecord{
+	iss1 := makeIssue(1, github.LabelTaskInProgress, github.LabelStageImplementError, []github.ReviewRecord{
 		{Body: pipeline.FormatBlockedComment(pipeline.StageDesign, "stale reason", nil), CreatedAt: "2026-01-01T00:00:00Z"},
 		{Body: pipeline.FormatBlockedComment(pipeline.StageImplement, "rework limit reached: 3/3", nil), CreatedAt: "2026-01-02T00:00:00Z"},
 		{Body: "unrelated human comment", CreatedAt: "2026-01-03T00:00:00Z"},
 	})
-	iss2 := makeIssue(2, github.LabelStateBlocked, github.LabelStageVerify, nil)
-	iss3 := makeIssue(3, github.LabelStateBlocked, github.LabelStageImplement, nil)
-	iss4 := makeIssue(4, github.LabelStateReady, github.LabelStageImplement, []github.ReviewRecord{
+	iss2 := makeIssue(2, github.LabelTaskInProgress, github.LabelStageVerifyError, nil)
+	iss3 := makeIssue(3, github.LabelTaskInProgress, github.LabelStageImplementError, nil)
+	iss4 := makeIssue(4, github.LabelTaskReady, github.LabelStageImplementPending, []github.ReviewRecord{
 		{Body: pipeline.FormatBlockedComment(pipeline.StageImplement, "previous block reason", nil), CreatedAt: "2026-01-01T00:00:00Z"},
 	})
 
@@ -223,12 +223,12 @@ func TestBlockReason_EvaluateSnapshotRestoresReasonAndFallbacks(t *testing.T) {
 	}
 
 	tk2 := testFindTask(t, snap, 2)
-	if tk2.BlockReason != "" || tk2.Detail != "blocked (awaiting human recovery)" {
+	if tk2.BlockReason != "" || tk2.Detail != "error (awaiting human recovery)" {
 		t.Fatalf("issue #2 fallback mismatch: BlockReason=%q Detail=%q", tk2.BlockReason, tk2.Detail)
 	}
 
 	tk3 := testFindTask(t, snap, 3)
-	if tk3.BlockReason != "" || tk3.Detail != "blocked (2 open PRs linked to Issue #3)" {
+	if tk3.BlockReason != "" || tk3.Detail != "error (2 open PRs linked to Issue #3)" {
 		t.Fatalf("issue #3 multi-PR fallback mismatch: BlockReason=%q Detail=%q", tk3.BlockReason, tk3.Detail)
 	}
 
@@ -266,7 +266,7 @@ func (blockWIPTestStage) Evaluate(in pipeline.StageEvalInput) pipeline.StageEval
 func (blockWIPTestStage) Execute(context.Context, pipeline.StageExecRequest) error { return nil }
 func (blockWIPTestStage) Verify(pipeline.StageVerifyInput) pipeline.StageOutcome {
 	return pipeline.StageOutcome{
-		Action:     pipeline.OutcomeBlock,
+		Action:     pipeline.OutcomeError,
 		Reason:     "post-exit verification blocked: uncommitted work requires human decision",
 		InspectWIP: true,
 	}
@@ -277,10 +277,10 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
 	sim := newSimGitHub()
-	// Issue 10: consistency gate block (stage:design already has valid YAML contract).
-	sim.addIssue(10, "Already contracted design", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageDesign)
-	// Issue 11: post-exit verify block with preserved WIP (via custom stage returning OutcomeBlock + InspectWIP).
-	sim.addIssue(11, "Implement WIP block", testIssueContractBody("source/b"), github.LabelStateReady, github.LabelStageImplement)
+	// Issue 10: consistency gate error (stage::design::pending already has valid YAML contract).
+	sim.addIssue(10, "Already contracted design", testIssueContractBody("source/a"), github.LabelTaskReady, github.LabelStageDesignPending)
+	// Issue 11: post-exit verify error with preserved WIP (via custom stage returning OutcomeError + InspectWIP).
+	sim.addIssue(11, "Implement WIP block", testIssueContractBody("source/b"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 	var (
 		mu       sync.Mutex
@@ -365,14 +365,14 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 		t.Fatalf("SetState(On) failed: %v", err)
 	}
 
-	waitPipelineUntil(t, 3*time.Second, "issues #10 and #11 transitioned to state:blocked with comments", func() bool {
+	waitPipelineUntil(t, 3*time.Second, "issues #10 and #11 transitioned to stage::<name>::error with comments", func() bool {
 		l10 := sim.getIssueLabels(10)
 		l11 := sim.getIssueLabels(11)
 		mu.Lock()
 		cLen := len(comments)
 		mu.Unlock()
-		return slices.Contains(l10, github.LabelStateBlocked) &&
-			slices.Contains(l11, github.LabelStateBlocked) &&
+		return slices.Contains(l10, github.LabelStageDesignError) &&
+			slices.Contains(l11, github.LabelStageImplementError) &&
 			cLen == 2
 	})
 
@@ -388,23 +388,23 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 	}
 	mu.Unlock()
 
-	if !strings.Contains(c10, "<!-- andon:blocked -->") || !strings.Contains(c10, "(`stage:design`): stage:design inconsistent: Issue already has a valid YAML contract") {
+	if !strings.Contains(c10, "<!-- andon:blocked -->") || !strings.Contains(c10, "(`stage::design::error`): stage::design inconsistent: Issue already has a valid YAML contract") {
 		t.Fatalf("unexpected comment for #10:\n%s", c10)
 	}
 	if strings.Contains(c10, "- WIP:") {
 		t.Fatalf("did not expect WIP line for #10:\n%s", c10)
 	}
-	if !strings.Contains(c11, "(`stage:implement`):") || !strings.Contains(c11, "- WIP: `/tmp/andon-wt/issue-11` (`feat/issue-11`, 2 dirty file(s), 1 unpushed commit(s))") {
-		t.Fatalf("expected stage:implement and WIP summary in #11 comment:\n%s", c11)
+	if !strings.Contains(c11, "(`stage::implement::error`):") || !strings.Contains(c11, "- WIP: `/tmp/andon-wt/issue-11` (`feat/issue-11`, 2 dirty file(s), 1 unpushed commit(s))") {
+		t.Fatalf("expected stage::implement::error and WIP summary in #11 comment:\n%s", c11)
 	}
 
-	// Verify deduplication: flip #10 back to state:ready without fixing the reason.
-	sim.setIssueLabelsDirect(10, github.LabelStateReady, github.LabelStageDesign)
+	// Verify deduplication: flip #10 back to stage::design::pending without fixing the reason.
+	sim.setIssueLabelsDirect(10, github.LabelTaskReady, github.LabelStageDesignPending)
 	if err := ctrl.Refresh(context.Background()); err != nil {
 		t.Fatalf("Refresh failed: %v", err)
 	}
-	waitPipelineUntil(t, 2*time.Second, "issue #10 re-blocked", func() bool {
-		return slices.Contains(sim.getIssueLabels(10), github.LabelStateBlocked)
+	waitPipelineUntil(t, 2*time.Second, "issue #10 re-errored", func() bool {
+		return slices.Contains(sim.getIssueLabels(10), github.LabelStageDesignError)
 	})
 	// Allow any async mutation goroutine to settle, then verify comment count did NOT increase.
 	time.Sleep(40 * time.Millisecond)
@@ -415,13 +415,13 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 		t.Fatalf("expected duplicate block comment to be skipped (count=2), got %d", countAfterDup)
 	}
 
-	// Now change #10 to a DIFFERENT block reason (invalid depends_on) and recover to state:ready -> SHOULD post new comment.
+	// Now change #10 to a DIFFERENT error reason (invalid depends_on) and recover to pending -> SHOULD post new comment.
 	sim.setIssueBody(10, "```yaml\nscope: [source/a]\ninvariants: [keep]\nnon_goals: [none]\nacceptance: [pass]\ndepends_on: [10]\n```\n")
-	sim.setIssueLabelsDirect(10, github.LabelStateReady, github.LabelStageImplement)
+	sim.setIssueLabelsDirect(10, github.LabelTaskReady, github.LabelStageImplementPending)
 	if err := ctrl.Refresh(context.Background()); err != nil {
 		t.Fatalf("Refresh failed: %v", err)
 	}
-	waitPipelineUntil(t, 2*time.Second, "new block comment posted for distinct reason on #10", func() bool {
+	waitPipelineUntil(t, 2*time.Second, "new error comment posted for distinct reason on #10", func() bool {
 		mu.Lock()
 		defer mu.Unlock()
 		return len(comments) == 3
@@ -433,9 +433,9 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 		t.Fatalf("expected new reason in #10 comment, got:\n%s", latest10)
 	}
 
-	// Verify cross-restart deduplication: a new Controller sees #10 in state:ready with
+	// Verify cross-restart deduplication: a new Controller sees #10 in pending with
 	// iss.Comments already carrying the matching latest block reason -> skips duplicate comment.
-	sim.setIssueLabelsDirect(10, github.LabelStateReady, github.LabelStageImplement)
+	sim.setIssueLabelsDirect(10, github.LabelTaskReady, github.LabelStageImplementPending)
 	ctrlRestarted := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 		Config:         sim.cfg,
 		Agent:          pipeline.AgentSpec{Name: "sim-agent"},
@@ -450,8 +450,8 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 	if err := ctrlRestarted.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 		t.Fatalf("restarted SetState(On) failed: %v", err)
 	}
-	waitPipelineUntil(t, 2*time.Second, "restarted controller re-blocks #10", func() bool {
-		return slices.Contains(sim.getIssueLabels(10), github.LabelStateBlocked)
+	waitPipelineUntil(t, 2*time.Second, "restarted controller re-errors #10", func() bool {
+		return slices.Contains(sim.getIssueLabels(10), github.LabelStageImplementError)
 	})
 	time.Sleep(40 * time.Millisecond)
 	mu.Lock()
@@ -462,12 +462,12 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 	}
 
 	// Verify UnblockIssue clears stale BlockReason during transition and preserves comment
-	// deduplication if re-blocked with the same reason vs posting on a new reason.
+	// deduplication if re-errored with the same reason vs posting on a new reason.
 	if err := ctrlRestarted.UnblockIssue(context.Background(), 10); err != nil {
 		t.Fatalf("UnblockIssue(10) failed: %v", err)
 	}
-	waitPipelineUntil(t, 2*time.Second, "restarted controller re-blocks #10 after UnblockIssue without duplicate comment", func() bool {
-		return slices.Contains(sim.getIssueLabels(10), github.LabelStateBlocked)
+	waitPipelineUntil(t, 2*time.Second, "restarted controller re-errors #10 after UnblockIssue without duplicate comment", func() bool {
+		return slices.Contains(sim.getIssueLabels(10), github.LabelStageImplementError)
 	})
 	time.Sleep(40 * time.Millisecond)
 	mu.Lock()
@@ -481,9 +481,9 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 
-	t.Run("comment_failure_does_not_prevent_state_blocked", func(t *testing.T) {
+	t.Run("comment_failure_does_not_prevent_stage_error", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(20, "Contracted design", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageDesign)
+		sim.addIssue(20, "Contracted design", testIssueContractBody("source/a"), github.LabelTaskReady, github.LabelStageDesignPending)
 
 		var commentAttempts atomic.Int32
 		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
@@ -505,15 +505,15 @@ func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
 			t.Fatalf("SetState(On) failed: %v", err)
 		}
 
-		waitPipelineUntil(t, 2*time.Second, "issue #20 blocked despite comment error", func() bool {
-			return slices.Contains(sim.getIssueLabels(20), github.LabelStateBlocked) && commentAttempts.Load() >= 1
+		waitPipelineUntil(t, 2*time.Second, "issue #20 errored despite comment error", func() bool {
+			return slices.Contains(sim.getIssueLabels(20), github.LabelStageDesignError) && commentAttempts.Load() >= 1
 		})
 
 		if ctrl.LastErr() != "" {
 			t.Fatalf("comment error should be best-effort and not set Controller.LastErr, got %q", ctrl.LastErr())
 		}
 		logs := strings.Join(ctrl.TaskLogs(20), "\n")
-		if !strings.Contains(logs, "WARN: failed to post block comment") {
+		if !strings.Contains(logs, "WARN: failed to post error comment") {
 			t.Fatalf("expected warning in TaskLogs(20), got:\n%s", logs)
 		}
 	})
@@ -522,7 +522,7 @@ func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
 		var ghCommentCalls atomic.Int32
 		restore := shared.SetCommandExecutor(func(_ context.Context, _ string, _, name string, args ...string) (string, string, error) {
 			if name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "view" {
-				return `{"labels":[{"name":"state:ready"},{"name":"stage:design"}]}`, "", nil
+				return `{"labels":[{"name":"task::ready"},{"name":"stage::design::pending"}]}`, "", nil
 			}
 			if name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "list" {
 				return "[]", "", nil
@@ -536,7 +536,7 @@ func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
 
 		// 1. Custom LabelMutator without CommentIssueFn -> no-op comment (offline tests unaffected).
 		sim := newSimGitHub()
-		sim.addIssue(21, "Blocked with mock mutator", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageDesign)
+		sim.addIssue(21, "Blocked with mock mutator", testIssueContractBody("source/a"), github.LabelTaskReady, github.LabelStageDesignPending)
 		ctrlMock := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 			Config:        sim.cfg,
 			Agent:         pipeline.AgentSpec{Name: "sim-agent"},
@@ -549,8 +549,8 @@ func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
 		if err := ctrlMock.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatalf("SetState(On) failed: %v", err)
 		}
-		waitPipelineUntil(t, 2*time.Second, "issue #21 blocked with mock mutator", func() bool {
-			return slices.Contains(sim.getIssueLabels(21), github.LabelStateBlocked)
+		waitPipelineUntil(t, 2*time.Second, "issue #21 errored with mock mutator", func() bool {
+			return slices.Contains(sim.getIssueLabels(21), github.LabelStageDesignError)
 		})
 		ctrlMock.Close()
 		if ghCommentCalls.Load() != 0 {
@@ -559,7 +559,7 @@ func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
 
 		// 2. Default GitHubLabelMutator (LabelMutator: nil) without CommentIssueFn -> invokes github.CommentIssue.
 		sim2 := newSimGitHub()
-		sim2.addIssue(22, "Blocked with default mutator", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageDesign)
+		sim2.addIssue(22, "Blocked with default mutator", testIssueContractBody("source/a"), github.LabelTaskReady, github.LabelStageDesignPending)
 		ctrlDefault := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 			Config:        sim2.cfg,
 			Agent:         pipeline.AgentSpec{Name: "sim-agent"},
@@ -580,9 +580,9 @@ func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
 
 func TestSnapshot_EphemeralConcurrencyMetadata(t *testing.T) {
 	sim := newSimGitHub()
-	sim.addIssue(30, "Task 30", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageImplement)
-	sim.addIssue(31, "Task 31", testIssueContractBody("source/b"), github.LabelStateReady, github.LabelStageImplement)
-	sim.addIssue(32, "Task 32", testIssueContractBody("source/c"), github.LabelStateReady, github.LabelStageImplement)
+	sim.addIssue(30, "Task 30", testIssueContractBody("source/a"), github.LabelTaskReady, github.LabelStageImplementPending)
+	sim.addIssue(31, "Task 31", testIssueContractBody("source/b"), github.LabelTaskReady, github.LabelStageImplementPending)
+	sim.addIssue(32, "Task 32", testIssueContractBody("source/c"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 	started := make(chan int, 3)
 	release := make(chan struct{})
@@ -640,7 +640,7 @@ func TestSnapshot_EphemeralConcurrencyMetadata(t *testing.T) {
 	snap := ctrl.Snapshot()
 	var runningCount, queuedCount int
 	for _, tk := range snap.Tasks {
-		if tk.SchedulerStatus == pipeline.SchedulerRunning {
+		if tk.StageState == pipeline.StageRunning {
 			runningCount++
 		} else if tk.IsDispatchable() {
 			queuedCount++

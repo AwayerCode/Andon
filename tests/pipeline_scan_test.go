@@ -149,7 +149,7 @@ func TestPipelineModel_DualLabelsAndBoardColumn(t *testing.T) {
 		t.Fatalf("BoardColumns = %v, want %v", pipeline.BoardColumns, wantCols)
 	}
 
-	for _, st := range []pipeline.TaskState{pipeline.StateReady, pipeline.StateInProgress, pipeline.StateBlocked, pipeline.StateError, pipeline.StateDone} {
+	for _, st := range []pipeline.TaskState{pipeline.StateReady, pipeline.StateInProgress, pipeline.StateDone} {
 		if !st.Valid() || st.Label() == "" || st.Title() == "" {
 			t.Fatalf("expected valid TaskState %q", st)
 		}
@@ -158,25 +158,42 @@ func TestPipelineModel_DualLabelsAndBoardColumn(t *testing.T) {
 			t.Fatalf("ParseTaskState(%q) = (%q, %v), want (%q, true)", st.Label(), parsed, ok, st)
 		}
 	}
-	for _, sg := range wantCols {
-		if !sg.Valid() || sg.Label() == "" || sg.Title() == "" {
+	for _, sst := range []pipeline.StageState{pipeline.StagePending, pipeline.StageWaiting, pipeline.StageRunning, pipeline.StageError} {
+		if !sst.Valid() || sst.Title() == "" {
+			t.Fatalf("expected valid StageState %q", sst)
+		}
+	}
+	for _, sg := range []pipeline.StageID{pipeline.StageDesign, pipeline.StageImplement, pipeline.StageVerify} {
+		if !sg.Valid() || sg.Title() == "" {
 			t.Fatalf("expected valid Stage %q", sg)
 		}
-		parsed, ok := pipeline.ParseStage(sg.Label())
-		if !ok || parsed != sg {
-			t.Fatalf("ParseStage(%q) = (%q, %v), want (%q, true)", sg.Label(), parsed, ok, sg)
+		for _, sst := range []pipeline.StageState{pipeline.StagePending, pipeline.StageWaiting, pipeline.StageRunning, pipeline.StageError} {
+			lbl := sg.Label(sst)
+			if lbl == "" {
+				t.Fatalf("expected non-empty label for (%q, %q)", sg, sst)
+			}
+			parsedSg, parsedSt, ok := pipeline.ParseStageLabel(lbl)
+			if !ok || parsedSg != sg || parsedSt != sst {
+				t.Fatalf("ParseStageLabel(%q) = (%q, %q, %v), want (%q, %q, true)", lbl, parsedSg, parsedSt, ok, sg, sst)
+			}
 		}
 		task := pipeline.Task{Stage: sg}
 		if got := task.BoardColumn(); got != sg {
 			t.Fatalf("BoardColumn() for stage %q = %q, want %q", sg, got, sg)
 		}
 	}
+	if got := pipeline.StageDone.Label(pipeline.StagePending); got != "" {
+		t.Fatalf("StageDone.Label() must be empty (reserved), got %q", got)
+	}
+	if got := (pipeline.Task{State: pipeline.StateDone}).BoardColumn(); got != pipeline.StageDone {
+		t.Fatalf("BoardColumn() for StateDone = %q, want %q", got, pipeline.StageDone)
+	}
 
-	// Malformed stage-less blocked tasks fall back to Design column.
+	// Malformed stage-less error tasks fall back to Design column.
 	for _, malformed := range []pipeline.Task{
-		{State: pipeline.StateBlocked, Stage: ""},
+		{State: pipeline.StateInProgress, Stage: "", StageState: pipeline.StageError},
 		{State: "", Stage: ""},
-		{State: pipeline.StateBlocked, Stage: pipeline.StageID("invalid")},
+		{State: pipeline.StateInProgress, Stage: pipeline.StageID("invalid"), StageState: pipeline.StageError},
 	} {
 		if got := malformed.BoardColumn(); got != pipeline.StageDesign {
 			t.Fatalf("BoardColumn() for malformed task %+v = %q, want %q", malformed, got, pipeline.StageDesign)
@@ -189,8 +206,11 @@ func TestPipelineModel_DualLabelsAndBoardColumn(t *testing.T) {
 	}
 
 	// Valid dual-label parsing (case-insensitive + extra labels).
-	if p := pipeline.ParseTaskLabels([]string{"State:In-Progress", "STAGE:VERIFY", "priority:p0"}); !p.Enrolled || !p.Valid() || p.State != pipeline.StateInProgress || p.Stage != pipeline.StageVerify {
+	if p := pipeline.ParseTaskLabels([]string{"Task::In-Progress", "STAGE::VERIFY::RUNNING", "priority:p0"}); !p.Enrolled || !p.Valid() || p.State != pipeline.StateInProgress || p.Stage != pipeline.StageVerify || p.StageState != pipeline.StageRunning {
 		t.Fatalf("unexpected valid parse: %+v", p)
+	}
+	if p := pipeline.ParseTaskLabels([]string{"task::done"}); !p.Enrolled || !p.Valid() || p.State != pipeline.StateDone || p.Stage != "" || p.StageState != "" {
+		t.Fatalf("unexpected valid task::done parse: %+v", p)
 	}
 
 	// Integrity error cases.
@@ -201,15 +221,14 @@ func TestPipelineModel_DualLabelsAndBoardColumn(t *testing.T) {
 		wantStage pipeline.StageID
 		wantCol   pipeline.StageID
 	}{
-		{"missing_state", []string{"stage:verify"}, "missing state:*", pipeline.StageVerify, pipeline.StageVerify},
-		{"missing_stage", []string{"state:ready"}, "missing stage:*", "", pipeline.StageDesign},
-		{"dup_state", []string{"state:ready", "state:in-progress", "stage:implement"}, "conflicting state:*", pipeline.StageImplement, pipeline.StageImplement},
-		{"dup_stage", []string{"state:ready", "stage:design", "stage:implement"}, "conflicting stage:*", "", pipeline.StageDesign},
-		{"malformed_stage", []string{"state:ready", "stage:bad_name"}, "unknown pipeline label", "", pipeline.StageDesign},
-		{"conflicting_custom_stage", []string{"state:ready", "stage:implement", "stage:bogus"}, "conflicting stage:*", "", pipeline.StageDesign},
-		{"done_state_non_done_stage", []string{"state:done", "stage:verify"}, "mismatched terminal", pipeline.StageVerify, pipeline.StageVerify},
-		{"non_done_state_done_stage", []string{"state:in-progress", "stage:done"}, "mismatched terminal", pipeline.StageDone, pipeline.StageDone},
-		{"blocked_state_done_stage", []string{"state:blocked", "stage:done"}, "mismatched terminal", pipeline.StageDone, pipeline.StageDone},
+		{"missing_task", []string{"stage::verify::pending"}, "missing task::*", pipeline.StageVerify, pipeline.StageVerify},
+		{"missing_stage", []string{"task::ready"}, "missing stage::*", "", pipeline.StageDesign},
+		{"dup_task", []string{"task::ready", "task::in-progress", "stage::implement::pending"}, "conflicting task::*", pipeline.StageImplement, pipeline.StageImplement},
+		{"dup_stage", []string{"task::ready", "stage::design::pending", "stage::implement::pending"}, "conflicting stage::*", "", pipeline.StageDesign},
+		{"malformed_stage", []string{"task::ready", "stage::bad_name::pending"}, "unknown pipeline label", "", pipeline.StageDesign},
+		{"conflicting_custom_stage", []string{"task::ready", "stage::implement::pending", "stage::bogus::pending"}, "conflicting stage::*", "", pipeline.StageDesign},
+		{"done_task_with_stage", []string{"task::done", "stage::verify::pending"}, "mismatched terminal", pipeline.StageVerify, pipeline.StageVerify},
+		{"reserved_done_stage", []string{"task::in-progress", "stage::done::pending"}, "unknown pipeline label", "", pipeline.StageDesign},
 	}
 	for _, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -223,7 +242,7 @@ func TestPipelineModel_DualLabelsAndBoardColumn(t *testing.T) {
 			if p.Stage != tc.wantStage {
 				t.Fatalf("Stage = %q, want %q", p.Stage, tc.wantStage)
 			}
-			if gotCol := (pipeline.Task{State: p.State, Stage: p.Stage}).BoardColumn(); gotCol != tc.wantCol {
+			if gotCol := (pipeline.Task{State: p.State, Stage: p.Stage, BlockReason: p.Err}).BoardColumn(); gotCol != tc.wantCol {
 				t.Fatalf("BoardColumn() = %q, want %q", gotCol, tc.wantCol)
 			}
 		})
@@ -235,14 +254,14 @@ func TestPipelineScan_UnlabeledExclusionAndLabelIntegrity(t *testing.T) {
 
 	issuesJSON, _ := json.Marshal([]map[string]any{
 		makeTestIssueJSON(1, "Unlabeled bug", "plain text", "OPEN", "bug", "priority:p1"),
-		makeTestIssueJSON(2, "Exempt meta issue", "meta", "OPEN", "agent:meta", "state:ready", "stage:design"),
-		makeTestIssueJSON(3, "Missing state", testIssueContractBody("source/a"), "OPEN", "stage:implement"),
-		makeTestIssueJSON(4, "Missing stage", testIssueContractBody("source/b"), "OPEN", "state:ready"),
-		makeTestIssueJSON(5, "Duplicate state", testIssueContractBody("source/c"), "OPEN", "state:ready", "state:in-progress", "stage:implement"),
-		makeTestIssueJSON(6, "Duplicate stage", testIssueContractBody("source/d"), "OPEN", "state:ready", "stage:design", "stage:implement"),
-		makeTestIssueJSON(7, "Terminal mismatch state:done", testIssueContractBody("source/e"), "OPEN", "state:done", "stage:verify"),
-		makeTestIssueJSON(8, "Terminal mismatch stage:done", testIssueContractBody("source/f"), "OPEN", "state:in-progress", "stage:done"),
-		makeTestIssueJSON(9, "Already blocked", testIssueContractBody("source/g"), "OPEN", "state:blocked", "stage:implement"),
+		makeTestIssueJSON(2, "Exempt meta issue", "meta", "OPEN", "agent:meta", "task::ready", "stage::design::pending"),
+		makeTestIssueJSON(3, "Missing task", testIssueContractBody("source/a"), "OPEN", "stage::implement::pending"),
+		makeTestIssueJSON(4, "Missing stage", testIssueContractBody("source/b"), "OPEN", "task::ready"),
+		makeTestIssueJSON(5, "Duplicate task", testIssueContractBody("source/c"), "OPEN", "task::ready", "task::in-progress", "stage::implement::pending"),
+		makeTestIssueJSON(6, "Duplicate stage", testIssueContractBody("source/d"), "OPEN", "task::ready", "stage::design::pending", "stage::implement::pending"),
+		makeTestIssueJSON(7, "Terminal mismatch task::done + stage", testIssueContractBody("source/e"), "OPEN", "task::done", "stage::verify::pending"),
+		makeTestIssueJSON(8, "Malformed stage::done::pending", testIssueContractBody("source/f"), "OPEN", "task::in-progress", "stage::done::pending"),
+		makeTestIssueJSON(9, "Already errored", testIssueContractBody("source/g"), "OPEN", "task::in-progress", "stage::implement::error"),
 	})
 
 	var ghCalls [][]string
@@ -282,27 +301,27 @@ func TestPipelineScan_UnlabeledExclusionAndLabelIntegrity(t *testing.T) {
 		t.Fatalf("expected 7 enrolled tasks, got %d: %+v", len(snap.Tasks), snap.Tasks)
 	}
 
-	// Issues 3..8 must all be flagged PendingActionBlock without rewriting labels.
+	// Issues 3..8 must all be flagged PendingActionError with deterministic rollback targets.
 	for _, tc := range []struct {
-		num       int
-		wantState pipeline.TaskState
-		wantStage pipeline.StageID
-		wantCol   pipeline.StageID
-		wantSub   string
+		num            int
+		wantPendingSt  pipeline.TaskState
+		wantTargetSg   pipeline.StageID
+		wantCol        pipeline.StageID
+		wantSub        string
 	}{
-		{3, "", pipeline.StageImplement, pipeline.StageImplement, "missing state:*"},
-		{4, pipeline.StateReady, "", pipeline.StageDesign, "missing stage:*"},
-		{5, "", pipeline.StageImplement, pipeline.StageImplement, "conflicting state:*"},
-		{6, pipeline.StateReady, "", pipeline.StageDesign, "conflicting stage:*"},
-		{7, pipeline.StateDone, pipeline.StageVerify, pipeline.StageVerify, "mismatched terminal"},
-		{8, pipeline.StateInProgress, pipeline.StageDone, pipeline.StageDone, "mismatched terminal"},
+		{3, pipeline.StateInProgress, pipeline.StageImplement, pipeline.StageImplement, "missing task::*"},
+		{4, "", pipeline.StageDesign, pipeline.StageDesign, "missing stage::*"},
+		{5, pipeline.StateInProgress, pipeline.StageImplement, pipeline.StageImplement, "conflicting task::*"},
+		{6, "", pipeline.StageDesign, pipeline.StageDesign, "conflicting stage::*"},
+		{7, pipeline.StateInProgress, pipeline.StageVerify, pipeline.StageVerify, "mismatched terminal"},
+		{8, "", pipeline.StageDesign, pipeline.StageDesign, "unknown pipeline label"},
 	} {
 		task := testFindTask(t, snap, tc.num)
-		if task.PendingAction != pipeline.PendingActionBlock {
-			t.Fatalf("issue #%d PendingAction = %q, want %q", tc.num, task.PendingAction, pipeline.PendingActionBlock)
+		if task.PendingAction != pipeline.PendingActionError {
+			t.Fatalf("issue #%d PendingAction = %q, want %q", tc.num, task.PendingAction, pipeline.PendingActionError)
 		}
-		if task.State != tc.wantState || task.Stage != tc.wantStage {
-			t.Fatalf("issue #%d (State, Stage) = (%q, %q), want (%q, %q)", tc.num, task.State, task.Stage, tc.wantState, tc.wantStage)
+		if task.PendingTaskState != tc.wantPendingSt || task.PendingRouteTarget != tc.wantTargetSg || task.PendingStageState != pipeline.StageError {
+			t.Fatalf("issue #%d pending target = (%q, %q, %q), want (%q, %q, error)", tc.num, task.PendingTaskState, task.PendingRouteTarget, task.PendingStageState, tc.wantPendingSt, tc.wantTargetSg)
 		}
 		if task.BoardColumn() != tc.wantCol {
 			t.Fatalf("issue #%d BoardColumn() = %q, want %q", tc.num, task.BoardColumn(), tc.wantCol)
@@ -315,13 +334,13 @@ func TestPipelineScan_UnlabeledExclusionAndLabelIntegrity(t *testing.T) {
 		}
 	}
 
-	// Issue 9 is already cleanly state:blocked + stage:implement -> no pending label mutation needed.
+	// Issue 9 is already cleanly task::in-progress + stage::implement::error -> no pending label mutation needed.
 	t9 := testFindTask(t, snap, 9)
-	if t9.State != pipeline.StateBlocked || t9.Stage != pipeline.StageImplement {
+	if t9.State != pipeline.StateInProgress || t9.Stage != pipeline.StageImplement || t9.StageState != pipeline.StageError {
 		t.Fatalf("issue #9 unexpected state/stage: %+v", t9)
 	}
 	if t9.PendingAction != pipeline.PendingActionNone || t9.IsDispatchable() {
-		t.Fatalf("issue #9 already blocked should not emit pending action or be dispatchable: %+v", t9)
+		t.Fatalf("issue #9 already errored should not emit pending action or be dispatchable: %+v", t9)
 	}
 
 	// Strictly zero GitHub write calls: only issue list and pr list.
@@ -336,112 +355,120 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 	autoCloseFalse := false
 
 	cases := []struct {
-		name          string
-		issue         github.IssueSummary
-		prs           []github.PRSummary
-		autoClose     *bool
-		wantStage     pipeline.StageID
-		wantWork      pipeline.WorkKind
-		wantSched     pipeline.SchedulerStatus
-		wantPending   pipeline.PendingAction
+		name           string
+		issue          github.IssueSummary
+		prs            []github.PRSummary
+		autoClose      *bool
+		wantStage      pipeline.StageID
+		wantWork       pipeline.WorkKind
+		wantStageState pipeline.StageState
+		wantPending    pipeline.PendingAction
 		wantBlockPart  string
 		wantWaitPart   string
 		wantDetailPart string
 	}{
-		// stage:design
+		// stage::design::*
 		{
-			name:        "design_valid_no_contract_no_pr",
-			issue:       makeIssueSummary(t, 101, "Design valid", "Rough idea without contract", "OPEN", "state:ready", "stage:design"),
-			wantStage:   pipeline.StageDesign,
-			wantWork:    pipeline.WorkDesign,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionNone,
+			name:           "design_valid_no_contract_no_pr",
+			issue:          makeIssueSummary(t, 101, "Design valid", "Rough idea without contract", "OPEN", "task::ready", "stage::design::pending"),
+			wantStage:      pipeline.StageDesign,
+			wantWork:       pipeline.WorkDesign,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionNone,
 		},
 		{
-			name:          "design_drift_valid_contract_already_present",
-			issue:         makeIssueSummary(t, 102, "Design drift valid contract", testIssueContractBody("source/d1"), "OPEN", "state:ready", "stage:design"),
-			wantStage:     pipeline.StageDesign,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "already has a valid YAML contract",
+			name:           "design_drift_valid_contract_already_present",
+			issue:          makeIssueSummary(t, 102, "Design drift valid contract", testIssueContractBody("source/d1"), "OPEN", "task::ready", "stage::design::pending"),
+			wantStage:      pipeline.StageDesign,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "already has a valid YAML contract",
 		},
 		{
-			name:          "design_drift_open_pr_present",
-			issue:         makeIssueSummary(t, 103, "Design drift open PR", "Rough idea", "OPEN", "state:in-progress", "stage:design"),
-			prs:           []github.PRSummary{{Number: 1003, Body: testPRContractBody("103"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa103"}},
-			wantStage:     pipeline.StageDesign,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "open PR(s)",
+			name:           "design_drift_open_pr_present",
+			issue:          makeIssueSummary(t, 103, "Design drift open PR", "Rough idea", "OPEN", "task::in-progress", "stage::design::pending"),
+			prs:            []github.PRSummary{{Number: 1003, Body: testPRContractBody("103"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa103"}},
+			wantStage:      pipeline.StageDesign,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "open PR(s)",
 		},
 
-		// stage:implement
+		// stage::implement::*
 		{
-			name:        "implement_initial_valid",
-			issue:       makeIssueSummary(t, 201, "Impl initial valid", testIssueContractBody("source/i1"), "OPEN", "state:ready", "stage:implement"),
-			wantStage:   pipeline.StageImplement,
-			wantWork:    pipeline.WorkImplementInitial,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionNone,
+			name:           "implement_initial_valid",
+			issue:          makeIssueSummary(t, 201, "Impl initial valid", testIssueContractBody("source/i1"), "OPEN", "task::ready", "stage::implement::pending"),
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkImplementInitial,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionNone,
 		},
 		{
-			name:          "implement_drift_missing_issue_contract",
-			issue:         makeIssueSummary(t, 202, "Impl drift no contract", "No YAML contract", "OPEN", "state:ready", "stage:implement"),
-			wantStage:     pipeline.StageImplement,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "stage:implement inconsistent",
+			name:           "implement_orphaned_running_syncs_to_pending",
+			issue:          makeIssueSummary(t, 211, "Impl orphaned running", testIssueContractBody("source/i11"), "OPEN", "task::in-progress", "stage::implement::running"),
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkImplementInitial,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionSyncStageState,
+		},
+		{
+			name:           "implement_drift_missing_issue_contract",
+			issue:          makeIssueSummary(t, 202, "Impl drift no contract", "No YAML contract", "OPEN", "task::ready", "stage::implement::pending"),
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "stage::implement inconsistent",
 		},
 		{
 			name:  "implement_drift_multiple_open_prs",
-			issue: makeIssueSummary(t, 203, "Impl drift 2 PRs", testIssueContractBody("source/i3"), "OPEN", "state:in-progress", "stage:implement"),
+			issue: makeIssueSummary(t, 203, "Impl drift 2 PRs", testIssueContractBody("source/i3"), "OPEN", "task::in-progress", "stage::implement::pending"),
 			prs: []github.PRSummary{
 				{Number: 1203, Body: testPRContractBody("203"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa203a"},
 				{Number: 2203, Body: testPRContractBody("203"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa203b"},
 			},
-			wantStage:     pipeline.StageImplement,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "2 open PRs",
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "2 open PRs",
 		},
 		{
-			name:         "implement_draft_pr_waits",
-			issue:        makeIssueSummary(t, 204, "Impl draft PR waits", testIssueContractBody("source/i4"), "OPEN", "state:in-progress", "stage:implement"),
-			prs:          []github.PRSummary{{Number: 1204, Body: testPRContractBody("204"), State: "OPEN", IsDraft: true, BaseRefName: "dev", HeadRefOID: "aaa204"}},
-			wantStage:    pipeline.StageImplement,
-			wantWork:     pipeline.WorkNone,
-			wantSched:    pipeline.SchedulerWaiting,
-			wantPending:  pipeline.PendingActionNone,
-			wantWaitPart: "is Draft",
+			name:           "implement_draft_pr_waits",
+			issue:          makeIssueSummary(t, 204, "Impl draft PR waits", testIssueContractBody("source/i4"), "OPEN", "task::in-progress", "stage::implement::waiting"),
+			prs:            []github.PRSummary{{Number: 1204, Body: testPRContractBody("204"), State: "OPEN", IsDraft: true, BaseRefName: "dev", HeadRefOID: "aaa204"}},
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageWaiting,
+			wantPending:    pipeline.PendingActionNone,
+			wantWaitPart:   "is Draft",
 		},
 		{
-			name:        "implement_rework_merge_conflict",
-			issue:       makeIssueSummary(t, 205, "Impl rework merge conflict", testIssueContractBody("source/i5"), "OPEN", "state:in-progress", "stage:implement"),
-			prs:         []github.PRSummary{{Number: 1205, Body: testPRContractBody("205"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa205", Mergeable: "CONFLICTING"}},
-			wantStage:   pipeline.StageImplement,
-			wantWork:    pipeline.WorkImplementRework,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionNone,
+			name:           "implement_rework_merge_conflict",
+			issue:          makeIssueSummary(t, 205, "Impl rework merge conflict", testIssueContractBody("source/i5"), "OPEN", "task::in-progress", "stage::implement::pending"),
+			prs:            []github.PRSummary{{Number: 1205, Body: testPRContractBody("205"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa205", Mergeable: "CONFLICTING"}},
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkImplementRework,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionNone,
 		},
 		{
 			name:  "implement_rework_failing_ci",
-			issue: makeIssueSummary(t, 206, "Impl rework failing CI", testIssueContractBody("source/i6"), "OPEN", "state:in-progress", "stage:implement"),
+			issue: makeIssueSummary(t, 206, "Impl rework failing CI", testIssueContractBody("source/i6"), "OPEN", "task::in-progress", "stage::implement::pending"),
 			prs: []github.PRSummary{{
 				Number: 1206, Body: testPRContractBody("206"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa206",
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "test", Status: "COMPLETED", Conclusion: "FAILURE"}},
 			}},
-			wantStage:   pipeline.StageImplement,
-			wantWork:    pipeline.WorkImplementRework,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionNone,
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkImplementRework,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionNone,
 		},
 		{
 			name:  "implement_rework_head_request_changes_within_max_rounds",
-			issue: makeIssueSummary(t, 207, "Impl rework REQUEST_CHANGES", testIssueContractBody("source/i7"), "OPEN", "state:in-progress", "stage:implement"),
+			issue: makeIssueSummary(t, 207, "Impl rework REQUEST_CHANGES", testIssueContractBody("source/i7"), "OPEN", "task::in-progress", "stage::implement::pending"),
 			prs: []github.PRSummary{{
 				Number: 1207, Body: testPRContractBody("207"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa207",
 				Reviews: []github.ReviewRecord{
@@ -449,14 +476,14 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 					{State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-02T00:00:00Z", Commit: &github.ReviewCommit{OID: "aaa207"}},
 				},
 			}},
-			wantStage:   pipeline.StageImplement,
-			wantWork:    pipeline.WorkImplementRework,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionNone,
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkImplementRework,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionNone,
 		},
 		{
-			name:  "implement_rework_at_max_rounds_blocks",
-			issue: makeIssueSummary(t, 208, "Impl rework maxRounds reached", testIssueContractBody("source/i8"), "OPEN", "state:in-progress", "stage:implement"),
+			name:  "implement_rework_at_max_rounds_errors",
+			issue: makeIssueSummary(t, 208, "Impl rework maxRounds reached", testIssueContractBody("source/i8"), "OPEN", "task::in-progress", "stage::implement::pending"),
 			prs: []github.PRSummary{{
 				Number: 1208, Body: testPRContractBody("208"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa208",
 				Reviews: []github.ReviewRecord{
@@ -465,108 +492,108 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 					{State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-03T00:00:00Z", Commit: &github.ReviewCommit{OID: "aaa208"}},
 				},
 			}},
-			wantStage:     pipeline.StageImplement,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "reached max review rounds (3/3)",
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "reached max review rounds (3/3)",
 		},
 		{
 			name:  "implement_drift_invalid_pr_contract",
-			issue: makeIssueSummary(t, 209, "Impl drift PR invalid contract", testIssueContractBody("source/i9"), "OPEN", "state:in-progress", "stage:implement"),
+			issue: makeIssueSummary(t, 209, "Impl drift PR invalid contract", testIssueContractBody("source/i9"), "OPEN", "task::in-progress", "stage::implement::pending"),
 			prs: []github.PRSummary{{
 				Number: 1209, Body: "```yaml\nissue: \"#209\"\n```\nmissing keys", State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa209",
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "test", Status: "COMPLETED", Conclusion: "FAILURE"}},
 			}},
-			wantStage:     pipeline.StageImplement,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "PR #1209 contract invalid",
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "PR #1209 contract invalid",
 		},
 		{
 			name:  "implement_drift_pr_requires_no_work",
-			issue: makeIssueSummary(t, 210, "Impl drift PR needs no work", testIssueContractBody("source/i10"), "OPEN", "state:in-progress", "stage:implement"),
+			issue: makeIssueSummary(t, 210, "Impl drift PR needs no work", testIssueContractBody("source/i10"), "OPEN", "task::in-progress", "stage::implement::pending"),
 			prs: []github.PRSummary{{
 				Number: 1210, Body: testPRContractBody("210"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa210",
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "test", Status: "COMPLETED", Conclusion: "SUCCESS"}},
 			}},
-			wantStage:     pipeline.StageImplement,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "does not require implementation work",
+			wantStage:      pipeline.StageImplement,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "does not require implementation work",
 		},
 
-		// stage:verify
+		// stage::verify::*
 		{
-			name:          "verify_drift_no_open_pr",
-			issue:         makeIssueSummary(t, 301, "Verify drift 0 PRs", testIssueContractBody("source/v1"), "OPEN", "state:in-progress", "stage:verify"),
-			wantStage:     pipeline.StageVerify,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "no open linked PR",
+			name:           "verify_drift_no_open_pr",
+			issue:          makeIssueSummary(t, 301, "Verify drift 0 PRs", testIssueContractBody("source/v1"), "OPEN", "task::in-progress", "stage::verify::pending"),
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "no open linked PR",
 		},
 		{
 			name:  "verify_drift_multiple_open_prs",
-			issue: makeIssueSummary(t, 302, "Verify drift 2 PRs", testIssueContractBody("source/v2"), "OPEN", "state:in-progress", "stage:verify"),
+			issue: makeIssueSummary(t, 302, "Verify drift 2 PRs", testIssueContractBody("source/v2"), "OPEN", "task::in-progress", "stage::verify::pending"),
 			prs: []github.PRSummary{
 				{Number: 1302, Body: testPRContractBody("302"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa302a"},
 				{Number: 2302, Body: testPRContractBody("302"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa302b"},
 			},
-			wantStage:     pipeline.StageVerify,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "2 open PRs",
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "2 open PRs",
 		},
 		{
-			name:          "verify_drift_invalid_issue_contract",
-			issue:         makeIssueSummary(t, 303, "Verify drift invalid issue contract", "No contract", "OPEN", "state:in-progress", "stage:verify"),
-			prs:           []github.PRSummary{{Number: 1303, Body: testPRContractBody("303"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa303"}},
-			wantStage:     pipeline.StageVerify,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "stage:verify inconsistent",
+			name:           "verify_drift_invalid_issue_contract",
+			issue:          makeIssueSummary(t, 303, "Verify drift invalid issue contract", "No contract", "OPEN", "task::in-progress", "stage::verify::pending"),
+			prs:            []github.PRSummary{{Number: 1303, Body: testPRContractBody("303"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa303"}},
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "stage::verify inconsistent",
 		},
 		{
-			name:          "verify_drift_invalid_pr_contract",
-			issue:         makeIssueSummary(t, 304, "Verify drift invalid PR contract", testIssueContractBody("source/v4"), "OPEN", "state:in-progress", "stage:verify"),
-			prs:           []github.PRSummary{{Number: 1304, Body: "```yaml\nissue: \"#304\"\n```\nincomplete", State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa304"}},
-			wantStage:     pipeline.StageVerify,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "PR #1304 contract invalid",
+			name:           "verify_drift_invalid_pr_contract",
+			issue:          makeIssueSummary(t, 304, "Verify drift invalid PR contract", testIssueContractBody("source/v4"), "OPEN", "task::in-progress", "stage::verify::pending"),
+			prs:            []github.PRSummary{{Number: 1304, Body: "```yaml\nissue: \"#304\"\n```\nincomplete", State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa304"}},
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "PR #1304 contract invalid",
 		},
 		{
-			name:          "verify_drift_draft_pr",
-			issue:         makeIssueSummary(t, 305, "Verify drift Draft PR", testIssueContractBody("source/v5"), "OPEN", "state:in-progress", "stage:verify"),
-			prs:           []github.PRSummary{{Number: 1305, Body: testPRContractBody("305"), State: "OPEN", IsDraft: true, BaseRefName: "dev", HeadRefOID: "aaa305"}},
-			wantStage:     pipeline.StageVerify,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "PR #1305 is Draft",
+			name:           "verify_drift_draft_pr",
+			issue:          makeIssueSummary(t, 305, "Verify drift Draft PR", testIssueContractBody("source/v5"), "OPEN", "task::in-progress", "stage::verify::pending"),
+			prs:            []github.PRSummary{{Number: 1305, Body: testPRContractBody("305"), State: "OPEN", IsDraft: true, BaseRefName: "dev", HeadRefOID: "aaa305"}},
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "PR #1305 is Draft",
 		},
 		{
 			name:  "verify_unreviewed_ci_pending_dispatches_review",
-			issue: makeIssueSummary(t, 306, "Verify unreviewed CI pending dispatches review", testIssueContractBody("source/v6"), "OPEN", "state:in-progress", "stage:verify"),
+			issue: makeIssueSummary(t, 306, "Verify unreviewed CI pending dispatches review", testIssueContractBody("source/v6"), "OPEN", "task::in-progress", "stage::verify::pending"),
 			prs: []github.PRSummary{{
 				Number: 1306, Body: testPRContractBody("306"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa306",
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "ci", Status: "IN_PROGRESS"}},
 			}},
 			wantStage:      pipeline.StageVerify,
 			wantWork:       pipeline.WorkVerifyReview,
-			wantSched:      pipeline.SchedulerIdle,
+			wantStageState: pipeline.StagePending,
 			wantPending:    pipeline.PendingActionNone,
 			wantDetailPart: "CI pending",
 		},
 		{
 			name:  "verify_rereview_ci_pending_dispatches_review",
-			issue: makeIssueSummary(t, 316, "Verify incremental re-review CI pending dispatches review", testIssueContractBody("source/v16"), "OPEN", "state:in-progress", "stage:verify"),
+			issue: makeIssueSummary(t, 316, "Verify incremental re-review CI pending dispatches review", testIssueContractBody("source/v16"), "OPEN", "task::in-progress", "stage::verify::pending"),
 			prs: []github.PRSummary{{
 				Number: 1316, Body: testPRContractBody("316"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "new316",
 				Reviews:           []github.ReviewRecord{{State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-01T00:00:00Z", Commit: &github.ReviewCommit{OID: "old316"}}},
@@ -574,53 +601,53 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 			}},
 			wantStage:      pipeline.StageVerify,
 			wantWork:       pipeline.WorkVerifyReview,
-			wantSched:      pipeline.SchedulerIdle,
+			wantStageState: pipeline.StagePending,
 			wantPending:    pipeline.PendingActionNone,
 			wantDetailPart: "round 2, CI pending",
 		},
 		{
 			name:  "verify_approved_ci_pending_waits",
-			issue: makeIssueSummary(t, 317, "Verify approved CI pending waits", testIssueContractBody("source/v17"), "OPEN", "state:in-progress", "stage:verify"),
+			issue: makeIssueSummary(t, 317, "Verify approved CI pending waits", testIssueContractBody("source/v17"), "OPEN", "task::in-progress", "stage::verify::waiting"),
 			prs: []github.PRSummary{{
 				Number: 1317, Body: testPRContractBody("317"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa317",
 				ReviewDecision:    "APPROVED",
 				Reviews:           []github.ReviewRecord{{State: "APPROVED", SubmittedAt: "2026-01-01T00:00:00Z", Commit: &github.ReviewCommit{OID: "aaa317"}}},
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "ci", Status: "IN_PROGRESS"}},
 			}},
-			wantStage:    pipeline.StageVerify,
-			wantWork:     pipeline.WorkNone,
-			wantSched:    pipeline.SchedulerWaiting,
-			wantPending:  pipeline.PendingActionNone,
-			wantWaitPart: "pending CI check",
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageWaiting,
+			wantPending:    pipeline.PendingActionNone,
+			wantWaitPart:   "pending CI check",
 		},
 		{
 			name:  "verify_ready_review",
-			issue: makeIssueSummary(t, 307, "Verify ready review", testIssueContractBody("source/v7"), "OPEN", "state:in-progress", "stage:verify"),
+			issue: makeIssueSummary(t, 307, "Verify ready review", testIssueContractBody("source/v7"), "OPEN", "task::in-progress", "stage::verify::pending"),
 			prs: []github.PRSummary{{
 				Number: 1307, Body: testPRContractBody("307"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa307",
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "ci", Status: "COMPLETED", Conclusion: "SUCCESS"}},
 			}},
-			wantStage:   pipeline.StageVerify,
-			wantWork:    pipeline.WorkVerifyReview,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionNone,
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkVerifyReview,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionNone,
 		},
 		{
 			name:  "verify_stale_request_changes_new_head_ready_rereview",
-			issue: makeIssueSummary(t, 308, "Verify incremental re-review after fix", testIssueContractBody("source/v8"), "OPEN", "state:in-progress", "stage:verify"),
+			issue: makeIssueSummary(t, 308, "Verify incremental re-review after fix", testIssueContractBody("source/v8"), "OPEN", "task::in-progress", "stage::verify::pending"),
 			prs: []github.PRSummary{{
 				Number: 1308, Body: testPRContractBody("308"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "new308",
 				Reviews:           []github.ReviewRecord{{State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-01T00:00:00Z", Commit: &github.ReviewCommit{OID: "old308"}}},
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "ci", Status: "COMPLETED", Conclusion: "SUCCESS"}},
 			}},
-			wantStage:   pipeline.StageVerify,
-			wantWork:    pipeline.WorkVerifyReview,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionNone,
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkVerifyReview,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionNone,
 		},
 		{
 			name:      "verify_approved_green_autoclose_enabled",
-			issue:     makeIssueSummary(t, 309, "Verify ready closeout", testIssueContractBody("source/v9"), "OPEN", "state:in-progress", "stage:verify"),
+			issue:     makeIssueSummary(t, 309, "Verify ready closeout", testIssueContractBody("source/v9"), "OPEN", "task::in-progress", "stage::verify::pending"),
 			autoClose: &autoCloseTrue,
 			prs: []github.PRSummary{{
 				Number: 1309, Body: testPRContractBody("309"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa309",
@@ -628,14 +655,14 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 				Reviews:           []github.ReviewRecord{{State: "APPROVED", SubmittedAt: "2026-01-01T00:00:00Z", Commit: &github.ReviewCommit{OID: "aaa309"}}},
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "ci", Status: "COMPLETED", Conclusion: "SUCCESS"}},
 			}},
-			wantStage:   pipeline.StageVerify,
-			wantWork:    pipeline.WorkVerifyCloseout,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionNone,
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkVerifyCloseout,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionNone,
 		},
 		{
 			name:      "verify_approved_green_autoclose_disabled_waits",
-			issue:     makeIssueSummary(t, 309, "Verify closeout disabled waits", testIssueContractBody("source/v9"), "OPEN", "state:in-progress", "stage:verify"),
+			issue:     makeIssueSummary(t, 309, "Verify closeout disabled waits", testIssueContractBody("source/v9"), "OPEN", "task::in-progress", "stage::verify::waiting"),
 			autoClose: &autoCloseFalse,
 			prs: []github.PRSummary{{
 				Number: 1309, Body: testPRContractBody("309"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa309",
@@ -643,48 +670,48 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 				Reviews:           []github.ReviewRecord{{State: "APPROVED", SubmittedAt: "2026-01-01T00:00:00Z", Commit: &github.ReviewCommit{OID: "aaa309"}}},
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "ci", Status: "COMPLETED", Conclusion: "SUCCESS"}},
 			}},
-			wantStage:    pipeline.StageVerify,
-			wantWork:     pipeline.WorkVerifyCloseout,
-			wantSched:    pipeline.SchedulerWaiting,
-			wantPending:  pipeline.PendingActionNone,
-			wantWaitPart: "auto-close disabled",
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkVerifyCloseout,
+			wantStageState: pipeline.StageWaiting,
+			wantPending:    pipeline.PendingActionNone,
+			wantWaitPart:   "auto-close disabled",
 		},
 		{
 			name:  "verify_ci_failure_routes_to_implement",
-			issue: makeIssueSummary(t, 310, "Verify CI failure routes back", testIssueContractBody("source/v10"), "OPEN", "state:in-progress", "stage:verify"),
+			issue: makeIssueSummary(t, 310, "Verify CI failure routes back", testIssueContractBody("source/v10"), "OPEN", "task::in-progress", "stage::verify::pending"),
 			prs: []github.PRSummary{{
 				Number: 1310, Body: testPRContractBody("310"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa310",
 				StatusCheckRollup: []github.StatusCheckRecord{{Name: "ci", Status: "COMPLETED", Conclusion: "FAILURE"}},
 			}},
-			wantStage:   pipeline.StageVerify,
-			wantWork:    pipeline.WorkNone,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionRouteToImplement,
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionRouteToImplement,
 		},
 		{
-			name:        "verify_merge_conflict_routes_to_implement",
-			issue:       makeIssueSummary(t, 311, "Verify merge conflict routes back", testIssueContractBody("source/v11"), "OPEN", "state:in-progress", "stage:verify"),
-			prs:         []github.PRSummary{{Number: 1311, Body: testPRContractBody("311"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa311", MergeStateStatus: "DIRTY"}},
-			wantStage:   pipeline.StageVerify,
-			wantWork:    pipeline.WorkNone,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionRouteToImplement,
+			name:           "verify_merge_conflict_routes_to_implement",
+			issue:          makeIssueSummary(t, 311, "Verify merge conflict routes back", testIssueContractBody("source/v11"), "OPEN", "task::in-progress", "stage::verify::pending"),
+			prs:            []github.PRSummary{{Number: 1311, Body: testPRContractBody("311"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa311", MergeStateStatus: "DIRTY"}},
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionRouteToImplement,
 		},
 		{
 			name:  "verify_head_request_changes_routes_to_implement",
-			issue: makeIssueSummary(t, 312, "Verify HEAD REQUEST_CHANGES routes back", testIssueContractBody("source/v12"), "OPEN", "state:in-progress", "stage:verify"),
+			issue: makeIssueSummary(t, 312, "Verify HEAD REQUEST_CHANGES routes back", testIssueContractBody("source/v12"), "OPEN", "task::in-progress", "stage::verify::pending"),
 			prs: []github.PRSummary{{
 				Number: 1312, Body: testPRContractBody("312"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa312",
 				Reviews: []github.ReviewRecord{{State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-01T00:00:00Z", Commit: &github.ReviewCommit{OID: "aaa312"}}},
 			}},
-			wantStage:   pipeline.StageVerify,
-			wantWork:    pipeline.WorkNone,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionRouteToImplement,
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StagePending,
+			wantPending:    pipeline.PendingActionRouteToImplement,
 		},
 		{
-			name:  "verify_head_request_changes_at_max_rounds_blocks",
-			issue: makeIssueSummary(t, 313, "Verify HEAD REQUEST_CHANGES at maxRounds blocks", testIssueContractBody("source/v13"), "OPEN", "state:in-progress", "stage:verify"),
+			name:  "verify_head_request_changes_at_max_rounds_errors",
+			issue: makeIssueSummary(t, 313, "Verify HEAD REQUEST_CHANGES at maxRounds errors", testIssueContractBody("source/v13"), "OPEN", "task::in-progress", "stage::verify::pending"),
 			prs: []github.PRSummary{{
 				Number: 1313, Body: testPRContractBody("313"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa313",
 				Reviews: []github.ReviewRecord{
@@ -693,40 +720,40 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 					{State: "CHANGES_REQUESTED", SubmittedAt: "2026-01-03T00:00:00Z", Commit: &github.ReviewCommit{OID: "aaa313"}},
 				},
 			}},
-			wantStage:     pipeline.StageVerify,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "reached max review rounds (3/3)",
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "reached max review rounds (3/3)",
 		},
 
-		// stage:done
+		// task::done
 		{
-			name:          "done_drift_open_issue_blocks",
-			issue:         makeIssueSummary(t, 401, "Done drift still open", testIssueContractBody("source/dn1"), "OPEN", "state:done", "stage:done"),
-			wantStage:     pipeline.StageDone,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "still open",
+			name:           "done_drift_open_issue_rolls_back_to_last_stage_error",
+			issue:          makeIssueSummary(t, 401, "Done drift still open", testIssueContractBody("source/dn1"), "OPEN", "task::done"),
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "still open",
 		},
 		{
-			name:          "done_drift_closed_issue_with_open_pr_blocks",
-			issue:         makeIssueSummary(t, 402, "Done drift closed but open PR", testIssueContractBody("source/dn2"), "CLOSED", "state:done", "stage:done"),
-			prs:           []github.PRSummary{{Number: 1402, Body: testPRContractBody("402"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa402"}},
-			wantStage:     pipeline.StageDone,
-			wantWork:      pipeline.WorkNone,
-			wantSched:     pipeline.SchedulerIdle,
-			wantPending:   pipeline.PendingActionBlock,
-			wantBlockPart: "still has 1 open PR",
+			name:           "done_drift_closed_issue_with_open_pr_rolls_back_to_last_stage_error",
+			issue:          makeIssueSummary(t, 402, "Done drift closed but open PR", testIssueContractBody("source/dn2"), "CLOSED", "task::done"),
+			prs:            []github.PRSummary{{Number: 1402, Body: testPRContractBody("402"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa402"}},
+			wantStage:      pipeline.StageVerify,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: pipeline.StageError,
+			wantPending:    pipeline.PendingActionError,
+			wantBlockPart:  "still has 1 open PR",
 		},
 		{
-			name:        "done_valid_closed_issue_no_pr",
-			issue:       makeIssueSummary(t, 403, "Done valid closed no PR", testIssueContractBody("source/dn3"), "CLOSED", "state:done", "stage:done"),
-			wantStage:   pipeline.StageDone,
-			wantWork:    pipeline.WorkNone,
-			wantSched:   pipeline.SchedulerIdle,
-			wantPending: pipeline.PendingActionNone,
+			name:           "done_valid_closed_issue_no_pr",
+			issue:          makeIssueSummary(t, 403, "Done valid closed no PR", testIssueContractBody("source/dn3"), "CLOSED", "task::done"),
+			wantStage:      pipeline.StageDone,
+			wantWork:       pipeline.WorkNone,
+			wantStageState: "",
+			wantPending:    pipeline.PendingActionNone,
 		},
 	}
 
@@ -742,13 +769,13 @@ func TestPipelineScan_ConsistencyGatesAllStages(t *testing.T) {
 			})
 			task := testFindTask(t, snap, tc.issue.Number)
 			if task.Stage != tc.wantStage {
-				t.Errorf("Stage = %q, want %q (never auto-rewrite)", task.Stage, tc.wantStage)
+				t.Errorf("Stage = %q, want %q", task.Stage, tc.wantStage)
 			}
 			if task.WorkKind != tc.wantWork {
 				t.Errorf("WorkKind = %q, want %q (detail=%q)", task.WorkKind, tc.wantWork, task.Detail)
 			}
-			if task.SchedulerStatus != tc.wantSched {
-				t.Errorf("SchedulerStatus = %q, want %q (detail=%q)", task.SchedulerStatus, tc.wantSched, task.Detail)
+			if task.StageState != tc.wantStageState {
+				t.Errorf("StageState = %q, want %q (detail=%q)", task.StageState, tc.wantStageState, task.Detail)
 			}
 			if task.PendingAction != tc.wantPending {
 				t.Errorf("PendingAction = %q, want %q (detail=%q)", task.PendingAction, tc.wantPending, task.Detail)
@@ -780,16 +807,16 @@ func TestPipelineScan_OverlappingScopesDispatchWithoutLocks(t *testing.T) {
 		t.Fatalf("ExtractScope = %v, want [source/pipeline]", got)
 	}
 
-	t.Run("open_pr_in_verify_or_blocked_does_not_block_implement", func(t *testing.T) {
+	t.Run("open_pr_in_verify_or_error_does_not_block_implement", func(t *testing.T) {
 		issues := []github.IssueSummary{
-			// Blocked issue WITH an open PR must NOT stall overlapping implement candidates
-			makeIssueSummary(t, 10, "Blocked with open PR", testIssueContractBody("source/alpha"), "OPEN", "state:blocked", "stage:implement"),
+			// Errored issue WITH an open PR must NOT stall overlapping implement candidates
+			makeIssueSummary(t, 10, "Errored with open PR", testIssueContractBody("source/alpha"), "OPEN", "task::in-progress", "stage::implement::error"),
 			// Active verify PR must NOT stall overlapping implement candidates
-			makeIssueSummary(t, 11, "Verify open PR", testIssueContractBody("source/beta"), "OPEN", "state:in-progress", "stage:verify"),
+			makeIssueSummary(t, 11, "Verify open PR", testIssueContractBody("source/beta"), "OPEN", "task::in-progress", "stage::verify::pending"),
 			// Candidates overlapping #10 and #11 stay dispatchable in isolated worktrees
-			makeIssueSummary(t, 12, "Impl overlaps blocked PR", testIssueContractBody("source/alpha/file.go"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 13, "Impl overlaps verify PR", testIssueContractBody("source/beta/sub"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 14, "Impl disjoint", testIssueContractBody("source/gamma"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 12, "Impl overlaps errored PR", testIssueContractBody("source/alpha/file.go"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 13, "Impl overlaps verify PR", testIssueContractBody("source/beta/sub"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 14, "Impl disjoint", testIssueContractBody("source/gamma"), "OPEN", "task::ready", "stage::implement::pending"),
 		}
 		prs := []github.PRSummary{
 			{Number: 110, Body: testPRContractBody("10"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "h10"},
@@ -800,28 +827,28 @@ func TestPipelineScan_OverlappingScopesDispatchWithoutLocks(t *testing.T) {
 		snap := pipeline.EvaluateSnapshot(cfg, issues, prs, pipeline.ScanOptions{})
 
 		t12 := testFindTask(t, snap, 12)
-		if t12.SchedulerStatus != pipeline.SchedulerIdle || t12.ConflictWith != 0 || !t12.IsDispatchable() {
-			t.Fatalf("#12 should remain dispatchable even when blocked PR #10 overlaps scope, got %+v", t12)
+		if t12.StageState != pipeline.StagePending || t12.ConflictWith != 0 || !t12.IsDispatchable() {
+			t.Fatalf("#12 should remain dispatchable even when errored PR #10 overlaps scope, got %+v", t12)
 		}
 		t13 := testFindTask(t, snap, 13)
-		if t13.SchedulerStatus != pipeline.SchedulerIdle || t13.ConflictWith != 0 || !t13.IsDispatchable() {
+		if t13.StageState != pipeline.StagePending || t13.ConflictWith != 0 || !t13.IsDispatchable() {
 			t.Fatalf("#13 should remain dispatchable even when verify PR #11 overlaps scope, got %+v", t13)
 		}
 		t14 := testFindTask(t, snap, 14)
-		if t14.SchedulerStatus != pipeline.SchedulerIdle || t14.ConflictWith != 0 || !t14.IsDispatchable() {
+		if t14.StageState != pipeline.StagePending || t14.ConflictWith != 0 || !t14.IsDispatchable() {
 			t.Fatalf("#14 should be dispatchable with disjoint scope, got %+v", t14)
 		}
 	})
 
 	t.Run("running_implement_does_not_block_overlapping_isolated_worktrees", func(t *testing.T) {
 		issues := []github.IssueSummary{
-			// #20 is currently running in stage:implement (passed via ScanOptions.Running)
-			makeIssueSummary(t, 20, "Running impl", testIssueContractBody("source/shared"), "OPEN", "state:in-progress", "stage:implement"),
+			// #20 is currently running in stage::implement::running (passed via ScanOptions.Running)
+			makeIssueSummary(t, 20, "Running impl", testIssueContractBody("source/shared"), "OPEN", "task::in-progress", "stage::implement::running"),
 			// #15 and #21 overlap #20's scope -> still dispatchable in isolated worktrees
-			makeIssueSummary(t, 15, "Earlier initial overlaps running", testIssueContractBody("source/shared/config.go"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 21, "Rework overlaps running", testIssueContractBody("source/shared/exec.go"), "OPEN", "state:in-progress", "stage:implement"),
-			makeIssueSummary(t, 22, "Running verify", testIssueContractBody("source/verify_only"), "OPEN", "state:in-progress", "stage:verify"),
-			makeIssueSummary(t, 23, "Rework overlaps running verify", testIssueContractBody("source/verify_only/a.go"), "OPEN", "state:in-progress", "stage:implement"),
+			makeIssueSummary(t, 15, "Earlier initial overlaps running", testIssueContractBody("source/shared/config.go"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 21, "Rework overlaps running", testIssueContractBody("source/shared/exec.go"), "OPEN", "task::in-progress", "stage::implement::pending"),
+			makeIssueSummary(t, 22, "Running verify", testIssueContractBody("source/verify_only"), "OPEN", "task::in-progress", "stage::verify::running"),
+			makeIssueSummary(t, 23, "Rework overlaps running verify", testIssueContractBody("source/verify_only/a.go"), "OPEN", "task::in-progress", "stage::implement::pending"),
 		}
 		prs := []github.PRSummary{
 			{Number: 121, Body: testPRContractBody("21"), State: "OPEN", BaseRefName: "dev", HeadRefOID: "h21",
@@ -840,42 +867,42 @@ func TestPipelineScan_OverlappingScopesDispatchWithoutLocks(t *testing.T) {
 		})
 
 		t20 := testFindTask(t, snap, 20)
-		if t20.SchedulerStatus != pipeline.SchedulerRunning || t20.ConflictWith != 0 {
-			t.Fatalf("#20 should be SchedulerRunning without self-conflict, got %+v", t20)
+		if t20.StageState != pipeline.StageRunning || t20.ConflictWith != 0 {
+			t.Fatalf("#20 should be StageRunning without self-conflict, got %+v", t20)
 		}
 		t15 := testFindTask(t, snap, 15)
-		if t15.SchedulerStatus != pipeline.SchedulerIdle || t15.ConflictWith != 0 || !t15.IsDispatchable() {
+		if t15.StageState != pipeline.StagePending || t15.ConflictWith != 0 || !t15.IsDispatchable() {
 			t.Fatalf("#15 should be dispatchable without pessimistic scope lock, got %+v", t15)
 		}
 		t21 := testFindTask(t, snap, 21)
-		if t21.SchedulerStatus != pipeline.SchedulerIdle || t21.ConflictWith != 0 || !t21.IsDispatchable() {
+		if t21.StageState != pipeline.StagePending || t21.ConflictWith != 0 || !t21.IsDispatchable() {
 			t.Fatalf("#21 rework should be dispatchable without pessimistic scope lock, got %+v", t21)
 		}
 		t22 := testFindTask(t, snap, 22)
-		if t22.SchedulerStatus != pipeline.SchedulerRunning {
-			t.Fatalf("#22 verify should be SchedulerRunning, got %+v", t22)
+		if t22.StageState != pipeline.StageRunning {
+			t.Fatalf("#22 verify should be StageRunning, got %+v", t22)
 		}
 		t23 := testFindTask(t, snap, 23)
-		if t23.SchedulerStatus != pipeline.SchedulerIdle || t23.ConflictWith != 0 || !t23.IsDispatchable() {
+		if t23.StageState != pipeline.StagePending || t23.ConflictWith != 0 || !t23.IsDispatchable() {
 			t.Fatalf("#23 rework should be dispatchable, got %+v", t23)
 		}
 	})
 
 	t.Run("overlapping_pending_candidates_dispatch_in_parallel", func(t *testing.T) {
 		issues := []github.IssueSummary{
-			makeIssueSummary(t, 32, "Later candidate", testIssueContractBody("source/mod/b.go"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 30, "Blocked earliest no PR", testIssueContractBody("source/mod"), "OPEN", "state:blocked", "stage:implement"),
-			makeIssueSummary(t, 31, "First non-blocked candidate", testIssueContractBody("source/mod/a.go", "source/mod"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 32, "Later candidate", testIssueContractBody("source/mod/b.go"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 30, "Errored earliest no PR", testIssueContractBody("source/mod"), "OPEN", "task::in-progress", "stage::implement::error"),
+			makeIssueSummary(t, 31, "First non-errored candidate", testIssueContractBody("source/mod/a.go", "source/mod"), "OPEN", "task::ready", "stage::implement::pending"),
 		}
 
 		snap := pipeline.EvaluateSnapshot(cfg, issues, nil, pipeline.ScanOptions{})
 
 		t31 := testFindTask(t, snap, 31)
-		if t31.SchedulerStatus != pipeline.SchedulerIdle || t31.ConflictWith != 0 || !t31.IsDispatchable() {
+		if t31.StageState != pipeline.StagePending || t31.ConflictWith != 0 || !t31.IsDispatchable() {
 			t.Fatalf("#31 should be dispatchable, got %+v", t31)
 		}
 		t32 := testFindTask(t, snap, 32)
-		if t32.SchedulerStatus != pipeline.SchedulerIdle || t32.ConflictWith != 0 || !t32.IsDispatchable() {
+		if t32.StageState != pipeline.StagePending || t32.ConflictWith != 0 || !t32.IsDispatchable() {
 			t.Fatalf("#32 should also be dispatchable without pessimistic scope lock, got %+v", t32)
 		}
 	})
@@ -887,14 +914,14 @@ func TestPipelineScan_PullPriorityAndZeroGitHubWrites(t *testing.T) {
 	// Scrambled issue numbers: Design (#1) has the lowest number, Verify(closeout) (#5) has the highest,
 	// proving pull-based priority overrides IssueNumber ordering.
 	issuesJSON, _ := json.Marshal([]map[string]any{
-		makeTestIssueJSON(1, "Design task", "Needs spec", "OPEN", "state:ready", "stage:design"),
-		makeTestIssueJSON(2, "Implement initial", testIssueContractBody("source/p2"), "OPEN", "state:ready", "stage:implement"),
-		makeTestIssueJSON(3, "Implement rework", testIssueContractBody("source/p3"), "OPEN", "state:in-progress", "stage:implement"),
-		makeTestIssueJSON(4, "Verify review", testIssueContractBody("source/p4"), "OPEN", "state:in-progress", "stage:verify"),
-		makeTestIssueJSON(5, "Verify closeout", testIssueContractBody("source/p5"), "OPEN", "state:in-progress", "stage:verify"),
-		makeTestIssueJSON(6, "Verify route to implement", testIssueContractBody("source/p6"), "OPEN", "state:in-progress", "stage:verify"),
-		makeTestIssueJSON(7, "Verify waiting CI", testIssueContractBody("source/p7"), "OPEN", "state:in-progress", "stage:verify"),
-		makeTestIssueJSON(8, "Blocked task", testIssueContractBody("source/p8"), "OPEN", "state:blocked", "stage:implement"),
+		makeTestIssueJSON(1, "Design task", "Needs spec", "OPEN", "task::ready", "stage::design::pending"),
+		makeTestIssueJSON(2, "Implement initial", testIssueContractBody("source/p2"), "OPEN", "task::ready", "stage::implement::pending"),
+		makeTestIssueJSON(3, "Implement rework", testIssueContractBody("source/p3"), "OPEN", "task::in-progress", "stage::implement::pending"),
+		makeTestIssueJSON(4, "Verify review", testIssueContractBody("source/p4"), "OPEN", "task::in-progress", "stage::verify::pending"),
+		makeTestIssueJSON(5, "Verify closeout", testIssueContractBody("source/p5"), "OPEN", "task::in-progress", "stage::verify::pending"),
+		makeTestIssueJSON(6, "Verify route to implement", testIssueContractBody("source/p6"), "OPEN", "task::in-progress", "stage::verify::pending"),
+		makeTestIssueJSON(7, "Verify waiting CI", testIssueContractBody("source/p7"), "OPEN", "task::in-progress", "stage::verify::waiting"),
+		makeTestIssueJSON(8, "Errored task", testIssueContractBody("source/p8"), "OPEN", "task::in-progress", "stage::implement::error"),
 	})
 	prsJSON, _ := json.Marshal([]map[string]any{
 		{
@@ -989,7 +1016,7 @@ func makeIssueSummary(t *testing.T, num int, title, body, state string, labels .
 func TestPipelineScan_SinglePassPRFactsMatchesDirectStageEval(t *testing.T) {
 	_, cfg := setupTestRepo(t)
 
-	issImpl := makeIssueSummary(t, 501, "Impl PR", testIssueContractBody("source/p1"), "OPEN", "state:in-progress", "stage:implement")
+	issImpl := makeIssueSummary(t, 501, "Impl PR", testIssueContractBody("source/p1"), "OPEN", "task::in-progress", "stage::implement::pending")
 	prImpl := github.PRSummary{
 		Number:      1501,
 		Title:       "PR 1501",
@@ -1008,7 +1035,7 @@ func TestPipelineScan_SinglePassPRFactsMatchesDirectStageEval(t *testing.T) {
 		},
 	}
 
-	issVerify := makeIssueSummary(t, 502, "Verify PR", testIssueContractBody("source/p2"), "OPEN", "state:in-progress", "stage:verify")
+	issVerify := makeIssueSummary(t, 502, "Verify PR", testIssueContractBody("source/p2"), "OPEN", "task::in-progress", "stage::verify::pending")
 	prVerify := github.PRSummary{
 		Number:         1502,
 		Title:          "PR 1502",

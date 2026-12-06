@@ -204,12 +204,12 @@ func (s *spyTUIController) UnblockIssue(_ context.Context, issueNum int) error {
 	}
 	for i := range s.snap.Tasks {
 		if s.snap.Tasks[i].IssueNumber == issueNum {
-			s.snap.Tasks[i].State = pipeline.StateReady
+			s.snap.Tasks[i].StageState = pipeline.StagePending
 			s.snap.Tasks[i].BlockReason = ""
 			s.snap.Tasks[i].PendingAction = ""
 		}
 	}
-	s.statusNote = fmt.Sprintf("Unblocked Issue #%d", issueNum)
+	s.statusNote = fmt.Sprintf("Recovered Issue #%d", issueNum)
 	return nil
 }
 
@@ -257,35 +257,36 @@ func TestTUI_FourColumnMappingAndMalformedFallback(t *testing.T) {
 			},
 			{
 				IssueNumber: 2,
-				IssueTitle:  "Malformed stage-less blocked issue",
-				State:       pipeline.StateBlocked,
-				Stage:       "", // missing stage:* label -> must fall back to Design via BoardColumn()
-				BlockReason: "missing required stage:* label",
+				IssueTitle:  "Malformed stage-less errored issue",
+				State:       pipeline.StateReady,
+				Stage:       "", // missing stage::* label -> must fall back to Design via BoardColumn()
+				StageState:  pipeline.StageError,
+				BlockReason: "missing required stage::* label",
 			},
 			{
-				IssueNumber:     3,
-				IssueTitle:      "Implement controller state machine",
-				State:           pipeline.StateInProgress,
-				Stage:           pipeline.StageImplement,
-				SchedulerStatus: pipeline.SchedulerRunning,
+				IssueNumber: 3,
+				IssueTitle:  "Implement controller state machine",
+				State:       pipeline.StateInProgress,
+				Stage:       pipeline.StageImplement,
+				StageState:  pipeline.StageRunning,
 			},
 			{
-				IssueNumber:     4,
-				IssueTitle:      "Conflicting implement issue",
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageImplement,
-				SchedulerStatus: pipeline.SchedulerWaiting,
-				ConflictWith:    3,
-				WaitReason:      "scope conflict with #3 (running)",
+				IssueNumber:  4,
+				IssueTitle:   "Conflicting implement issue",
+				State:        pipeline.StateReady,
+				Stage:        pipeline.StageImplement,
+				StageState:   pipeline.StageWaiting,
+				ConflictWith: 3,
+				WaitReason:   "scope conflict with #3 (running)",
 			},
 			{
-				IssueNumber:     5,
-				IssueTitle:      "Verify PR awaiting CI",
-				State:           pipeline.StateInProgress,
-				Stage:           pipeline.StageVerify,
-				PRNumber:        50,
-				SchedulerStatus: pipeline.SchedulerWaiting,
-				WaitReason:      "CI pending",
+				IssueNumber: 5,
+				IssueTitle:  "Verify PR awaiting CI",
+				State:       pipeline.StateInProgress,
+				Stage:       pipeline.StageVerify,
+				PRNumber:    50,
+				StageState:  pipeline.StageWaiting,
+				WaitReason:  "CI pending",
 			},
 			{
 				IssueNumber: 6,
@@ -356,8 +357,8 @@ func TestTUI_FourColumnMappingAndMalformedFallback(t *testing.T) {
 		t.Fatalf("expected Done column count 1, got segment: %q", doneSegment)
 	}
 
-	// Verify 3-signal pills rendered: blocked (#2), running duration (#3), wait #3 (#4), wait ci (#5).
-	for _, want := range []string{"#1", "#2", "blocked", "#3", "42s", "#4", "wait #3", "#5", "wait ci", "#6"} {
+	// Verify 4-state Stage capsules rendered: Pending (#1), Error (#2), running duration (#3), wait #3 (#4), wait ci (#5), Done (#6).
+	for _, want := range []string{"#1", "Pending", "#2", "Error", "#3", "42s", "#4", "wait #3", "#5", "wait ci", "#6", "Done"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("expected %q in rendered board view:\n%s", want, plain)
 		}
@@ -498,9 +499,10 @@ func TestTUI_MouseControlsWIPBannerAndModalScroll(t *testing.T) {
 		Tasks: []pipeline.Task{
 			{
 				IssueNumber: 30,
-				IssueTitle:  "Blocked task with preserved WIP",
-				State:       pipeline.StateBlocked,
+				IssueTitle:  "Errored task with preserved WIP",
+				State:       pipeline.StateInProgress,
 				Stage:       pipeline.StageImplement,
+				StageState:  pipeline.StageError,
 				BlockReason: "stage timeout",
 			},
 		},
@@ -598,7 +600,7 @@ func TestTUI_DemoControllerEndToEndLifecycleAndLiveLogs(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
 
 	initialView := ansi.Strip(m.View())
-	for _, want := range []string{"Design", "Implement", "Verify", "Done", "#9", "#10", "#19", "blocked"} {
+	for _, want := range []string{"Design", "Implement", "Verify", "Done", "#9", "#10", "#19", "Error"} {
 		if !strings.Contains(initialView, want) {
 			t.Errorf("expected %q in initial demo board view:\n%s", want, initialView)
 		}
@@ -715,9 +717,9 @@ func TestTUI_DependsOnWaitPillAndDetailModal(t *testing.T) {
 				IssueURL:        "https://github.com/org/repo/issues/11",
 				State:           pipeline.StateReady,
 				Stage:           pipeline.StageImplement,
+				StageState:      pipeline.StageWaiting,
 				DependsOn:       []int{10},
 				UnsatisfiedDeps: []int{10},
-				SchedulerStatus: pipeline.SchedulerWaiting,
 				WaitReason:      "waiting on depends_on: #10",
 				Detail:          "waiting on depends_on: #10",
 			},
@@ -727,21 +729,21 @@ func TestTUI_DependsOnWaitPillAndDetailModal(t *testing.T) {
 				IssueURL:        "https://github.com/org/repo/issues/12",
 				State:           pipeline.StateReady,
 				Stage:           pipeline.StageImplement,
+				StageState:      pipeline.StageWaiting,
 				DependsOn:       []int{10, 11, 15},
 				UnsatisfiedDeps: []int{10, 11, 15},
-				SchedulerStatus: pipeline.SchedulerWaiting,
 				WaitReason:      "waiting on depends_on: #10, #11, #15",
 				Detail:          "waiting on depends_on: #10, #11, #15",
 			},
 			{
-				IssueNumber:     13,
-				IssueTitle:      "WaitReason-only dep task",
-				IssueURL:        "https://github.com/org/repo/issues/13",
-				State:           pipeline.StateReady,
-				Stage:           pipeline.StageVerify,
-				SchedulerStatus: pipeline.SchedulerWaiting,
-				WaitReason:      "waiting on depends_on: #42",
-				Detail:          "waiting on depends_on: #42",
+				IssueNumber: 13,
+				IssueTitle:  "WaitReason-only dep task",
+				IssueURL:    "https://github.com/org/repo/issues/13",
+				State:       pipeline.StateReady,
+				Stage:       pipeline.StageVerify,
+				StageState:  pipeline.StageWaiting,
+				WaitReason:  "waiting on depends_on: #42",
+				Detail:      "waiting on depends_on: #42",
 			},
 		},
 	}
@@ -793,9 +795,9 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 			Pipeline:     pipeline.PipelineOff,
 			Columns:      cols3,
 			Tasks: []pipeline.Task{
-				{IssueNumber: 101, IssueTitle: "Implement core", State: pipeline.StateReady, Stage: pipeline.StageImplement},
-				{IssueNumber: 102, IssueTitle: "Stage-less blocked card", State: pipeline.StateBlocked, Stage: "", BlockReason: "missing stage label"},
-				{IssueNumber: 103, IssueTitle: "Verify PR", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, SchedulerStatus: pipeline.SchedulerWaiting, WaitReason: "CI pending"},
+				{IssueNumber: 101, IssueTitle: "Implement core", State: pipeline.StateReady, Stage: pipeline.StageImplement, StageState: pipeline.StagePending},
+				{IssueNumber: 102, IssueTitle: "Stage-less errored card", State: pipeline.StateReady, Stage: "", StageState: pipeline.StageError, BlockReason: "missing stage label"},
+				{IssueNumber: 103, IssueTitle: "Verify PR", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, StageState: pipeline.StageWaiting, WaitReason: "CI pending"},
 				{IssueNumber: 104, IssueTitle: "Done card one", State: pipeline.StateDone, Stage: pipeline.StageDone},
 				{IssueNumber: 105, IssueTitle: "Done card two", State: pipeline.StateDone, Stage: pipeline.StageDone},
 				{IssueNumber: 106, IssueTitle: "Done card three", State: pipeline.StateDone, Stage: pipeline.StageDone},
@@ -812,7 +814,7 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 		if strings.Contains(plain, "Design") {
 			t.Fatalf("3-column board must not render removed Design column:\n%s", plain)
 		}
-		for _, want := range []string{"Implement", "Verify", "Done", "#101", "#102", "blocked", "#103", "wait ci", "#104"} {
+		for _, want := range []string{"Implement", "Verify", "Done", "#101", "#102", "Error", "#103", "wait ci", "#104"} {
 			if !strings.Contains(plain, want) {
 				t.Fatalf("expected %q in 3-column wide view:\n%s", want, plain)
 			}
@@ -855,7 +857,7 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 		// Click malformed stage-less card #102 (second compact card in col 0: y=7..9) -> modal shows fallback to Implement.
 		_, _ = m.Update(tea.MouseMsg{X: 10, Y: 8, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 		modal0 := ansi.Strip(m.View())
-		if !strings.Contains(modal0, "Issue #102") || !strings.Contains(modal0, "BLOCKED implement") || !strings.Contains(modal0, "(missing; shown in Implement)") {
+		if !strings.Contains(modal0, "Issue #102") || !strings.Contains(modal0, "ERROR implement") || !strings.Contains(modal0, "(missing; shown in Implement)") {
 			t.Fatalf("expected malformed #102 modal to reference column 0 (Implement), got:\n%s", modal0)
 		}
 		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -882,11 +884,11 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 			Pipeline:     pipeline.PipelineOn,
 			Columns:      cols5,
 			Tasks: []pipeline.Task{
-				{IssueNumber: 201, IssueTitle: "Design spec", State: pipeline.StateReady, Stage: pipeline.StageDesign},
-				{IssueNumber: 202, IssueTitle: "Stage-less blocked", State: pipeline.StateBlocked, Stage: "", BlockReason: "missing stage"},
-				{IssueNumber: 203, IssueTitle: "Implement parser", State: pipeline.StateReady, Stage: pipeline.StageImplement},
-				{IssueNumber: 204, IssueTitle: "Run integration suite", State: pipeline.StateInProgress, Stage: stageTest, SchedulerStatus: pipeline.SchedulerRunning},
-				{IssueNumber: 205, IssueTitle: "Verify PR", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, SchedulerStatus: pipeline.SchedulerWaiting, WaitReason: "CI pending"},
+				{IssueNumber: 201, IssueTitle: "Design spec", State: pipeline.StateReady, Stage: pipeline.StageDesign, StageState: pipeline.StagePending},
+				{IssueNumber: 202, IssueTitle: "Stage-less errored", State: pipeline.StateReady, Stage: "", StageState: pipeline.StageError, BlockReason: "missing stage"},
+				{IssueNumber: 203, IssueTitle: "Implement parser", State: pipeline.StateReady, Stage: pipeline.StageImplement, StageState: pipeline.StagePending},
+				{IssueNumber: 204, IssueTitle: "Run integration suite", State: pipeline.StateInProgress, Stage: stageTest, StageState: pipeline.StageRunning},
+				{IssueNumber: 205, IssueTitle: "Verify PR", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, StageState: pipeline.StageWaiting, WaitReason: "CI pending"},
 				{IssueNumber: 206, IssueTitle: "Done card A", State: pipeline.StateDone, Stage: pipeline.StageDone},
 				{IssueNumber: 207, IssueTitle: "Done card B", State: pipeline.StateDone, Stage: pipeline.StageDone},
 				{IssueNumber: 208, IssueTitle: "Done card C", State: pipeline.StateDone, Stage: pipeline.StageDone},
@@ -936,7 +938,7 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 			!strings.Contains(headerLine[idxDone:], "4") {
 			t.Fatalf("unexpected 5-column counts in header %q", headerLine)
 		}
-		for _, want := range []string{"#201", "#202", "blocked", "#203", "#204", "25s", "#205", "wait ci", "#206"} {
+		for _, want := range []string{"#201", "#202", "Error", "#203", "#204", "25s", "#205", "wait ci", "#206"} {
 			if !strings.Contains(plain, want) {
 				t.Fatalf("expected %q in 5-column wide view:\n%s", want, plain)
 			}
@@ -1319,11 +1321,11 @@ func TestTUI_AsyncStatGatedSubagentTranscriptTailAndStyleOptimization(t *testing
 		Pipeline:     pipeline.PipelineOn,
 		Tasks: []pipeline.Task{
 			{
-				IssueNumber:     42,
-				IssueTitle:      "Subagent inspected task",
-				State:           pipeline.StateInProgress,
-				Stage:           pipeline.StageImplement,
-				SchedulerStatus: pipeline.SchedulerRunning,
+				IssueNumber: 42,
+				IssueTitle:  "Subagent inspected task",
+				State:       pipeline.StateInProgress,
+				Stage:       pipeline.StageImplement,
+				StageState:  pipeline.StageRunning,
 			},
 		},
 	}
@@ -1512,11 +1514,11 @@ func BenchmarkTUI_ViewWithOpenSubagentModal(b *testing.B) {
 		Pipeline:     pipeline.PipelineOn,
 		Tasks: []pipeline.Task{
 			{
-				IssueNumber:     77,
-				IssueTitle:      "Benchmark open subagent modal",
-				State:           pipeline.StateInProgress,
-				Stage:           pipeline.StageImplement,
-				SchedulerStatus: pipeline.SchedulerRunning,
+				IssueNumber: 77,
+				IssueTitle:  "Benchmark open subagent modal",
+				State:       pipeline.StateInProgress,
+				Stage:       pipeline.StageImplement,
+				StageState:  pipeline.StageRunning,
 			},
 		},
 	})
@@ -1546,7 +1548,7 @@ func BenchmarkTUI_ViewWithOpenSubagentModal(b *testing.B) {
 	}
 }
 
-func TestTUI_StateErrorDistinctFromStateBlocked(t *testing.T) {
+func TestTUI_StageFourStateCapsules(t *testing.T) {
 	snap := pipeline.Snapshot{
 		RefreshedAt:  time.Now(),
 		RepoRoot:     "/tmp/demo",
@@ -1554,18 +1556,33 @@ func TestTUI_StateErrorDistinctFromStateBlocked(t *testing.T) {
 		Pipeline:     pipeline.PipelineOn,
 		Tasks: []pipeline.Task{
 			{
+				IssueNumber: 80,
+				IssueTitle:  "Pending design task",
+				State:       pipeline.StateReady,
+				Stage:       pipeline.StageDesign,
+				StageState:  pipeline.StagePending,
+			},
+			{
 				IssueNumber: 81,
 				IssueTitle:  "Execution fault task",
-				State:       pipeline.StateError,
+				State:       pipeline.StateInProgress,
 				Stage:       pipeline.StageImplement,
+				StageState:  pipeline.StageError,
 				Detail:      "exit status 1: unexpected EOF",
 			},
 			{
 				IssueNumber: 82,
-				IssueTitle:  "External blocker task",
-				State:       pipeline.StateBlocked,
-				Stage:       pipeline.StageDesign,
-				BlockReason: "ambiguous requirement",
+				IssueTitle:  "Waiting verify task",
+				State:       pipeline.StateInProgress,
+				Stage:       pipeline.StageVerify,
+				StageState:  pipeline.StageWaiting,
+			},
+			{
+				IssueNumber: 83,
+				IssueTitle:  "Running implement task",
+				State:       pipeline.StateInProgress,
+				Stage:       pipeline.StageImplement,
+				StageState:  pipeline.StageRunning,
 			},
 		},
 	}
@@ -1575,14 +1592,13 @@ func TestTUI_StateErrorDistinctFromStateBlocked(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
 
 	view := ansi.Strip(m.View())
-	if !strings.Contains(view, "error") {
-		t.Fatalf("expected board to render 'error' pill for StateError task, got:\n%s", view)
-	}
-	if !strings.Contains(view, "blocked") {
-		t.Fatalf("expected board to render 'blocked' pill for StateBlocked task, got:\n%s", view)
+	for _, want := range []string{"Pending", "Error", "Waiting", "Running"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("expected board to render %q capsule, got:\n%s", want, view)
+		}
 	}
 
-	// Clicking #81 opens modal showing ERROR implement (distinct from BLOCKED).
+	// Clicking #81 opens modal showing ERROR implement.
 	_, _ = m.Update(tea.MouseMsg{X: 40, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	modalView := ansi.Strip(m.View())
 	if !strings.Contains(modalView, "ERROR implement") {
@@ -1598,10 +1614,10 @@ func TestTUI_ResponsiveWidthShrinkingAndClickHitboxes(t *testing.T) {
 		TargetBranch: "dev",
 		Pipeline:     pipeline.PipelineOn,
 		Tasks: []pipeline.Task{
-			{IssueNumber: 91, IssueTitle: "Design architecture", State: pipeline.StateReady, Stage: pipeline.StageDesign, WorkKind: pipeline.WorkDesign},
-			{IssueNumber: 95, IssueTitle: "HTTP/2 GraphQL client", State: pipeline.StateError, Stage: pipeline.StageImplement, Detail: "exit status 1"},
-			{IssueNumber: 106, IssueTitle: "Structured block reason", State: pipeline.StateReady, Stage: pipeline.StageImplement, UnsatisfiedDeps: []int{108}, SchedulerStatus: pipeline.SchedulerWaiting, WaitReason: "waiting on depends_on: #108"},
-			{IssueNumber: 108, IssueTitle: "Prevent false blocked flash", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, SchedulerStatus: pipeline.SchedulerWaiting, WaitReason: "CI pending"},
+			{IssueNumber: 91, IssueTitle: "Design architecture", State: pipeline.StateReady, Stage: pipeline.StageDesign, StageState: pipeline.StageRunning, WorkKind: pipeline.WorkDesign},
+			{IssueNumber: 95, IssueTitle: "HTTP/2 GraphQL client", State: pipeline.StateInProgress, Stage: pipeline.StageImplement, StageState: pipeline.StageError, Detail: "exit status 1"},
+			{IssueNumber: 106, IssueTitle: "Structured block reason", State: pipeline.StateReady, Stage: pipeline.StageImplement, StageState: pipeline.StageWaiting, UnsatisfiedDeps: []int{108}, WaitReason: "waiting on depends_on: #108"},
+			{IssueNumber: 108, IssueTitle: "Prevent false blocked flash", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, StageState: pipeline.StageWaiting, WaitReason: "CI pending"},
 			{IssueNumber: 100, IssueTitle: "Worktree optimization", State: pipeline.StateDone, Stage: pipeline.StageDone},
 		},
 	}
@@ -1686,7 +1702,7 @@ func TestTUI_StatusFirstCompactCardsExhaustivePills(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
 
 	plain := ansi.Strip(m.View())
-	for _, want := range []string{"queued", "ci fail", "conflict", "changes", "draft", "done"} {
+	for _, want := range []string{"Pending", "ci fail", "conflict", "changes", "draft", "Done"} {
 		if !strings.Contains(plain, want) {
 			t.Fatalf("expected status pill %q in compact board view:\n%s", want, plain)
 		}
@@ -1696,15 +1712,15 @@ func TestTUI_StatusFirstCompactCardsExhaustivePills(t *testing.T) {
 		t.Fatalf("expected compact board cards to omit verbose titles:\n%s", plain)
 	}
 
-	// Switching pipeline OFF changes idle dispatchable pill from "queued" to "ready".
+	// Switching pipeline OFF still renders Pending for idle stage::*::pending tasks.
 	ctrl.mu.Lock()
 	ctrl.snap.Pipeline = pipeline.PipelineOff
 	ctrl.mu.Unlock()
 	_, rCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
 	runTUICmd(m, rCmd)
 	offPlain := ansi.Strip(m.View())
-	if !strings.Contains(offPlain, "ready") {
-		t.Fatalf("expected 'ready' status pill when pipeline is OFF:\n%s", offPlain)
+	if !strings.Contains(offPlain, "Pending") {
+		t.Fatalf("expected 'Pending' status pill when pipeline is OFF:\n%s", offPlain)
 	}
 }
 
@@ -1734,9 +1750,10 @@ func TestTUI_BlockedModalRetryButtonClickAndHotkey(t *testing.T) {
 			Tasks: []pipeline.Task{
 				{
 					IssueNumber: 30,
-					IssueTitle:  "Blocked task for mouse retry",
-					State:       pipeline.StateBlocked,
+					IssueTitle:  "Errored task for mouse retry",
+					State:       pipeline.StateInProgress,
 					Stage:       pipeline.StageImplement,
+					StageState:  pipeline.StageError,
 					BlockReason: "ambiguous design contract",
 				},
 			},
@@ -1805,13 +1822,13 @@ func TestTUI_BlockedModalRetryButtonClickAndHotkey(t *testing.T) {
 
 		afterPlain := ansi.Strip(m.View())
 		if strings.Contains(afterPlain, "[Retry / Unblock]") || strings.Contains(afterPlain, "Unblocking...") {
-			t.Fatalf("expected retry button removed after task transitions to ready:\n%s", afterPlain)
+			t.Fatalf("expected retry button removed after task transitions to pending:\n%s", afterPlain)
 		}
-		if !strings.Contains(afterPlain, "Unblocked Issue #30 (-> state:ready)") {
+		if !strings.Contains(afterPlain, "Recovered Issue #30 (-> pending)") {
 			t.Fatalf("expected success status note in view:\n%s", afterPlain)
 		}
-		if !strings.Contains(afterPlain, "ready · implement") {
-			t.Fatalf("expected refreshed modal state 'ready · implement':\n%s", afterPlain)
+		if !strings.Contains(afterPlain, "in-progress · implement (Pending)") {
+			t.Fatalf("expected refreshed modal state 'in-progress · implement (Pending)':\n%s", afterPlain)
 		}
 	})
 
@@ -1824,9 +1841,10 @@ func TestTUI_BlockedModalRetryButtonClickAndHotkey(t *testing.T) {
 			Tasks: []pipeline.Task{
 				{
 					IssueNumber: 31,
-					IssueTitle:  "Blocked design task",
-					State:       pipeline.StateBlocked,
+					IssueTitle:  "Errored design task",
+					State:       pipeline.StateReady,
 					Stage:       pipeline.StageDesign,
+					StageState:  pipeline.StageError,
 					BlockReason: "needs clarification",
 				},
 			},
@@ -1855,7 +1873,7 @@ func TestTUI_BlockedModalRetryButtonClickAndHotkey(t *testing.T) {
 		if len(ctrl.unblockCalls) != 1 || ctrl.unblockCalls[0] != 31 {
 			t.Fatalf("expected UnblockIssue(31) called once via 'u' hotkey, got %v", ctrl.unblockCalls)
 		}
-		if !strings.Contains(ansi.Strip(m.View()), "Unblocked Issue #31 (-> state:ready)") {
+		if !strings.Contains(ansi.Strip(m.View()), "Recovered Issue #31 (-> pending)") {
 			t.Fatalf("expected status note after hotkey unblock:\n%s", ansi.Strip(m.View()))
 		}
 	})
@@ -1867,11 +1885,11 @@ func TestTUI_BlockedModalRetryButtonClickAndHotkey(t *testing.T) {
 			TargetBranch: "dev",
 			Pipeline:     pipeline.PipelineOn,
 			Tasks: []pipeline.Task{
-				{IssueNumber: 41, IssueTitle: "Ready task", State: pipeline.StateReady, Stage: pipeline.StageDesign},
-				{IssueNumber: 42, IssueTitle: "Error task", State: pipeline.StateError, Stage: pipeline.StageImplement, Detail: "exit 1"},
-				{IssueNumber: 43, IssueTitle: "Stale block reason on ready", State: pipeline.StateReady, Stage: pipeline.StageVerify, BlockReason: "stale reason"},
+				{IssueNumber: 41, IssueTitle: "Ready task", State: pipeline.StateReady, Stage: pipeline.StageDesign, StageState: pipeline.StagePending},
+				{IssueNumber: 42, IssueTitle: "Waiting task", State: pipeline.StateInProgress, Stage: pipeline.StageImplement, StageState: pipeline.StageWaiting, Detail: "waiting on CI"},
+				{IssueNumber: 43, IssueTitle: "Stale block reason on pending", State: pipeline.StateReady, Stage: pipeline.StageVerify, StageState: pipeline.StagePending, BlockReason: "stale reason"},
 				{IssueNumber: 44, IssueTitle: "Done task", State: pipeline.StateDone, Stage: pipeline.StageDone},
-				{IssueNumber: 45, IssueTitle: "Running task with blocked label", State: pipeline.StateBlocked, Stage: pipeline.StageImplement, SchedulerStatus: pipeline.SchedulerRunning},
+				{IssueNumber: 45, IssueTitle: "Running task with error label", State: pipeline.StateInProgress, Stage: pipeline.StageImplement, StageState: pipeline.StageError},
 			},
 		}
 		ctrl := newSpyTUIController(snap)
@@ -1927,9 +1945,10 @@ func TestTUI_BlockedModalRetryButtonClickAndHotkey(t *testing.T) {
 			Tasks: []pipeline.Task{
 				{
 					IssueNumber: 50,
-					IssueTitle:  "Blocked task failing unblock",
-					State:       pipeline.StateBlocked,
+					IssueTitle:  "Errored task failing unblock",
+					State:       pipeline.StateInProgress,
 					Stage:       pipeline.StageImplement,
+					StageState:  pipeline.StageError,
 					BlockReason: "blocked",
 				},
 			},
@@ -1959,7 +1978,7 @@ func TestTUI_BlockedModalRetryButtonClickAndHotkey(t *testing.T) {
 		if len(ctrl.unblockCalls) != 2 {
 			t.Fatalf("expected 2 UnblockIssue calls after retry, got %v", ctrl.unblockCalls)
 		}
-		if !strings.Contains(ansi.Strip(m.View()), "Unblocked Issue #50 (-> state:ready)") {
+		if !strings.Contains(ansi.Strip(m.View()), "Recovered Issue #50 (-> pending)") {
 			t.Fatalf("expected success note after retry:\n%s", ansi.Strip(m.View()))
 		}
 	})
@@ -1974,9 +1993,10 @@ func TestTUI_BlockedModalRetryButtonClickAndHotkey(t *testing.T) {
 				Tasks: []pipeline.Task{
 					{
 						IssueNumber: 60,
-						IssueTitle:  "Narrow split pane blocked issue",
-						State:       pipeline.StateBlocked,
+						IssueTitle:  "Narrow split pane errored issue",
+						State:       pipeline.StateInProgress,
 						Stage:       pipeline.StageImplement,
+						StageState:  pipeline.StageError,
 						BlockReason: "needs input",
 					},
 				},

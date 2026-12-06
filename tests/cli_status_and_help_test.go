@@ -47,10 +47,10 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 
 	issuesJSON, _ := json.Marshal([]map[string]any{
 		{"number": 9, "title": "Unlabeled non-pipeline issue", "body": "ignored", "url": "https://gh/i/9", "state": "OPEN", "labels": labelObjs("bug")},
-		{"number": 10, "title": "Close ready issue", "body": validIssueBody("source/close"), "url": "https://gh/i/10", "state": "OPEN", "labels": labelObjs("state:in-progress", "stage:verify")},
-		{"number": 20, "title": "Implement feature A", "body": validIssueBody("source/featA"), "url": "https://gh/i/20", "state": "OPEN", "labels": labelObjs("state:ready", "stage:implement")},
-		{"number": 21, "title": "Conflicting feature", "body": validIssueBody("source/featA/sub.go"), "url": "https://gh/i/21", "state": "OPEN", "labels": labelObjs("state:ready", "stage:implement")},
-		{"number": 30, "title": "Drifted design task", "body": validIssueBody("source/drift"), "url": "https://gh/i/30", "state": "OPEN", "labels": labelObjs("state:ready", "stage:design")},
+		{"number": 10, "title": "Close ready issue", "body": validIssueBody("source/close"), "url": "https://gh/i/10", "state": "OPEN", "labels": labelObjs("task::in-progress", "stage::verify::pending")},
+		{"number": 20, "title": "Implement feature A", "body": validIssueBody("source/featA"), "url": "https://gh/i/20", "state": "OPEN", "labels": labelObjs("task::ready", "stage::implement::pending")},
+		{"number": 21, "title": "Conflicting feature", "body": validIssueBody("source/featA/sub.go"), "url": "https://gh/i/21", "state": "OPEN", "labels": labelObjs("task::ready", "stage::implement::pending")},
+		{"number": 30, "title": "Drifted design task", "body": validIssueBody("source/drift"), "url": "https://gh/i/30", "state": "OPEN", "labels": labelObjs("task::ready", "stage::design::pending")},
 	})
 	prsJSON, _ := json.Marshal([]map[string]any{
 		{
@@ -88,7 +88,7 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 			"#10 Close ready issue", "in-progress", "verify", "#100", "APPROVE + CI green", "passed(1): ci(SUCCESS)",
 			"#20 Implement feature A", "ready", "implement", "source/featA",
 			"#21 Conflicting feature", "source/featA/sub.go", "ready to implement",
-			"#30 Drifted design task", "design", "[-> state:blocked]",
+			"#30 Drifted design task", "design", "[-> stage::design::error]",
 		} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("status output missing %q:\n%s", want, out)
@@ -138,8 +138,8 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 		for _, task := range snap.Tasks {
 			if task.IssueNumber == 30 {
 				foundDrift = true
-				if task.PendingAction != pipeline.PendingActionBlock || task.Stage != pipeline.StageDesign {
-					t.Fatalf("expected #30 flagged PendingActionBlock without rewriting stage, got %+v", task)
+				if task.PendingAction != pipeline.PendingActionError || task.Stage != pipeline.StageDesign {
+					t.Fatalf("expected #30 flagged PendingActionError without rewriting stage, got %+v", task)
 				}
 			}
 		}

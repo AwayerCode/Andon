@@ -123,8 +123,8 @@ func TestCLI_IssueAndPR_StdinBodyFileAndValidation(t *testing.T) {
 	if createRes["issue"] != float64(42) || createRes["url"] != "https://github.com/o/r/issues/42" {
 		t.Fatalf("unexpected issue create JSON: %+v", createRes)
 	}
-	if createRes["state"] != "state:ready" || createRes["stage"] != "stage:implement" {
-		t.Fatalf("expected valid contract issue create to initialize state:ready + stage:implement, got: %+v", createRes)
+	if createRes["state"] != "task::ready" || createRes["stage"] != "stage::implement::pending" {
+		t.Fatalf("expected valid contract issue create to initialize task::ready + stage::implement::pending, got: %+v", createRes)
 	}
 	if _, hasBoardSynced := createRes["boardSynced"]; hasBoardSynced {
 		t.Fatalf("issue create JSON must not include boardSynced: %+v", createRes)
@@ -432,7 +432,7 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 	})
 	defer restore()
 
-	// 1. Raw design issue creation (--design) -> state:ready + stage:design (dry-run & real)
+	// 1. Raw design issue creation (--design) -> task::ready + stage::design::pending (dry-run & real)
 	t.Run("raw_design_issue_create", func(t *testing.T) {
 		ghCalls = nil
 		out, _, err := runCLI(t, rawDesignBody, "issue", "create", "--design", "-t", "Raw design", "-F", "-", "--dry-run")
@@ -446,7 +446,7 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &dry); err != nil {
 			t.Fatalf("invalid dry-run JSON: %v\n%s", err, out)
 		}
-		if dry["state"] != "state:ready" || dry["stage"] != "stage:design" {
+		if dry["state"] != "task::ready" || dry["stage"] != "stage::design::pending" {
 			t.Fatalf("unexpected design dry-run labels: %+v", dry)
 		}
 
@@ -459,21 +459,21 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &res); err != nil {
 			t.Fatalf("invalid create JSON: %v\n%s", err, out)
 		}
-		if res["state"] != "state:ready" || res["stage"] != "stage:design" {
-			t.Fatalf("expected state:ready + stage:design, got: %+v", res)
+		if res["state"] != "task::ready" || res["stage"] != "stage::design::pending" {
+			t.Fatalf("expected task::ready + stage::design::pending, got: %+v", res)
 		}
 		if len(ghCalls) != 3 ||
-			!strings.Contains(ghCalls[0], "gh label create state:ready --force") ||
-			!strings.Contains(ghCalls[1], "gh label create stage:design --force") ||
-			!strings.Contains(ghCalls[2], "--label state:ready --label stage:design") {
+			!strings.Contains(ghCalls[0], "gh label create task::ready --force") ||
+			!strings.Contains(ghCalls[1], "gh label create stage::design::pending --force") ||
+			!strings.Contains(ghCalls[2], "--label task::ready --label stage::design::pending") {
 			t.Fatalf("unexpected gh calls for --design issue create: %v", ghCalls)
 		}
 	})
 
-	// 2. Valid contract issue creation -> state:ready + stage:implement (strips conflicting state/stage flags)
+	// 2. Valid contract issue creation -> task::ready + stage::implement::pending (strips conflicting task/stage flags)
 	t.Run("valid_contract_issue_create", func(t *testing.T) {
 		ghCalls = nil
-		out, _, err := runCLI(t, validIssueBody, "issue", "create", "-t", "Contract task", "-F", "-", "-l", "area:github,state:blocked,stage:design", "--json")
+		out, _, err := runCLI(t, validIssueBody, "issue", "create", "-t", "Contract task", "-F", "-", "-l", "area:github,task::in-progress,stage::design::error", "--json")
 		if err != nil {
 			t.Fatalf("issue create valid contract failed: %v", err)
 		}
@@ -481,18 +481,18 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &res); err != nil {
 			t.Fatalf("invalid create JSON: %v\n%s", err, out)
 		}
-		if res["state"] != "state:ready" || res["stage"] != "stage:implement" {
-			t.Fatalf("expected state:ready + stage:implement, got: %+v", res)
+		if res["state"] != "task::ready" || res["stage"] != "stage::implement::pending" {
+			t.Fatalf("expected task::ready + stage::implement::pending, got: %+v", res)
 		}
 		if len(ghCalls) != 3 ||
-			!strings.Contains(ghCalls[0], "gh label create state:ready --force") ||
-			!strings.Contains(ghCalls[1], "gh label create stage:implement --force") ||
-			!strings.Contains(ghCalls[2], "--label area:github --label state:ready --label stage:implement") ||
-			strings.Contains(ghCalls[2], "state:blocked") || strings.Contains(ghCalls[2], "stage:design") {
+			!strings.Contains(ghCalls[0], "gh label create task::ready --force") ||
+			!strings.Contains(ghCalls[1], "gh label create stage::implement::pending --force") ||
+			!strings.Contains(ghCalls[2], "--label area:github --label task::ready --label stage::implement::pending") ||
+			strings.Contains(ghCalls[2], "task::in-progress") || strings.Contains(ghCalls[2], "stage::design::error") {
 			t.Fatalf("unexpected gh calls for valid contract issue create: %v", ghCalls)
 		}
 
-		// Passing --design with an already-valid YAML contract still initializes stage:implement
+		// Passing --design with an already-valid YAML contract still initializes stage::implement::pending
 		ghCalls = nil
 		out, _, err = runCLI(t, validIssueBody, "issue", "create", "--design", "-t", "Already converged", "-F", "-", "--json")
 		if err != nil {
@@ -502,8 +502,8 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &converged); err != nil {
 			t.Fatalf("invalid JSON: %v", err)
 		}
-		if converged["state"] != "state:ready" || converged["stage"] != "stage:implement" {
-			t.Fatalf("expected already-valid contract to initialize stage:implement, got: %+v", converged)
+		if converged["state"] != "task::ready" || converged["stage"] != "stage::implement::pending" {
+			t.Fatalf("expected already-valid contract to initialize stage::implement::pending, got: %+v", converged)
 		}
 	})
 
@@ -522,20 +522,20 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 			t.Fatalf("expected exempt=true, got: %+v", res)
 		}
 		if _, hasState := res["state"]; hasState {
-			t.Fatalf("exempt issue must not force state label: %+v", res)
+			t.Fatalf("exempt issue must not force task label: %+v", res)
 		}
 		if _, hasStage := res["stage"]; hasStage {
 			t.Fatalf("exempt issue must not force stage label: %+v", res)
 		}
 		if len(ghCalls) != 1 || !strings.HasPrefix(ghCalls[0], "gh issue create ") ||
-			strings.Contains(ghCalls[0], "state:") || strings.Contains(ghCalls[0], "stage:") {
+			strings.Contains(ghCalls[0], "task::") || strings.Contains(ghCalls[0], "stage::") {
 			t.Fatalf("exempt issue must not create or attach pipeline labels: %v", ghCalls)
 		}
 	})
 
-	// 4. issue update converging valid contract from stage:design -> state:in-progress + stage:implement
+	// 4. issue update converging valid contract from stage::design::* -> task::in-progress + stage::implement::pending
 	t.Run("issue_update_advances_design_to_implement", func(t *testing.T) {
-		issueLabelsJSON = `[{"name":"state:ready"},{"name":"stage:design"},{"name":"area:github"}]`
+		issueLabelsJSON = `[{"name":"task::ready"},{"name":"stage::design::pending"},{"name":"area:github"}]`
 
 		// Dry-run preview includes both body edit and atomic label transition
 		ghCalls = nil
@@ -547,8 +547,8 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &dry); err != nil {
 			t.Fatalf("invalid dry-run JSON: %v\n%s", err, out)
 		}
-		if dry["state"] != "state:in-progress" || dry["stage"] != "stage:implement" {
-			t.Fatalf("expected dry-run transition to state:in-progress + stage:implement, got: %+v", dry)
+		if dry["state"] != "task::in-progress" || dry["stage"] != "stage::implement::pending" {
+			t.Fatalf("expected dry-run transition to task::in-progress + stage::implement::pending, got: %+v", dry)
 		}
 		if len(ghCalls) != 1 || !strings.HasPrefix(ghCalls[0], "gh issue view 42 ") {
 			t.Fatalf("dry-run should only view issue, got: %v", ghCalls)
@@ -564,51 +564,51 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &res); err != nil {
 			t.Fatalf("invalid update JSON: %v\n%s", err, out)
 		}
-		if res["state"] != "state:in-progress" || res["stage"] != "stage:implement" {
-			t.Fatalf("expected state:in-progress + stage:implement in update JSON, got: %+v", res)
+		if res["state"] != "task::in-progress" || res["stage"] != "stage::implement::pending" {
+			t.Fatalf("expected task::in-progress + stage::implement::pending in update JSON, got: %+v", res)
 		}
 		if len(ghCalls) != 3 ||
 			!strings.HasPrefix(ghCalls[0], "gh issue view 42 ") ||
 			!strings.HasPrefix(ghCalls[1], "gh issue edit 42 --body-file -") ||
-			ghCalls[2] != "gh issue edit 42 --remove-label state:ready --remove-label stage:design --add-label state:in-progress --add-label stage:implement" {
+			ghCalls[2] != "gh issue edit 42 --remove-label task::ready --remove-label stage::design::pending --add-label task::in-progress --add-label stage::implement::pending" {
 			t.Fatalf("unexpected gh calls for issue update design->implement: %v", ghCalls)
 		}
 
-		// Blocked stage:design issue preserves state:blocked (never auto-unblocks)
-		issueLabelsJSON = `[{"name":"state:blocked"},{"name":"stage:design"}]`
+		// Converging a stage::design::error issue with a valid contract advances to stage::implement::pending
+		issueLabelsJSON = `[{"name":"task::in-progress"},{"name":"stage::design::error"}]`
 		ghCalls = nil
 		out, _, err = runCLI(t, validIssueBody, "issue", "update", "42", "-F", "-", "--json")
 		if err != nil {
-			t.Fatalf("blocked issue update failed: %v", err)
+			t.Fatalf("error design issue update failed: %v", err)
 		}
-		var blockedRes map[string]any
-		if err := json.Unmarshal([]byte(out), &blockedRes); err != nil {
+		var errRes map[string]any
+		if err := json.Unmarshal([]byte(out), &errRes); err != nil {
 			t.Fatalf("invalid JSON: %v", err)
 		}
-		if blockedRes["state"] != "state:blocked" || blockedRes["stage"] != "stage:implement" {
-			t.Fatalf("expected state:blocked preserved with stage:implement, got: %+v", blockedRes)
+		if errRes["state"] != "task::in-progress" || errRes["stage"] != "stage::implement::pending" {
+			t.Fatalf("expected task::in-progress + stage::implement::pending, got: %+v", errRes)
 		}
 		if len(ghCalls) != 3 ||
-			ghCalls[2] != "gh issue edit 42 --remove-label stage:design --add-label stage:implement" {
-			t.Fatalf("unexpected gh calls for blocked stage:design update: %v", ghCalls)
+			ghCalls[2] != "gh issue edit 42 --remove-label stage::design::error --add-label stage::implement::pending" {
+			t.Fatalf("unexpected gh calls for error stage::design update: %v", ghCalls)
 		}
 
-		// Issue already in stage:implement performs zero label edits
-		issueLabelsJSON = `[{"name":"state:in-progress"},{"name":"stage:implement"}]`
+		// Issue already in stage::implement::* performs zero label edits
+		issueLabelsJSON = `[{"name":"task::in-progress"},{"name":"stage::implement::pending"}]`
 		ghCalls = nil
 		if _, _, err := runCLI(t, validIssueBody, "issue", "update", "42", "-F", "-", "--json"); err != nil {
-			t.Fatalf("stage:implement issue update failed: %v", err)
+			t.Fatalf("stage::implement issue update failed: %v", err)
 		}
 		if len(ghCalls) != 2 {
-			t.Fatalf("expected only view + body edit when already in stage:implement, got: %v", ghCalls)
+			t.Fatalf("expected only view + body edit when already in stage::implement, got: %v", ghCalls)
 		}
 	})
 
-	// 5. pr create (non-Draft) from stage:implement -> state:in-progress + stage:verify; Draft stays stage:implement
+	// 5. pr create (non-Draft) from stage::implement::* -> task::in-progress + stage::verify::pending; Draft stays stage::implement
 	t.Run("pr_create_advances_implement_to_verify_except_draft", func(t *testing.T) {
-		issueLabelsJSON = `[{"name":"state:ready"},{"name":"stage:implement"}]`
+		issueLabelsJSON = `[{"name":"task::ready"},{"name":"stage::implement::pending"}]`
 
-		// Draft PR does NOT advance to stage:verify
+		// Draft PR does NOT advance to stage::verify
 		ghCalls = nil
 		out, _, err := runCLI(t, validPRBody, "pr", "create", "-t", "WIP PR", "-F", "-", "--draft", "--json")
 		if err != nil {
@@ -635,8 +635,8 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &dry); err != nil {
 			t.Fatalf("invalid dry-run JSON: %v", err)
 		}
-		if dry["state"] != "state:in-progress" || dry["stage"] != "stage:verify" {
-			t.Fatalf("expected pr create dry-run to preview state:in-progress + stage:verify, got: %+v", dry)
+		if dry["state"] != "task::in-progress" || dry["stage"] != "stage::verify::pending" {
+			t.Fatalf("expected pr create dry-run to preview task::in-progress + stage::verify::pending, got: %+v", dry)
 		}
 
 		// Non-Draft PR real execution creates PR then transitions issue labels
@@ -649,20 +649,20 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &res); err != nil {
 			t.Fatalf("invalid pr create JSON: %v\n%s", err, out)
 		}
-		if res["state"] != "state:in-progress" || res["stage"] != "stage:verify" {
-			t.Fatalf("expected state:in-progress + stage:verify in pr create JSON, got: %+v", res)
+		if res["state"] != "task::in-progress" || res["stage"] != "stage::verify::pending" {
+			t.Fatalf("expected task::in-progress + stage::verify::pending in pr create JSON, got: %+v", res)
 		}
 		if len(ghCalls) != 3 ||
 			!strings.HasPrefix(ghCalls[0], "gh issue view 42 ") ||
 			!strings.HasPrefix(ghCalls[1], "gh pr create ") ||
-			ghCalls[2] != "gh issue edit 42 --remove-label state:ready --remove-label stage:implement --add-label state:in-progress --add-label stage:verify" {
+			ghCalls[2] != "gh issue edit 42 --remove-label task::ready --remove-label stage::implement::pending --add-label task::in-progress --add-label stage::verify::pending" {
 			t.Fatalf("unexpected gh calls for pr create implement->verify: %v", ghCalls)
 		}
 	})
 
-	// 6. pr close from stage:verify -> state:done + stage:done (idempotent & skips exempt)
+	// 6. pr close from stage::verify::* -> task::done (removing stage::*; idempotent & skips exempt)
 	t.Run("pr_close_transitions_verify_to_done", func(t *testing.T) {
-		issueLabelsJSON = `[{"name":"state:in-progress"},{"name":"stage:verify"},{"name":"area:github"}]`
+		issueLabelsJSON = `[{"name":"task::in-progress"},{"name":"stage::verify::running"},{"name":"area:github"}]`
 		issueStateJSON = "OPEN"
 		prStateJSON = "OPEN"
 
@@ -676,11 +676,11 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &dry); err != nil {
 			t.Fatalf("invalid dry-run JSON: %v\n%s", err, out)
 		}
-		if dry["state"] != "state:done" || dry["stage"] != "stage:done" {
-			t.Fatalf("expected pr close dry-run to preview state:done + stage:done, got: %+v", dry)
+		if dry["state"] != "task::done" || dry["stage"] != nil {
+			t.Fatalf("expected pr close dry-run to preview task::done without stage, got: %+v", dry)
 		}
 
-		// Real close merges PR, closes Issue, ensures labels, then removes prior state/stage and applies done
+		// Real close merges PR, closes Issue, then removes prior task/stage and applies task::done
 		ghCalls = nil
 		out, _, err = runCLI(t, "", "pr", "close", "42", "88", "--json")
 		if err != nil {
@@ -690,10 +690,10 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &res); err != nil {
 			t.Fatalf("invalid pr close JSON: %v\n%s", err, out)
 		}
-		if res["state"] != "state:done" || res["stage"] != "stage:done" {
-			t.Fatalf("expected state:done + stage:done in pr close JSON, got: %+v", res)
+		if res["state"] != "task::done" || res["stage"] != nil {
+			t.Fatalf("expected task::done without stage in pr close JSON, got: %+v", res)
 		}
-		wantEdit := "gh issue edit 42 --remove-label state:in-progress --remove-label stage:verify --add-label state:done --add-label stage:done"
+		wantEdit := "gh issue edit 42 --remove-label task::in-progress --remove-label stage::verify::running --add-label task::done"
 		if !slices.Contains(ghCalls, wantEdit) {
 			t.Fatalf("expected atomic done label edit %q, got calls: %v", wantEdit, ghCalls)
 		}
@@ -703,8 +703,8 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 			}
 		}
 
-		// Idempotent re-run when already state:done + stage:done makes zero label mutations
-		issueLabelsJSON = `[{"name":"state:done"},{"name":"stage:done"}]`
+		// Idempotent re-run when already task::done makes zero label mutations
+		issueLabelsJSON = `[{"name":"task::done"}]`
 		issueStateJSON = "CLOSED"
 		prStateJSON = "MERGED"
 		ghCalls = nil
@@ -718,7 +718,7 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 		}
 
 		// Exempt issue skips pipeline label mutation even on close
-		issueLabelsJSON = `[{"name":"exempt:trivial"},{"name":"stage:verify"}]`
+		issueLabelsJSON = `[{"name":"exempt:trivial"},{"name":"stage::verify::pending"}]`
 		issueStateJSON = "OPEN"
 		prStateJSON = "OPEN"
 		ghCalls = nil

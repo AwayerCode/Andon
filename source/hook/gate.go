@@ -363,7 +363,7 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			return Deny("Direct `gh issue create` is forbidden; use `andon issue create --title <title> --body-file <path>` (validates contract and initializes pipeline labels).")
 		}
 
-		// 4. Block body-mutating and unauthorized state:*/stage:* label mutations via raw `gh issue edit`
+		// 4. Block body-mutating and unauthorized task::*/stage::* label mutations via raw `gh issue edit`
 		if ghSub1 == "issue" && ghSub2 == "edit" {
 			editInfo := parseGhIssueEdit(tokens)
 			if editInfo.hasBodyEdit {
@@ -770,16 +770,16 @@ func (info ghIssueEditInfo) touchesPipelineLabels() bool {
 	return false
 }
 
-func isStateLabel(label string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "state:")
+func isTaskLabel(label string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "task::")
 }
 
 func isStageLabel(label string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "stage:")
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "stage::")
 }
 
 func isPipelineLabel(label string) bool {
-	return isStateLabel(label) || isStageLabel(label)
+	return isTaskLabel(label) || isStageLabel(label)
 }
 
 func appendSplitLabels(dst []string, raw string) []string {
@@ -881,51 +881,55 @@ func checkPipelineLabelEdit(edit ghIssueEditInfo, sess sessionInfo) string {
 		return ""
 	case RoleDesign:
 		for _, l := range edit.addedLabels {
-			if isStageLabel(l) {
-				return "Design worker is forbidden from mutating `stage:*` labels via raw `gh issue edit`; use `andon issue update <issue#>` to converge and advance the Issue contract."
+			if isTaskLabel(l) {
+				return "Design worker is forbidden from mutating `task::*` labels via raw `gh issue edit`; use `andon issue update <issue#>` to converge and advance the Issue contract."
 			}
 		}
 		for _, l := range edit.removedLabels {
-			if isStageLabel(l) {
-				return "Design worker is forbidden from mutating `stage:*` labels via raw `gh issue edit`; use `andon issue update <issue#>` to converge and advance the Issue contract."
+			if isTaskLabel(l) {
+				return "Design worker is forbidden from mutating `task::*` labels via raw `gh issue edit`; use `andon issue update <issue#>` to converge and advance the Issue contract."
 			}
 		}
 
-		addsBlocked := false
+		addsDesignError := false
 		for _, l := range edit.addedLabels {
-			if !isStateLabel(l) {
+			if !isStageLabel(l) {
 				continue
 			}
-			if strings.EqualFold(strings.TrimSpace(l), "state:blocked") {
-				addsBlocked = true
+			if strings.EqualFold(strings.TrimSpace(l), "stage::design::error") {
+				addsDesignError = true
 			} else {
-				return "Design worker may only add `state:blocked` via `gh issue edit`; unauthorized `state:*` transition `" + strings.TrimSpace(l) + "` is forbidden."
+				return "Design worker may only add `stage::design::error` via `gh issue edit`; unauthorized `stage::*` transition `" + strings.TrimSpace(l) + "` is forbidden."
 			}
 		}
 		for _, l := range edit.removedLabels {
-			if !isStateLabel(l) {
+			if !isStageLabel(l) {
 				continue
 			}
-			if strings.EqualFold(strings.TrimSpace(l), "state:blocked") {
-				return "Design worker is forbidden from removing `state:blocked` via `gh issue edit`."
+			norm := strings.ToLower(strings.TrimSpace(l))
+			if norm == "stage::design::error" {
+				return "Design worker is forbidden from removing `stage::design::error` via `gh issue edit`."
+			}
+			if !strings.HasPrefix(norm, "stage::design::") {
+				return "Design worker may only remove conflicting `stage::design::*` labels when simultaneously adding `stage::design::error`."
 			}
 		}
-		if !addsBlocked {
-			return "Design worker may only remove conflicting `state:*` labels when simultaneously adding `state:blocked`."
+		if !addsDesignError {
+			return "Design worker may only remove conflicting `stage::design::*` labels when simultaneously adding `stage::design::error`."
 		}
 
 		if sess.boundIssue > 0 {
 			if len(edit.targets) != 1 {
-				return "Design worker may only set `state:blocked` on its single bound Issue #" + strconv.Itoa(sess.boundIssue) + "."
+				return "Design worker may only set `stage::design::error` on its single bound Issue #" + strconv.Itoa(sess.boundIssue) + "."
 			}
 			targetNum, ok := parseIssueRefNumber(edit.targets[0])
 			if !ok || targetNum != sess.boundIssue {
-				return "Design worker may only set `state:blocked` on its bound Issue #" + strconv.Itoa(sess.boundIssue) + "."
+				return "Design worker may only set `stage::design::error` on its bound Issue #" + strconv.Itoa(sess.boundIssue) + "."
 			}
 		}
 		return ""
 	default:
-		return "Sub-worker (" + string(sess.role) + ") is forbidden from mutating `state:*` or `stage:*` pipeline labels via raw `gh issue edit`."
+		return "Sub-worker (" + string(sess.role) + ") is forbidden from mutating `task::*` or `stage::*` pipeline labels via raw `gh issue edit`."
 	}
 }
 

@@ -15,35 +15,45 @@ import (
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
-// Canonical mutually exclusive pipeline Issue labels for Task.state and Task.stage.
+// Canonical mutually exclusive pipeline Issue labels for Task.state (task::*)
+// and Task.stage + Stage.state (stage::<name>::<pending|waiting|running|error>).
 const (
-	LabelStateReady      = "state:ready"
-	LabelStateInProgress = "state:in-progress"
-	LabelStateBlocked    = "state:blocked"
-	LabelStateError      = "state:error"
-	LabelStateDone       = "state:done"
+	LabelTaskReady      = "task::ready"
+	LabelTaskInProgress = "task::in-progress"
+	LabelTaskDone       = "task::done"
 
-	LabelStageDesign    = "stage:design"
-	LabelStageImplement = "stage:implement"
-	LabelStageVerify    = "stage:verify"
-	LabelStageDone      = "stage:done"
+	StageStatePending = "pending"
+	StageStateWaiting = "waiting"
+	StageStateRunning = "running"
+	StageStateError   = "error"
+
+	LabelStageDesignPending    = "stage::design::pending"
+	LabelStageDesignWaiting    = "stage::design::waiting"
+	LabelStageDesignRunning    = "stage::design::running"
+	LabelStageDesignError      = "stage::design::error"
+	LabelStageImplementPending = "stage::implement::pending"
+	LabelStageImplementWaiting = "stage::implement::waiting"
+	LabelStageImplementRunning = "stage::implement::running"
+	LabelStageImplementError   = "stage::implement::error"
+	LabelStageVerifyPending    = "stage::verify::pending"
+	LabelStageVerifyWaiting    = "stage::verify::waiting"
+	LabelStageVerifyRunning    = "stage::verify::running"
+	LabelStageVerifyError      = "stage::verify::error"
 )
 
-// StateLabels lists all canonical Task.state labels in lifecycle order.
-var StateLabels = []string{
-	LabelStateReady,
-	LabelStateInProgress,
-	LabelStateBlocked,
-	LabelStateError,
-	LabelStateDone,
+// TaskLabels lists all canonical task::* labels in lifecycle order.
+var TaskLabels = []string{
+	LabelTaskReady,
+	LabelTaskInProgress,
+	LabelTaskDone,
 }
 
-// StageLabels lists all canonical Task.stage labels in lifecycle order.
-var StageLabels = []string{
-	LabelStageDesign,
-	LabelStageImplement,
-	LabelStageVerify,
-	LabelStageDone,
+// StageStateNames lists all canonical stage state suffixes in stage::<name>::<state>.
+var StageStateNames = []string{
+	StageStatePending,
+	StageStateWaiting,
+	StageStateRunning,
+	StageStateError,
 }
 
 // LabelSpec describes the GitHub metadata for a canonical pipeline label.
@@ -53,40 +63,51 @@ type LabelSpec struct {
 	Description string
 }
 
-var pipelineLabelSpecs = map[string]LabelSpec{
-	LabelStateReady:      {Name: LabelStateReady, Color: "0E8A16", Description: "Andon pipeline task is ready"},
-	LabelStateInProgress: {Name: LabelStateInProgress, Color: "1D76DB", Description: "Andon pipeline task is in progress"},
-	LabelStateBlocked:    {Name: LabelStateBlocked, Color: "D93F0B", Description: "Andon pipeline task is blocked by external dependency or decision"},
-	LabelStateError:      {Name: LabelStateError, Color: "B60205", Description: "Andon pipeline task failed during execution"},
-	LabelStateDone:       {Name: LabelStateDone, Color: "5319E7", Description: "Andon pipeline task is done"},
-	LabelStageDesign:     {Name: LabelStageDesign, Color: "FBCA04", Description: "Andon pipeline stage: Design"},
-	LabelStageImplement:  {Name: LabelStageImplement, Color: "0075CA", Description: "Andon pipeline stage: Implement"},
-	LabelStageVerify:     {Name: LabelStageVerify, Color: "006B75", Description: "Andon pipeline stage: Verify"},
-	LabelStageDone:       {Name: LabelStageDone, Color: "5319E7", Description: "Andon pipeline stage: Done"},
+var taskLabelSpecs = map[string]LabelSpec{
+	LabelTaskReady:      {Name: LabelTaskReady, Color: "0E8A16", Description: "Andon pipeline task is ready"},
+	LabelTaskInProgress: {Name: LabelTaskInProgress, Color: "1D76DB", Description: "Andon pipeline task is in progress"},
+	LabelTaskDone:       {Name: LabelTaskDone, Color: "5319E7", Description: "Andon pipeline task is done"},
 }
 
-const defaultCustomStageColor = "7057FF"
+var stageStateColors = map[string]string{
+	StageStatePending: "0E8A16",
+	StageStateWaiting: "FBCA04",
+	StageStateRunning: "1D76DB",
+	StageStateError:   "B60205",
+}
 
-// PipelineLabelSpec returns the GitHub label metadata for a valid state:* or stage:* label,
-// synthesizing sensible defaults for custom stage:<name> labels not in the built-in metadata map.
+// StageLabel formats a canonical stage::<name>::<state> label, or returns "" if either part is invalid.
+func StageLabel(stageName, stageState string) string {
+	slug := strings.ToLower(strings.TrimSpace(stageName))
+	st := strings.ToLower(strings.TrimSpace(stageState))
+	if !isValidStageSlug(slug) || !slices.Contains(StageStateNames, st) {
+		return ""
+	}
+	return "stage::" + slug + "::" + st
+}
+
+// PipelineLabelSpec returns the GitHub label metadata for a valid task::* or stage::<name>::<state> label.
 func PipelineLabelSpec(label string) (LabelSpec, bool) {
 	norm := strings.ToLower(strings.TrimSpace(label))
-	if spec, ok := pipelineLabelSpecs[norm]; ok {
+	if spec, ok := taskLabelSpecs[norm]; ok {
 		return spec, true
 	}
-	if canon, ok := CanonicalStageLabel(norm); ok {
-		slug := strings.TrimPrefix(canon, "stage:")
+	if slug, st, ok := ParseStageLabelParts(norm); ok {
+		color := stageStateColors[st]
+		if color == "" {
+			color = "7057FF"
+		}
 		return LabelSpec{
-			Name:        canon,
-			Color:       defaultCustomStageColor,
-			Description: "Andon pipeline stage: " + titleCaseStageSlug(slug),
+			Name:        "stage::" + slug + "::" + st,
+			Color:       color,
+			Description: fmt.Sprintf("Andon pipeline stage %s (%s)", titleCaseStageSlug(slug), st),
 		}, true
 	}
 	return LabelSpec{}, false
 }
 
 func isValidStageSlug(slug string) bool {
-	if len(slug) == 0 {
+	if len(slug) == 0 || slug == "done" {
 		return false
 	}
 	if slug[0] < 'a' || slug[0] > 'z' {
@@ -116,66 +137,81 @@ func titleCaseStageSlug(slug string) string {
 	return strings.Join(out, " ")
 }
 
-// HasStatePrefix reports whether label belongs to the state:* namespace.
-func HasStatePrefix(label string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "state:")
+// HasTaskPrefix reports whether label belongs to the task::* namespace.
+func HasTaskPrefix(label string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "task::")
 }
 
-// HasStagePrefix reports whether label belongs to the stage:* namespace.
+// HasStagePrefix reports whether label belongs to the stage::* namespace.
 func HasStagePrefix(label string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "stage:")
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "stage::")
 }
 
-// CanonicalStateLabel returns the canonical state:* constant if label is valid.
-func CanonicalStateLabel(label string) (string, bool) {
+// CanonicalTaskLabel returns the canonical task::* constant if label is valid.
+func CanonicalTaskLabel(label string) (string, bool) {
 	norm := strings.ToLower(strings.TrimSpace(label))
-	if slices.Contains(StateLabels, norm) {
+	if slices.Contains(TaskLabels, norm) {
 		return norm, true
 	}
 	return "", false
 }
 
-// CanonicalStageLabel returns the normalized stage:<slug> label if it matches ^[a-z][a-z0-9-]*$.
-func CanonicalStageLabel(label string) (string, bool) {
+// ParseStageLabelParts extracts the normalized stage slug and stage state from a canonical
+// stage::<name>::<pending|waiting|running|error> label.
+func ParseStageLabelParts(label string) (stageName, stageState string, ok bool) {
 	norm := strings.ToLower(strings.TrimSpace(label))
-	if !strings.HasPrefix(norm, "stage:") {
-		return "", false
+	if !strings.HasPrefix(norm, "stage::") {
+		return "", "", false
 	}
-	slug := strings.TrimPrefix(norm, "stage:")
-	if !isValidStageSlug(slug) {
-		return "", false
+	rest := strings.TrimPrefix(norm, "stage::")
+	parts := strings.Split(rest, "::")
+	if len(parts) != 2 {
+		return "", "", false
 	}
-	return norm, true
+	slug, st := parts[0], parts[1]
+	if !isValidStageSlug(slug) || !slices.Contains(StageStateNames, st) {
+		return "", "", false
+	}
+	return slug, st, true
 }
 
-// IsStateLabel reports whether label is a canonical state:* label.
-func IsStateLabel(label string) bool {
-	_, ok := CanonicalStateLabel(label)
+// CanonicalStageLabel returns the normalized stage::<name>::<state> label if valid.
+func CanonicalStageLabel(label string) (string, bool) {
+	slug, st, ok := ParseStageLabelParts(label)
+	if !ok {
+		return "", false
+	}
+	return "stage::" + slug + "::" + st, true
+}
+
+// IsTaskLabel reports whether label is a canonical task::* label.
+func IsTaskLabel(label string) bool {
+	_, ok := CanonicalTaskLabel(label)
 	return ok
 }
 
-// IsStageLabel reports whether label is a canonical stage:* label.
+// IsStageLabel reports whether label is a canonical stage::<name>::<state> label.
 func IsStageLabel(label string) bool {
 	_, ok := CanonicalStageLabel(label)
 	return ok
 }
 
-// IsPipelineLabel reports whether label is a canonical state:* or stage:* label.
+// IsPipelineLabel reports whether label is a canonical task::* or stage::<name>::<state> label.
 func IsPipelineLabel(label string) bool {
-	return IsStateLabel(label) || IsStageLabel(label)
+	return IsTaskLabel(label) || IsStageLabel(label)
 }
 
-// HasPipelineLabels reports whether any label in labels uses the state:* or stage:* prefix.
+// HasPipelineLabels reports whether any label in labels uses the task::* or stage::* prefix.
 func HasPipelineLabels(labels []string) bool {
 	for _, l := range labels {
-		if HasStatePrefix(l) || HasStagePrefix(l) {
+		if HasTaskPrefix(l) || HasStagePrefix(l) {
 			return true
 		}
 	}
 	return false
 }
 
-// PipelineLabelState holds parsed state:* and stage:* labels from an Issue.
+// PipelineLabelState holds parsed task::* and stage::* labels from an Issue.
 type PipelineLabelState struct {
 	State         string   `json:"state,omitempty"`
 	Stage         string   `json:"stage,omitempty"`
@@ -184,12 +220,12 @@ type PipelineLabelState struct {
 	InvalidLabels []string `json:"invalidLabels,omitempty"`
 }
 
-// HasAny reports whether the Issue carries any state:* or stage:* label (valid or invalid).
+// HasAny reports whether the Issue carries any task::* or stage::* label (valid or invalid).
 func (s PipelineLabelState) HasAny() bool {
 	return len(s.States) > 0 || len(s.Stages) > 0 || len(s.InvalidLabels) > 0
 }
 
-// Valid reports whether the Issue carries a valid, mutually exclusive (state:*, stage:*) pair.
+// Valid reports whether the Issue carries a valid, mutually exclusive (task::*, stage::*) configuration.
 func (s PipelineLabelState) Valid() bool {
 	return s.HasAny() && s.ValidationError() == ""
 }
@@ -204,24 +240,27 @@ func (s PipelineLabelState) ValidationError() string {
 		return fmt.Sprintf("unknown pipeline label(s): %s", strings.Join(s.InvalidLabels, ", "))
 	}
 	if len(s.States) == 0 {
-		return "missing state:* label"
+		return "missing task::* label"
 	}
 	if len(s.States) > 1 {
-		return fmt.Sprintf("conflicting state:* labels: %s", strings.Join(s.States, ", "))
+		return fmt.Sprintf("conflicting task::* labels: %s", strings.Join(s.States, ", "))
+	}
+	if s.State == LabelTaskDone {
+		if len(s.Stages) > 0 {
+			return fmt.Sprintf("mismatched terminal labels: %s cannot coexist with %s", LabelTaskDone, strings.Join(s.Stages, ", "))
+		}
+		return ""
 	}
 	if len(s.Stages) == 0 {
-		return "missing stage:* label"
+		return "missing stage::* label"
 	}
 	if len(s.Stages) > 1 {
-		return fmt.Sprintf("conflicting stage:* labels: %s", strings.Join(s.Stages, ", "))
-	}
-	if (s.State == LabelStateDone) != (s.Stage == LabelStageDone) {
-		return fmt.Sprintf("mismatched terminal labels: %s cannot pair with %s", s.State, s.Stage)
+		return fmt.Sprintf("conflicting stage::* labels: %s", strings.Join(s.Stages, ", "))
 	}
 	return ""
 }
 
-// ParsePipelineLabels inspects Issue label names and extracts state:* and stage:* dimensions.
+// ParsePipelineLabels inspects Issue label names and extracts task::* and stage::* dimensions.
 func ParsePipelineLabels(labels []string) PipelineLabelState {
 	var parsed PipelineLabelState
 	seenInvalid := make(map[string]bool)
@@ -231,7 +270,7 @@ func ParsePipelineLabels(labels []string) PipelineLabelState {
 		if trimmed == "" {
 			continue
 		}
-		if canon, ok := CanonicalStateLabel(trimmed); ok {
+		if canon, ok := CanonicalTaskLabel(trimmed); ok {
 			if !slices.Contains(parsed.States, canon) {
 				parsed.States = append(parsed.States, canon)
 			}
@@ -243,7 +282,7 @@ func ParsePipelineLabels(labels []string) PipelineLabelState {
 			}
 			continue
 		}
-		if HasStatePrefix(trimmed) || HasStagePrefix(trimmed) {
+		if HasTaskPrefix(trimmed) || HasStagePrefix(trimmed) {
 			key := strings.ToLower(trimmed)
 			if !seenInvalid[key] {
 				seenInvalid[key] = true
@@ -291,33 +330,43 @@ func (p LabelTransitionPlan) EditArgs() []string {
 }
 
 // PlanIssueLabelTransition computes the exact mutually exclusive `--remove-label` and `--add-label`
-// diff needed to set newState and/or newStage on an Issue. Passing "" preserves that dimension.
+// diff needed to set newState (task::*) and/or newStage (stage::<name>::<state>) on an Issue.
+// Passing "" preserves that dimension, except when newState == task::done, which atomically removes
+// all stage::* labels so task::done never coexists with any stage::* label.
 func PlanIssueLabelTransition(issueNum int, currentLabels []string, newState, newStage string) (LabelTransitionPlan, error) {
 	if newState != "" {
-		canon, ok := CanonicalStateLabel(newState)
+		canon, ok := CanonicalTaskLabel(newState)
 		if !ok {
-			return LabelTransitionPlan{}, fmt.Errorf("invalid state label %q (expected one of: %s)", newState, strings.Join(StateLabels, ", "))
+			return LabelTransitionPlan{}, fmt.Errorf("invalid task label %q (expected one of: %s)", newState, strings.Join(TaskLabels, ", "))
 		}
 		newState = canon
 	}
 	if newStage != "" {
 		canon, ok := CanonicalStageLabel(newStage)
 		if !ok {
-			return LabelTransitionPlan{}, fmt.Errorf("invalid stage label %q (expected stage:<name> matching ^[a-z][a-z0-9-]*$)", newStage)
+			return LabelTransitionPlan{}, fmt.Errorf("invalid stage label %q (expected stage::<name>::<%s>)", newStage, strings.Join(StageStateNames, "|"))
 		}
 		newStage = canon
 	}
 
 	parsed := ParsePipelineLabels(currentLabels)
+	effectiveState := newState
+	if effectiveState == "" {
+		effectiveState = parsed.State
+	}
+	if effectiveState == LabelTaskDone && newStage != "" {
+		return LabelTransitionPlan{}, fmt.Errorf("invalid label transition: %s cannot coexist with %s", LabelTaskDone, newStage)
+	}
+
+	clearStages := newState == LabelTaskDone
 	plan := LabelTransitionPlan{
 		IssueNumber: issueNum,
-		State:       newState,
+		State:       effectiveState,
 		Stage:       newStage,
 	}
-	if plan.State == "" {
-		plan.State = parsed.State
-	}
-	if plan.Stage == "" {
+	if clearStages {
+		plan.Stage = ""
+	} else if plan.Stage == "" {
 		plan.Stage = parsed.Stage
 	}
 	if newState == "" && newStage == "" {
@@ -334,7 +383,7 @@ func PlanIssueLabelTransition(issueNum int, currentLabels []string, newState, ne
 			continue
 		}
 		lower := strings.ToLower(trimmed)
-		if newState != "" && HasStatePrefix(trimmed) {
+		if newState != "" && HasTaskPrefix(trimmed) {
 			if lower == newState {
 				hasTargetState = true
 			} else if !seenRemove[lower] {
@@ -342,7 +391,12 @@ func PlanIssueLabelTransition(issueNum int, currentLabels []string, newState, ne
 				plan.Remove = append(plan.Remove, trimmed)
 			}
 		}
-		if newStage != "" && HasStagePrefix(trimmed) {
+		if clearStages && HasStagePrefix(trimmed) {
+			if !seenRemove[lower] {
+				seenRemove[lower] = true
+				plan.Remove = append(plan.Remove, trimmed)
+			}
+		} else if newStage != "" && HasStagePrefix(trimmed) {
 			if lower == newStage {
 				hasTargetStage = true
 			} else if !seenRemove[lower] {
@@ -355,13 +409,13 @@ func PlanIssueLabelTransition(issueNum int, currentLabels []string, newState, ne
 	if newState != "" && !hasTargetState {
 		plan.Add = append(plan.Add, newState)
 	}
-	if newStage != "" && !hasTargetStage {
+	if !clearStages && newStage != "" && !hasTargetStage {
 		plan.Add = append(plan.Add, newStage)
 	}
 	return plan, nil
 }
 
-// EnsurePipelineLabels idempotently creates any canonical state:* / stage:* labels present in labels
+// EnsurePipelineLabels idempotently creates any canonical task::* / stage::* labels present in labels
 // on the target GitHub repository (via HTTP/2 REST in production or `gh label create --force` fallback).
 func EnsurePipelineLabels(ctx context.Context, repoRoot string, labels []string) error {
 	specs := collectPipelineLabelSpecs(labels)
@@ -458,14 +512,17 @@ func SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newSt
 		return LabelTransitionPlan{}, fmt.Errorf("issue number must be positive, got %d", issueNum)
 	}
 	if newState != "" {
-		if _, ok := CanonicalStateLabel(newState); !ok {
-			return LabelTransitionPlan{}, fmt.Errorf("invalid state label %q (expected one of: %s)", newState, strings.Join(StateLabels, ", "))
+		if _, ok := CanonicalTaskLabel(newState); !ok {
+			return LabelTransitionPlan{}, fmt.Errorf("invalid task label %q (expected one of: %s)", newState, strings.Join(TaskLabels, ", "))
 		}
 	}
 	if newStage != "" {
 		if _, ok := CanonicalStageLabel(newStage); !ok {
-			return LabelTransitionPlan{}, fmt.Errorf("invalid stage label %q (expected stage:<name> matching ^[a-z][a-z0-9-]*$)", newStage)
+			return LabelTransitionPlan{}, fmt.Errorf("invalid stage label %q (expected stage::<name>::<%s>)", newStage, strings.Join(StageStateNames, "|"))
 		}
+	}
+	if strings.EqualFold(strings.TrimSpace(newState), LabelTaskDone) && newStage != "" {
+		return LabelTransitionPlan{}, fmt.Errorf("invalid label transition: %s cannot coexist with %s", LabelTaskDone, newStage)
 	}
 	if newState == "" && newStage == "" {
 		return LabelTransitionPlan{IssueNumber: issueNum}, nil
@@ -473,7 +530,7 @@ func SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newSt
 
 	if target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot); ok {
 		var lookupTargets []string
-		if canon, ok := CanonicalStateLabel(newState); ok {
+		if canon, ok := CanonicalTaskLabel(newState); ok {
 			lookupTargets = append(lookupTargets, canon)
 		}
 		if canon, ok := CanonicalStageLabel(newStage); ok {
@@ -504,7 +561,7 @@ func SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newSt
 	return SetIssueLabelsWithCurrent(ctx, cfg, issueNum, extractLabelNames(info.Labels), newState, newStage)
 }
 
-// SetIssueLabelsWithCurrent applies a mutually exclusive state:*/stage:* label transition using an
+// SetIssueLabelsWithCurrent applies a mutually exclusive task::*/stage::* label transition using an
 // already-fetched snapshot of the Issue's current labels.
 func SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState, newStage string) (LabelTransitionPlan, error) {
 	if cfg == nil {
@@ -771,20 +828,21 @@ func isMissingLabelError(err error) bool {
 }
 
 // mergeCreateIssueLabels combines user-specified labels with initialized pipeline labels,
-// enforcing mutual exclusion for any mutated state:*/stage:* dimension and deduplicating case-insensitively.
+// enforcing mutual exclusion for any mutated task::*/stage::* dimension and deduplicating case-insensitively.
 func mergeCreateIssueLabels(userLabels []string, targetState, targetStage string) []string {
 	out := make([]string, 0, len(userLabels)+2)
 	seen := make(map[string]bool)
+	clearStages := targetState == LabelTaskDone
 
 	for _, raw := range userLabels {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
 		}
-		if targetState != "" && HasStatePrefix(trimmed) {
+		if targetState != "" && HasTaskPrefix(trimmed) {
 			continue
 		}
-		if targetStage != "" && HasStagePrefix(trimmed) {
+		if (clearStages || targetStage != "") && HasStagePrefix(trimmed) {
 			continue
 		}
 		key := strings.ToLower(trimmed)
@@ -798,7 +856,7 @@ func mergeCreateIssueLabels(userLabels []string, targetState, targetStage string
 		seen[targetState] = true
 		out = append(out, targetState)
 	}
-	if targetStage != "" && !seen[targetStage] {
+	if !clearStages && targetStage != "" && !seen[targetStage] {
 		seen[targetStage] = true
 		out = append(out, targetStage)
 	}

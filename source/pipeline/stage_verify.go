@@ -11,7 +11,7 @@ import (
 	"github.com/AwayerCode/Andon/source/task"
 )
 
-// VerifyStage implements the built-in read-only Verify stage (`stage:verify`),
+// VerifyStage implements the built-in read-only Verify stage (`stage::verify::*`),
 // unifying mechanical CI gating, independent adversarial review, and deterministic PR closeout.
 type VerifyStage struct{}
 
@@ -24,7 +24,7 @@ func (VerifyStage) Title() string { return "Verify" }
 // WritesCode returns false because Verify never writes code commits to branches.
 func (VerifyStage) WritesCode() bool { return false }
 
-// Evaluate validates stage:verify consistency and classifies closeout, review, wait, or rework routing.
+// Evaluate validates stage::verify::* consistency and classifies closeout, review, wait, or rework routing.
 func (VerifyStage) Evaluate(in StageEvalInput) StageEvalResult {
 	return evaluateVerifyStage(in, nil, false, nil)
 }
@@ -32,17 +32,17 @@ func (VerifyStage) Evaluate(in StageEvalInput) StageEvalResult {
 func evaluateVerifyStage(in StageEvalInput, precomputed *prFacts, prContractChecked bool, prContractErr error) StageEvalResult {
 	if in.IssueContractErr != nil {
 		return StageEvalResult{
-			BlockReason: fmt.Sprintf("stage:verify inconsistent: %v", in.IssueContractErr),
+			BlockReason: fmt.Sprintf("stage::verify inconsistent: %v", in.IssueContractErr),
 		}
 	}
 	if len(in.LinkedPRs) == 0 {
 		return StageEvalResult{
-			BlockReason: fmt.Sprintf("stage:verify inconsistent: Issue #%d has no open linked PR", in.Issue.Number),
+			BlockReason: fmt.Sprintf("stage::verify inconsistent: Issue #%d has no open linked PR", in.Issue.Number),
 		}
 	}
 	if len(in.LinkedPRs) > 1 {
 		return StageEvalResult{
-			BlockReason: fmt.Sprintf("stage:verify inconsistent: %d open PRs linked to Issue #%d", len(in.LinkedPRs), in.Issue.Number),
+			BlockReason: fmt.Sprintf("stage::verify inconsistent: %d open PRs linked to Issue #%d", len(in.LinkedPRs), in.Issue.Number),
 		}
 	}
 
@@ -52,12 +52,12 @@ func evaluateVerifyStage(in StageEvalInput, precomputed *prFacts, prContractChec
 	}
 	if prContractErr != nil {
 		return StageEvalResult{
-			BlockReason: fmt.Sprintf("stage:verify inconsistent: PR #%d contract invalid: %v", p.Number, prContractErr),
+			BlockReason: fmt.Sprintf("stage::verify inconsistent: PR #%d contract invalid: %v", p.Number, prContractErr),
 		}
 	}
 	if p.IsDraft {
 		return StageEvalResult{
-			BlockReason: fmt.Sprintf("stage:verify inconsistent: PR #%d is Draft", p.Number),
+			BlockReason: fmt.Sprintf("stage::verify inconsistent: PR #%d is Draft", p.Number),
 		}
 	}
 
@@ -74,18 +74,19 @@ func evaluateVerifyStage(in StageEvalInput, precomputed *prFacts, prContractChec
 			return StageEvalResult{
 				WorkKind:     WorkVerifyCloseout,
 				SubPriority:  0,
+				StageState:   StagePending,
 				ReviewRounds: &rounds,
 				Detail:       "APPROVE + CI green",
 			}
 		}
 		reason := "APPROVE + CI green (auto-close disabled)"
 		return StageEvalResult{
-			WorkKind:        WorkVerifyCloseout,
-			SubPriority:     0,
-			SchedulerStatus: SchedulerWaiting,
-			WaitReason:      reason,
-			Detail:          reason,
-			ReviewRounds:    &rounds,
+			WorkKind:     WorkVerifyCloseout,
+			SubPriority:  0,
+			StageState:   StageWaiting,
+			WaitReason:   reason,
+			Detail:       reason,
+			ReviewRounds: &rounds,
 		}
 	}
 
@@ -98,7 +99,7 @@ func evaluateVerifyStage(in StageEvalInput, precomputed *prFacts, prContractChec
 		}
 		return StageEvalResult{
 			WorkKind:           WorkNone,
-			SchedulerStatus:    SchedulerIdle,
+			StageState:         StagePending,
 			PendingAction:      PendingActionRouteToImplement,
 			PendingRouteTarget: StageImplement,
 			ReviewRounds:       &rounds,
@@ -108,11 +109,11 @@ func evaluateVerifyStage(in StageEvalInput, precomputed *prFacts, prContractChec
 
 	if facts.approved && len(facts.ci.Pending) > 0 {
 		return StageEvalResult{
-			WorkKind:        WorkNone,
-			SchedulerStatus: SchedulerWaiting,
-			WaitReason:      facts.ci.Reason,
-			Detail:          facts.ci.Reason,
-			ReviewRounds:    &rounds,
+			WorkKind:     WorkNone,
+			StageState:   StageWaiting,
+			WaitReason:   facts.ci.Reason,
+			Detail:       facts.ci.Reason,
+			ReviewRounds: &rounds,
 		}
 	}
 
@@ -130,6 +131,7 @@ func evaluateVerifyStage(in StageEvalInput, precomputed *prFacts, prContractChec
 	return StageEvalResult{
 		WorkKind:     WorkVerifyReview,
 		SubPriority:  1,
+		StageState:   StagePending,
 		ReviewRounds: &rounds,
 		Detail:       detail,
 	}
@@ -207,10 +209,10 @@ func (VerifyStage) Verify(in StageVerifyInput) StageOutcome {
 		if !in.Found {
 			return StageOutcome{Action: OutcomeNone}
 		}
-		if in.PostTask.State == StateBlocked || in.PostTask.State == StateError {
+		if in.PostTask.StageState == StageError && in.PostTask.PendingAction == PendingActionNone {
 			return StageOutcome{Action: OutcomeNone}
 		}
-		if in.PostTask.Stage == StageDone && in.PostTask.State == StateDone && in.PostTask.IsConsistent() {
+		if in.PostTask.State == StateDone && in.PostTask.IsConsistent() {
 			return StageOutcome{Action: OutcomeComplete, ConfirmedDone: true}
 		}
 		if in.PostTask.Stage != StageVerify {
@@ -233,7 +235,7 @@ func (VerifyStage) Verify(in StageVerifyInput) StageOutcome {
 		if in.PostTask.PendingAction == PendingActionRouteToImplement || in.PostTask.PendingAction == PendingActionRoute {
 			if in.PostTask.ReviewRounds >= maxRounds || in.ReworkAttempts >= maxRounds {
 				return StageOutcome{
-					Action: OutcomeBlock,
+					Action: OutcomeError,
 					Reason: formatDualReworkLimitReason(in.PostTask.ReviewRounds, in.ReworkAttempts, maxRounds),
 				}
 			}
@@ -247,14 +249,14 @@ func (VerifyStage) Verify(in StageVerifyInput) StageOutcome {
 				Reason:      in.PostTask.Detail,
 			}
 		}
-		if in.PostTask.PendingAction == PendingActionBlock {
+		if in.PostTask.PendingAction == PendingActionError {
 			reason := in.PostTask.BlockReason
 			if reason == "" {
-				reason = "verify review blocked by consistency gate"
+				reason = "verify review halted by consistency gate"
 			}
-			return StageOutcome{Action: OutcomeBlock, Reason: reason}
+			return StageOutcome{Action: OutcomeError, Reason: reason}
 		}
-		if in.PostTask.SchedulerStatus == SchedulerWaiting && in.PostTask.WorkKind == WorkNone {
+		if in.PostTask.StageState == StageWaiting && in.PostTask.WorkKind == WorkNone {
 			return StageOutcome{Action: OutcomeNone}
 		}
 		return StageOutcome{
@@ -270,14 +272,14 @@ func (VerifyStage) Verify(in StageVerifyInput) StageOutcome {
 				ConfirmedDone: true,
 			}
 		}
-		if in.PostTask.Stage == StageDone && in.PostTask.State == StateDone && in.PostTask.IsConsistent() {
+		if in.PostTask.State == StateDone && in.PostTask.IsConsistent() {
 			return StageOutcome{
 				Action:        OutcomeComplete,
-				Reason:        "closeout completed (state:done + stage:done)",
+				Reason:        "closeout completed (task::done)",
 				ConfirmedDone: true,
 			}
 		}
-		if in.PostTask.State == StateBlocked || in.PostTask.State == StateError {
+		if in.PostTask.StageState == StageError && in.PostTask.PendingAction == PendingActionNone {
 			return StageOutcome{Action: OutcomeNone}
 		}
 		return StageOutcome{

@@ -91,7 +91,7 @@ func renderStatusTable(w io.Writer, snap *pipeline.Snapshot) {
 	for _, task := range snap.Tasks {
 		issueCol := fmt.Sprintf("#%d %s", task.IssueNumber, truncateStatusField(task.IssueTitle, 36))
 		stateCol := formatStatusState(task, useColor)
-		stageCol := formatStatusStage(task.Stage, useColor)
+		stageCol := formatStatusStage(task, useColor)
 		prCol := "-"
 		if task.PRNumber > 0 {
 			prCol = fmt.Sprintf("#%d", task.PRNumber)
@@ -141,7 +141,7 @@ func formatStatusDetail(task pipeline.Task) string {
 		detail = "waiting on depends_on: " + strings.Join(parts, ", ")
 	}
 	ci := strings.TrimSpace(task.CISummary)
-	isPendingCIWait := task.SchedulerStatus == pipeline.SchedulerWaiting && strings.HasPrefix(task.WaitReason, "pending CI check")
+	isPendingCIWait := task.StageState == pipeline.StageWaiting && strings.HasPrefix(task.WaitReason, "pending CI check")
 	if ci != "" && ci != "no CI check records" && ci != "no checks" && !isPendingCIWait && !strings.Contains(detail, ci) {
 		if detail == "" {
 			detail = "CI: " + ci
@@ -150,28 +150,50 @@ func formatStatusDetail(task pipeline.Task) string {
 		}
 	}
 	switch task.PendingAction {
-	case pipeline.PendingActionBlock:
+	case pipeline.PendingActionError:
+		targetStage := task.PendingRouteTarget
+		if targetStage == "" || targetStage == pipeline.StageDone {
+			targetStage = task.Stage
+		}
+		if targetStage == "" || targetStage == pipeline.StageDone {
+			targetStage = pipeline.StageDesign
+		}
+		labelTarget := targetStage.Label(pipeline.StageError)
+		if task.PendingTaskState != "" {
+			labelTarget = task.PendingTaskState.Label() + ", " + labelTarget
+		}
+		suffix := fmt.Sprintf("[-> %s]", labelTarget)
 		if detail == "" {
-			detail = "[-> state:blocked]"
+			detail = suffix
 		} else {
-			detail = detail + " [-> state:blocked]"
+			detail = detail + " " + suffix
+		}
+	case pipeline.PendingActionSyncStageState:
+		if lbl := task.Stage.Label(task.PendingStageState); lbl != "" {
+			suffix := fmt.Sprintf("[-> %s]", lbl)
+			if detail == "" {
+				detail = suffix
+			} else {
+				detail = detail + " " + suffix
+			}
 		}
 	case pipeline.PendingActionRoute:
 		target := task.PendingRouteTarget
 		if target == "" {
 			target = pipeline.StageImplement
 		}
-		suffix := fmt.Sprintf("[-> %s]", target.Label())
+		suffix := fmt.Sprintf("[-> %s]", target.Label(pipeline.StagePending))
 		if detail == "" {
 			detail = suffix
 		} else {
 			detail = detail + " " + suffix
 		}
 	case pipeline.PendingActionRouteToImplement:
+		suffix := fmt.Sprintf("[-> %s]", pipeline.StageImplement.Label(pipeline.StagePending))
 		if detail == "" {
-			detail = "[-> stage:implement]"
+			detail = suffix
 		} else {
-			detail = detail + " [-> stage:implement]"
+			detail = detail + " " + suffix
 		}
 	}
 	if detail == "" {
@@ -189,10 +211,8 @@ func formatStatusState(task pipeline.Task, useColor bool) string {
 		return s
 	}
 	var color lipgloss.Color
-	if task.State == pipeline.StateError || task.State == "" {
+	if task.StageState == pipeline.StageError || task.PendingAction == pipeline.PendingActionError || task.State == "" {
 		color = lipgloss.Color("196")
-	} else if task.PendingAction == pipeline.PendingActionBlock || task.State == pipeline.StateBlocked {
-		color = lipgloss.Color("208")
 	} else {
 		switch task.State {
 		case pipeline.StateReady:
@@ -208,26 +228,38 @@ func formatStatusState(task pipeline.Task, useColor bool) string {
 	return lipgloss.NewStyle().Foreground(color).Render(s)
 }
 
-func formatStatusStage(stage pipeline.StageID, useColor bool) string {
+func formatStatusStage(task pipeline.Task, useColor bool) string {
+	stage := task.Stage
 	s := string(stage)
 	if s == "" {
-		s = "invalid"
+		if task.State == pipeline.StateDone && task.IsConsistent() {
+			s = string(pipeline.StageDone)
+			stage = pipeline.StageDone
+		} else {
+			s = "invalid"
+		}
+	} else if task.StageState != "" && stage != pipeline.StageDone {
+		s = s + "::" + string(task.StageState)
 	}
 	if !useColor {
 		return s
 	}
 	var color lipgloss.Color
-	switch stage {
-	case pipeline.StageDesign:
-		color = lipgloss.Color("220")
-	case pipeline.StageImplement:
-		color = lipgloss.Color("141")
-	case pipeline.StageVerify:
-		color = lipgloss.Color("39")
-	case pipeline.StageDone:
-		color = lipgloss.Color("42")
-	default:
+	if task.StageState == pipeline.StageError {
 		color = lipgloss.Color("196")
+	} else {
+		switch stage {
+		case pipeline.StageDesign:
+			color = lipgloss.Color("220")
+		case pipeline.StageImplement:
+			color = lipgloss.Color("141")
+		case pipeline.StageVerify:
+			color = lipgloss.Color("39")
+		case pipeline.StageDone:
+			color = lipgloss.Color("42")
+		default:
+			color = lipgloss.Color("196")
+		}
 	}
 	return lipgloss.NewStyle().Foreground(color).Render(s)
 }

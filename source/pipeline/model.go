@@ -12,7 +12,7 @@ import (
 )
 
 // DefaultMaxRounds is the default maximum number of REQUEST_CHANGES rework rounds
-// before a task is flagged for state:blocked.
+// before a task is halted in stage::<name>::error.
 const DefaultMaxRounds = 3
 
 // PipelineState represents the assembly-line power state of the Pipeline domain model.
@@ -48,40 +48,34 @@ func (s PipelineState) Title() string {
 	}
 }
 
-// TaskState represents the authoritative Task.state dimension parsed strictly from GitHub state:* labels.
+// TaskState represents the authoritative Task.state dimension parsed strictly from GitHub task::* labels.
 type TaskState string
 
 const (
 	StateReady      TaskState = "ready"
 	StateInProgress TaskState = "in-progress"
-	StateBlocked    TaskState = "blocked"
-	StateError      TaskState = "error"
 	StateDone       TaskState = "done"
 )
 
 // Valid reports whether s is a canonical TaskState.
 func (s TaskState) Valid() bool {
 	switch s {
-	case StateReady, StateInProgress, StateBlocked, StateError, StateDone:
+	case StateReady, StateInProgress, StateDone:
 		return true
 	default:
 		return false
 	}
 }
 
-// Label returns the canonical GitHub state:* label for s, or "" if invalid.
+// Label returns the canonical GitHub task::* label for s, or "" if invalid.
 func (s TaskState) Label() string {
 	switch s {
 	case StateReady:
-		return github.LabelStateReady
+		return github.LabelTaskReady
 	case StateInProgress:
-		return github.LabelStateInProgress
-	case StateBlocked:
-		return github.LabelStateBlocked
-	case StateError:
-		return github.LabelStateError
+		return github.LabelTaskInProgress
 	case StateDone:
-		return github.LabelStateDone
+		return github.LabelTaskDone
 	default:
 		return ""
 	}
@@ -94,10 +88,6 @@ func (s TaskState) Title() string {
 		return "Ready"
 	case StateInProgress:
 		return "InProgress"
-	case StateBlocked:
-		return "Blocked"
-	case StateError:
-		return "Error"
 	case StateDone:
 		return "Done"
 	default:
@@ -105,7 +95,45 @@ func (s TaskState) Title() string {
 	}
 }
 
-// StageID represents the authoritative Task.stage identifier parsed from GitHub stage:* labels.
+// StageState represents the unified 4-state lifecycle of an active Task's current Stage,
+// persisted via GitHub stage::<name>::<pending|waiting|running|error> labels.
+type StageState string
+
+const (
+	StagePending StageState = "pending"
+	StageWaiting StageState = "waiting"
+	StageRunning StageState = "running"
+	StageError   StageState = "error"
+)
+
+// Valid reports whether s is a canonical StageState.
+func (s StageState) Valid() bool {
+	switch s {
+	case StagePending, StageWaiting, StageRunning, StageError:
+		return true
+	default:
+		return false
+	}
+}
+
+// Title returns the capitalized domain display label for s.
+func (s StageState) Title() string {
+	switch s {
+	case StagePending:
+		return "Pending"
+	case StageWaiting:
+		return "Waiting"
+	case StageRunning:
+		return "Running"
+	case StageError:
+		return "Error"
+	default:
+		return ""
+	}
+}
+
+// StageID represents the authoritative Task.stage identifier parsed from GitHub stage::<name>::<state> labels
+// (or StageDone for the terminal Kanban Done column).
 type StageID string
 
 const (
@@ -150,12 +178,9 @@ func (s StageID) Valid() bool {
 	return isValidStageID(string(s))
 }
 
-// Label returns the canonical GitHub stage:* label for s, or "" if invalid.
-func (s StageID) Label() string {
-	if !s.Valid() {
-		return ""
-	}
-	return "stage:" + string(s)
+// Label returns the canonical GitHub stage::<name>::<state> label for s and st, or "" if invalid.
+func (s StageID) Label(st StageState) string {
+	return github.StageLabel(string(s), string(st))
 }
 
 // Title returns the domain display name for s (e.g. Design | Implement | Verify | Done, or title-cased slug).
@@ -185,22 +210,14 @@ func (s StageID) Title() string {
 	}
 }
 
-// SchedulerStatus represents the ephemeral in-process scheduling state of a task (non-domain).
-type SchedulerStatus string
-
-const (
-	SchedulerIdle    SchedulerStatus = "idle"
-	SchedulerWaiting SchedulerStatus = "waiting"
-	SchedulerRunning SchedulerStatus = "running"
-)
-
 // PendingAction represents the GitHub label transition recommended by read-only Scan
 // for the Controller to apply when Pipeline == On.
 type PendingAction string
 
 const (
 	PendingActionNone             PendingAction = ""
-	PendingActionBlock            PendingAction = "block"
+	PendingActionError            PendingAction = "error"
+	PendingActionSyncStageState   PendingAction = "sync-stage-state"
 	PendingActionRoute            PendingAction = "route"
 	PendingActionRouteToImplement PendingAction = "route-to-implement"
 )
@@ -217,68 +234,67 @@ const (
 	WorkDesign           WorkKind = "design"
 )
 
-// ParseTaskState converts a canonical GitHub state:* label into a TaskState.
+// ParseTaskState converts a canonical GitHub task::* label into a TaskState.
 func ParseTaskState(label string) (TaskState, bool) {
-	canon, ok := github.CanonicalStateLabel(label)
+	canon, ok := github.CanonicalTaskLabel(label)
 	if !ok {
 		return "", false
 	}
 	switch canon {
-	case github.LabelStateReady:
+	case github.LabelTaskReady:
 		return StateReady, true
-	case github.LabelStateInProgress:
+	case github.LabelTaskInProgress:
 		return StateInProgress, true
-	case github.LabelStateBlocked:
-		return StateBlocked, true
-	case github.LabelStateError:
-		return StateError, true
-	case github.LabelStateDone:
+	case github.LabelTaskDone:
 		return StateDone, true
 	default:
 		return "", false
 	}
 }
 
-// ParseStage converts a valid GitHub stage:<name> label into a StageID.
-func ParseStage(label string) (StageID, bool) {
-	canon, ok := github.CanonicalStageLabel(label)
+// ParseStageLabel converts a valid GitHub stage::<name>::<state> label into (StageID, StageState).
+func ParseStageLabel(label string) (StageID, StageState, bool) {
+	slug, st, ok := github.ParseStageLabelParts(label)
 	if !ok {
-		return "", false
+		return "", "", false
 	}
-	id := StageID(strings.TrimPrefix(canon, "stage:"))
-	if !id.Valid() {
-		return "", false
+	id := StageID(slug)
+	state := StageState(st)
+	if !id.Valid() || id == StageDone || !state.Valid() {
+		return "", "", false
 	}
-	return id, true
+	return id, state, true
 }
 
-// ParsedLabels holds the result of parsing GitHub state:* and stage:* labels on an Issue.
+// ParsedLabels holds the result of parsing GitHub task::* and stage::* labels on an Issue.
 type ParsedLabels struct {
 	Enrolled      bool
 	State         TaskState
 	Stage         StageID
+	StageState    StageState
+	HasTaskDone   bool
 	InvalidLabels []string
 	Err           string
 }
 
-// Valid reports whether the Issue is enrolled in the pipeline with a valid (state:*, stage:*) pair.
+// Valid reports whether the Issue is enrolled in the pipeline with a valid (task::*, stage::*) configuration.
 func (p ParsedLabels) Valid() bool {
 	return p.Enrolled && p.Err == ""
 }
 
-// ParseTaskLabels parses an Issue's GitHub labels into TaskState and Stage dimensions.
-// Issues carrying neither state:* nor stage:* labels return Enrolled == false and are ignored.
+// ParseTaskLabels parses an Issue's GitHub labels into TaskState, StageID, and StageState dimensions.
+// Issues carrying neither task::* nor stage::* labels return Enrolled == false and are ignored.
 func ParseTaskLabels(labels []string) ParsedLabels {
 	raw := github.ParsePipelineLabels(labels)
 	if !raw.HasAny() {
 		return ParsedLabels{}
 	}
 
-	hasInvalidState := false
+	hasInvalidTask := false
 	hasInvalidStage := false
 	for _, inv := range raw.InvalidLabels {
-		if github.HasStatePrefix(inv) {
-			hasInvalidState = true
+		if github.HasTaskPrefix(inv) {
+			hasInvalidTask = true
 		}
 		if github.HasStagePrefix(inv) {
 			hasInvalidStage = true
@@ -287,23 +303,25 @@ func ParseTaskLabels(labels []string) ParsedLabels {
 
 	out := ParsedLabels{
 		Enrolled:      true,
+		HasTaskDone:   slices.Contains(raw.States, github.LabelTaskDone),
 		InvalidLabels: slices.Clone(raw.InvalidLabels),
 		Err:           raw.ValidationError(),
 	}
-	if !hasInvalidState && raw.State != "" {
+	if !hasInvalidTask && raw.State != "" {
 		if st, ok := ParseTaskState(raw.State); ok {
 			out.State = st
 		}
 	}
 	if !hasInvalidStage && raw.Stage != "" {
-		if sg, ok := ParseStage(raw.Stage); ok {
+		if sg, sgState, ok := ParseStageLabel(raw.Stage); ok {
 			out.Stage = sg
+			out.StageState = sgState
 		}
 	}
 	return out
 }
 
-// Task represents an enrolled pipeline Issue, its bound PR facts, and non-persisted scheduler state.
+// Task represents an enrolled pipeline Issue, its bound PR facts, and evaluated stage state.
 type Task struct {
 	IssueNumber     int      `json:"issueNumber"`
 	IssueTitle      string   `json:"issueTitle"`
@@ -314,10 +332,11 @@ type Task struct {
 	UnsatisfiedDeps []int    `json:"unsatisfiedDeps,omitempty"`
 
 	// Authoritative GitHub label dimensions (never auto-rewritten by Scan).
-	State TaskState `json:"state"`
-	Stage StageID   `json:"stage"`
+	State      TaskState  `json:"state"`
+	Stage      StageID    `json:"stage,omitempty"`
+	StageState StageState `json:"stageState,omitempty"`
 
-	// Bound Pull Request facts (0..1 normally; >1 triggers inconsistency block).
+	// Bound Pull Request facts (0..1 normally; >1 triggers inconsistency error).
 	OpenPRCount int    `json:"openPrCount,omitempty"`
 	PRNumber    int    `json:"prNumber,omitempty"`
 	PRTitle     string `json:"prTitle,omitempty"`
@@ -330,23 +349,28 @@ type Task struct {
 	CISummary    string `json:"ciSummary,omitempty"`
 	ReviewRounds int    `json:"reviewRounds,omitempty"`
 
-	// In-process scheduler state (non-domain; ephemeral).
-	WorkKind             WorkKind        `json:"workKind,omitempty"`
-	SchedulerStatus      SchedulerStatus `json:"schedulerStatus"`
-	WaitReason           string          `json:"waitReason,omitempty"`
-	BlockReason          string          `json:"blockReason,omitempty"`
-	PendingAction        PendingAction   `json:"pendingAction,omitempty"`
-	PendingRouteTarget   StageID         `json:"pendingRouteTarget,omitempty"`
-	ConflictWith         int             `json:"conflictWith,omitempty"`
-	Detail               string          `json:"detail,omitempty"`
-	SubPriority          int             `json:"-"`
-	IsRework             bool            `json:"-"`
-	LatestBlockedComment string          `json:"-"`
+	// In-process evaluation and pending label sync state (non-persisted).
+	WorkKind             WorkKind      `json:"workKind,omitempty"`
+	WaitReason           string        `json:"waitReason,omitempty"`
+	BlockReason          string        `json:"blockReason,omitempty"`
+	PendingAction        PendingAction `json:"pendingAction,omitempty"`
+	PendingTaskState     TaskState     `json:"pendingTaskState,omitempty"`
+	PendingRouteTarget   StageID       `json:"pendingRouteTarget,omitempty"`
+	PendingStageState    StageState    `json:"pendingStageState,omitempty"`
+	ConflictWith         int           `json:"conflictWith,omitempty"`
+	Detail               string        `json:"detail,omitempty"`
+	SubPriority          int           `json:"-"`
+	IsRework             bool          `json:"-"`
+	ObservedStageState   StageState    `json:"-"`
+	LatestBlockedComment string        `json:"-"`
 }
 
-// BoardColumn maps Task.Stage strictly 1:1 to one of the four default Kanban columns
+// BoardColumn maps a Task to one of the four default Kanban columns
 // (Design | Implement | Verify | Done), falling back malformed/unknown stage tasks to Design.
 func (t Task) BoardColumn() StageID {
+	if (t.State == StateDone && t.IsConsistent()) || t.Stage == StageDone {
+		return StageDone
+	}
 	if slices.Contains(BoardColumns, t.Stage) {
 		return t.Stage
 	}
@@ -355,15 +379,13 @@ func (t Task) BoardColumn() StageID {
 
 // IsConsistent reports whether this task passed label integrity and label-vs-fact consistency gates.
 func (t Task) IsConsistent() bool {
-	return t.BlockReason == "" && t.PendingAction != PendingActionBlock
+	return t.BlockReason == "" && t.PendingAction != PendingActionError
 }
 
 // IsDispatchable reports whether this task is eligible for immediate worker dispatch.
 func (t Task) IsDispatchable() bool {
-	return t.SchedulerStatus == SchedulerIdle &&
+	return t.StageState == StagePending &&
 		t.PendingAction == PendingActionNone &&
-		t.State != StateBlocked &&
-		t.State != StateError &&
 		t.State != StateDone &&
 		t.WorkKind != WorkNone &&
 		len(t.UnsatisfiedDeps) == 0
@@ -376,15 +398,15 @@ func (t Task) IsWriteWork() bool {
 
 // DispatchPriority returns the deterministic pull-based scheduling rank (lower runs first):
 // Verify(closeout) > Verify(review) > Implement(rework) > Implement(initial) > Design,
-// followed by pending-route, waiting, blocked/inconsistent, and done tasks.
+// followed by pending-route, waiting, error/inconsistent, and done tasks.
 func (t Task) DispatchPriority() int {
 	if t.State == StateDone && t.PendingAction == PendingActionNone {
 		return 9
 	}
-	if t.State == StateBlocked || t.State == StateError || t.PendingAction == PendingActionBlock {
+	if t.StageState == StageError || t.PendingAction == PendingActionError {
 		return 8
 	}
-	if t.SchedulerStatus == SchedulerWaiting {
+	if t.StageState == StageWaiting {
 		return 7
 	}
 	if t.PendingAction == PendingActionRoute || t.PendingAction == PendingActionRouteToImplement {

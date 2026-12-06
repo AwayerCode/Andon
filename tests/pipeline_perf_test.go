@@ -161,9 +161,10 @@ func TestPipelinePerf_GitHubLabelMutatorWithCurrentSkipsIssueView(t *testing.T) 
 		context.Background(),
 		cfg,
 		98,
-		[]string{"state:ready", "stage:implement", "bug"},
+		[]string{"task::ready", "stage::implement::pending", "bug"},
 		pipeline.StateInProgress,
-		"",
+		pipeline.StageImplement,
+		pipeline.StageRunning,
 	)
 	if err != nil {
 		t.Fatalf("SetIssueLabelsWithCurrent failed: %v", err)
@@ -176,7 +177,7 @@ func TestPipelinePerf_GitHubLabelMutatorWithCurrentSkipsIssueView(t *testing.T) 
 			t.Fatalf("expected zero gh label create calls on optimistic happy path, saw: %v", cmds)
 		}
 	}
-	if len(cmds) != 1 || cmds[0] != "gh issue edit 98 --remove-label state:ready --add-label state:in-progress" {
+	if len(cmds) != 1 || cmds[0] != "gh issue edit 98 --remove-label task::ready --remove-label stage::implement::pending --add-label task::in-progress --add-label stage::implement::running" {
 		t.Fatalf("expected single optimistic gh issue edit call, got: %v", cmds)
 	}
 }
@@ -201,7 +202,7 @@ func BenchmarkEvaluateSnapshot_DependsOn500(b *testing.B) {
 			deps = fmt.Sprintf("[%d, %d, %d]", num-1, num-2, (num/2)+1)
 		}
 		body := fmt.Sprintf("```yaml\nscope: [source/m%03d]\ndepends_on: %s\ninvariants: [keep]\nnon_goals: [none]\nacceptance: [pass]\n```\nDetails", num, deps)
-		raw, _ := json.Marshal(makeTestIssueJSON(num, fmt.Sprintf("Task %d", num), body, "OPEN", "state:ready", "stage:implement"))
+		raw, _ := json.Marshal(makeTestIssueJSON(num, fmt.Sprintf("Task %d", num), body, "OPEN", "task::ready", "stage::implement::pending"))
 		_ = json.Unmarshal(raw, &issues[i])
 	}
 

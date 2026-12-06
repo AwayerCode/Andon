@@ -522,14 +522,11 @@ func renderCompactCardRow(idRaw string, spec statusPillSpec, textW int) string {
 	return spec.dotStyle.Render("●") + styleCardID.Render(truncateText(idRaw, textW-1))
 }
 
-func cardStatusPillSpec(stageID pipeline.StageID, t pipeline.Task, w pipeline.ActiveWorkerInfo, running bool, pipeState pipeline.PipelineState, now time.Time) statusPillSpec {
-	if t.State == pipeline.StateError {
-		return statusPillSpec{label: "error", shortLabel: "err", style: stylePillError, dotStyle: styleLogErr}
+func cardStatusPillSpec(stageID pipeline.StageID, t pipeline.Task, w pipeline.ActiveWorkerInfo, running bool, _ pipeline.PipelineState, now time.Time) statusPillSpec {
+	if t.StageState == pipeline.StageError || t.PendingAction == pipeline.PendingActionError || t.BlockReason != "" {
+		return statusPillSpec{label: "Error", shortLabel: "err", style: stylePillError, dotStyle: styleLogErr}
 	}
-	if t.State == pipeline.StateBlocked || t.PendingAction == pipeline.PendingActionBlock || t.BlockReason != "" {
-		return statusPillSpec{label: "blocked", shortLabel: "blk", style: stylePillBlocked, dotStyle: styleLogWarn}
-	}
-	if running || t.SchedulerStatus == pipeline.SchedulerRunning {
+	if running || t.StageState == pipeline.StageRunning {
 		if running && !w.StartedAt.IsZero() {
 			d := now.Sub(w.StartedAt)
 			return statusPillSpec{
@@ -539,10 +536,10 @@ func cardStatusPillSpec(stageID pipeline.StageID, t pipeline.Task, w pipeline.Ac
 				dotStyle:   styleLogDone,
 			}
 		}
-		return statusPillSpec{label: "running", shortLabel: "run", style: stylePillRunning, dotStyle: styleLogDone}
+		return statusPillSpec{label: "Running", shortLabel: "run", style: stylePillRunning, dotStyle: styleLogDone}
 	}
 	if stageID == pipeline.StageDone || t.State == pipeline.StateDone {
-		return statusPillSpec{label: "done", shortLabel: "ok", style: stylePillDone, dotStyle: styleLogDone}
+		return statusPillSpec{label: "Done", shortLabel: "ok", style: stylePillDone, dotStyle: styleLogDone}
 	}
 	switch {
 	case t.ConflictWith > 0:
@@ -561,7 +558,7 @@ func cardStatusPillSpec(stageID pipeline.StageID, t pipeline.Task, w pipeline.Ac
 		}
 	case t.PRIsDraft:
 		return statusPillSpec{label: "draft", shortLabel: "dft", style: stylePillWaiting, dotStyle: styleLogWarn}
-	case t.SchedulerStatus == pipeline.SchedulerWaiting:
+	case t.StageState == pipeline.StageWaiting:
 		lower := strings.ToLower(t.WaitReason)
 		switch {
 		case strings.Contains(lower, "depends_on"):
@@ -581,7 +578,7 @@ func cardStatusPillSpec(stageID pipeline.StageID, t pipeline.Task, w pipeline.Ac
 		case strings.Contains(lower, "draft"):
 			return statusPillSpec{label: "draft", shortLabel: "dft", style: stylePillWaiting, dotStyle: styleLogWarn}
 		default:
-			return statusPillSpec{label: "wait", shortLabel: "wt", style: stylePillWaiting, dotStyle: styleLogWarn}
+			return statusPillSpec{label: "Waiting", shortLabel: "wt", style: stylePillWaiting, dotStyle: styleLogWarn}
 		}
 	case t.WorkKind == pipeline.WorkImplementRework || t.IsRework:
 		lower := strings.ToLower(t.Detail)
@@ -595,13 +592,8 @@ func cardStatusPillSpec(stageID pipeline.StageID, t pipeline.Task, w pipeline.Ac
 		default:
 			return statusPillSpec{label: "rework", shortLabel: "fix", style: stylePillWaiting, dotStyle: styleLogWarn}
 		}
-	case t.WorkKind != pipeline.WorkNone || t.State == pipeline.StateReady || t.State == pipeline.StateInProgress:
-		if pipeState == pipeline.PipelineOn {
-			return statusPillSpec{label: "queued", shortLabel: "q", style: stylePillIdle, dotStyle: styleMuted}
-		}
-		return statusPillSpec{label: "ready", shortLabel: "rdy", style: stylePillIdle, dotStyle: styleMuted}
 	default:
-		return statusPillSpec{label: "idle", shortLabel: "idl", style: stylePillIdle, dotStyle: styleMuted}
+		return statusPillSpec{label: "Pending", shortLabel: "pnd", style: stylePillIdle, dotStyle: styleMuted}
 	}
 }
 
@@ -810,14 +802,16 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect, rect) {
 				label = string(w.WorkKind)
 			}
 			metaParts = append(metaParts, "LIVE "+label)
-		} else if task.State == pipeline.StateError {
+		} else if task.StageState == pipeline.StageError || task.PendingAction == pipeline.PendingActionError || task.BlockReason != "" {
 			metaParts = append(metaParts, "ERROR "+string(taskCol))
-		} else if task.State == pipeline.StateBlocked || task.PendingAction == pipeline.PendingActionBlock || task.BlockReason != "" {
-			metaParts = append(metaParts, "BLOCKED "+string(taskCol))
 		} else if task.State == pipeline.StateDone {
 			metaParts = append(metaParts, "DONE")
 		} else if task.State != "" {
-			metaParts = append(metaParts, string(task.State)+" · "+string(taskCol))
+			if task.StageState != "" {
+				metaParts = append(metaParts, string(task.State)+" · "+string(taskCol)+" ("+task.StageState.Title()+")")
+			} else {
+				metaParts = append(metaParts, string(task.State)+" · "+string(taskCol))
+			}
 		} else {
 			metaParts = append(metaParts, string(taskCol))
 		}
@@ -884,6 +878,8 @@ func (m *Model) buildLogModal(totalW, totalH int) (string, rect, rect) {
 					firstTitle = columnTitle(columns[0])
 				}
 				stageStr = fmt.Sprintf("(missing; shown in %s)", firstTitle)
+			} else if task.StageState != "" && task.Stage != pipeline.StageDone {
+				stageStr = stageStr + "::" + string(task.StageState)
 			}
 			stateStr := string(task.State)
 			if stateStr == "" {

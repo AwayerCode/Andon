@@ -13,8 +13,7 @@ import (
 )
 
 // RunningTask describes an in-flight worker managed by the Controller,
-// passed into Scan so Tier 2 concurrent write locks and SchedulerRunning status
-// can be evaluated without Scan retaining mutable state.
+// passed into Scan so active StageRunning status can be evaluated without Scan retaining mutable state.
 type RunningTask struct {
 	IssueNumber int
 	Stage       StageID
@@ -26,7 +25,7 @@ type ScanOptions struct {
 	Pipeline  *Pipeline     // nil defaults to DefaultPipeline()
 	MaxRounds int           // <= 0 defaults to cfg.Auto.MaxRounds or DefaultMaxRounds
 	AutoClose *bool         // nil defaults to cfg.Auto.AutoCloseEnabled()
-	Running   []RunningTask // optional active workers for SchedulerRunning and Tier 2 write locks
+	Running   []RunningTask // optional active workers for StageRunning status
 }
 
 // Scan queries live open Issues and open PRs from GitHub and evaluates dual-label integrity,
@@ -176,7 +175,7 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 
 		parsed := ParseTaskLabels(labels)
 		if !parsed.Enrolled {
-			// Unlabeled issues (neither state:* nor stage:*) are out-of-pipeline and ignored.
+			// Unlabeled issues (neither task::* nor stage::*) are out-of-pipeline and ignored.
 			continue
 		}
 
@@ -188,8 +187,12 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			Labels:               labels,
 			State:                parsed.State,
 			Stage:                parsed.Stage,
-			SchedulerStatus:      SchedulerIdle,
+			StageState:           StagePending,
+			ObservedStageState:   parsed.StageState,
 			LatestBlockedComment: latestBlockedComment,
+		}
+		if parsed.State == StateDone {
+			task.StageState = ""
 		}
 
 		issueFields, issueContractErr := shared.ValidateYAMLContract(iss.Body, issueRequiredKeys, "Issue")
@@ -233,34 +236,48 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			snap.Warnings = append(snap.Warnings, fmt.Sprintf("%d open PRs linked to Issue #%d", len(linkedEntries), iss.Number))
 		}
 
-		// Gate 1: Label integrity (missing dimension, duplicate labels, unknown label, terminal mismatch).
+		// Gate 1: Label integrity (missing dimension, duplicate labels, unknown label, task::done + stage::* conflict).
 		if parsed.Err != "" {
-			markBlocked(&task, parsed.Err)
+			if parsed.HasTaskDone {
+				lastStage := pipe.LastStage()
+				markErrorRollback(&task, parsed.Err, StateInProgress, lastStage)
+			} else {
+				targetStage := parsed.Stage
+				if targetStage == "" {
+					targetStage = pipe.FirstStage()
+				} else if _, ok := pipe.Stage(targetStage); !ok {
+					targetStage = pipe.FirstStage()
+				}
+				var targetTaskState TaskState
+				if parsed.State == "" {
+					targetTaskState = StateInProgress
+				}
+				markErrorRollback(&task, parsed.Err, targetTaskState, targetStage)
+			}
 			snap.Tasks = append(snap.Tasks, task)
 			continue
 		}
 
-		// Gate 2: Already halted on GitHub (state:blocked = external/decision blocker, state:error = execution fault).
-		if task.State == StateBlocked || task.State == StateError {
+		// Gate 2: Already halted on GitHub (stage::<name>::error).
+		if task.ObservedStageState == StageError {
+			task.StageState = StageError
 			task.WorkKind = WorkNone
 			task.PendingAction = PendingActionNone
-			if task.State == StateError {
-				task.Detail = "error (execution failed; inspect logs or retry)"
-			} else if latestBlockedComment != "" {
+			if latestBlockedComment != "" {
 				task.BlockReason = latestBlockedComment
 				task.Detail = latestBlockedComment
 			} else if len(linkedPRs) > 1 {
-				task.Detail = fmt.Sprintf("blocked (%d open PRs linked to Issue #%d)", len(linkedPRs), iss.Number)
+				task.Detail = fmt.Sprintf("error (%d open PRs linked to Issue #%d)", len(linkedPRs), iss.Number)
 			} else {
-				task.Detail = "blocked (awaiting human recovery)"
+				task.Detail = "error (awaiting human recovery)"
 			}
 			snap.Tasks = append(snap.Tasks, task)
 			continue
 		}
 
 		// Gate 3: Strict label-vs-fact consistency delegated to registered Pipeline Stages.
-		if task.Stage == StageDone {
-			evaluateDoneStage(&task, iss, linkedPRs)
+		if task.State == StateDone {
+			evaluateDoneStage(&task, iss, linkedPRs, pipe.LastStage())
 		} else if st, ok := pipe.Stage(task.Stage); ok {
 			evalIn := StageEvalInput{
 				Task:             task,
@@ -284,12 +301,12 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			}
 			applyStageEvalResult(&task, res)
 		} else {
-			markBlocked(&task, fmt.Sprintf("unknown stage %q", task.Stage))
+			markErrorRollback(&task, fmt.Sprintf("unknown stage %q", task.Stage), "", pipe.FirstStage())
 		}
 
 		// Gate 3b: Optional depends_on contract validation (invalid entries or self-dependency).
-		if dependsOnErr != nil && task.PendingAction != PendingActionBlock {
-			markBlocked(&task, dependsOnErr.Error())
+		if dependsOnErr != nil && task.PendingAction != PendingActionError {
+			markError(&task, dependsOnErr.Error())
 		}
 
 		snap.Tasks = append(snap.Tasks, task)
@@ -298,18 +315,28 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 	// Evaluate read-only depends_on DAG cycle detection and open prerequisite gating.
 	applyDependsOn(snap.Tasks, openIssueSet)
 
-	// Reflect active in-process worker status when healthy, unblocked, and matching stage.
+	// Reflect active in-process worker status and detect stage::<name>::<state> label drift
+	// (e.g., waiting <-> pending transitions or orphaned ::running with no live worker).
 	for i := range snap.Tasks {
 		t := &snap.Tasks[i]
 		if r, ok := runningByIssue[t.IssueNumber]; ok {
 			if t.PendingAction == PendingActionNone &&
-				t.State != StateBlocked &&
-				t.State != StateError &&
+				t.StageState != StageError &&
 				t.State != StateDone &&
 				t.Stage == r.Stage &&
-				t.SchedulerStatus == SchedulerIdle {
-				t.SchedulerStatus = SchedulerRunning
+				t.StageState == StagePending {
+				t.StageState = StageRunning
 			}
+		}
+		if t.PendingAction == PendingActionNone &&
+			t.State != StateDone &&
+			t.StageState != StageError &&
+			t.StageState != StageRunning &&
+			t.StageState.Valid() &&
+			t.ObservedStageState != "" &&
+			t.ObservedStageState != t.StageState {
+			t.PendingAction = PendingActionSyncStageState
+			t.PendingStageState = t.StageState
 		}
 	}
 
@@ -329,22 +356,24 @@ func applyStageEvalResult(task *Task, res StageEvalResult) {
 	if res.ReviewRounds != nil {
 		task.ReviewRounds = *res.ReviewRounds
 	}
-	if res.BlockReason != "" || res.PendingAction == PendingActionBlock {
+	if res.BlockReason != "" || res.PendingAction == PendingActionError {
 		reason := res.BlockReason
 		if reason == "" {
 			reason = res.Detail
 		}
 		if reason == "" {
-			reason = fmt.Sprintf("stage:%s blocked", task.Stage)
+			reason = fmt.Sprintf("stage::%s error", task.Stage)
 		}
-		markBlocked(task, reason)
+		markError(task, reason)
 		return
 	}
 	task.WorkKind = res.WorkKind
 	task.SubPriority = res.SubPriority
 	task.IsRework = res.IsRework
-	if res.SchedulerStatus != "" {
-		task.SchedulerStatus = res.SchedulerStatus
+	if res.StageState != "" {
+		task.StageState = res.StageState
+	} else {
+		task.StageState = StagePending
 	}
 	task.WaitReason = res.WaitReason
 	task.PendingAction = res.PendingAction
@@ -352,13 +381,23 @@ func applyStageEvalResult(task *Task, res StageEvalResult) {
 	task.Detail = res.Detail
 }
 
-func markBlocked(task *Task, reason string) {
+func markError(task *Task, reason string) {
+	markErrorRollback(task, reason, "", "")
+}
+
+func markErrorRollback(task *Task, reason string, targetTaskState TaskState, targetStage StageID) {
 	task.WorkKind = WorkNone
-	task.SchedulerStatus = SchedulerIdle
+	task.StageState = StageError
 	task.WaitReason = ""
 	task.BlockReason = reason
 	task.Detail = reason
-	task.PendingAction = PendingActionBlock
+	task.PendingAction = PendingActionError
+	task.PendingTaskState = targetTaskState
+	task.PendingRouteTarget = targetStage
+	task.PendingStageState = StageError
+	if targetStage != "" && (task.Stage == "" || task.Stage == StageDone) {
+		task.Stage = targetStage
+	}
 }
 
 // applyDependsOn performs O(V + E) single-pass Tarjan SCC cycle detection across open
@@ -615,8 +654,8 @@ func applyDependsOn(tasks []Task, openIssueSet map[int]bool) {
 				continue
 			}
 			if u, ok := nodeIdx[t.IssueNumber]; ok && cycleReasons[u] != "" {
-				if t.State != StateBlocked && t.State != StateError && t.PendingAction != PendingActionBlock {
-					markBlocked(t, cycleReasons[u])
+				if t.StageState != StageError && t.PendingAction != PendingActionError {
+					markError(t, cycleReasons[u])
 				}
 			}
 		}
@@ -624,7 +663,7 @@ func applyDependsOn(tasks []Task, openIssueSet map[int]bool) {
 
 	for i := range tasks {
 		t := &tasks[i]
-		if t.State == StateBlocked || t.State == StateError || t.State == StateDone || t.PendingAction == PendingActionBlock || len(t.DependsOn) == 0 {
+		if t.StageState == StageError || t.State == StateDone || t.PendingAction == PendingActionError || len(t.DependsOn) == 0 {
 			continue
 		}
 		var unsatisfied []int
@@ -637,7 +676,7 @@ func applyDependsOn(tasks []Task, openIssueSet map[int]bool) {
 			t.UnsatisfiedDeps = unsatisfied
 			t.WorkKind = WorkNone
 			t.PendingAction = PendingActionNone
-			t.SchedulerStatus = SchedulerWaiting
+			t.StageState = StageWaiting
 			t.WaitReason = formatDependsOnWaitReason(unsatisfied)
 			t.Detail = t.WaitReason
 		}
@@ -660,22 +699,23 @@ func formatDependsOnWaitReason(unsatisfied []int) string {
 	return "waiting on depends_on: " + strings.Join(parts, ", ")
 }
 
-func evaluateDoneStage(task *Task, iss github.IssueSummary, linkedPRs []github.PRSummary) {
+func evaluateDoneStage(task *Task, iss github.IssueSummary, linkedPRs []github.PRSummary, lastStage StageID) {
 	issueOpen := !strings.EqualFold(strings.TrimSpace(iss.State), "CLOSED")
 	if issueOpen && len(linkedPRs) > 0 {
-		markBlocked(task, fmt.Sprintf("stage:done inconsistent: Issue #%d is still open with %d open PR(s)", iss.Number, len(linkedPRs)))
+		markErrorRollback(task, fmt.Sprintf("task::done inconsistent: Issue #%d is still open with %d open PR(s)", iss.Number, len(linkedPRs)), StateInProgress, lastStage)
 		return
 	}
 	if issueOpen {
-		markBlocked(task, fmt.Sprintf("stage:done inconsistent: Issue #%d is still open", iss.Number))
+		markErrorRollback(task, fmt.Sprintf("task::done inconsistent: Issue #%d is still open", iss.Number), StateInProgress, lastStage)
 		return
 	}
 	if len(linkedPRs) > 0 {
-		markBlocked(task, fmt.Sprintf("stage:done inconsistent: Issue #%d still has %d open PR(s)", iss.Number, len(linkedPRs)))
+		markErrorRollback(task, fmt.Sprintf("task::done inconsistent: Issue #%d still has %d open PR(s)", iss.Number, len(linkedPRs)), StateInProgress, lastStage)
 		return
 	}
+	task.Stage = StageDone
+	task.StageState = ""
 	task.WorkKind = WorkNone
-	task.SchedulerStatus = SchedulerIdle
 	task.PendingAction = PendingActionNone
 	task.Detail = "done"
 }
@@ -835,17 +875,18 @@ func normalizeBlockedReason(reason string) string {
 }
 
 // FormatBlockedComment formats a concise, machine-parseable GitHub Issue comment
-// explaining why Andon transitioned an Issue to state:blocked.
+// explaining why Andon transitioned an Issue to stage::<name>::error.
 func FormatBlockedComment(stage StageID, reason string, wip *WorktreeWIP) string {
 	cleanReason := normalizeBlockedReason(reason)
 	if cleanReason == "" {
-		cleanReason = "blocked (awaiting human recovery)"
+		cleanReason = "error (awaiting human recovery)"
 	}
 	var b strings.Builder
 	b.WriteString(blockedCommentMarker)
 	b.WriteByte('\n')
-	if stageStr := strings.TrimSpace(string(stage)); stageStr != "" {
-		fmt.Fprintf(&b, "%s (`stage:%s`): %s\n", blockedLinePrefix, stageStr, cleanReason)
+	stageStr := strings.TrimSpace(string(stage))
+	if stageStr != "" && stage != StageDone {
+		fmt.Fprintf(&b, "%s (`stage::%s::error`): %s\n", blockedLinePrefix, stageStr, cleanReason)
 	} else {
 		fmt.Fprintf(&b, "%s: %s\n", blockedLinePrefix, cleanReason)
 	}
@@ -861,7 +902,11 @@ func FormatBlockedComment(stage StageID, reason string, wip *WorktreeWIP) string
 		fmt.Fprintf(&b, "- WIP: `%s` (`%s`, %d dirty file(s), %d unpushed commit(s))\n",
 			pathLabel, branchLabel, wip.DirtyFiles, wip.UnpushedCommits)
 	}
-	b.WriteString("- Recovery: fix the issue and change label `state:blocked` -> `state:ready`.")
+	if stageStr != "" && stage != StageDone {
+		fmt.Fprintf(&b, "- Recovery: fix the issue and change label `stage::%s::error` -> `stage::%s::pending`.", stageStr, stageStr)
+	} else {
+		b.WriteString("- Recovery: fix the issue and change label `stage::<name>::error` -> `stage::<name>::pending`.")
+	}
 	return b.String()
 }
 

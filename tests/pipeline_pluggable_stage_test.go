@@ -188,11 +188,11 @@ func TestPipelinePluggable_ScanColumnsPriorityAndRemovedStage(t *testing.T) {
 	}
 
 	issues := []github.IssueSummary{
-		makeIssueSummary(t, 1, "Design work", "draft", "OPEN", "state:ready", "stage:design"),
-		makeIssueSummary(t, 2, "Implement initial", testIssueContractBody("source/p2"), "OPEN", "state:ready", "stage:implement"),
-		makeIssueSummary(t, 3, "QA custom stage", testIssueContractBody("source/p3"), "OPEN", "state:in-progress", "stage:qa"),
-		makeIssueSummary(t, 4, "Verify review", testIssueContractBody("source/p4"), "OPEN", "state:in-progress", "stage:verify"),
-		makeIssueSummary(t, 5, "Verify closeout", testIssueContractBody("source/p5"), "OPEN", "state:in-progress", "stage:verify"),
+		makeIssueSummary(t, 1, "Design work", "draft", "OPEN", "task::ready", "stage::design::pending"),
+		makeIssueSummary(t, 2, "Implement initial", testIssueContractBody("source/p2"), "OPEN", "task::ready", "stage::implement::pending"),
+		makeIssueSummary(t, 3, "QA custom stage", testIssueContractBody("source/p3"), "OPEN", "task::in-progress", "stage::qa::pending"),
+		makeIssueSummary(t, 4, "Verify review", testIssueContractBody("source/p4"), "OPEN", "task::in-progress", "stage::verify::pending"),
+		makeIssueSummary(t, 5, "Verify closeout", testIssueContractBody("source/p5"), "OPEN", "task::in-progress", "stage::verify::pending"),
 	}
 	prs := []github.PRSummary{
 		{
@@ -224,22 +224,22 @@ func TestPipelinePluggable_ScanColumnsPriorityAndRemovedStage(t *testing.T) {
 		t.Fatalf("expected custom stage task #3 to be dispatchable, got %+v", t3)
 	}
 
-	// 2. RemoveStage("design") -> 3 columns, and an issue labeled stage:design is marked blocked as unknown stage.
+	// 2. RemoveStage("design") -> 3 columns, and an issue labeled stage::design::pending is marked error as unknown stage.
 	pNoDesign := pipeline.DefaultPipeline()
 	if err := pNoDesign.RemoveStage(pipeline.StageDesign); err != nil {
 		t.Fatalf("RemoveStage(design) failed: %v", err)
 	}
 	snap2 := pipeline.EvaluateSnapshot(cfg, []github.IssueSummary{
-		makeIssueSummary(t, 10, "Legacy design issue", "draft", "OPEN", "state:ready", "stage:design"),
-		makeIssueSummary(t, 11, "Ready implement", testIssueContractBody("source/p11"), "OPEN", "state:ready", "stage:implement"),
+		makeIssueSummary(t, 10, "Legacy design issue", "draft", "OPEN", "task::ready", "stage::design::pending"),
+		makeIssueSummary(t, 11, "Ready implement", testIssueContractBody("source/p11"), "OPEN", "task::ready", "stage::implement::pending"),
 	}, nil, pipeline.ScanOptions{Pipeline: pNoDesign})
 
 	if len(snap2.Columns) != 3 {
 		t.Fatalf("expected 3 columns after RemoveStage(design), got %+v", snap2.Columns)
 	}
 	t10 := testFindTask(t, snap2, 10)
-	if t10.PendingAction != pipeline.PendingActionBlock || !strings.Contains(t10.BlockReason, `unknown stage "design"`) {
-		t.Fatalf("expected removed stage issue #10 blocked as unknown stage, got %+v", t10)
+	if t10.PendingAction != pipeline.PendingActionError || !strings.Contains(t10.BlockReason, `unknown stage "design"`) {
+		t.Fatalf("expected removed stage issue #10 errored as unknown stage, got %+v", t10)
 	}
 	t11 := testFindTask(t, snap2, 11)
 	if !t11.IsDispatchable() {
@@ -263,12 +263,12 @@ func TestPipelinePluggable_WritesCodeScopeLocksTier2AndTier3(t *testing.T) {
 
 	t.Run("tier2_running_custom_write_stage_locks_overlapping_write_stages", func(t *testing.T) {
 		issues := []github.IssueSummary{
-			makeIssueSummary(t, 20, "Running codegen", testIssueContractBody("source/shared"), "OPEN", "state:in-progress", "stage:codegen"),
-			makeIssueSummary(t, 21, "Implement overlapping running codegen", testIssueContractBody("source/shared/a.go"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 22, "Codegen overlapping running codegen", testIssueContractBody("source/shared/b.go"), "OPEN", "state:ready", "stage:codegen"),
-			makeIssueSummary(t, 23, "Audit overlapping running codegen", testIssueContractBody("source/shared/c.go"), "OPEN", "state:ready", "stage:audit"),
-			makeIssueSummary(t, 24, "Running audit", testIssueContractBody("source/readonly"), "OPEN", "state:in-progress", "stage:audit"),
-			makeIssueSummary(t, 25, "Implement overlapping running audit", testIssueContractBody("source/readonly/x.go"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 20, "Running codegen", testIssueContractBody("source/shared"), "OPEN", "task::in-progress", "stage::codegen::running"),
+			makeIssueSummary(t, 21, "Implement overlapping running codegen", testIssueContractBody("source/shared/a.go"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 22, "Codegen overlapping running codegen", testIssueContractBody("source/shared/b.go"), "OPEN", "task::ready", "stage::codegen::pending"),
+			makeIssueSummary(t, 23, "Audit overlapping running codegen", testIssueContractBody("source/shared/c.go"), "OPEN", "task::ready", "stage::audit::pending"),
+			makeIssueSummary(t, 24, "Running audit", testIssueContractBody("source/readonly"), "OPEN", "task::in-progress", "stage::audit::running"),
+			makeIssueSummary(t, 25, "Implement overlapping running audit", testIssueContractBody("source/readonly/x.go"), "OPEN", "task::ready", "stage::implement::pending"),
 		}
 
 		snap := pipeline.EvaluateSnapshot(cfg, issues, nil, pipeline.ScanOptions{
@@ -299,10 +299,10 @@ func TestPipelinePluggable_WritesCodeScopeLocksTier2AndTier3(t *testing.T) {
 
 	t.Run("overlapping_custom_write_stages_dispatch_in_parallel", func(t *testing.T) {
 		issues := []github.IssueSummary{
-			makeIssueSummary(t, 30, "Earlier codegen", testIssueContractBody("source/mod"), "OPEN", "state:ready", "stage:codegen"),
-			makeIssueSummary(t, 31, "Later codegen overlapping", testIssueContractBody("source/mod/sub.go"), "OPEN", "state:ready", "stage:codegen"),
-			makeIssueSummary(t, 32, "Audit 1 overlapping", testIssueContractBody("source/audit"), "OPEN", "state:ready", "stage:audit"),
-			makeIssueSummary(t, 33, "Audit 2 overlapping", testIssueContractBody("source/audit/sub.go"), "OPEN", "state:ready", "stage:audit"),
+			makeIssueSummary(t, 30, "Earlier codegen", testIssueContractBody("source/mod"), "OPEN", "task::ready", "stage::codegen::pending"),
+			makeIssueSummary(t, 31, "Later codegen overlapping", testIssueContractBody("source/mod/sub.go"), "OPEN", "task::ready", "stage::codegen::pending"),
+			makeIssueSummary(t, 32, "Audit 1 overlapping", testIssueContractBody("source/audit"), "OPEN", "task::ready", "stage::audit::pending"),
+			makeIssueSummary(t, 33, "Audit 2 overlapping", testIssueContractBody("source/audit/sub.go"), "OPEN", "task::ready", "stage::audit::pending"),
 		}
 
 		snap := pipeline.EvaluateSnapshot(cfg, issues, nil, pipeline.ScanOptions{Pipeline: p})
@@ -340,12 +340,12 @@ func TestPipelinePluggable_ControllerLifecycleAdvanceRejectCompleteBlock(t *test
 	// Add 4 issues exercising every outcome on the inserted "qa" stage:
 	// - #101: implement -> qa (Advance) -> verify -> done
 	// - #102: qa (Reject -> implement) -> stays at implement after label mutation
-	// - #103: qa (Block) -> state:blocked + stage:qa
-	// - #104: qa (Complete) -> state:done + stage:done
-	sim.addIssue(101, "Advance through custom stage", testIssueContractBody("source/s101"), github.LabelStateReady, github.LabelStageImplement)
-	sim.addIssue(102, "Reject from custom stage", testIssueContractBody("source/s102"), github.LabelStateReady, "stage:qa")
-	sim.addIssue(103, "Block in custom stage", testIssueContractBody("source/s103"), github.LabelStateReady, "stage:qa")
-	sim.addIssue(104, "Complete from custom stage", testIssueContractBody("source/s104"), github.LabelStateReady, "stage:qa")
+	// - #103: qa (Error) -> task::in-progress + stage::qa::error
+	// - #104: qa (Complete) -> task::done (no stage::*)
+	sim.addIssue(101, "Advance through custom stage", testIssueContractBody("source/s101"), github.LabelTaskReady, github.LabelStageImplementPending)
+	sim.addIssue(102, "Reject from custom stage", testIssueContractBody("source/s102"), github.LabelTaskReady, "stage::qa::pending")
+	sim.addIssue(103, "Error in custom stage", testIssueContractBody("source/s103"), github.LabelTaskReady, "stage::qa::pending")
+	sim.addIssue(104, "Complete from custom stage", testIssueContractBody("source/s104"), github.LabelTaskReady, "stage::qa::pending")
 
 	// Track which issues have already executed in our in-memory stages.
 	var mu sync.Mutex
@@ -381,7 +381,7 @@ func TestPipelinePluggable_ControllerLifecycleAdvanceRejectCompleteBlock(t *test
 			ran := qaExecuted[in.StartTask.IssueNumber]
 			mu.Unlock()
 			if !ran {
-				return pipeline.StageOutcome{Action: pipeline.OutcomeBlock, Reason: "qa did not execute"}
+				return pipeline.StageOutcome{Action: pipeline.OutcomeError, Reason: "qa did not execute"}
 			}
 			switch in.StartTask.IssueNumber {
 			case 101:
@@ -389,7 +389,7 @@ func TestPipelinePluggable_ControllerLifecycleAdvanceRejectCompleteBlock(t *test
 			case 102:
 				return pipeline.StageOutcome{Action: pipeline.OutcomeReject, TargetStage: pipeline.StageImplement, Reason: "qa failed; rework required"}
 			case 103:
-				return pipeline.StageOutcome{Action: pipeline.OutcomeBlock, Reason: "qa found unrecoverable defect"}
+				return pipeline.StageOutcome{Action: pipeline.OutcomeError, Reason: "qa found unrecoverable defect"}
 			case 104:
 				return pipeline.StageOutcome{Action: pipeline.OutcomeComplete, Reason: "qa fast-tracked completion", ConfirmedDone: true}
 			default:
@@ -413,7 +413,7 @@ func TestPipelinePluggable_ControllerLifecycleAdvanceRejectCompleteBlock(t *test
 		execFn: func(_ context.Context, req pipeline.StageExecRequest) error {
 			recordExec(req.Task.IssueNumber, pipeline.StageImplement)
 			if req.Task.IssueNumber == 101 {
-				// Simulate opening a healthy non-Draft PR with green CI; leave labels at stage:implement
+				// Simulate opening a healthy non-Draft PR with green CI; leave labels at stage::implement::running
 				// so ImplementStage.Verify returns OutcomeAdvance and Controller routes via NextStage("implement") == "qa"!
 				sim.createPR(101, "sha101", false, []github.StatusCheckRecord{
 					{Name: "ci", Status: "COMPLETED", Conclusion: "SUCCESS"},
@@ -423,7 +423,7 @@ func TestPipelinePluggable_ControllerLifecycleAdvanceRejectCompleteBlock(t *test
 			// Issue #102 arrived via QA Reject; simulate blocking or pausing by leaving no PR -> verify blocks,
 			// OR open PR? Let's keep #102 with an existing failing PR? Wait: #102 has no PR so Implement opens PR?
 			// To stop #102 cleanly after confirming QA rejected it back to implement, mark it blocked in implement.
-			sim.setIssueLabelsDirect(req.Task.IssueNumber, github.LabelStateBlocked, github.LabelStageImplement)
+			sim.setIssueLabelsDirect(req.Task.IssueNumber, github.LabelTaskInProgress, github.LabelStageImplementError)
 			return nil
 		},
 	}
@@ -490,18 +490,18 @@ func TestPipelinePluggable_ControllerLifecycleAdvanceRejectCompleteBlock(t *test
 	// Wait until all 4 scenarios reach their expected terminal/settled states:
 	// - #101: Done (via implement -> qa -> verify -> done)
 	// - #102: routed back from qa -> implement (and then blocked in our mock implement)
-	// - #103: state:blocked + stage:qa
-	// - #104: state:done + stage:done (completed directly from qa)
+	// - #103: task::in-progress + stage::qa::error
+	// - #104: task::done (completed directly from qa)
 	waitPipelineUntil(t, 5*time.Second, "all 4 pluggable stage lifecycle outcomes settle", func() bool {
 		l101 := sim.getIssueLabels(101)
 		l102 := sim.getIssueLabels(102)
 		l103 := sim.getIssueLabels(103)
 		l104 := sim.getIssueLabels(104)
 
-		ok101 := slices.Contains(l101, github.LabelStateDone) && slices.Contains(l101, github.LabelStageDone)
-		ok102 := slices.Contains(l102, github.LabelStageImplement) && slices.Contains(l102, github.LabelStateBlocked)
-		ok103 := slices.Contains(l103, github.LabelStateBlocked) && slices.Contains(l103, "stage:qa")
-		ok104 := slices.Contains(l104, github.LabelStateDone) && slices.Contains(l104, github.LabelStageDone)
+		ok101 := slices.Contains(l101, github.LabelTaskDone) && !slices.ContainsFunc(l101, github.HasStagePrefix)
+		ok102 := slices.Contains(l102, github.LabelStageImplementError)
+		ok103 := slices.Contains(l103, "stage::qa::error")
+		ok104 := slices.Contains(l104, github.LabelTaskDone) && !slices.ContainsFunc(l104, github.HasStagePrefix)
 		return ok101 && ok102 && ok103 && ok104
 	})
 
@@ -546,7 +546,7 @@ func TestPipelinePluggable_ControllerLifecycleAdvanceRejectCompleteBlock(t *test
 
 func TestPipelinePluggable_RemoveDesignTwoStageController(t *testing.T) {
 	sim := newSimGitHub()
-	sim.addIssue(201, "Two stage flow", testIssueContractBody("source/two"), github.LabelStateReady, github.LabelStageImplement)
+	sim.addIssue(201, "Two stage flow", testIssueContractBody("source/two"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 	p := pipeline.DefaultPipeline()
 	if err := p.RemoveStage(pipeline.StageDesign); err != nil {
@@ -576,7 +576,7 @@ func TestPipelinePluggable_RemoveDesignTwoStageController(t *testing.T) {
 			if ok {
 				return pipeline.StageOutcome{Action: pipeline.OutcomeAdvance, Reason: "implement finished"}
 			}
-			return pipeline.StageOutcome{Action: pipeline.OutcomeBlock, Reason: "did not run"}
+			return pipeline.StageOutcome{Action: pipeline.OutcomeError, Reason: "did not run"}
 		},
 	}); err != nil {
 		t.Fatalf("ReplaceStage(implement) failed: %v", err)
@@ -599,7 +599,7 @@ func TestPipelinePluggable_RemoveDesignTwoStageController(t *testing.T) {
 				// Final stage returns OutcomeAdvance -> Controller checks NextStage("verify") == StageDone -> Done!
 				return pipeline.StageOutcome{Action: pipeline.OutcomeAdvance, Reason: "final stage advanced to done"}
 			}
-			return pipeline.StageOutcome{Action: pipeline.OutcomeBlock, Reason: "did not run"}
+			return pipeline.StageOutcome{Action: pipeline.OutcomeError, Reason: "did not run"}
 		},
 	}); err != nil {
 		t.Fatalf("ReplaceStage(verify) failed: %v", err)
@@ -632,6 +632,6 @@ func TestPipelinePluggable_RemoveDesignTwoStageController(t *testing.T) {
 
 	waitPipelineUntil(t, 4*time.Second, "#201 completes through 2-stage implement -> verify -> done pipeline", func() bool {
 		lbls := sim.getIssueLabels(201)
-		return slices.Contains(lbls, github.LabelStateDone) && slices.Contains(lbls, github.LabelStageDone)
+		return slices.Contains(lbls, github.LabelTaskDone) && !slices.ContainsFunc(lbls, github.HasStagePrefix)
 	})
 }

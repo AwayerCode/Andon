@@ -106,30 +106,30 @@ func TestPipelineDependsOn_ExtractParsing(t *testing.T) {
 
 func TestPipelineDependsOn_InvalidAndSelfDepBlocked(t *testing.T) {
 	issues := []github.IssueSummary{
-		makeIssueSummary(t, 10, "Self dependent", testIssueContractBodyWithDeps("[10]", "source/a"), "OPEN", "state:ready", "stage:implement"),
-		makeIssueSummary(t, 11, "Malformed dep", testIssueContractBodyWithDeps(`["#abc"]`, "source/b"), "OPEN", "state:ready", "stage:implement"),
-		makeIssueSummary(t, 12, "Already blocked bad dep", testIssueContractBodyWithDeps("[0]", "source/c"), "OPEN", "state:blocked", "stage:implement"),
-		makeIssueSummary(t, 13, "Valid scalar dep", testIssueContractBodyWithDeps(`"#99"`, "source/d"), "OPEN", "state:ready", "stage:implement"),
+		makeIssueSummary(t, 10, "Self dependent", testIssueContractBodyWithDeps("[10]", "source/a"), "OPEN", "task::ready", "stage::implement::pending"),
+		makeIssueSummary(t, 11, "Malformed dep", testIssueContractBodyWithDeps(`["#abc"]`, "source/b"), "OPEN", "task::ready", "stage::implement::pending"),
+		makeIssueSummary(t, 12, "Already errored bad dep", testIssueContractBodyWithDeps("[0]", "source/c"), "OPEN", "task::in-progress", "stage::implement::error"),
+		makeIssueSummary(t, 13, "Valid scalar dep", testIssueContractBodyWithDeps(`"#99"`, "source/d"), "OPEN", "task::ready", "stage::implement::pending"),
 	}
 
 	snap := pipeline.EvaluateSnapshot(nil, issues, nil, pipeline.ScanOptions{})
 
 	t10 := testFindTask(t, snap, 10)
-	if t10.PendingAction != pipeline.PendingActionBlock || t10.WorkKind != pipeline.WorkNone || !strings.Contains(t10.BlockReason, "self-dependency") {
-		t.Fatalf("expected #10 blocked for self-dependency, got %+v", t10)
+	if t10.PendingAction != pipeline.PendingActionError || t10.WorkKind != pipeline.WorkNone || !strings.Contains(t10.BlockReason, "self-dependency") {
+		t.Fatalf("expected #10 errored for self-dependency, got %+v", t10)
 	}
 	if t10.State != pipeline.StateReady || t10.Stage != pipeline.StageImplement {
 		t.Fatalf("Scan must never rewrite labels on #10: got state=%q stage=%q", t10.State, t10.Stage)
 	}
 
 	t11 := testFindTask(t, snap, 11)
-	if t11.PendingAction != pipeline.PendingActionBlock || t11.WorkKind != pipeline.WorkNone || !strings.Contains(t11.BlockReason, "invalid depends_on") {
-		t.Fatalf("expected #11 blocked for invalid depends_on, got %+v", t11)
+	if t11.PendingAction != pipeline.PendingActionError || t11.WorkKind != pipeline.WorkNone || !strings.Contains(t11.BlockReason, "invalid depends_on") {
+		t.Fatalf("expected #11 errored for invalid depends_on, got %+v", t11)
 	}
 
 	t12 := testFindTask(t, snap, 12)
-	if t12.State != pipeline.StateBlocked || t12.PendingAction != pipeline.PendingActionNone {
-		t.Fatalf("already-blocked #12 should keep PendingActionNone, got %+v", t12)
+	if t12.StageState != pipeline.StageError || t12.PendingAction != pipeline.PendingActionNone {
+		t.Fatalf("already-errored #12 should keep PendingActionNone, got %+v", t12)
 	}
 
 	// #99 is closed (not in open issues), so #13 is immediately ready to dispatch.
@@ -147,17 +147,17 @@ func TestPipelineDependsOn_InvalidAndSelfDepBlocked(t *testing.T) {
 func TestPipelineDependsOn_CycleDetection(t *testing.T) {
 	t.Run("two_node_cycle", func(t *testing.T) {
 		issues := []github.IssueSummary{
-			makeIssueSummary(t, 1, "Node 1", testIssueContractBodyWithDeps("[2]", "source/n1"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 2, "Node 2", testIssueContractBodyWithDeps(`["#1"]`, "source/n2"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 1, "Node 1", testIssueContractBodyWithDeps("[2]", "source/n1"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 2, "Node 2", testIssueContractBodyWithDeps(`["#1"]`, "source/n2"), "OPEN", "task::ready", "stage::implement::pending"),
 		}
 		snap := pipeline.EvaluateSnapshot(nil, issues, nil, pipeline.ScanOptions{})
 
 		t1 := testFindTask(t, snap, 1)
-		if t1.PendingAction != pipeline.PendingActionBlock || t1.BlockReason != "dependency cycle detected: #1 -> #2 -> #1" {
+		if t1.PendingAction != pipeline.PendingActionError || t1.BlockReason != "dependency cycle detected: #1 -> #2 -> #1" {
 			t.Fatalf("unexpected #1 cycle result: %+v", t1)
 		}
 		t2 := testFindTask(t, snap, 2)
-		if t2.PendingAction != pipeline.PendingActionBlock || t2.BlockReason != "dependency cycle detected: #2 -> #1 -> #2" {
+		if t2.PendingAction != pipeline.PendingActionError || t2.BlockReason != "dependency cycle detected: #2 -> #1 -> #2" {
 			t.Fatalf("unexpected #2 cycle result: %+v", t2)
 		}
 		if batch := pipeline.PlanDispatch(snap.Tasks, nil, nil, 4, true); len(batch) != 0 {
@@ -169,10 +169,10 @@ func TestPipelineDependsOn_CycleDetection(t *testing.T) {
 		// #10 -> #11 -> #12 -> #10 is a 3-node cycle; #13 -> #10 is NOT a cycle member (waits on #10).
 		// Reverse input order to verify deterministic cycle paths.
 		issues := []github.IssueSummary{
-			makeIssueSummary(t, 13, "Downstream", testIssueContractBodyWithDeps("[10]", "source/d13"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 12, "Cycle C", testIssueContractBodyWithDeps("[10]", "source/c12"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 11, "Cycle B", testIssueContractBodyWithDeps("[12]", "source/b11"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 10, "Cycle A", testIssueContractBodyWithDeps("[11]", "source/a10"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 13, "Downstream", testIssueContractBodyWithDeps("[10]", "source/d13"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 12, "Cycle C", testIssueContractBodyWithDeps("[10]", "source/c12"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 11, "Cycle B", testIssueContractBodyWithDeps("[12]", "source/b11"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 10, "Cycle A", testIssueContractBodyWithDeps("[11]", "source/a10"), "OPEN", "task::ready", "stage::implement::pending"),
 		}
 		snap := pipeline.EvaluateSnapshot(nil, issues, nil, pipeline.ScanOptions{})
 
@@ -182,38 +182,38 @@ func TestPipelineDependsOn_CycleDetection(t *testing.T) {
 			12: "dependency cycle detected: #12 -> #10 -> #11 -> #12",
 		} {
 			tk := testFindTask(t, snap, num)
-			if tk.PendingAction != pipeline.PendingActionBlock || tk.BlockReason != wantReason || tk.WorkKind != pipeline.WorkNone {
-				t.Fatalf("issue #%d: got action=%q reason=%q work=%q, want block %q", num, tk.PendingAction, tk.BlockReason, tk.WorkKind, wantReason)
+			if tk.PendingAction != pipeline.PendingActionError || tk.BlockReason != wantReason || tk.WorkKind != pipeline.WorkNone {
+				t.Fatalf("issue #%d: got action=%q reason=%q work=%q, want error %q", num, tk.PendingAction, tk.BlockReason, tk.WorkKind, wantReason)
 			}
 		}
 
 		t13 := testFindTask(t, snap, 13)
-		if t13.PendingAction != pipeline.PendingActionNone || t13.SchedulerStatus != pipeline.SchedulerWaiting || !reflect.DeepEqual(t13.UnsatisfiedDeps, []int{10}) {
+		if t13.PendingAction != pipeline.PendingActionSyncStageState || t13.StageState != pipeline.StageWaiting || !reflect.DeepEqual(t13.UnsatisfiedDeps, []int{10}) {
 			t.Fatalf("expected non-cycle dependent #13 to wait on #10, got %+v", t13)
 		}
 	})
 
 	t.Run("overlapping_figure_eight_cycles", func(t *testing.T) {
 		issues := []github.IssueSummary{
-			makeIssueSummary(t, 20, "Left", testIssueContractBodyWithDeps("[21]", "source/l"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 21, "Hub", testIssueContractBodyWithDeps("[20, 22]", "source/h"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 22, "Right", testIssueContractBodyWithDeps("[21]", "source/r"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 20, "Left", testIssueContractBodyWithDeps("[21]", "source/l"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 21, "Hub", testIssueContractBodyWithDeps("[20, 22]", "source/h"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 22, "Right", testIssueContractBodyWithDeps("[21]", "source/r"), "OPEN", "task::ready", "stage::implement::pending"),
 		}
 		snap := pipeline.EvaluateSnapshot(nil, issues, nil, pipeline.ScanOptions{})
 		for _, num := range []int{20, 21, 22} {
 			tk := testFindTask(t, snap, num)
-			if tk.PendingAction != pipeline.PendingActionBlock || !strings.HasPrefix(tk.BlockReason, "dependency cycle detected:") {
-				t.Fatalf("expected cycle member #%d flagged PendingActionBlock, got %+v", num, tk)
+			if tk.PendingAction != pipeline.PendingActionError || !strings.HasPrefix(tk.BlockReason, "dependency cycle detected:") {
+				t.Fatalf("expected cycle member #%d flagged PendingActionError, got %+v", num, tk)
 			}
 		}
 	})
 }
 
 func TestPipelineDependsOn_DiamondDAGLifecycle(t *testing.T) {
-	issueA := makeIssueSummary(t, 10, "Base A", testIssueContractBodyWithDeps("", "source/a"), "OPEN", "state:ready", "stage:implement")
-	issueB := makeIssueSummary(t, 11, "Branch B", testIssueContractBodyWithDeps("[10]", "source/b"), "OPEN", "state:ready", "stage:implement")
-	issueC := makeIssueSummary(t, 12, "Branch C", testIssueContractBodyWithDeps(`"#10"`, "source/c"), "OPEN", "state:ready", "stage:implement")
-	issueD := makeIssueSummary(t, 13, "Join D", testIssueContractBodyWithDeps(`["#12", "#11"]`, "source/d"), "OPEN", "state:ready", "stage:implement")
+	issueA := makeIssueSummary(t, 10, "Base A", testIssueContractBodyWithDeps("", "source/a"), "OPEN", "task::ready", "stage::implement::pending")
+	issueB := makeIssueSummary(t, 11, "Branch B", testIssueContractBodyWithDeps("[10]", "source/b"), "OPEN", "task::ready", "stage::implement::pending")
+	issueC := makeIssueSummary(t, 12, "Branch C", testIssueContractBodyWithDeps(`"#10"`, "source/c"), "OPEN", "task::ready", "stage::implement::pending")
+	issueD := makeIssueSummary(t, 13, "Join D", testIssueContractBodyWithDeps(`["#12", "#11"]`, "source/d"), "OPEN", "task::ready", "stage::implement::pending")
 
 	plannedIDs := func(snap *pipeline.Snapshot) []int {
 		batch := pipeline.PlanDispatch(snap.Tasks, nil, nil, 4, true)
@@ -230,15 +230,15 @@ func TestPipelineDependsOn_DiamondDAGLifecycle(t *testing.T) {
 		t.Fatalf("phase 1 PlanDispatch = %v, want [10]", got)
 	}
 	tB1 := testFindTask(t, snap1, 11)
-	if tB1.SchedulerStatus != pipeline.SchedulerWaiting || tB1.WorkKind != pipeline.WorkNone || tB1.WaitReason != "waiting on depends_on: #10" || !reflect.DeepEqual(tB1.UnsatisfiedDeps, []int{10}) {
+	if tB1.StageState != pipeline.StageWaiting || tB1.WorkKind != pipeline.WorkNone || tB1.WaitReason != "waiting on depends_on: #10" || !reflect.DeepEqual(tB1.UnsatisfiedDeps, []int{10}) {
 		t.Fatalf("phase 1 B unexpected: %+v", tB1)
 	}
 	tC1 := testFindTask(t, snap1, 12)
-	if tC1.SchedulerStatus != pipeline.SchedulerWaiting || tC1.WaitReason != "waiting on depends_on: #10" {
+	if tC1.StageState != pipeline.StageWaiting || tC1.WaitReason != "waiting on depends_on: #10" {
 		t.Fatalf("phase 1 C unexpected: %+v", tC1)
 	}
 	tD1 := testFindTask(t, snap1, 13)
-	if tD1.SchedulerStatus != pipeline.SchedulerWaiting || tD1.WaitReason != "waiting on depends_on: #11, #12" || !reflect.DeepEqual(tD1.UnsatisfiedDeps, []int{11, 12}) {
+	if tD1.StageState != pipeline.StageWaiting || tD1.WaitReason != "waiting on depends_on: #11, #12" || !reflect.DeepEqual(tD1.UnsatisfiedDeps, []int{11, 12}) {
 		t.Fatalf("phase 1 D unexpected: %+v", tD1)
 	}
 
@@ -252,7 +252,7 @@ func TestPipelineDependsOn_DiamondDAGLifecycle(t *testing.T) {
 		t.Fatalf("phase 2 B should be unlocked: %+v", tB2)
 	}
 	tD2 := testFindTask(t, snap2, 13)
-	if tD2.SchedulerStatus != pipeline.SchedulerWaiting || !reflect.DeepEqual(tD2.UnsatisfiedDeps, []int{11, 12}) {
+	if tD2.StageState != pipeline.StageWaiting || !reflect.DeepEqual(tD2.UnsatisfiedDeps, []int{11, 12}) {
 		t.Fatalf("phase 2 D should still wait on #11, #12: %+v", tD2)
 	}
 
@@ -262,7 +262,7 @@ func TestPipelineDependsOn_DiamondDAGLifecycle(t *testing.T) {
 		t.Fatalf("phase 3 PlanDispatch = %v, want [12]", got)
 	}
 	tD3 := testFindTask(t, snap3, 13)
-	if tD3.SchedulerStatus != pipeline.SchedulerWaiting || tD3.WaitReason != "waiting on depends_on: #12" || !reflect.DeepEqual(tD3.UnsatisfiedDeps, []int{12}) {
+	if tD3.StageState != pipeline.StageWaiting || tD3.WaitReason != "waiting on depends_on: #12" || !reflect.DeepEqual(tD3.UnsatisfiedDeps, []int{12}) {
 		t.Fatalf("phase 3 D should wait only on #12: %+v", tD3)
 	}
 
@@ -278,13 +278,13 @@ func TestPipelineDependsOn_DiamondDAGLifecycle(t *testing.T) {
 
 	// Unlabeled or exempt open issue still blocks dependent task via openIssueSet.
 	unlabeledPrereq := makeIssueSummary(t, 5, "Manual tracking issue", "plain text", "OPEN", "bug")
-	waitingOnUnlabeled := makeIssueSummary(t, 14, "Waits on unlabeled", testIssueContractBodyWithDeps("[5]", "source/e"), "OPEN", "state:ready", "stage:implement")
+	waitingOnUnlabeled := makeIssueSummary(t, 14, "Waits on unlabeled", testIssueContractBodyWithDeps("[5]", "source/e"), "OPEN", "task::ready", "stage::implement::pending")
 	snap5 := pipeline.EvaluateSnapshot(nil, []github.IssueSummary{unlabeledPrereq, waitingOnUnlabeled}, nil, pipeline.ScanOptions{})
 	if testHasTask(snap5, 5) {
 		t.Fatalf("unlabeled issue #5 must not be enrolled in snapshot tasks")
 	}
 	t14 := testFindTask(t, snap5, 14)
-	if t14.SchedulerStatus != pipeline.SchedulerWaiting || t14.WaitReason != "waiting on depends_on: #5" || !reflect.DeepEqual(t14.UnsatisfiedDeps, []int{5}) {
+	if t14.StageState != pipeline.StageWaiting || t14.WaitReason != "waiting on depends_on: #5" || !reflect.DeepEqual(t14.UnsatisfiedDeps, []int{5}) {
 		t.Fatalf("expected #14 waiting on open unlabeled #5, got %+v", t14)
 	}
 }
@@ -292,15 +292,15 @@ func TestPipelineDependsOn_DiamondDAGLifecycle(t *testing.T) {
 func TestPipelineDependsOn_OverlappingScopesIsolatedByDependsOnOnly(t *testing.T) {
 	t.Run("waiting_dep_does_not_starve_later_overlapping_issue", func(t *testing.T) {
 		issues := []github.IssueSummary{
-			makeIssueSummary(t, 10, "Prereq", testIssueContractBodyWithDeps("", "source/prereq"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 11, "Dep-blocked earlier issue", testIssueContractBodyWithDeps("[10]", "source/shared"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 12, "Ready later overlapping issue", testIssueContractBodyWithDeps("", "source/shared/sub.go"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 10, "Prereq", testIssueContractBodyWithDeps("", "source/prereq"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 11, "Dep-blocked earlier issue", testIssueContractBodyWithDeps("[10]", "source/shared"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 12, "Ready later overlapping issue", testIssueContractBodyWithDeps("", "source/shared/sub.go"), "OPEN", "task::ready", "stage::implement::pending"),
 		}
 
 		snap := pipeline.EvaluateSnapshot(nil, issues, nil, pipeline.ScanOptions{})
 
 		t11 := testFindTask(t, snap, 11)
-		if t11.SchedulerStatus != pipeline.SchedulerWaiting || t11.WaitReason != "waiting on depends_on: #10" || t11.ConflictWith != 0 {
+		if t11.StageState != pipeline.StageWaiting || t11.WaitReason != "waiting on depends_on: #10" || t11.ConflictWith != 0 {
 			t.Fatalf("expected #11 waiting on depends_on #10 without scope conflict, got %+v", t11)
 		}
 
@@ -321,9 +321,9 @@ func TestPipelineDependsOn_OverlappingScopesIsolatedByDependsOnOnly(t *testing.T
 
 	t.Run("open_pr_does_not_block_overlapping_candidate", func(t *testing.T) {
 		issues := []github.IssueSummary{
-			makeIssueSummary(t, 10, "Prereq", testIssueContractBodyWithDeps("", "source/prereq"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 11, "Dep-blocked with open PR", testIssueContractBodyWithDeps("[10]", "source/shared"), "OPEN", "state:in-progress", "stage:verify"),
-			makeIssueSummary(t, 12, "Ready overlapping issue", testIssueContractBodyWithDeps("", "source/shared/sub.go"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 10, "Prereq", testIssueContractBodyWithDeps("", "source/prereq"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 11, "Dep-blocked with open PR", testIssueContractBodyWithDeps("[10]", "source/shared"), "OPEN", "task::in-progress", "stage::verify::pending"),
+			makeIssueSummary(t, 12, "Ready overlapping issue", testIssueContractBodyWithDeps("", "source/shared/sub.go"), "OPEN", "task::ready", "stage::implement::pending"),
 		}
 		prs := []github.PRSummary{
 			{
@@ -341,12 +341,12 @@ func TestPipelineDependsOn_OverlappingScopesIsolatedByDependsOnOnly(t *testing.T
 		snap := pipeline.EvaluateSnapshot(nil, issues, prs, pipeline.ScanOptions{})
 
 		t11 := testFindTask(t, snap, 11)
-		if t11.OpenPRCount != 1 || t11.SchedulerStatus != pipeline.SchedulerWaiting || t11.WaitReason != "waiting on depends_on: #10" {
+		if t11.OpenPRCount != 1 || t11.StageState != pipeline.StageWaiting || t11.WaitReason != "waiting on depends_on: #10" {
 			t.Fatalf("expected #11 with OpenPRCount=1 waiting on #10, got %+v", t11)
 		}
 
 		t12 := testFindTask(t, snap, 12)
-		if t12.SchedulerStatus != pipeline.SchedulerIdle || t12.ConflictWith != 0 || !t12.IsDispatchable() {
+		if t12.StageState != pipeline.StagePending || t12.ConflictWith != 0 || !t12.IsDispatchable() {
 			t.Fatalf("expected #12 NOT blocked by overlapping open PR #11 (only depends_on gates ordering), got %+v", t12)
 		}
 	})
@@ -357,8 +357,8 @@ func TestPipelineDependsOn_ZeroExtraAPICallsAndStatusJSON(t *testing.T) {
 	t.Chdir(repoRoot)
 
 	issuesJSON, _ := json.Marshal([]map[string]any{
-		makeTestIssueJSON(10, "Prereq issue", testIssueContractBodyWithDeps("", "source/prereq"), "OPEN", "state:ready", "stage:implement"),
-		makeTestIssueJSON(11, "Dependent issue", testIssueContractBodyWithDeps("[10]", "source/dep"), "OPEN", "state:ready", "stage:implement"),
+		makeTestIssueJSON(10, "Prereq issue", testIssueContractBodyWithDeps("", "source/prereq"), "OPEN", "task::ready", "stage::implement::pending"),
+		makeTestIssueJSON(11, "Dependent issue", testIssueContractBodyWithDeps("[10]", "source/dep"), "OPEN", "task::ready", "stage::implement::pending"),
 	})
 
 	var ghCalls [][]string
@@ -420,26 +420,26 @@ func TestPipelineDependsOn_MultiSCCAndDenseCycles(t *testing.T) {
 		// SCC2: #4 -> #5 -> #6 -> #4, plus #4 -> #3 (edge exiting SCC2 to SCC1/bridge)
 		// Acyclic downstream: #7 -> #6 (waiting, NOT in cycle)
 		issues := []github.IssueSummary{
-			makeIssueSummary(t, 7, "Downstream 7", testIssueContractBodyWithDeps("[6]", "source/n7"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 6, "SCC2 6", testIssueContractBodyWithDeps("[4]", "source/n6"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 5, "SCC2 5", testIssueContractBodyWithDeps("[6]", "source/n5"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 4, "SCC2 4", testIssueContractBodyWithDeps("[3, 5]", "source/n4"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 3, "Bridge 3", testIssueContractBodyWithDeps("[1]", "source/n3"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 2, "SCC1 2", testIssueContractBodyWithDeps("[1]", "source/n2"), "OPEN", "state:ready", "stage:implement"),
-			makeIssueSummary(t, 1, "SCC1 1", testIssueContractBodyWithDeps("[2]", "source/n1"), "OPEN", "state:ready", "stage:implement"),
+			makeIssueSummary(t, 7, "Downstream 7", testIssueContractBodyWithDeps("[6]", "source/n7"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 6, "SCC2 6", testIssueContractBodyWithDeps("[4]", "source/n6"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 5, "SCC2 5", testIssueContractBodyWithDeps("[6]", "source/n5"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 4, "SCC2 4", testIssueContractBodyWithDeps("[3, 5]", "source/n4"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 3, "Bridge 3", testIssueContractBodyWithDeps("[1]", "source/n3"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 2, "SCC1 2", testIssueContractBodyWithDeps("[1]", "source/n2"), "OPEN", "task::ready", "stage::implement::pending"),
+			makeIssueSummary(t, 1, "SCC1 1", testIssueContractBodyWithDeps("[2]", "source/n1"), "OPEN", "task::ready", "stage::implement::pending"),
 		}
 		snap := pipeline.EvaluateSnapshot(nil, issues, nil, pipeline.ScanOptions{})
 
 		for _, num := range []int{1, 2, 4, 5, 6} {
 			tk := testFindTask(t, snap, num)
-			if tk.PendingAction != pipeline.PendingActionBlock || !strings.HasPrefix(tk.BlockReason, "dependency cycle detected:") {
-				t.Fatalf("expected cyclic node #%d blocked with cycle path, got %+v", num, tk)
+			if tk.PendingAction != pipeline.PendingActionError || !strings.HasPrefix(tk.BlockReason, "dependency cycle detected:") {
+				t.Fatalf("expected cyclic node #%d errored with cycle path, got %+v", num, tk)
 			}
 		}
 		for _, num := range []int{3, 7} {
 			tk := testFindTask(t, snap, num)
-			if tk.PendingAction != pipeline.PendingActionNone || tk.SchedulerStatus != pipeline.SchedulerWaiting {
-				t.Fatalf("expected acyclic dependent #%d waiting (not blocked as cycle), got %+v", num, tk)
+			if tk.PendingAction != pipeline.PendingActionSyncStageState || tk.StageState != pipeline.StageWaiting {
+				t.Fatalf("expected acyclic dependent #%d waiting (not errored as cycle), got %+v", num, tk)
 			}
 		}
 	})
@@ -450,14 +450,14 @@ func TestPipelineDependsOn_MultiSCCAndDenseCycles(t *testing.T) {
 		issues := make([]github.IssueSummary, 0, nSpokes+1)
 		for i := 2; i <= nSpokes+1; i++ {
 			allSpokes = append(allSpokes, strings.TrimSpace(jsonInt(i)))
-			issues = append(issues, makeIssueSummary(t, i, "Spoke", testIssueContractBodyWithDeps("[1]", "source/s"+jsonInt(i)), "OPEN", "state:ready", "stage:implement"))
+			issues = append(issues, makeIssueSummary(t, i, "Spoke", testIssueContractBodyWithDeps("[1]", "source/s"+jsonInt(i)), "OPEN", "task::ready", "stage::implement::pending"))
 		}
-		issues = append(issues, makeIssueSummary(t, 1, "Hub", testIssueContractBodyWithDeps("["+strings.Join(allSpokes, ",")+"]", "source/hub"), "OPEN", "state:ready", "stage:implement"))
+		issues = append(issues, makeIssueSummary(t, 1, "Hub", testIssueContractBodyWithDeps("["+strings.Join(allSpokes, ",")+"]", "source/hub"), "OPEN", "task::ready", "stage::implement::pending"))
 
 		snap := pipeline.EvaluateSnapshot(nil, issues, nil, pipeline.ScanOptions{})
 		for i := 1; i <= nSpokes+1; i++ {
 			tk := testFindTask(t, snap, i)
-			if tk.PendingAction != pipeline.PendingActionBlock || !strings.HasPrefix(tk.BlockReason, "dependency cycle detected: #") {
+			if tk.PendingAction != pipeline.PendingActionError || !strings.HasPrefix(tk.BlockReason, "dependency cycle detected: #") {
 				t.Fatalf("expected hub/spoke node #%d flagged cycle, got %+v", i, tk)
 			}
 			// Verify cycle starts and ends with #<i_num> and has no duplicate intermediate nodes.

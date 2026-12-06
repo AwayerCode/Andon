@@ -69,7 +69,7 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 			body:   "Draft request: add structured metrics for pipeline stage latency.",
 			url:    "https://github.com/example/demo/issues/9",
 			state:  "OPEN",
-			labels: []string{github.LabelStateReady, github.LabelStageDesign},
+			labels: []string{github.LabelTaskReady, github.LabelStageDesignPending},
 		},
 		{
 			number: 10,
@@ -77,7 +77,7 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 			body:   makeContract("design", "deploy"),
 			url:    "https://github.com/example/demo/issues/10",
 			state:  "OPEN",
-			labels: []string{github.LabelStateInProgress, github.LabelStageVerify},
+			labels: []string{github.LabelTaskInProgress, github.LabelStageVerifyPending},
 		},
 		{
 			number: 11,
@@ -85,7 +85,7 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 			body:   makeContract("source/hook"),
 			url:    "https://github.com/example/demo/issues/11",
 			state:  "OPEN",
-			labels: []string{github.LabelStateInProgress, github.LabelStageVerify},
+			labels: []string{github.LabelTaskInProgress, github.LabelStageVerifyPending},
 		},
 		{
 			number: 12,
@@ -93,7 +93,7 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 			body:   makeContract("source/task"),
 			url:    "https://github.com/example/demo/issues/12",
 			state:  "OPEN",
-			labels: []string{github.LabelStateInProgress, github.LabelStageImplement},
+			labels: []string{github.LabelTaskInProgress, github.LabelStageImplementPending},
 		},
 		{
 			number: 14,
@@ -101,7 +101,7 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 			body:   makeContract("source/ui/tui"),
 			url:    "https://github.com/example/demo/issues/14",
 			state:  "OPEN",
-			labels: []string{github.LabelStateReady, github.LabelStageImplement},
+			labels: []string{github.LabelTaskReady, github.LabelStageImplementPending},
 		},
 		{
 			number: 15,
@@ -109,7 +109,7 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 			body:   makeContract("source/ui/tui/view.go"),
 			url:    "https://github.com/example/demo/issues/15",
 			state:  "OPEN",
-			labels: []string{github.LabelStateReady, github.LabelStageImplement},
+			labels: []string{github.LabelTaskReady, github.LabelStageImplementPending},
 		},
 		{
 			number: 17,
@@ -117,7 +117,7 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 			body:   makeContract("source/workspace"),
 			url:    "https://github.com/example/demo/issues/17",
 			state:  "OPEN",
-			labels: []string{github.LabelStateInProgress, github.LabelStageVerify},
+			labels: []string{github.LabelTaskInProgress, github.LabelStageVerifyPending},
 		},
 		{
 			number: 19,
@@ -125,7 +125,7 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 			body:   makeContract("source/shared"),
 			url:    "https://github.com/example/demo/issues/19",
 			state:  "OPEN",
-			labels: []string{github.LabelStateBlocked, github.LabelStageImplement},
+			labels: []string{github.LabelTaskInProgress, github.LabelStageImplementError},
 		},
 	}
 
@@ -219,14 +219,14 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 		return EvaluateSnapshot(scanCfg, toIssueSummaries(), toPRSummaries(), opts), nil
 	}
 
-	mutator := LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState TaskState, newStage StageID) error {
+	mutator := LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState TaskState, newStage StageID, newStageState StageState) error {
 		mu.Lock()
 		defer mu.Unlock()
 		for _, iss := range issues {
 			if iss.number != issueNum {
 				continue
 			}
-			plan, err := github.PlanIssueLabelTransition(issueNum, iss.labels, newState.Label(), newStage.Label())
+			plan, err := github.PlanIssueLabelTransition(issueNum, iss.labels, newState.Label(), newStage.Label(newStageState))
 			if err != nil {
 				return err
 			}

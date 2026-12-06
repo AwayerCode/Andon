@@ -13,16 +13,30 @@ import (
 )
 
 func TestIssueLabelConstantsAndParsing(t *testing.T) {
-	wantStates := []string{"state:ready", "state:in-progress", "state:blocked", "state:error", "state:done"}
-	wantStages := []string{"stage:design", "stage:implement", "stage:verify", "stage:done"}
-	if !reflect.DeepEqual(github.StateLabels, wantStates) {
-		t.Fatalf("StateLabels = %v, want %v", github.StateLabels, wantStates)
+	wantTasks := []string{"task::ready", "task::in-progress", "task::done"}
+	wantStageStates := []string{"pending", "waiting", "running", "error"}
+	if !reflect.DeepEqual(github.TaskLabels, wantTasks) {
+		t.Fatalf("TaskLabels = %v, want %v", github.TaskLabels, wantTasks)
 	}
-	if !reflect.DeepEqual(github.StageLabels, wantStages) {
-		t.Fatalf("StageLabels = %v, want %v", github.StageLabels, wantStages)
+	if !reflect.DeepEqual(github.StageStateNames, wantStageStates) {
+		t.Fatalf("StageStateNames = %v, want %v", github.StageStateNames, wantStageStates)
 	}
 
-	for _, l := range append(slices.Clone(wantStates), wantStages...) {
+	canonicalSamples := append(slices.Clone(wantTasks),
+		github.LabelStageDesignPending,
+		github.LabelStageDesignWaiting,
+		github.LabelStageDesignRunning,
+		github.LabelStageDesignError,
+		github.LabelStageImplementPending,
+		github.LabelStageImplementWaiting,
+		github.LabelStageImplementRunning,
+		github.LabelStageImplementError,
+		github.LabelStageVerifyPending,
+		github.LabelStageVerifyWaiting,
+		github.LabelStageVerifyRunning,
+		github.LabelStageVerifyError,
+	)
+	for _, l := range canonicalSamples {
 		spec, ok := github.PipelineLabelSpec(l)
 		if !ok || spec.Name != l || spec.Color == "" || spec.Description == "" {
 			t.Fatalf("expected valid LabelSpec for %q, got (%+v, %v)", l, spec, ok)
@@ -34,6 +48,9 @@ func TestIssueLabelConstantsAndParsing(t *testing.T) {
 	if _, ok := github.PipelineLabelSpec("exempt:trivial"); ok {
 		t.Fatal("exempt:trivial must not have a pipeline LabelSpec")
 	}
+	if _, ok := github.PipelineLabelSpec("stage::done::pending"); ok {
+		t.Fatal("reserved stage::done::pending must not have a pipeline LabelSpec")
+	}
 
 	// Non-pipeline issue
 	nonPipeline := github.ParsePipelineLabels([]string{"bug", "area:cli"})
@@ -41,19 +58,19 @@ func TestIssueLabelConstantsAndParsing(t *testing.T) {
 		t.Fatalf("unexpected parse for non-pipeline labels: %+v", nonPipeline)
 	}
 
-	// Valid canonical pairs (including case normalization via IssueSummary.PipelineLabels)
+	// Valid canonical pairs (including case normalization)
 	validCases := []struct {
 		labels    []string
 		wantState string
 		wantStage string
 	}{
-		{[]string{"state:ready", "stage:design"}, github.LabelStateReady, github.LabelStageDesign},
-		{[]string{"State:In-Progress", "STAGE:IMPLEMENT", "priority:p1"}, github.LabelStateInProgress, github.LabelStageImplement},
-		{[]string{"state:blocked", "stage:verify"}, github.LabelStateBlocked, github.LabelStageVerify},
-		{[]string{"state:error", "stage:implement"}, github.LabelStateError, github.LabelStageImplement},
-		{[]string{"state:done", "stage:done"}, github.LabelStateDone, github.LabelStageDone},
-		{[]string{"state:ready", "stage:test"}, github.LabelStateReady, "stage:test"},
-		{[]string{"state:in-progress", "STAGE:E2E-Check2"}, github.LabelStateInProgress, "stage:e2e-check2"},
+		{[]string{"task::ready", "stage::design::pending"}, github.LabelTaskReady, github.LabelStageDesignPending},
+		{[]string{"Task::In-Progress", "STAGE::IMPLEMENT::RUNNING", "priority:p1"}, github.LabelTaskInProgress, github.LabelStageImplementRunning},
+		{[]string{"task::in-progress", "stage::verify::error"}, github.LabelTaskInProgress, github.LabelStageVerifyError},
+		{[]string{"task::in-progress", "stage::implement::waiting"}, github.LabelTaskInProgress, github.LabelStageImplementWaiting},
+		{[]string{"task::done"}, github.LabelTaskDone, ""},
+		{[]string{"task::ready", "stage::test::pending"}, github.LabelTaskReady, "stage::test::pending"},
+		{[]string{"task::in-progress", "STAGE::E2E-Check2::WAITING"}, github.LabelTaskInProgress, "stage::e2e-check2::waiting"},
 	}
 	for _, tc := range validCases {
 		parsed := github.ParsePipelineLabels(tc.labels)
@@ -71,19 +88,21 @@ func TestIssueLabelConstantsAndParsing(t *testing.T) {
 		labels      []string
 		wantErrPart string
 	}{
-		{"missing_state", []string{"stage:design"}, "missing state:*"},
-		{"missing_stage", []string{"state:ready"}, "missing stage:*"},
-		{"conflicting_states", []string{"state:ready", "state:in-progress", "stage:implement"}, "conflicting state:*"},
-		{"conflicting_stages", []string{"state:in-progress", "stage:implement", "stage:verify"}, "conflicting stage:*"},
-		{"conflicting_custom_stages", []string{"state:in-progress", "stage:implement", "stage:test"}, "conflicting stage:*"},
-		{"unknown_state_label", []string{"state:bogus", "stage:design"}, "unknown pipeline label"},
-		{"malformed_empty_stage_label", []string{"state:ready", "stage:"}, "unknown pipeline label"},
-		{"malformed_digit_prefix_stage", []string{"state:ready", "stage:123"}, "unknown pipeline label"},
-		{"malformed_underscore_stage", []string{"state:ready", "stage:qa_check"}, "unknown pipeline label"},
-		{"malformed_dash_prefix_stage", []string{"state:ready", "stage:-qa"}, "unknown pipeline label"},
-		{"done_state_non_done_stage", []string{"state:done", "stage:verify"}, "mismatched terminal"},
-		{"done_state_custom_stage", []string{"state:done", "stage:test"}, "mismatched terminal"},
-		{"non_done_state_done_stage", []string{"state:in-progress", "stage:done"}, "mismatched terminal"},
+		{"missing_task", []string{"stage::design::pending"}, "missing task::*"},
+		{"missing_stage", []string{"task::ready"}, "missing stage::*"},
+		{"conflicting_tasks", []string{"task::ready", "task::in-progress", "stage::implement::pending"}, "conflicting task::*"},
+		{"conflicting_stages", []string{"task::in-progress", "stage::implement::pending", "stage::verify::pending"}, "conflicting stage::*"},
+		{"conflicting_custom_stages", []string{"task::in-progress", "stage::implement::pending", "stage::test::pending"}, "conflicting stage::*"},
+		{"unknown_task_label", []string{"task::bogus", "stage::design::pending"}, "unknown pipeline label"},
+		{"malformed_empty_stage_label", []string{"task::ready", "stage::"}, "unknown pipeline label"},
+		{"malformed_missing_stage_state", []string{"task::ready", "stage::implement"}, "unknown pipeline label"},
+		{"malformed_unknown_stage_state", []string{"task::ready", "stage::implement::bogus"}, "unknown pipeline label"},
+		{"malformed_digit_prefix_stage", []string{"task::ready", "stage::123::pending"}, "unknown pipeline label"},
+		{"malformed_underscore_stage", []string{"task::ready", "stage::qa_check::pending"}, "unknown pipeline label"},
+		{"malformed_dash_prefix_stage", []string{"task::ready", "stage::-qa::pending"}, "unknown pipeline label"},
+		{"reserved_done_stage", []string{"task::in-progress", "stage::done::pending"}, "unknown pipeline label"},
+		{"done_task_with_stage", []string{"task::done", "stage::verify::pending"}, "mismatched terminal"},
+		{"done_task_with_custom_stage", []string{"task::done", "stage::test::error"}, "mismatched terminal"},
 	}
 	for _, tc := range invalidCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -101,60 +120,79 @@ func TestIssueLabelConstantsAndParsing(t *testing.T) {
 func TestIssueLabelPlanTransitionsAndMutualExclusion(t *testing.T) {
 	// 1. Both dimensions updated with conflicting/stray labels removed and non-pipeline labels preserved
 	plan, err := github.PlanIssueLabelTransition(42,
-		[]string{"State:Ready", "state:blocked", "state:legacy", "stage:design", "area:github"},
-		github.LabelStateInProgress, github.LabelStageImplement)
+		[]string{"Task::Ready", "task::legacy", "stage::design::pending", "stage::design::error", "area:github"},
+		github.LabelTaskInProgress, github.LabelStageImplementPending)
 	if err != nil {
 		t.Fatalf("PlanIssueLabelTransition failed: %v", err)
 	}
 	if plan.IsNoop() {
 		t.Fatal("expected non-noop plan")
 	}
-	wantRemove := []string{"State:Ready", "state:blocked", "state:legacy", "stage:design"}
-	wantAdd := []string{"state:in-progress", "stage:implement"}
+	wantRemove := []string{"Task::Ready", "task::legacy", "stage::design::pending", "stage::design::error"}
+	wantAdd := []string{"task::in-progress", "stage::implement::pending"}
 	if !reflect.DeepEqual(plan.Remove, wantRemove) || !reflect.DeepEqual(plan.Add, wantAdd) {
 		t.Fatalf("unexpected plan: remove=%v add=%v", plan.Remove, plan.Add)
 	}
 	wantEditArgs := []string{
 		"issue", "edit", "42",
-		"--remove-label", "State:Ready",
-		"--remove-label", "state:blocked",
-		"--remove-label", "state:legacy",
-		"--remove-label", "stage:design",
-		"--add-label", "state:in-progress",
-		"--add-label", "stage:implement",
+		"--remove-label", "Task::Ready",
+		"--remove-label", "task::legacy",
+		"--remove-label", "stage::design::pending",
+		"--remove-label", "stage::design::error",
+		"--add-label", "task::in-progress",
+		"--add-label", "stage::implement::pending",
 	}
 	if !reflect.DeepEqual(plan.EditArgs(), wantEditArgs) {
 		t.Fatalf("EditArgs() = %v, want %v", plan.EditArgs(), wantEditArgs)
 	}
 
-	// 2. Preserving state dimension (newState == "") touches only stage:*
+	// 2. Preserving task::* dimension (newState == "") touches only stage::*
 	stageOnly, err := github.PlanIssueLabelTransition(42,
-		[]string{"state:blocked", "stage:implement"}, "", github.LabelStageVerify)
+		[]string{"task::in-progress", "stage::implement::running"}, "", github.LabelStageVerifyPending)
 	if err != nil {
 		t.Fatalf("stage-only transition failed: %v", err)
 	}
-	if !reflect.DeepEqual(stageOnly.Remove, []string{"stage:implement"}) ||
-		!reflect.DeepEqual(stageOnly.Add, []string{"stage:verify"}) ||
-		stageOnly.State != github.LabelStateBlocked || stageOnly.Stage != github.LabelStageVerify {
+	if !reflect.DeepEqual(stageOnly.Remove, []string{"stage::implement::running"}) ||
+		!reflect.DeepEqual(stageOnly.Add, []string{"stage::verify::pending"}) ||
+		stageOnly.State != github.LabelTaskInProgress || stageOnly.Stage != github.LabelStageVerifyPending {
 		t.Fatalf("unexpected stage-only plan: %+v", stageOnly)
 	}
 
-	// 3. Preserving stage dimension (newStage == "") touches only state:*
+	// 3. Preserving stage::* dimension (newStage == "") touches only task::*
 	stateOnly, err := github.PlanIssueLabelTransition(42,
-		[]string{"state:ready", "stage:design"}, github.LabelStateBlocked, "")
+		[]string{"task::ready", "stage::design::pending"}, github.LabelTaskInProgress, "")
 	if err != nil {
 		t.Fatalf("state-only transition failed: %v", err)
 	}
-	if !reflect.DeepEqual(stateOnly.Remove, []string{"state:ready"}) ||
-		!reflect.DeepEqual(stateOnly.Add, []string{"state:blocked"}) ||
-		stateOnly.State != github.LabelStateBlocked || stateOnly.Stage != github.LabelStageDesign {
+	if !reflect.DeepEqual(stateOnly.Remove, []string{"task::ready"}) ||
+		!reflect.DeepEqual(stateOnly.Add, []string{"task::in-progress"}) ||
+		stateOnly.State != github.LabelTaskInProgress || stateOnly.Stage != github.LabelStageDesignPending {
 		t.Fatalf("unexpected state-only plan: %+v", stateOnly)
 	}
 
-	// 4. Already at target (case-insensitive) -> idempotent no-op
+	// 4. Setting task::done atomically removes ALL stage::* labels
+	donePlan, err := github.PlanIssueLabelTransition(42,
+		[]string{"task::in-progress", "stage::verify::running", "stage::stray", "area:github"},
+		github.LabelTaskDone, "")
+	if err != nil {
+		t.Fatalf("task::done transition failed: %v", err)
+	}
+	if !reflect.DeepEqual(donePlan.Remove, []string{"task::in-progress", "stage::verify::running", "stage::stray"}) ||
+		!reflect.DeepEqual(donePlan.Add, []string{"task::done"}) ||
+		donePlan.State != github.LabelTaskDone || donePlan.Stage != "" {
+		t.Fatalf("unexpected task::done plan: %+v", donePlan)
+	}
+	if _, err := github.PlanIssueLabelTransition(42, []string{"task::in-progress", "stage::verify::running"}, github.LabelTaskDone, github.LabelStageVerifyPending); err == nil {
+		t.Fatal("expected error when pairing task::done with a stage::* label")
+	}
+	if _, err := github.PlanIssueLabelTransition(42, []string{"task::done"}, "", github.LabelStageVerifyError); err == nil {
+		t.Fatal("expected error when adding a stage::* label while task::done is preserved")
+	}
+
+	// 5. Already at target (case-insensitive) -> idempotent no-op
 	noopPlan, err := github.PlanIssueLabelTransition(42,
-		[]string{"State:In-Progress", "STAGE:VERIFY", "bug"},
-		github.LabelStateInProgress, github.LabelStageVerify)
+		[]string{"Task::In-Progress", "STAGE::VERIFY::PENDING", "bug"},
+		github.LabelTaskInProgress, github.LabelStageVerifyPending)
 	if err != nil {
 		t.Fatalf("noop plan failed: %v", err)
 	}
@@ -162,28 +200,28 @@ func TestIssueLabelPlanTransitionsAndMutualExclusion(t *testing.T) {
 		t.Fatalf("expected noop plan, got %+v", noopPlan)
 	}
 
-	// 5. Custom valid stage:* labels supported with mutual exclusion
+	// 6. Custom valid stage::<name>::<state> labels supported with mutual exclusion
 	customPlan, err := github.PlanIssueLabelTransition(42,
-		[]string{"state:in-progress", "stage:implement", "bug"},
-		"", "STAGE:QA-Test")
+		[]string{"task::in-progress", "stage::implement::running", "bug"},
+		"", "STAGE::QA-Test::WAITING")
 	if err != nil {
 		t.Fatalf("custom stage transition failed: %v", err)
 	}
-	if !reflect.DeepEqual(customPlan.Remove, []string{"stage:implement"}) ||
-		!reflect.DeepEqual(customPlan.Add, []string{"stage:qa-test"}) ||
-		customPlan.Stage != "stage:qa-test" {
+	if !reflect.DeepEqual(customPlan.Remove, []string{"stage::implement::running"}) ||
+		!reflect.DeepEqual(customPlan.Add, []string{"stage::qa-test::waiting"}) ||
+		customPlan.Stage != "stage::qa-test::waiting" {
 		t.Fatalf("unexpected custom stage plan: %+v", customPlan)
 	}
-	spec, ok := github.PipelineLabelSpec("stage:qa-test")
-	if !ok || spec.Name != "stage:qa-test" || spec.Color == "" || spec.Description != "Andon pipeline stage: Qa Test" {
+	spec, ok := github.PipelineLabelSpec("stage::qa-test::waiting")
+	if !ok || spec.Name != "stage::qa-test::waiting" || spec.Color == "" || spec.Description != "Andon pipeline stage Qa Test (waiting)" {
 		t.Fatalf("unexpected synthesized LabelSpec for custom stage: (%+v, %v)", spec, ok)
 	}
 
-	// 6. Invalid state or malformed stage rejected
-	if _, err := github.PlanIssueLabelTransition(42, nil, "state:unknown", ""); err == nil {
-		t.Fatal("expected invalid state label to return error")
+	// 7. Invalid task or malformed stage rejected
+	if _, err := github.PlanIssueLabelTransition(42, nil, "task::unknown", ""); err == nil {
+		t.Fatal("expected invalid task label to return error")
 	}
-	for _, badStage := range []string{"stage:", "stage:123", "stage:bad_name", "stage:-lead", "notastage"} {
+	for _, badStage := range []string{"stage::", "stage::123::pending", "stage::bad_name::pending", "stage::-lead::pending", "stage::done::pending", "stage::implement::bogus", "stage::implement", "notastage"} {
 		if _, err := github.PlanIssueLabelTransition(42, nil, "", badStage); err == nil {
 			t.Fatalf("expected malformed stage label %q to return error", badStage)
 		}
@@ -194,7 +232,7 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 	_, cfg := setupTestRepo(t)
 
 	var calls []string
-	currentLabelsJSON := `[{"name":"state:ready"},{"name":"stage:design"},{"name":"priority:p1"}]`
+	currentLabelsJSON := `[{"name":"task::ready"},{"name":"stage::design::pending"},{"name":"priority:p1"}]`
 	failLabelCreate := false
 	missingLabelOnce := false
 	editErr := error(nil)
@@ -214,7 +252,7 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 			case "issue edit":
 				if missingLabelOnce {
 					missingLabelOnce = false
-					return "", "could not add label: 'stage:qa-check' not found", errors.New("command gh issue edit failed: could not add label: 'stage:qa-check' not found")
+					return "", "could not add label: 'stage::qa-check::pending' not found", errors.New("command gh issue edit failed: could not add label: 'stage::qa-check::pending' not found")
 				}
 				if editErr != nil {
 					return "", editErr.Error(), editErr
@@ -227,11 +265,11 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 	defer restore()
 
 	// 1. Optimistic happy path: single gh issue edit with zero gh label create calls
-	plan, err := github.SetIssueLabels(context.Background(), cfg, 42, github.LabelStateInProgress, github.LabelStageImplement)
+	plan, err := github.SetIssueLabels(context.Background(), cfg, 42, github.LabelTaskInProgress, github.LabelStageImplementPending)
 	if err != nil {
 		t.Fatalf("SetIssueLabels failed: %v", err)
 	}
-	if plan.IsNoop() || plan.State != github.LabelStateInProgress || plan.Stage != github.LabelStageImplement {
+	if plan.IsNoop() || plan.State != github.LabelTaskInProgress || plan.Stage != github.LabelStageImplementPending {
 		t.Fatalf("unexpected transition plan: %+v", plan)
 	}
 	if len(calls) != 2 {
@@ -240,15 +278,15 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 	if !strings.HasPrefix(calls[0], "gh issue view 42 ") {
 		t.Fatalf("call[0] should view issue labels, got: %s", calls[0])
 	}
-	wantEdit := "gh issue edit 42 --remove-label state:ready --remove-label stage:design --add-label state:in-progress --add-label stage:implement"
+	wantEdit := "gh issue edit 42 --remove-label task::ready --remove-label stage::design::pending --add-label task::in-progress --add-label stage::implement::pending"
 	if calls[1] != wantEdit {
 		t.Fatalf("edit call = %q, want %q", calls[1], wantEdit)
 	}
 
 	// 2. Idempotent call when already at target -> only issue view, zero writes
 	calls = nil
-	currentLabelsJSON = `[{"name":"state:in-progress"},{"name":"stage:implement"}]`
-	plan, err = github.SetIssueLabels(context.Background(), cfg, 42, github.LabelStateInProgress, github.LabelStageImplement)
+	currentLabelsJSON = `[{"name":"task::in-progress"},{"name":"stage::implement::pending"}]`
+	plan, err = github.SetIssueLabels(context.Background(), cfg, 42, github.LabelTaskInProgress, github.LabelStageImplementPending)
 	if err != nil {
 		t.Fatalf("idempotent SetIssueLabels failed: %v", err)
 	}
@@ -261,14 +299,14 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 
 	// 3. Single-dimension optimistic mutation skips label create and leaves other dimension intact
 	calls = nil
-	plan, err = github.SetIssueLabels(context.Background(), cfg, 42, "", github.LabelStageVerify)
+	plan, err = github.SetIssueLabels(context.Background(), cfg, 42, "", github.LabelStageVerifyPending)
 	if err != nil {
 		t.Fatalf("single-dimension SetIssueLabels failed: %v", err)
 	}
 	if len(calls) != 2 {
 		t.Fatalf("expected 2 gh calls (view, 1x edit) on optimistic happy path, got %d: %v", len(calls), calls)
 	}
-	if calls[1] != "gh issue edit 42 --remove-label stage:implement --add-label stage:verify" {
+	if calls[1] != "gh issue edit 42 --remove-label stage::implement::pending --add-label stage::verify::pending" {
 		t.Fatalf("unexpected edit call: %s", calls[1])
 	}
 
@@ -277,10 +315,10 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 	if noop, err := github.SetIssueLabels(context.Background(), cfg, 42, "", ""); err != nil || !noop.IsNoop() {
 		t.Fatalf("expected empty transition noop, got (%+v, %v)", noop, err)
 	}
-	if _, err := github.SetIssueLabels(context.Background(), cfg, 42, "state:bogus", ""); err == nil {
-		t.Fatal("expected error for invalid state label")
+	if _, err := github.SetIssueLabels(context.Background(), cfg, 42, "task::bogus", ""); err == nil {
+		t.Fatal("expected error for invalid task label")
 	}
-	if _, err := github.SetIssueLabels(context.Background(), cfg, 0, github.LabelStateReady, ""); err == nil {
+	if _, err := github.SetIssueLabels(context.Background(), cfg, 0, github.LabelTaskReady, ""); err == nil {
 		t.Fatal("expected error for non-positive issue number")
 	}
 	if len(calls) != 0 {
@@ -290,16 +328,16 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 	// 5. Missing-label recovery path: initial edit fails with label not found -> creates missing canonical label -> retries edit once
 	calls = nil
 	missingLabelOnce = true
-	currentLabelsJSON = `[{"name":"state:in-progress"},{"name":"stage:implement"}]`
-	plan, err = github.SetIssueLabels(context.Background(), cfg, 42, "", "stage:qa-check")
+	currentLabelsJSON = `[{"name":"task::in-progress"},{"name":"stage::implement::pending"}]`
+	plan, err = github.SetIssueLabels(context.Background(), cfg, 42, "", "stage::qa-check::pending")
 	if err != nil {
 		t.Fatalf("custom stage recovery SetIssueLabels failed: %v", err)
 	}
 	if len(calls) != 4 ||
 		!strings.HasPrefix(calls[0], "gh issue view 42 ") ||
-		calls[1] != "gh issue edit 42 --remove-label stage:implement --add-label stage:qa-check" ||
-		!strings.Contains(calls[2], "gh label create stage:qa-check --force") ||
-		calls[3] != "gh issue edit 42 --remove-label stage:implement --add-label stage:qa-check" {
+		calls[1] != "gh issue edit 42 --remove-label stage::implement::pending --add-label stage::qa-check::pending" ||
+		!strings.Contains(calls[2], "gh label create stage::qa-check::pending --force") ||
+		calls[3] != "gh issue edit 42 --remove-label stage::implement::pending --add-label stage::qa-check::pending" {
 		t.Fatalf("unexpected gh calls for missing-label recovery: %v (plan=%+v)", calls, plan)
 	}
 
@@ -307,8 +345,8 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 	calls = nil
 	missingLabelOnce = true
 	failLabelCreate = true
-	currentLabelsJSON = `[{"name":"state:in-progress"},{"name":"stage:verify"}]`
-	if _, err := github.SetIssueLabels(context.Background(), cfg, 42, github.LabelStateDone, github.LabelStageDone); err == nil {
+	currentLabelsJSON = `[{"name":"task::in-progress"},{"name":"stage::verify::running"}]`
+	if _, err := github.SetIssueLabels(context.Background(), cfg, 42, github.LabelTaskDone, ""); err == nil {
 		t.Fatal("expected error when gh label create fails during recovery")
 	}
 	editCount := 0
@@ -326,7 +364,7 @@ func TestIssueLabelSetIssueLabelsAtomicAndIdempotent(t *testing.T) {
 	missingLabelOnce = false
 	failLabelCreate = false
 	editErr = errors.New("GraphQL: Could not resolve to an Issue with the number of 42.")
-	if _, err := github.SetIssueLabels(context.Background(), cfg, 42, github.LabelStateDone, github.LabelStageDone); err == nil {
+	if _, err := github.SetIssueLabels(context.Background(), cfg, 42, github.LabelTaskDone, ""); err == nil {
 		t.Fatal("expected error when issue edit fails with non-label error")
 	}
 	if len(calls) != 2 {

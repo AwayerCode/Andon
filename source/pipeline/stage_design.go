@@ -8,7 +8,7 @@ import (
 	"github.com/AwayerCode/Andon/source/task"
 )
 
-// DesignStage implements the built-in read-only Design stage (`stage:design`).
+// DesignStage implements the built-in read-only Design stage (`stage::design::*`).
 type DesignStage struct{}
 
 // Name returns StageDesign.
@@ -20,21 +20,22 @@ func (DesignStage) Title() string { return "Design" }
 // WritesCode returns false because Design never writes code commits.
 func (DesignStage) WritesCode() bool { return false }
 
-// Evaluate validates stage:design consistency and classifies design work.
+// Evaluate validates stage::design::* consistency and classifies design work.
 func (DesignStage) Evaluate(in StageEvalInput) StageEvalResult {
 	if len(in.LinkedPRs) > 0 {
 		return StageEvalResult{
-			BlockReason: fmt.Sprintf("stage:design inconsistent: %d open PR(s) linked to Issue #%d", len(in.LinkedPRs), in.Issue.Number),
+			BlockReason: fmt.Sprintf("stage::design inconsistent: %d open PR(s) linked to Issue #%d", len(in.LinkedPRs), in.Issue.Number),
 		}
 	}
 	if in.IssueContractErr == nil {
 		return StageEvalResult{
-			BlockReason: "stage:design inconsistent: Issue already has a valid YAML contract",
+			BlockReason: "stage::design inconsistent: Issue already has a valid YAML contract",
 		}
 	}
 	return StageEvalResult{
 		WorkKind:    WorkDesign,
 		SubPriority: 0,
+		StageState:  StagePending,
 		Detail:      "ready for design",
 	}
 }
@@ -60,16 +61,13 @@ func (DesignStage) Execute(ctx context.Context, req StageExecRequest) error {
 	return runAgentProcess(ctx, req.Config.RepoRoot, WorkDesign, req.Agent, prompt, logs)
 }
 
-// Verify checks post-exit facts to confirm Design converged a valid YAML contract or explicit block.
+// Verify checks post-exit facts to confirm Design converged a valid YAML contract or explicit stage::design::error.
 func (DesignStage) Verify(in StageVerifyInput) StageOutcome {
 	if !in.Found {
 		return StageOutcome{Action: OutcomeNone}
 	}
-	if in.PostTask.State == StateBlocked {
-		return StageOutcome{Action: OutcomeNone, Reason: "design explicitly marked state:blocked"}
-	}
-	if in.PostTask.State == StateError {
-		return StageOutcome{Action: OutcomeNone}
+	if in.PostTask.StageState == StageError && in.PostTask.PendingAction == PendingActionNone {
+		return StageOutcome{Action: OutcomeNone, Reason: "design explicitly marked stage::design::error"}
 	}
 	nextStage := in.NextStage
 	if nextStage == "" {
@@ -79,7 +77,7 @@ func (DesignStage) Verify(in StageVerifyInput) StageOutcome {
 	if in.PostTask.Stage == nextStage && in.PostTask.IsConsistent() {
 		return StageOutcome{Action: OutcomeNone}
 	}
-	// Deliverable produced valid YAML contract while Issue still carries stage:design.
+	// Deliverable produced valid YAML contract while Issue still carries stage::design::*.
 	if in.PostTask.Stage == StageDesign && in.PostTask.OpenPRCount == 0 &&
 		strings.Contains(in.PostTask.BlockReason, "valid YAML contract") {
 		return StageOutcome{
@@ -89,7 +87,7 @@ func (DesignStage) Verify(in StageVerifyInput) StageOutcome {
 	}
 	reason := in.PostTask.BlockReason
 	if reason == "" {
-		reason = "design exited 0 without producing a valid YAML contract or state:blocked"
+		reason = "design exited 0 without producing a valid YAML contract or stage::design::error"
 	}
 	return StageOutcome{Action: OutcomeError, Reason: reason}
 }

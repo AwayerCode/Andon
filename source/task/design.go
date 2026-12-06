@@ -97,7 +97,7 @@ func prepareDesignPacket(ctx context.Context, cfg *shared.Config, issueNum int) 
 		"- Before taking any action, read `AGENTS.md` at the repository root and inspect the current Issue snapshot inlined below (no need to re-run `gh issue view` at startup).",
 		"- **Read-only workspace boundary**: Stay strictly read-only on repository files and git branches — never modify or create files inside the repository, never switch branches, and never open PRs or post PR reviews. Gather factual evidence directly from source code, tests, and config files.",
 		fmt.Sprintf("- **Required outcome**: Converge the Issue into a self-contained four-section specification with a valid top-level YAML contract and write it back via `andon issue update %d --body-file <tmp-path>` (write temporary body files outside the repository such as under `/tmp`, or pipe via `--body-file -`).", iss.Number),
-		fmt.Sprintf("- **Ambiguity / conflict escalation**: If requirements are ambiguous, underspecified, or contradict existing code or invariants, do not guess — leave a clear comment explaining the blocker and mark the issue blocked via `gh issue edit %d --add-label state:blocked` (removing any conflicting `state:*` label if present).", iss.Number),
+		fmt.Sprintf("- **Ambiguity / conflict escalation**: If requirements are ambiguous, underspecified, or contradict existing code or invariants, do not guess — leave a clear comment explaining the blocker and mark the stage as error via `gh issue edit %d --add-label stage::design::error --remove-label stage::design::running` (removing any conflicting `stage::design::*` label if present, while preserving `task::*`).", iss.Number),
 		"",
 		"## Current Issue Snapshot",
 		"",

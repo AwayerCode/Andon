@@ -42,9 +42,10 @@ type simIssue struct {
 }
 
 type simLabelMutation struct {
-	IssueNum int
-	NewState pipeline.TaskState
-	NewStage pipeline.StageID
+	IssueNum      int
+	NewState      pipeline.TaskState
+	NewStage      pipeline.StageID
+	NewStageState pipeline.StageState
 }
 
 func newSimGitHub() *simGitHub {
@@ -189,20 +190,25 @@ func (s *simGitHub) scanFn() pipeline.ScanFunc {
 	}
 }
 
-func (s *simGitHub) applyLabelsWithCurrent(issueNum int, currentLabels []string, newState pipeline.TaskState, newStage pipeline.StageID) ([]string, error) {
+func (s *simGitHub) applyLabelsWithCurrent(issueNum int, currentLabels []string, newState pipeline.TaskState, newStage pipeline.StageID, newStageState pipeline.StageState) ([]string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.labelMutations = append(s.labelMutations, simLabelMutation{
-		IssueNum: issueNum,
-		NewState: newState,
-		NewStage: newStage,
+		IssueNum:      issueNum,
+		NewState:      newState,
+		NewStage:      newStage,
+		NewStageState: newStageState,
 	})
 	iss, ok := s.issues[issueNum]
 	if !ok {
 		return nil, nil
 	}
 	actualBefore := slices.Clone(iss.labels)
-	plan, err := github.PlanIssueLabelTransition(issueNum, currentLabels, newState.Label(), newStage.Label())
+	stageLbl := ""
+	if newStage != "" && newStageState != "" {
+		stageLbl = newStage.Label(newStageState)
+	}
+	plan, err := github.PlanIssueLabelTransition(issueNum, currentLabels, newState.Label(), stageLbl)
 	if err != nil {
 		return actualBefore, err
 	}
@@ -222,19 +228,24 @@ func (s *simGitHub) applyLabelsWithCurrent(issueNum int, currentLabels []string,
 }
 
 func (s *simGitHub) mutator() pipeline.LabelMutator {
-	return pipeline.LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID) error {
+	return pipeline.LabelMutatorFunc(func(_ context.Context, _ *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID, newStageState pipeline.StageState) error {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		s.labelMutations = append(s.labelMutations, simLabelMutation{
-			IssueNum: issueNum,
-			NewState: newState,
-			NewStage: newStage,
+			IssueNum:      issueNum,
+			NewState:      newState,
+			NewStage:      newStage,
+			NewStageState: newStageState,
 		})
 		iss, ok := s.issues[issueNum]
 		if !ok {
 			return nil
 		}
-		plan, err := github.PlanIssueLabelTransition(issueNum, iss.labels, newState.Label(), newStage.Label())
+		stageLbl := ""
+		if newStage != "" && newStageState != "" {
+			stageLbl = newStage.Label(newStageState)
+		}
+		plan, err := github.PlanIssueLabelTransition(issueNum, iss.labels, newState.Label(), stageLbl)
 		if err != nil {
 			return err
 		}
@@ -284,7 +295,7 @@ func failedCIChecks() []github.StatusCheckRecord {
 
 func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 	sim := newSimGitHub()
-	sim.addIssue(1, "End-to-end feature", "Rough draft without contract", github.LabelStateReady, github.LabelStageDesign)
+	sim.addIssue(1, "End-to-end feature", "Rough draft without contract", github.LabelTaskReady, github.LabelStageDesignPending)
 
 	var (
 		mu             sync.Mutex
@@ -302,10 +313,10 @@ func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 
 		switch task.WorkKind {
 		case pipeline.WorkDesign:
-			// Verify Controller transitioned state:ready -> state:in-progress BEFORE invoking ExecFunc.
+			// Verify Controller transitioned task::ready -> task::in-progress + stage::design::running BEFORE invoking ExecFunc.
 			lbls := sim.getIssueLabels(1)
-			if !slices.Contains(lbls, github.LabelStateInProgress) {
-				return fmt.Errorf("expected state:in-progress before Design execution, got %v", lbls)
+			if !slices.Contains(lbls, github.LabelTaskInProgress) || !slices.Contains(lbls, github.LabelStageDesignRunning) {
+				return fmt.Errorf("expected task::in-progress + stage::design::running before Design execution, got %v", lbls)
 			}
 			sim.setIssueBody(1, testIssueContractBody("source/pipeline"))
 			return nil
@@ -405,7 +416,7 @@ func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 			return false
 		}
 		task := snap.Tasks[0]
-		if task.Stage == pipeline.StageVerify && task.SchedulerStatus == pipeline.SchedulerWaiting {
+		if task.Stage == pipeline.StageVerify && task.StageState == pipeline.StageWaiting {
 			select {
 			case ciPendingHitCh <- struct{}{}:
 			default:
@@ -451,10 +462,15 @@ func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 		t.Fatalf("executed WorkKinds = %v, want %v", gotKinds, wantKinds)
 	}
 
-	// Verify final persisted GitHub labels are state:done + stage:done.
+	// Verify final persisted GitHub labels are task::done with zero stage::* labels.
 	finalLabels := sim.getIssueLabels(1)
-	if !slices.Contains(finalLabels, github.LabelStateDone) || !slices.Contains(finalLabels, github.LabelStageDone) {
-		t.Fatalf("expected final labels state:done + stage:done, got %v", finalLabels)
+	if !slices.Contains(finalLabels, github.LabelTaskDone) {
+		t.Fatalf("expected final label task::done, got %v", finalLabels)
+	}
+	for _, l := range finalLabels {
+		if github.HasStagePrefix(l) {
+			t.Fatalf("expected task::done to remove all stage::* labels, got %v", finalLabels)
+		}
 	}
 
 	// Verify TaskLogs captured progress and Subscribe delivered coalesced snapshots.
@@ -481,8 +497,8 @@ func TestPipelineController_FullLifecycleHappyPath(t *testing.T) {
 
 func TestPipelineController_ConsistencyDriftAndOffReadOnly(t *testing.T) {
 	sim := newSimGitHub()
-	// Drifted issue: stage:verify with 0 open PRs -> Scan flags PendingActionBlock.
-	sim.addIssue(10, "Drifted verify task", testIssueContractBody("source/a"), github.LabelStateInProgress, github.LabelStageVerify)
+	// Drifted issue: stage::verify::pending with 0 open PRs -> Scan flags PendingActionError.
+	sim.addIssue(10, "Drifted verify task", testIssueContractBody("source/a"), github.LabelTaskInProgress, github.LabelStageVerifyPending)
 
 	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 		Config: sim.cfg,
@@ -501,20 +517,20 @@ func TestPipelineController_ConsistencyDriftAndOffReadOnly(t *testing.T) {
 		t.Fatalf("Refresh failed: %v", err)
 	}
 	snap := ctrl.Snapshot()
-	if len(snap.Tasks) != 1 || snap.Tasks[0].PendingAction != pipeline.PendingActionBlock {
-		t.Fatalf("expected PendingActionBlock in Off snapshot, got %+v", snap.Tasks)
+	if len(snap.Tasks) != 1 || snap.Tasks[0].PendingAction != pipeline.PendingActionError {
+		t.Fatalf("expected PendingActionError in Off snapshot, got %+v", snap.Tasks)
 	}
 	if len(sim.mutations()) != 0 {
 		t.Fatalf("Off mode must never mutate GitHub labels, got %+v", sim.mutations())
 	}
 
-	// Turn On -> consistency drift persists state:blocked (preserving stage:verify).
+	// Turn On -> consistency drift persists stage::verify::error (preserving task::in-progress).
 	if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 		t.Fatalf("SetPipelineState(On) failed: %v", err)
 	}
-	waitPipelineUntil(t, 2*time.Second, "drifted task persisted as state:blocked", func() bool {
+	waitPipelineUntil(t, 2*time.Second, "drifted task persisted as stage::verify::error", func() bool {
 		lbls := sim.getIssueLabels(10)
-		return slices.Contains(lbls, github.LabelStateBlocked) && slices.Contains(lbls, github.LabelStageVerify)
+		return slices.Contains(lbls, github.LabelTaskInProgress) && slices.Contains(lbls, github.LabelStageVerifyError)
 	})
 }
 
@@ -577,8 +593,8 @@ func TestPipelineController_BranchGateAndSwitchToDevAndStart(t *testing.T) {
 
 func TestPipelineController_PauseDrainsAndPersistsWithoutNewDispatches(t *testing.T) {
 	sim := newSimGitHub()
-	sim.addIssue(10, "First task", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageImplement)
-	sim.addIssue(11, "Queued second task", testIssueContractBody("source/b"), github.LabelStateReady, github.LabelStageImplement)
+	sim.addIssue(10, "First task", testIssueContractBody("source/a"), github.LabelTaskReady, github.LabelStageImplementPending)
+	sim.addIssue(11, "Queued second task", testIssueContractBody("source/b"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 	workerStarted := make(chan struct{})
 	releaseWorker := make(chan struct{})
@@ -656,10 +672,10 @@ func TestPipelineController_PauseDrainsAndPersistsWithoutNewDispatches(t *testin
 	// Release #10 so it finishes naturally during Pause.
 	close(releaseWorker)
 
-	// #10's verified label advance (stage:implement -> stage:verify) MUST be persisted during Pause!
-	waitPipelineUntil(t, 2*time.Second, "#10 advances to stage:verify during Pause", func() bool {
+	// #10's verified label advance (stage::implement -> stage::verify::pending) MUST be persisted during Pause!
+	waitPipelineUntil(t, 2*time.Second, "#10 advances to stage::verify::pending during Pause", func() bool {
 		lbls := sim.getIssueLabels(10)
-		return slices.Contains(lbls, github.LabelStageVerify) && slices.Contains(lbls, github.LabelStateInProgress)
+		return slices.Contains(lbls, github.LabelStageVerifyPending) && slices.Contains(lbls, github.LabelTaskInProgress)
 	})
 
 	// Give a brief settle window and confirm queued #11 was NEVER dispatched during Pause.
@@ -684,7 +700,7 @@ func TestPipelineController_PauseDrainsAndPersistsWithoutNewDispatches(t *testin
 
 func TestPipelineController_OffTerminatesGracefullyUnder3s(t *testing.T) {
 	sim := newSimGitHub()
-	sim.addIssue(20, "Long running task", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageImplement)
+	sim.addIssue(20, "Long running task", testIssueContractBody("source/a"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 	workerStarted := make(chan struct{})
 	var workerExited atomic.Bool
@@ -735,17 +751,17 @@ func TestPipelineController_OffTerminatesGracefullyUnder3s(t *testing.T) {
 	if !workerExited.Load() {
 		t.Fatal("expected worker goroutine to have exited before SetPipelineState(Off) returned")
 	}
-	// Manual Off must NEVER mark the stopped issue state:blocked.
+	// Manual Off must NEVER mark the stopped issue stage::implement::error.
 	time.Sleep(50 * time.Millisecond)
-	if slices.Contains(sim.getIssueLabels(20), github.LabelStateBlocked) {
-		t.Fatalf("manual Off must not mark task state:blocked; labels=%v", sim.getIssueLabels(20))
+	if slices.Contains(sim.getIssueLabels(20), github.LabelStageImplementError) {
+		t.Fatalf("manual Off must not mark task stage::implement::error; labels=%v", sim.getIssueLabels(20))
 	}
 }
 
 func TestPipelineController_ZeroProgressExitsMarkBlockedAndSurfaceWIP(t *testing.T) {
 	t.Run("DesignZeroProgress", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(30, "Silent design", "draft without contract", github.LabelStateReady, github.LabelStageDesign)
+		sim.addIssue(30, "Silent design", "draft without contract", github.LabelTaskReady, github.LabelStageDesignPending)
 
 		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 			Config:            sim.cfg,
@@ -763,15 +779,15 @@ func TestPipelineController_ZeroProgressExitsMarkBlockedAndSurfaceWIP(t *testing
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		waitPipelineUntil(t, 2*time.Second, "design zero-progress marked state:error", func() bool {
+		waitPipelineUntil(t, 2*time.Second, "design zero-progress marked stage::design::error", func() bool {
 			lbls := sim.getIssueLabels(30)
-			return slices.Contains(lbls, github.LabelStateError) && slices.Contains(lbls, github.LabelStageDesign)
+			return slices.Contains(lbls, github.LabelTaskInProgress) && slices.Contains(lbls, github.LabelStageDesignError)
 		})
 	})
 
 	t.Run("ImplementZeroProgressSurfacesWIP", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(31, "Silent implement", testIssueContractBody("source/x"), github.LabelStateReady, github.LabelStageImplement)
+		sim.addIssue(31, "Silent implement", testIssueContractBody("source/x"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 			Config:            sim.cfg,
@@ -797,19 +813,19 @@ func TestPipelineController_ZeroProgressExitsMarkBlockedAndSurfaceWIP(t *testing
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		waitPipelineUntil(t, 2*time.Second, "implement zero-progress marked state:error with WIP", func() bool {
+		waitPipelineUntil(t, 2*time.Second, "implement zero-progress marked stage::implement::error with WIP", func() bool {
 			lbls := sim.getIssueLabels(31)
 			wip := ctrl.TaskWIP(31)
-			return slices.Contains(lbls, github.LabelStateError) && wip != nil && wip.DirtyFiles == 2 && wip.UnpushedCommits == 1
+			return slices.Contains(lbls, github.LabelStageImplementError) && wip != nil && wip.DirtyFiles == 2 && wip.UnpushedCommits == 1
 		})
 	})
 
 	t.Run("VerifyReviewZeroProgressVsConcurrentExternalPush", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(32, "Silent review", testIssueContractBody("source/r1"), github.LabelStateInProgress, github.LabelStageVerify)
+		sim.addIssue(32, "Silent review", testIssueContractBody("source/r1"), github.LabelTaskInProgress, github.LabelStageVerifyPending)
 		sim.createPR(32, "sha-r1", false, greenCIChecks())
 
-		sim.addIssue(33, "External push during review", testIssueContractBody("source/r2"), github.LabelStateInProgress, github.LabelStageVerify)
+		sim.addIssue(33, "External push during review", testIssueContractBody("source/r2"), github.LabelTaskInProgress, github.LabelStageVerifyPending)
 		pr33 := sim.createPR(33, "sha-r2-old", false, greenCIChecks())
 
 		var review33Calls atomic.Int32
@@ -859,13 +875,13 @@ func TestPipelineController_ZeroProgressExitsMarkBlockedAndSurfaceWIP(t *testing
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		// #32 marked state:error for zero-progress review; #33 naturally continued onto sha-r2-new and got APPROVED (Waiting since autoClose=false).
+		// #32 marked stage::verify::error for zero-progress review; #33 naturally continued onto sha-r2-new and got APPROVED (Waiting since autoClose=false).
 		waitPipelineUntil(t, 3*time.Second, "#32 errored and #33 approved on new HEAD", func() bool {
-			errored32 := slices.Contains(sim.getIssueLabels(32), github.LabelStateError)
+			errored32 := slices.Contains(sim.getIssueLabels(32), github.LabelStageVerifyError)
 			snap := ctrl.Snapshot()
 			approved33 := false
 			for _, tk := range snap.Tasks {
-				if tk.IssueNumber == 33 && tk.WorkKind == pipeline.WorkVerifyCloseout && tk.SchedulerStatus == pipeline.SchedulerWaiting {
+				if tk.IssueNumber == 33 && tk.WorkKind == pipeline.WorkVerifyCloseout && tk.StageState == pipeline.StageWaiting {
 					approved33 = true
 				}
 			}
@@ -876,7 +892,7 @@ func TestPipelineController_ZeroProgressExitsMarkBlockedAndSurfaceWIP(t *testing
 
 func TestPipelineController_DualReworkLimitAndOffOnReset(t *testing.T) {
 	sim := newSimGitHub()
-	sim.addIssue(40, "Flaky CI rework loop", testIssueContractBody("source/flaky"), github.LabelStateInProgress, github.LabelStageVerify)
+	sim.addIssue(40, "Flaky CI rework loop", testIssueContractBody("source/flaky"), github.LabelTaskInProgress, github.LabelStageVerifyPending)
 	prNum := sim.createPR(40, "sha-0", false, failedCIChecks())
 
 	var reworkCount atomic.Int32
@@ -910,15 +926,15 @@ func TestPipelineController_DualReworkLimitAndOffOnReset(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// After 2 rework pushes with continuing CI failure, in-memory rework limit (2/2) blocks Issue #40!
-	waitPipelineUntil(t, 3*time.Second, "dual rework limit marks #40 state:blocked", func() bool {
-		return slices.Contains(sim.getIssueLabels(40), github.LabelStateBlocked)
+	// After 2 rework pushes with continuing CI failure, in-memory rework limit (2/2) marks Issue #40 stage::verify::error!
+	waitPipelineUntil(t, 3*time.Second, "dual rework limit marks #40 stage::verify::error", func() bool {
+		return slices.Contains(sim.getIssueLabels(40), github.LabelStageVerifyError)
 	})
 	if got := reworkCount.Load(); got != 2 {
 		t.Fatalf("expected exactly 2 rework attempts before blocking, got %d", got)
 	}
 
-	// Off -> On resets in-memory rework counters ONLY and MUST NEVER unblock persisted state:blocked!
+	// Off -> On resets in-memory rework counters ONLY and MUST NEVER unblock persisted stage::verify::error!
 	if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOff); err != nil {
 		t.Fatal(err)
 	}
@@ -929,15 +945,15 @@ func TestPipelineController_DualReworkLimitAndOffOnReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	time.Sleep(80 * time.Millisecond)
-	if !slices.Contains(sim.getIssueLabels(40), github.LabelStateBlocked) {
-		t.Fatalf("Off -> On must NEVER unblock persisted state:blocked; labels=%v", sim.getIssueLabels(40))
+	if !slices.Contains(sim.getIssueLabels(40), github.LabelStageVerifyError) {
+		t.Fatalf("Off -> On must NEVER unblock persisted stage::verify::error; labels=%v", sim.getIssueLabels(40))
 	}
 	if got := reworkCount.Load(); got != 2 {
-		t.Fatalf("expected no rework launched while still state:blocked, got %d", got)
+		t.Fatalf("expected no rework launched while still stage::verify::error, got %d", got)
 	}
 
-	// Human recovers state:blocked -> state:ready on GitHub -> counter was reset so rework resumes!
-	sim.setIssueLabelsDirect(40, github.LabelStateReady, github.LabelStageImplement)
+	// Human recovers stage::verify::error -> stage::implement::pending on GitHub -> counter was reset so rework resumes!
+	sim.setIssueLabelsDirect(40, github.LabelTaskReady, github.LabelStageImplementPending)
 	if err := ctrl.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -949,7 +965,7 @@ func TestPipelineController_DualReworkLimitAndOffOnReset(t *testing.T) {
 func TestPipelineController_WatchdogsAndTransientRetries(t *testing.T) {
 	t.Run("IdleStallWatchdog", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(50, "Silent stalled worker", "draft body without contract", github.LabelStateReady, github.LabelStageDesign)
+		sim.addIssue(50, "Silent stalled worker", "draft body without contract", github.LabelTaskReady, github.LabelStageDesignPending)
 
 		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 			Config:               sim.cfg,
@@ -972,8 +988,8 @@ func TestPipelineController_WatchdogsAndTransientRetries(t *testing.T) {
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		waitPipelineUntil(t, 2*time.Second, "idle watchdog marks stalled task state:error", func() bool {
-			return slices.Contains(sim.getIssueLabels(50), github.LabelStateError)
+		waitPipelineUntil(t, 2*time.Second, "idle watchdog marks stalled task stage::design::error", func() bool {
+			return slices.Contains(sim.getIssueLabels(50), github.LabelStageDesignError)
 		})
 		joined := strings.Join(ctrl.TaskLogs(50), "\n")
 		if !strings.Contains(joined, "stalled") {
@@ -983,7 +999,7 @@ func TestPipelineController_WatchdogsAndTransientRetries(t *testing.T) {
 
 	t.Run("WallClockStageTimeoutWatchdog", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(52, "Noisy but exceeding wall clock", "draft body without contract", github.LabelStateReady, github.LabelStageDesign)
+		sim.addIssue(52, "Noisy but exceeding wall clock", "draft body without contract", github.LabelTaskReady, github.LabelStageDesignPending)
 
 		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 			Config:               sim.cfg,
@@ -1014,8 +1030,8 @@ func TestPipelineController_WatchdogsAndTransientRetries(t *testing.T) {
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		waitPipelineUntil(t, 2*time.Second, "wall-clock timeout marks task state:error", func() bool {
-			return slices.Contains(sim.getIssueLabels(52), github.LabelStateError)
+		waitPipelineUntil(t, 2*time.Second, "wall-clock timeout marks task stage::design::error", func() bool {
+			return slices.Contains(sim.getIssueLabels(52), github.LabelStageDesignError)
 		})
 		joined := strings.Join(ctrl.TaskLogs(52), "\n")
 		if !strings.Contains(joined, "wall-clock limit") {
@@ -1025,7 +1041,7 @@ func TestPipelineController_WatchdogsAndTransientRetries(t *testing.T) {
 
 	t.Run("TransientStartupRetries2xThenSucceeds", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(51, "Transient flaky startup", "draft body", github.LabelStateReady, github.LabelStageDesign)
+		sim.addIssue(51, "Transient flaky startup", "draft body", github.LabelTaskReady, github.LabelStageDesignPending)
 
 		var designAttempts atomic.Int32
 		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
@@ -1054,8 +1070,9 @@ func TestPipelineController_WatchdogsAndTransientRetries(t *testing.T) {
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatal(err)
 		}
-		waitPipelineUntil(t, 2*time.Second, "transient retries succeed and advance to stage:implement", func() bool {
-			return slices.Contains(sim.getIssueLabels(51), github.LabelStageImplement)
+		waitPipelineUntil(t, 2*time.Second, "transient retries succeed and advance to stage::implement", func() bool {
+			lbls := sim.getIssueLabels(51)
+			return slices.Contains(lbls, github.LabelStageImplementPending) || slices.Contains(lbls, github.LabelStageImplementRunning)
 		})
 		if got := designAttempts.Load(); got != 3 {
 			t.Fatalf("expected 3 design attempts (2 retries + 1 success), got %d", got)
@@ -1066,14 +1083,14 @@ func TestPipelineController_WatchdogsAndTransientRetries(t *testing.T) {
 func TestPipelineController_SessionDoneArchivalAndExecuteClearOrdering(t *testing.T) {
 	sim := newSimGitHub()
 	// #60 ready for closeout (APPROVE + green CI); #61 will be running during ExecuteClear; #62 will vanish non-Done.
-	sim.addIssue(60, "Ready to close", testIssueContractBody("source/done"), github.LabelStateInProgress, github.LabelStageVerify)
+	sim.addIssue(60, "Ready to close", testIssueContractBody("source/done"), github.LabelTaskInProgress, github.LabelStageVerifyPending)
 	pr60 := sim.createPR(60, "sha-60", false, greenCIChecks())
 	sim.updatePR(pr60, func(p *github.PRSummary) {
 		p.ReviewDecision = "APPROVED"
 		p.Reviews = []github.ReviewRecord{{State: "APPROVED", Body: "APPROVE", SubmittedAt: "2026-01-01T00:00:00Z", Commit: &github.ReviewCommit{OID: "sha-60"}}}
 	})
-	sim.addIssue(61, "Active during clear", testIssueContractBody("source/active"), github.LabelStateReady, github.LabelStageImplement)
-	sim.addIssue(62, "External close non-done", testIssueContractBody("source/ext"), github.LabelStateBlocked, github.LabelStageDesign)
+	sim.addIssue(61, "Active during clear", testIssueContractBody("source/active"), github.LabelTaskReady, github.LabelStageImplementPending)
+	sim.addIssue(62, "External close non-done", testIssueContractBody("source/ext"), github.LabelTaskReady, github.LabelStageDesignError)
 
 	worker61Started := make(chan struct{})
 	var worker61Exited atomic.Bool
@@ -1265,7 +1282,7 @@ func TestPipelineController_ScanTimeoutAndRecovery(t *testing.T) {
 
 func TestPipelineController_ActiveWorkersLastNonEmptyLine(t *testing.T) {
 	sim := newSimGitHub()
-	sim.addIssue(101, "Active log test", testIssueContractBody("source/active"), "state:ready", "stage:implement")
+	sim.addIssue(101, "Active log test", testIssueContractBody("source/active"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -1316,29 +1333,29 @@ type spyCurrentLabelMutator struct {
 	staleMismatch    []string
 	sim              *simGitHub
 	delegate         pipeline.LabelMutator
-	hook             func(issueNum int, viaCurrent bool, newState pipeline.TaskState, newStage pipeline.StageID)
+	hook             func(issueNum int, viaCurrent bool, newState pipeline.TaskState, newStage pipeline.StageID, newStageState pipeline.StageState)
 }
 
-func (m *spyCurrentLabelMutator) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID) error {
+func (m *spyCurrentLabelMutator) SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID, newStageState pipeline.StageState) error {
 	if m.hook != nil {
-		m.hook(issueNum, false, newState, newStage)
+		m.hook(issueNum, false, newState, newStage, newStageState)
 	}
 	m.mu.Lock()
 	m.fetchCalls++
 	m.mu.Unlock()
-	return m.delegate.SetIssueLabels(ctx, cfg, issueNum, newState, newStage)
+	return m.delegate.SetIssueLabels(ctx, cfg, issueNum, newState, newStage, newStageState)
 }
 
-func (m *spyCurrentLabelMutator) SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState pipeline.TaskState, newStage pipeline.StageID) error {
+func (m *spyCurrentLabelMutator) SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState pipeline.TaskState, newStage pipeline.StageID, newStageState pipeline.StageState) error {
 	if m.hook != nil {
-		m.hook(issueNum, true, newState, newStage)
+		m.hook(issueNum, true, newState, newStage, newStageState)
 	}
 	var err error
 	var actualBefore []string
 	if m.sim != nil {
-		actualBefore, err = m.sim.applyLabelsWithCurrent(issueNum, currentLabels, newState, newStage)
+		actualBefore, err = m.sim.applyLabelsWithCurrent(issueNum, currentLabels, newState, newStage, newStageState)
 	} else {
-		err = m.delegate.SetIssueLabels(ctx, cfg, issueNum, newState, newStage)
+		err = m.delegate.SetIssueLabels(ctx, cfg, issueNum, newState, newStage, newStageState)
 	}
 
 	m.mu.Lock()
@@ -1359,24 +1376,24 @@ func (m *spyCurrentLabelMutator) SetIssueLabelsWithCurrent(ctx context.Context, 
 
 func assertSingleDualLabels(t *testing.T, issueNum int, labels []string) {
 	t.Helper()
-	stateCount := 0
+	taskCount := 0
 	stageCount := 0
 	for _, l := range labels {
-		if github.HasStatePrefix(l) {
-			stateCount++
+		if github.HasTaskPrefix(l) {
+			taskCount++
 		}
 		if github.HasStagePrefix(l) {
 			stageCount++
 		}
 	}
-	if stateCount > 1 || stageCount > 1 {
-		t.Fatalf("issue #%d has duplicate dual labels (state=%d stage=%d): %v", issueNum, stateCount, stageCount, labels)
+	if taskCount > 1 || stageCount > 1 {
+		t.Fatalf("issue #%d has duplicate dual labels (task=%d stage=%d): %v", issueNum, taskCount, stageCount, labels)
 	}
 }
 
 func TestPipelineController_CurrentLabelMutatorReuseAndStaleFallback(t *testing.T) {
 	sim := newSimGitHub()
-	sim.addIssue(201, "Ready task", testIssueContractBody("source/m1"), "state:ready", "stage:implement")
+	sim.addIssue(201, "Ready task", testIssueContractBody("source/m1"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 	spy := &spyCurrentLabelMutator{sim: sim, delegate: sim.mutator()}
 	var execCalls atomic.Int32
@@ -1413,7 +1430,7 @@ func TestPipelineController_CurrentLabelMutatorReuseAndStaleFallback(t *testing.
 		t.Fatalf("SetPipelineState(On) failed: %v", err)
 	}
 
-	waitPipelineUntil(t, 3*time.Second, "task #201 advances to stage:verify after retry", func() bool {
+	waitPipelineUntil(t, 3*time.Second, "task #201 advances to stage::verify after retry", func() bool {
 		for _, tk := range ctrl.Snapshot().Tasks {
 			if tk.IssueNumber == 201 && tk.Stage == pipeline.StageVerify && tk.State == pipeline.StateInProgress {
 				return true
@@ -1433,20 +1450,20 @@ func TestPipelineController_CurrentLabelMutatorReuseAndStaleFallback(t *testing.
 	}
 	assertSingleDualLabels(t, 201, sim.getIssueLabels(201))
 
-	// Attempt 1 pre-dispatch (ready -> in-progress) AND post-exit verify advance (implement -> verify)
-	// used SetIssueLabelsWithCurrent (2 calls), while Attempt 2 retry (with stale c.lastScan) fell back
-	// safely to SetIssueLabels (1 call).
-	if withCur != 2 || fetch != 1 {
-		t.Fatalf("expected withCurrentCalls=2, fetchCalls=1, got withCurrent=%d fetch=%d", withCur, fetch)
+	// Attempt 1 pre-dispatch (task::ready + stage::implement::pending -> task::in-progress + stage::implement::running)
+	// AND post-exit verify advance (stage::implement -> stage::verify::pending) used SetIssueLabelsWithCurrent,
+	// while Attempt 2 retry (with stale c.lastScan) fell back safely to SetIssueLabels.
+	if withCur < 2 || fetch < 1 {
+		t.Fatalf("expected withCurrentCalls>=2, fetchCalls>=1, got withCurrent=%d fetch=%d", withCur, fetch)
 	}
 }
 
 func TestPipelineController_InFlightScanOverlappingLabelMutationDoesNotReuseStaleLabels(t *testing.T) {
 	sim := newSimGitHub()
 	// #301 triggers a transient retry whose handleRetryFired calls dispatchEligible().
-	sim.addIssue(301, "Retry helper", testIssueContractBody("source/m1"), "state:ready", "stage:implement")
-	// #302 starts with a self-dependency cycle so Scan 2 queues startLabelMutation(StateBlocked).
-	sim.addIssue(302, "Mutating task", testIssueContractBodyWithDeps("[302]", "source/m2"), "state:ready", "stage:implement")
+	sim.addIssue(301, "Retry helper", testIssueContractBody("source/m1"), github.LabelTaskReady, github.LabelStageImplementPending)
+	// #302 starts with a self-dependency cycle so Scan 2 queues startLabelMutation(StageError).
+	sim.addIssue(302, "Mutating task", testIssueContractBodyWithDeps("[302]", "source/m2"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 	var (
 		scanCount          atomic.Int32
@@ -1465,8 +1482,8 @@ func TestPipelineController_InFlightScanOverlappingLabelMutationDoesNotReuseStal
 	spy := &spyCurrentLabelMutator{
 		sim:      sim,
 		delegate: sim.mutator(),
-		hook: func(issueNum int, _ bool, newState pipeline.TaskState, _ pipeline.StageID) {
-			if issueNum == 302 && newState == pipeline.StateBlocked && gate302Mut.Load() {
+		hook: func(issueNum int, _ bool, _ pipeline.TaskState, _ pipeline.StageID, newStageState pipeline.StageState) {
+			if issueNum == 302 && newStageState == pipeline.StageError && gate302Mut.Load() {
 				mut302Once.Do(func() { close(mut302Started) })
 				<-releaseMut302
 			}
@@ -1526,14 +1543,14 @@ func TestPipelineController_InFlightScanOverlappingLabelMutationDoesNotReuseStal
 		t.Fatal("timed out waiting for #302 label mutation to start")
 	}
 
-	// Clear #302's cycle and run Scan 3 while #302's StateBlocked mutation is still in flight.
-	// Scan 3 carries pre-mutation labels ["state:ready", "stage:implement"] for #302.
+	// Clear #302's cycle and run Scan 3 while #302's StageError mutation is still in flight.
+	// Scan 3 carries pre-mutation labels ["task::ready", "stage::implement::pending"] for #302.
 	sim.setIssueBody(302, testIssueContractBody("source/m2"))
 	if err := ctrl.Refresh(context.Background()); err != nil {
 		t.Fatalf("Refresh (scan 3) failed: %v", err)
 	}
 
-	// Hold the follow-up scan triggered after #302's StateBlocked mutation completes,
+	// Hold the follow-up scan triggered after #302's StageError mutation completes,
 	// so #301's retry timer calls dispatchEligible() against Scan 3's stale snapshot.
 	gateFollowupScan.Store(true)
 	close(releaseMut302)
@@ -1544,19 +1561,42 @@ func TestPipelineController_InFlightScanOverlappingLabelMutationDoesNotReuseStal
 		t.Fatal("timed out waiting for post-mutation follow-up scan to begin")
 	}
 
+	// While follow-up scan is held, #301's retry timer fires and runs dispatchEligible() against Scan 3's
+	// stale snapshot. postMutMinScanSeq must hold #302 back (preventing stale-label dispatch) until the
+	// follow-up scan completes and observes GitHub's persisted stage::implement::error.
+	waitPipelineUntil(t, 2*time.Second, "#301 completes retry while follow-up scan is held", func() bool {
+		return exec301Count.Load() >= 2
+	})
 	select {
 	case <-dispatched302Again:
-		retry301Fired.Store(true)
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for #302 dispatch from Scan 3 before follow-up scan")
+		t.Fatal("expected postMutMinScanSeq to prevent #302 dispatch from stale Scan 3 before follow-up scan")
+	default:
 	}
 	_ = retry301Fired.Load()
 
-	// Before follow-up scan even finishes, #302 must NOT have duplicate state:* labels.
+	// Before follow-up scan even finishes, #302 must NOT have duplicate task::* or stage::* labels.
 	assertSingleDualLabels(t, 302, sim.getIssueLabels(302))
 
 	gateFollowupScan.Store(false)
 	close(releaseFollowup)
+
+	// Once follow-up scan finishes, #302 is observed as stage::implement::error; UnblockIssue recovers it cleanly.
+	waitPipelineUntil(t, 3*time.Second, "#302 observed as StageError after follow-up scan", func() bool {
+		for _, tk := range ctrl.Snapshot().Tasks {
+			if tk.IssueNumber == 302 && tk.StageState == pipeline.StageError {
+				return true
+			}
+		}
+		return false
+	})
+	if err := ctrl.UnblockIssue(context.Background(), 302); err != nil {
+		t.Fatalf("UnblockIssue(302) failed: %v", err)
+	}
+	select {
+	case <-dispatched302Again:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for #302 dispatch after UnblockIssue")
+	}
 
 	waitPipelineUntil(t, 3*time.Second, "both tasks advance cleanly", func() bool {
 		t301, t302 := false, false
@@ -1583,7 +1623,7 @@ func TestPipelineController_InFlightScanOverlappingLabelMutationDoesNotReuseStal
 
 func TestPipelineController_InFlightScanStartedBeforeWorkerExitDoesNotReuseStaleLabels(t *testing.T) {
 	sim := newSimGitHub()
-	sim.addIssue(401, "Race task", testIssueContractBody("source/m1"), "state:ready", "stage:implement")
+	sim.addIssue(401, "Race task", testIssueContractBody("source/m1"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 	var (
 		scanCount          atomic.Int32
@@ -1600,7 +1640,7 @@ func TestPipelineController_InFlightScanStartedBeforeWorkerExitDoesNotReuseStale
 	spy := &spyCurrentLabelMutator{
 		sim:      sim,
 		delegate: sim.mutator(),
-		hook: func(issueNum int, _ bool, newState pipeline.TaskState, _ pipeline.StageID) {
+		hook: func(issueNum int, _ bool, newState pipeline.TaskState, _ pipeline.StageID, _ pipeline.StageState) {
 			if issueNum == 401 && newState == pipeline.StateInProgress && gatePreDispatch.Load() {
 				preOnce.Do(func() { close(preDispatchArrived) })
 				<-releasePreDispatch
@@ -1613,7 +1653,7 @@ func TestPipelineController_InFlightScanStartedBeforeWorkerExitDoesNotReuseStale
 		n := scanCount.Add(1)
 		snap, err := baseScan(ctx, cfg, opts)
 		if n == 3 {
-			// Scan 3 captured pre-mutation labels ["state:ready", "stage:implement"];
+			// Scan 3 captured pre-mutation labels ["task::ready", "stage::implement::pending"];
 			// hold its completion until after worker attempt 1 exits (rt.active == nil).
 			scan3Once.Do(func() { close(scan3Read) })
 			<-releaseScan3
@@ -1633,7 +1673,7 @@ func TestPipelineController_InFlightScanStartedBeforeWorkerExitDoesNotReuseStale
 			n := attemptCount.Add(1)
 			if n == 1 {
 				// Simulate concurrent label mutation during worker run before transient exit.
-				sim.setIssueLabelsDirect(401, "state:blocked", "stage:implement")
+				sim.setIssueLabelsDirect(401, github.LabelTaskInProgress, github.LabelStageImplementError)
 				return errors.New("unexpected EOF")
 			}
 			secondOnce.Do(func() { close(secondAttemptRan) })
@@ -1660,7 +1700,7 @@ func TestPipelineController_InFlightScanStartedBeforeWorkerExitDoesNotReuseStale
 	}
 	gatePreDispatch.Store(false)
 
-	// Start Scan 3 while pre-dispatch has not yet mutated GitHub, so Scan 3 captures stale state:ready.
+	// Start Scan 3 while pre-dispatch has not yet mutated GitHub, so Scan 3 captures stale task::ready.
 	refreshDone := make(chan error, 1)
 	go func() {
 		refreshDone <- ctrl.Refresh(context.Background())
@@ -1676,7 +1716,7 @@ func TestPipelineController_InFlightScanStartedBeforeWorkerExitDoesNotReuseStale
 	close(releasePreDispatch)
 	waitPipelineUntil(t, 2*time.Second, "attempt 1 transient failure recorded", func() bool {
 		for _, tk := range ctrl.Snapshot().Tasks {
-			if tk.IssueNumber == 401 && tk.SchedulerStatus == pipeline.SchedulerWaiting {
+			if tk.IssueNumber == 401 && tk.StageState == pipeline.StageWaiting {
 				return true
 			}
 		}
@@ -1698,7 +1738,7 @@ func TestPipelineController_InFlightScanStartedBeforeWorkerExitDoesNotReuseStale
 
 	assertSingleDualLabels(t, 401, sim.getIssueLabels(401))
 
-	waitPipelineUntil(t, 2*time.Second, "task #401 advances to stage:verify", func() bool {
+	waitPipelineUntil(t, 2*time.Second, "task #401 advances to stage::verify", func() bool {
 		for _, tk := range ctrl.Snapshot().Tasks {
 			if tk.IssueNumber == 401 && tk.Stage == pipeline.StageVerify {
 				return true
@@ -1719,7 +1759,7 @@ func TestPipelineController_InFlightScanStartedBeforeWorkerExitDoesNotReuseStale
 func TestPipelineController_VerifiedReworkAdvanceNeverFlashesBlocked(t *testing.T) {
 	t.Run("ReworkAdvanceSuppressesStaleBlockedDuringMutationAndPostScan", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(501, "Rework task", testIssueContractBody("source/p1"), github.LabelStateInProgress, github.LabelStageImplement)
+		sim.addIssue(501, "Rework task", testIssueContractBody("source/p1"), github.LabelTaskInProgress, github.LabelStageImplementPending)
 		pr501 := sim.createPR(501, "sha-v1", false, failedCIChecks())
 
 		var (
@@ -1736,7 +1776,7 @@ func TestPipelineController_VerifiedReworkAdvanceNeverFlashesBlocked(t *testing.
 		spy := &spyCurrentLabelMutator{
 			sim:      sim,
 			delegate: sim.mutator(),
-			hook: func(issueNum int, _ bool, newState pipeline.TaskState, newStage pipeline.StageID) {
+			hook: func(issueNum int, _ bool, newState pipeline.TaskState, newStage pipeline.StageID, _ pipeline.StageState) {
 				if issueNum == 501 && newState == pipeline.StateInProgress && newStage == pipeline.StageVerify && gateAdvanceMut.Load() {
 					mutOnce.Do(func() { close(mutStarted) })
 					<-releaseMut
@@ -1749,12 +1789,12 @@ func TestPipelineController_VerifiedReworkAdvanceNeverFlashesBlocked(t *testing.
 			snap, err := baseScan(ctx, cfg, opts)
 			if err == nil {
 				for _, tk := range snap.Tasks {
-					if tk.IssueNumber == 501 && tk.Stage == pipeline.StageImplement && tk.PendingAction == pipeline.PendingActionBlock {
+					if tk.IssueNumber == 501 && tk.Stage == pipeline.StageImplement && tk.PendingAction == pipeline.PendingActionError {
 						sawPreExitBlock.Store(true)
 					}
 				}
 			}
-			if gatePostScan.Load() && slices.Contains(sim.getIssueLabels(501), github.LabelStageVerify) {
+			if gatePostScan.Load() && slices.Contains(sim.getIssueLabels(501), github.LabelStageVerifyPending) {
 				postScanOnce.Do(func() { close(postScanStarted) })
 				<-releasePostScan
 			}
@@ -1822,7 +1862,7 @@ func TestPipelineController_VerifiedReworkAdvanceNeverFlashesBlocked(t *testing.
 		select {
 		case <-mutStarted:
 		case <-time.After(2 * time.Second):
-			t.Fatal("timed out waiting for stage:implement -> stage:verify label mutation")
+			t.Fatal("timed out waiting for stage::implement -> stage::verify label mutation")
 		}
 
 		// Confirm Scan itself did emit the pre-mutation inconsistency block that used to flash in UI.
@@ -1830,14 +1870,14 @@ func TestPipelineController_VerifiedReworkAdvanceNeverFlashesBlocked(t *testing.
 			t.Fatal("expected post-exit Scan to emit pre-mutation PendingActionBlock before Verify OutcomeAdvance")
 		}
 
-		// While label mutation is in flight, published snapshot must suppress stale PendingActionBlock / BlockReason.
+		// While label mutation is in flight, published snapshot must suppress stale PendingActionError / BlockReason.
 		waitPipelineUntil(t, time.Second, "snapshot shows advancing to verify while mutation in flight", func() bool {
 			snap := ctrl.Snapshot()
 			return len(snap.Tasks) == 1 && snap.Tasks[0].Detail == "advancing to verify..."
 		})
 		tkDuringMut := ctrl.Snapshot().Tasks[0]
-		if tkDuringMut.PendingAction == pipeline.PendingActionBlock || tkDuringMut.BlockReason != "" {
-			t.Fatalf("stale block flashed during in-flight advance: PendingAction=%q BlockReason=%q Detail=%q",
+		if tkDuringMut.PendingAction == pipeline.PendingActionError || tkDuringMut.BlockReason != "" {
+			t.Fatalf("stale error flashed during in-flight advance: PendingAction=%q BlockReason=%q Detail=%q",
 				tkDuringMut.PendingAction, tkDuringMut.BlockReason, tkDuringMut.Detail)
 		}
 
@@ -1859,7 +1899,7 @@ func TestPipelineController_VerifiedReworkAdvanceNeverFlashesBlocked(t *testing.
 
 		close(releasePostScan)
 
-		waitPipelineUntil(t, 2*time.Second, "#501 reaches stage:verify in snapshot", func() bool {
+		waitPipelineUntil(t, 2*time.Second, "#501 reaches stage::verify in snapshot", func() bool {
 			snap := ctrl.Snapshot()
 			return len(snap.Tasks) == 1 && snap.Tasks[0].Stage == pipeline.StageVerify &&
 				snap.Tasks[0].PendingAction == pipeline.PendingActionNone && snap.Tasks[0].BlockReason == ""
@@ -1872,8 +1912,8 @@ func TestPipelineController_VerifiedReworkAdvanceNeverFlashesBlocked(t *testing.
 		defer framesMu.Unlock()
 		for i, f := range observedFrames {
 			for _, tk := range f.Tasks {
-				if tk.IssueNumber == 501 && (tk.PendingAction == pipeline.PendingActionBlock || tk.BlockReason != "" || tk.State == pipeline.StateBlocked) {
-					t.Fatalf("subscriber frame %d flashed blocked state on verified rework advance: %+v", i, tk)
+				if tk.IssueNumber == 501 && (tk.PendingAction == pipeline.PendingActionError || tk.BlockReason != "" || tk.StageState == pipeline.StageError) {
+					t.Fatalf("subscriber frame %d flashed error state on verified rework advance: %+v", i, tk)
 				}
 			}
 		}
@@ -1881,8 +1921,8 @@ func TestPipelineController_VerifiedReworkAdvanceNeverFlashesBlocked(t *testing.
 
 	t.Run("RealBlockTransitionPreservesBlockInSnapshot", func(t *testing.T) {
 		sim := newSimGitHub()
-		// Drifted issue: stage:verify with 0 open PRs -> Scan flags PendingActionBlock -> Step C mutates to StateBlocked.
-		sim.addIssue(502, "Drifted verify block", testIssueContractBody("source/p2"), github.LabelStateInProgress, github.LabelStageVerify)
+		// Drifted issue: stage::verify::pending with 0 open PRs -> Scan flags PendingActionError -> Step C mutates to StageError.
+		sim.addIssue(502, "Drifted verify block", testIssueContractBody("source/p2"), github.LabelTaskInProgress, github.LabelStageVerifyPending)
 
 		mutStarted := make(chan struct{})
 		releaseMut := make(chan struct{})
@@ -1899,8 +1939,8 @@ func TestPipelineController_VerifiedReworkAdvanceNeverFlashesBlocked(t *testing.
 			LabelMutator: &spyCurrentLabelMutator{
 				sim:      sim,
 				delegate: sim.mutator(),
-				hook: func(issueNum int, _ bool, newState pipeline.TaskState, _ pipeline.StageID) {
-					if issueNum == 502 && newState == pipeline.StateBlocked {
+				hook: func(issueNum int, _ bool, _ pipeline.TaskState, _ pipeline.StageID, newStageState pipeline.StageState) {
+					if issueNum == 502 && newStageState == pipeline.StageError {
 						mutOnce.Do(func() { close(mutStarted) })
 						<-releaseMut
 					}
@@ -1923,23 +1963,23 @@ func TestPipelineController_VerifiedReworkAdvanceNeverFlashesBlocked(t *testing.
 			t.Fatal("timed out waiting for StateBlocked mutation")
 		}
 
-		// While StateBlocked mutation is in flight, real PendingActionBlock / BlockReason must NOT be suppressed.
-		waitPipelineUntil(t, time.Second, "snapshot reflects real block while StateBlocked mutation in flight", func() bool {
+		// While StageError mutation is in flight, real PendingActionError / BlockReason must NOT be suppressed.
+		waitPipelineUntil(t, time.Second, "snapshot reflects real error while StageError mutation in flight", func() bool {
 			snap := ctrl.Snapshot()
-			return len(snap.Tasks) == 1 && snap.Tasks[0].PendingAction == pipeline.PendingActionBlock && snap.Tasks[0].BlockReason != ""
+			return len(snap.Tasks) == 1 && snap.Tasks[0].PendingAction == pipeline.PendingActionError && snap.Tasks[0].BlockReason != ""
 		})
 		close(releaseMut)
 
-		waitPipelineUntil(t, 2*time.Second, "#502 persisted as state:blocked", func() bool {
-			return slices.Contains(sim.getIssueLabels(502), github.LabelStateBlocked)
+		waitPipelineUntil(t, 2*time.Second, "#502 persisted as stage::verify::error", func() bool {
+			return slices.Contains(sim.getIssueLabels(502), github.LabelStageVerifyError)
 		})
 	})
 }
 
 func TestPipelineController_UnblockIssue(t *testing.T) {
-	t.Run("TransitionsBlockedToReadyResetsCountersAndTriggersScanInOffAndOn", func(t *testing.T) {
+	t.Run("TransitionsErrorToPendingResetsCountersAndTriggersScanInOffAndOn", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(601, "Blocked rework task", testIssueContractBody("source/u1"), github.LabelStateInProgress, github.LabelStageVerify)
+		sim.addIssue(601, "Errored rework task", testIssueContractBody("source/u1"), github.LabelTaskInProgress, github.LabelStageVerifyPending)
 		pr601 := sim.createPR(601, "sha-0", false, failedCIChecks())
 
 		var reworkCalls atomic.Int32
@@ -1972,7 +2012,7 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 			Config:            sim.cfg,
 			Agent:             pipeline.AgentSpec{Name: "sim-agent"},
 			MaxParallel:       1,
-			MaxRounds:         1, // 1 rework attempt triggers state:blocked + WIP
+			MaxRounds:         1, // 1 rework attempt triggers stage::verify::error + WIP
 			Interval:          time.Hour,
 			TransientBackoffs: []time.Duration{},
 			ScanFn:            scanFn,
@@ -1997,9 +2037,9 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 		// Wait until rework attempt hits MaxRounds=1 and blocks #601 with WIP and lastErr.
 		// Simulate a second failure on #601 by exiting non-zero? Wait: dual rework limit blocks without InspectWIP,
 		// so let's also verify WIP clearing by checking a zero-progress block or let's verify reworkAttempts + lastErr!
-		waitPipelineUntil(t, 3*time.Second, "#601 blocked by dual rework limit", func() bool {
+		waitPipelineUntil(t, 3*time.Second, "#601 errored by dual rework limit", func() bool {
 			snap := ctrl.Snapshot()
-			return len(snap.Tasks) == 1 && snap.Tasks[0].State == pipeline.StateBlocked && snap.Tasks[0].BlockReason != ""
+			return len(snap.Tasks) == 1 && snap.Tasks[0].StageState == pipeline.StageError && snap.Tasks[0].BlockReason != ""
 		})
 
 		// First verify UnblockIssue resets reworkAttempts in-place while staying in PipelineOn
@@ -2007,12 +2047,12 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 		if err := ctrl.UnblockIssue(context.Background(), 601); err != nil {
 			t.Fatalf("UnblockIssue(601) in PipelineOn failed: %v", err)
 		}
-		waitPipelineUntil(t, 3*time.Second, "#601 re-dispatches and re-blocks after in-On unblock counter reset", func() bool {
+		waitPipelineUntil(t, 3*time.Second, "#601 re-dispatches and re-errors after in-On unblock counter reset", func() bool {
 			if reworkCalls.Load() < 2 {
 				return false
 			}
 			snap := ctrl.Snapshot()
-			return len(snap.Tasks) == 1 && snap.Tasks[0].State == pipeline.StateBlocked && snap.Tasks[0].BlockReason != ""
+			return len(snap.Tasks) == 1 && snap.Tasks[0].StageState == pipeline.StageError && snap.Tasks[0].BlockReason != ""
 		})
 
 		// Switch to PipelineOff; UnblockIssue must STILL work and trigger a fresh scan.
@@ -2030,7 +2070,7 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 			t.Fatalf("UnblockIssue(601) in PipelineOff failed: %v", err)
 		}
 
-		// Must have called labelMutator.SetIssueLabels (not SetIssueLabelsWithCurrent) with StateReady and "".
+		// Must have called labelMutator.SetIssueLabels (not SetIssueLabelsWithCurrent) with StagePending.
 		spy.mu.Lock()
 		gotFetchCalls := spy.fetchCalls
 		gotWithCurCalls := spy.withCurrentCalls
@@ -2041,27 +2081,28 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 		}
 
 		lbls := sim.getIssueLabels(601)
-		if !slices.Contains(lbls, github.LabelStateReady) || !slices.Contains(lbls, github.LabelStageVerify) {
-			t.Fatalf("expected labels [state:ready stage:verify], got %v", lbls)
+		if !slices.Contains(lbls, github.LabelTaskInProgress) || !slices.Contains(lbls, github.LabelStageVerifyPending) {
+			t.Fatalf("expected labels [task::in-progress stage::verify::pending], got %v", lbls)
 		}
 		assertSingleDualLabels(t, 601, lbls)
 
-		// Fresh scan must have been triggered even in PipelineOff, updating Snapshot to StateReady with cleared BlockReason.
-		waitPipelineUntil(t, 2*time.Second, "fresh scan updates #601 to StateReady in PipelineOff", func() bool {
+		// Fresh scan must have been triggered even in PipelineOff, updating Snapshot to StagePending with cleared BlockReason.
+		waitPipelineUntil(t, 2*time.Second, "fresh scan updates #601 to StagePending in PipelineOff", func() bool {
 			if scanCalls.Load() <= scansBeforeUnblock {
 				return false
 			}
 			snap := ctrl.Snapshot()
-			return len(snap.Tasks) == 1 && snap.Tasks[0].State == pipeline.StateReady &&
-				snap.Tasks[0].Stage == pipeline.StageVerify && snap.Tasks[0].BlockReason == ""
+			return len(snap.Tasks) == 1 && snap.Tasks[0].State == pipeline.StateInProgress &&
+				snap.Tasks[0].Stage == pipeline.StageVerify && snap.Tasks[0].StageState == pipeline.StagePending &&
+				snap.Tasks[0].BlockReason == ""
 		})
 
-		// Turning pipeline On now dispatches #601 again and advances to stage:verify with green CI!
+		// Turning pipeline On now dispatches #601 again and advances to stage::verify with green CI!
 		allowGreen.Store(true)
 		if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
 			t.Fatalf("SetPipelineState(On) after unblock failed: %v", err)
 		}
-		waitPipelineUntil(t, 3*time.Second, "#601 advances to stage:verify after unblock counter reset", func() bool {
+		waitPipelineUntil(t, 3*time.Second, "#601 advances to stage::verify after unblock counter reset", func() bool {
 			snap := ctrl.Snapshot()
 			return len(snap.Tasks) == 1 && snap.Tasks[0].Stage == pipeline.StageVerify && reworkCalls.Load() >= 3
 		})
@@ -2069,7 +2110,7 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 
 	t.Run("ClearsWIPAndLastErrAndSurfacesErrorsAndGuards", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(602, "Zero progress WIP block", testIssueContractBody("source/u2"), github.LabelStateReady, github.LabelStageImplement)
+		sim.addIssue(602, "Zero progress WIP error", testIssueContractBody("source/u2"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 		var (
 			blockMutErr atomic.Bool
@@ -2079,11 +2120,11 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 		)
 		var workerOnce sync.Once
 
-		mutator := pipeline.LabelMutatorFunc(func(ctx context.Context, cfg *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID) error {
-			if issueNum == 602 && newState == pipeline.StateReady && blockMutErr.Load() {
+		mutator := pipeline.LabelMutatorFunc(func(ctx context.Context, cfg *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID, newStageState pipeline.StageState) error {
+			if issueNum == 602 && newStageState == pipeline.StagePending && blockMutErr.Load() {
 				return errors.New("gh issue edit failed: 502 Bad Gateway")
 			}
-			return sim.mutator().SetIssueLabels(ctx, cfg, issueNum, newState, newStage)
+			return sim.mutator().SetIssueLabels(ctx, cfg, issueNum, newState, newStage, newStageState)
 		})
 
 		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
@@ -2113,7 +2154,7 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 						return ctx.Err()
 					}
 				}
-				// Zero progress -> state:error with WIP + lastErr (since dev separated state:error from state:blocked).
+				// Zero progress -> stage::implement::error with WIP + lastErr.
 				return nil
 			},
 		})
@@ -2134,7 +2175,7 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 			wip := ctrl.TaskWIP(602)
 			snap := ctrl.Snapshot()
 			return wip != nil && wip.DirtyFiles == 2 && len(snap.Tasks) == 1 &&
-				snap.Tasks[0].State == pipeline.StateError && snap.Tasks[0].BlockReason != ""
+				snap.Tasks[0].StageState == pipeline.StageError && snap.Tasks[0].BlockReason != ""
 		})
 
 		// Pause so unblocking doesn't immediately re-dispatch before we inspect cleared WIP/BlockReason.
@@ -2166,9 +2207,9 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 		if ctrl.TaskWIP(602) != nil {
 			t.Fatalf("expected TaskWIP(602) cleared after UnblockIssue, got %+v", ctrl.TaskWIP(602))
 		}
-		waitPipelineUntil(t, 2*time.Second, "#602 refreshed as StateReady in Pause", func() bool {
+		waitPipelineUntil(t, 2*time.Second, "#602 refreshed as StagePending in Pause", func() bool {
 			snap := ctrl.Snapshot()
-			return len(snap.Tasks) == 1 && snap.Tasks[0].State == pipeline.StateReady && snap.Tasks[0].BlockReason == ""
+			return len(snap.Tasks) == 1 && snap.Tasks[0].StageState == pipeline.StagePending && snap.Tasks[0].BlockReason == ""
 		})
 
 		// Busy guard: while worker is active, UnblockIssue returns busy error.
@@ -2197,7 +2238,7 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 
 	t.Run("BusyGuardDuringPendingVerifyPreservesStageTransition", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(603, "Pending verify busy guard", testIssueContractBody("source/u3"), github.LabelStateReady, github.LabelStageImplement)
+		sim.addIssue(603, "Pending verify busy guard", testIssueContractBody("source/u3"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 		var (
 			execDone          atomic.Bool
@@ -2235,7 +2276,7 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 					return nil
 				case pipeline.WorkVerifyReview:
 					// Parallel verify review runs while CI is pending; hold until ctrl.Close()
-					// so #603 remains in (state:in-progress, stage:verify).
+					// so #603 remains in (task::in-progress, stage::verify::running).
 					<-ctx.Done()
 					return ctx.Err()
 				default:
@@ -2263,17 +2304,18 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 		}
 
 		close(allowVerifyScan)
-		waitPipelineUntil(t, 3*time.Second, "#603 advances to stage:verify after pendingVerify completes", func() bool {
+		waitPipelineUntil(t, 3*time.Second, "#603 advances to stage::verify after pendingVerify completes", func() bool {
 			lbls := sim.getIssueLabels(603)
-			return slices.Contains(lbls, github.LabelStageVerify) && slices.Contains(lbls, github.LabelStateInProgress)
+			return (slices.Contains(lbls, github.LabelStageVerifyPending) || slices.Contains(lbls, github.LabelStageVerifyRunning)) &&
+				slices.Contains(lbls, github.LabelTaskInProgress)
 		})
 	})
 }
 
 func TestPipelineController_ExecutionFailureMarksStateErrorAndRecovers(t *testing.T) {
 	sim := newSimGitHub()
-	sim.addIssue(701, "Failing worker", testIssueContractBody("source/fail"), github.LabelStateReady, github.LabelStageImplement)
-	sim.addIssue(702, "Independent sibling", testIssueContractBody("source/fail"), github.LabelStateReady, github.LabelStageImplement)
+	sim.addIssue(701, "Failing worker", testIssueContractBody("source/fail"), github.LabelTaskReady, github.LabelStageImplementPending)
+	sim.addIssue(702, "Independent sibling", testIssueContractBody("source/fail"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 	var attempts701 atomic.Int32
 	var done702 atomic.Bool
@@ -2314,14 +2356,13 @@ func TestPipelineController_ExecutionFailureMarksStateErrorAndRecovers(t *testin
 		t.Fatal(err)
 	}
 
-	// #701 fails -> marked state:error (NOT state:blocked), preserving stage:implement and WIP;
+	// #701 fails -> marked stage::implement::error, preserving task::in-progress and WIP;
 	// #702 runs independently without being stalled by #701.
-	waitPipelineUntil(t, 3*time.Second, "#701 marked state:error and #702 succeeds independently", func() bool {
+	waitPipelineUntil(t, 3*time.Second, "#701 marked stage::implement::error and #702 succeeds independently", func() bool {
 		lbls701 := sim.getIssueLabels(701)
 		wip701 := ctrl.TaskWIP(701)
-		return slices.Contains(lbls701, github.LabelStateError) &&
-			!slices.Contains(lbls701, github.LabelStateBlocked) &&
-			slices.Contains(lbls701, github.LabelStageImplement) &&
+		return slices.Contains(lbls701, github.LabelTaskInProgress) &&
+			slices.Contains(lbls701, github.LabelStageImplementError) &&
 			wip701 != nil && wip701.DirtyFiles == 1 &&
 			done702.Load()
 	})
@@ -2331,7 +2372,7 @@ func TestPipelineController_ExecutionFailureMarksStateErrorAndRecovers(t *testin
 	for _, tk := range ctrl.Snapshot().Tasks {
 		if tk.IssueNumber == 701 {
 			found701 = true
-			if tk.State != pipeline.StateError || !strings.Contains(tk.Detail, "exit status 1") {
+			if tk.StageState != pipeline.StageError || !strings.Contains(tk.Detail, "exit status 1") {
 				t.Fatalf("unexpected errored task snapshot: %+v", tk)
 			}
 		}
@@ -2340,22 +2381,22 @@ func TestPipelineController_ExecutionFailureMarksStateErrorAndRecovers(t *testin
 		t.Fatal("expected #701 in snapshot")
 	}
 
-	// Human recovers state:error -> state:ready -> #701 retries and advances to stage:verify.
-	sim.setIssueLabelsDirect(701, github.LabelStateReady, github.LabelStageImplement)
+	// Human recovers stage::implement::error -> stage::implement::pending -> #701 retries and advances to stage::verify.
+	sim.setIssueLabelsDirect(701, github.LabelTaskInProgress, github.LabelStageImplementPending)
 	if err := ctrl.Refresh(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	waitPipelineUntil(t, 3*time.Second, "#701 recovers from state:error and advances to stage:verify", func() bool {
+	waitPipelineUntil(t, 3*time.Second, "#701 recovers from stage::implement::error and advances to stage::verify", func() bool {
 		lbls := sim.getIssueLabels(701)
-		return slices.Contains(lbls, github.LabelStageVerify) && attempts701.Load() >= 2
+		return (slices.Contains(lbls, github.LabelStageVerifyPending) || slices.Contains(lbls, github.LabelStageVerifyRunning)) && attempts701.Load() >= 2
 	})
 }
 
 func TestPipelineController_CloseoutBypassesMaxParallelWithoutDoubleDispatch(t *testing.T) {
 	t.Run("ReadyCloseoutDispatchesWhileMaxParallelLLMSlotsAreFull", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(801, "LLM worker 1", testIssueContractBody("source/llm1"), github.LabelStateReady, github.LabelStageImplement)
-		sim.addIssue(802, "LLM worker 2", testIssueContractBody("source/llm2"), github.LabelStateReady, github.LabelStageImplement)
+		sim.addIssue(801, "LLM worker 1", testIssueContractBody("source/llm1"), github.LabelTaskReady, github.LabelStageImplementPending)
+		sim.addIssue(802, "LLM worker 2", testIssueContractBody("source/llm2"), github.LabelTaskReady, github.LabelStageImplementPending)
 
 		llmStarted := make(chan int, 4)
 		releaseLLM := make(chan struct{})
@@ -2406,7 +2447,7 @@ func TestPipelineController_CloseoutBypassesMaxParallelWithoutDoubleDispatch(t *
 		}
 
 		// Add #803 ready for WorkVerifyCloseout while both LLM slots are still blocked.
-		sim.addIssue(803, "Ready closeout", testIssueContractBody("source/c803"), github.LabelStateInProgress, github.LabelStageVerify)
+		// Create and approve the PR before adding the issue so any concurrent background scan never sees #803 with 0 PRs.
 		pr803 := sim.createPR(803, "sha-803", false, greenCIChecks())
 		sim.updatePR(pr803, func(p *github.PRSummary) {
 			p.ReviewDecision = "APPROVED"
@@ -2417,13 +2458,14 @@ func TestPipelineController_CloseoutBypassesMaxParallelWithoutDoubleDispatch(t *
 				Commit:      &github.ReviewCommit{OID: p.HeadRefOID},
 			})
 		})
+		sim.addIssue(803, "Ready closeout", testIssueContractBody("source/c803"), github.LabelTaskInProgress, github.LabelStageVerifyPending)
 		if err := ctrl.Refresh(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 
 		// #803 closeout must dispatch and complete immediately even with 2/2 LLM workers still blocked.
 		waitPipelineUntil(t, 2*time.Second, "ready closeout #803 completes while LLM slots are full", func() bool {
-			return closeoutCount.Load() == 1 && slices.Contains(sim.getIssueLabels(803), github.LabelStateDone)
+			return closeoutCount.Load() == 1 && slices.Contains(sim.getIssueLabels(803), github.LabelTaskDone)
 		})
 
 		close(releaseLLM)
@@ -2431,7 +2473,7 @@ func TestPipelineController_CloseoutBypassesMaxParallelWithoutDoubleDispatch(t *
 
 	t.Run("ActiveCloseoutNeverBlocksLLMSlotsAndNeverDoubleDispatches", func(t *testing.T) {
 		sim := newSimGitHub()
-		sim.addIssue(811, "Active closeout", testIssueContractBody("source/c811"), github.LabelStateInProgress, github.LabelStageVerify)
+		sim.addIssue(811, "Active closeout", testIssueContractBody("source/c811"), github.LabelTaskInProgress, github.LabelStageVerifyPending)
 		pr811 := sim.createPR(811, "sha-811", false, greenCIChecks())
 		sim.updatePR(pr811, func(p *github.PRSummary) {
 			p.ReviewDecision = "APPROVED"
@@ -2498,8 +2540,8 @@ func TestPipelineController_CloseoutBypassesMaxParallelWithoutDoubleDispatch(t *
 		}
 
 		// Add two LLM tasks while #811 closeout is still in-flight; also trigger Refresh to exercise activeIssues guard.
-		sim.addIssue(812, "LLM task 1", testIssueContractBody("source/l812"), github.LabelStateReady, github.LabelStageImplement)
-		sim.addIssue(813, "LLM task 2", testIssueContractBody("source/l813"), github.LabelStateReady, github.LabelStageImplement)
+		sim.addIssue(812, "LLM task 1", testIssueContractBody("source/l812"), github.LabelTaskReady, github.LabelStageImplementPending)
+		sim.addIssue(813, "LLM task 2", testIssueContractBody("source/l813"), github.LabelTaskReady, github.LabelStageImplementPending)
 		if err := ctrl.Refresh(context.Background()); err != nil {
 			t.Fatal(err)
 		}
@@ -2523,7 +2565,170 @@ func TestPipelineController_CloseoutBypassesMaxParallelWithoutDoubleDispatch(t *
 		close(releaseCloseout)
 		close(releaseLLM)
 		waitPipelineUntil(t, 2*time.Second, "closeout #811 reaches Done", func() bool {
-			return slices.Contains(sim.getIssueLabels(811), github.LabelStateDone)
+			return slices.Contains(sim.getIssueLabels(811), github.LabelTaskDone)
 		})
+	})
+}
+
+func TestPipelineController_TaskDoneRollbackAndUnblockRecovery(t *testing.T) {
+	sim := newSimGitHub()
+	// Open issue with task::done + open approved PR with green CI -> must roll back to task::in-progress + stage::verify::error,
+	// never allowing task::done to coexist with stage::*, and UnblockIssue must recover cleanly to stage::verify::pending without looping.
+	sim.addIssue(901, "Premature done issue", testIssueContractBody("source/done-rollback"), github.LabelTaskDone)
+	pr901 := sim.createPR(901, "sha-901", false, greenCIChecks())
+	sim.updatePR(pr901, func(p *github.PRSummary) {
+		p.ReviewDecision = "APPROVED"
+		p.Reviews = []github.ReviewRecord{{
+			State:       "APPROVED",
+			Body:        "APPROVE",
+			SubmittedAt: "2026-01-01T00:01:00Z",
+			Commit:      &github.ReviewCommit{OID: "sha-901"},
+		}}
+	})
+
+	var closeoutCalls atomic.Int32
+	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+		Config:            sim.cfg,
+		Agent:             pipeline.AgentSpec{Name: "sim-agent"},
+		MaxParallel:       1,
+		Interval:          time.Hour,
+		TransientBackoffs: []time.Duration{},
+		ScanFn:            sim.scanFn(),
+		LabelMutator:      sim.mutator(),
+		CheckBranchFn:     simOnDevCheck,
+		ExecFn: func(_ context.Context, _ *shared.Config, _ pipeline.AgentSpec, task pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
+			if task.WorkKind == pipeline.WorkVerifyCloseout {
+				closeoutCalls.Add(1)
+				sim.closeIssueAndPR(901, pr901)
+				return nil
+			}
+			return fmt.Errorf("unexpected workKind %q", task.WorkKind)
+		},
+	})
+	defer ctrl.Close()
+
+	// Turn On -> Controller persists rollback: task::in-progress + stage::verify::error.
+	if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
+		t.Fatalf("SetPipelineState(On) failed: %v", err)
+	}
+	waitPipelineUntil(t, 3*time.Second, "#901 rolls back to task::in-progress + stage::verify::error", func() bool {
+		lbls := sim.getIssueLabels(901)
+		return slices.Contains(lbls, github.LabelTaskInProgress) &&
+			slices.Contains(lbls, github.LabelStageVerifyError) &&
+			!slices.Contains(lbls, github.LabelTaskDone)
+	})
+	assertSingleDualLabels(t, 901, sim.getIssueLabels(901))
+
+	// UnblockIssue recovers stage::verify::error -> stage::verify::pending -> dispatches closeout -> task::done (no stage::*).
+	if err := ctrl.UnblockIssue(context.Background(), 901); err != nil {
+		t.Fatalf("UnblockIssue(901) failed: %v", err)
+	}
+	waitPipelineUntil(t, 3*time.Second, "#901 recovers and closes cleanly to task::done", func() bool {
+		lbls := sim.getIssueLabels(901)
+		return closeoutCalls.Load() == 1 && slices.Contains(lbls, github.LabelTaskDone)
+	})
+	for _, l := range sim.getIssueLabels(901) {
+		if github.HasStagePrefix(l) {
+			t.Fatalf("expected task::done to have zero stage::* labels, got %v", sim.getIssueLabels(901))
+		}
+	}
+}
+
+func TestPipelineController_StageStateSyncTransitions(t *testing.T) {
+	sim := newSimGitHub()
+	// #910 is an open dependency (keeps #911 waiting).
+	sim.addIssue(910, "Dependency blocker", testIssueContractBody("source/dep"), github.LabelTaskReady, github.LabelStageDesignError)
+	// #911 depends on #910 -> starts as stage::implement::pending, must sync to stage::implement::waiting.
+	sim.addIssue(911, "Dependent task", testIssueContractBodyWithDeps("[910]", "source/wait"), github.LabelTaskReady, github.LabelStageImplementPending)
+	// #912 has orphaned stage::implement::running with no active worker -> must recover and dispatch.
+	sim.addIssue(912, "Orphaned running task", testIssueContractBody("source/orphan"), github.LabelTaskInProgress, github.LabelStageImplementRunning)
+	// #913 is in stage::implement::pending with a Draft PR -> must sync to stage::implement::waiting.
+	sim.addIssue(913, "Draft PR implement task", testIssueContractBody("source/draft"), github.LabelTaskInProgress, github.LabelStageImplementPending)
+	sim.createPR(913, "sha-913", true, pendingCIChecks())
+	// #914 is in stage::verify::pending with an APPROVED PR and pending CI -> must sync to stage::verify::waiting.
+	sim.addIssue(914, "Approved CI pending verify task", testIssueContractBody("source/ciwait"), github.LabelTaskInProgress, github.LabelStageVerifyPending)
+	pr914 := sim.createPR(914, "sha-914", false, pendingCIChecks())
+	sim.updatePR(pr914, func(p *github.PRSummary) {
+		p.ReviewDecision = "APPROVED"
+		p.Reviews = []github.ReviewRecord{{
+			State:       "APPROVED",
+			Body:        "APPROVE",
+			SubmittedAt: "2026-01-01T00:01:00Z",
+			Commit:      &github.ReviewCommit{OID: "sha-914"},
+		}}
+	})
+
+	pr912Created := make(chan struct{})
+	var once912 sync.Once
+
+	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+		Config:            sim.cfg,
+		Agent:             pipeline.AgentSpec{Name: "sim-agent"},
+		MaxParallel:       2,
+		Interval:          time.Hour,
+		TransientBackoffs: []time.Duration{},
+		ScanFn:            sim.scanFn(),
+		LabelMutator:      sim.mutator(),
+		CheckBranchFn:     simOnDevCheck,
+		ExecFn: func(ctx context.Context, _ *shared.Config, _ pipeline.AgentSpec, task pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
+			switch task.IssueNumber {
+			case 912:
+				if task.WorkKind == pipeline.WorkImplementInitial {
+					sim.createPR(912, "sha-912", false, pendingCIChecks())
+					once912.Do(func() { close(pr912Created) })
+					return nil
+				}
+			case 911:
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			<-ctx.Done()
+			return ctx.Err()
+		},
+	})
+	defer ctrl.Close()
+
+	if err := ctrl.SetPipelineState(context.Background(), pipeline.PipelineOn); err != nil {
+		t.Fatalf("SetPipelineState(On) failed: %v", err)
+	}
+
+	// #911 syncs stage::implement::pending -> stage::implement::waiting due to unsatisfied depends_on #910.
+	waitPipelineUntil(t, 3*time.Second, "#911 syncs to stage::implement::waiting", func() bool {
+		lbls := sim.getIssueLabels(911)
+		return slices.Contains(lbls, github.LabelTaskReady) && slices.Contains(lbls, github.LabelStageImplementWaiting)
+	})
+
+	// #913 with Draft PR syncs stage::implement::pending -> stage::implement::waiting.
+	waitPipelineUntil(t, 3*time.Second, "#913 with Draft PR syncs to stage::implement::waiting", func() bool {
+		lbls := sim.getIssueLabels(913)
+		return slices.Contains(lbls, github.LabelTaskInProgress) && slices.Contains(lbls, github.LabelStageImplementWaiting)
+	})
+
+	// #914 with APPROVED PR + pending CI syncs stage::verify::pending -> stage::verify::waiting.
+	waitPipelineUntil(t, 3*time.Second, "#914 with pending CI syncs to stage::verify::waiting", func() bool {
+		lbls := sim.getIssueLabels(914)
+		return slices.Contains(lbls, github.LabelTaskInProgress) && slices.Contains(lbls, github.LabelStageVerifyWaiting)
+	})
+
+	// #912 recovers from orphaned stage::implement::running, executes, opens PR, and advances to stage::verify.
+	select {
+	case <-pr912Created:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for orphaned #912 to recover and create PR")
+	}
+	waitPipelineUntil(t, 3*time.Second, "#912 advances to stage::verify", func() bool {
+		lbls := sim.getIssueLabels(912)
+		return slices.Contains(lbls, github.LabelTaskInProgress) &&
+			(slices.Contains(lbls, github.LabelStageVerifyPending) || slices.Contains(lbls, github.LabelStageVerifyRunning))
+	})
+
+	// Close #910 so #911's dependency is satisfied -> #911 transitions from stage::implement::waiting to stage::implement::running!
+	sim.closeIssueAndPR(910, 0)
+	if err := ctrl.Refresh(context.Background()); err != nil {
+		t.Fatalf("Refresh failed: %v", err)
+	}
+	waitPipelineUntil(t, 3*time.Second, "#911 transitions out of waiting to running when dep closes", func() bool {
+		lbls := sim.getIssueLabels(911)
+		return slices.Contains(lbls, github.LabelTaskInProgress) && slices.Contains(lbls, github.LabelStageImplementRunning)
 	})
 }

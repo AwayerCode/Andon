@@ -995,7 +995,7 @@ auto:
 		}
 	}
 
-	// Stage 1: Raw Design intake via `andon issue create --design` -> (state:ready, stage:design)
+	// Stage 1: Raw Design intake via `andon issue create --design` -> (task::ready, stage::design::pending)
 	tmpFiles := t.TempDir()
 	rawIdeaPath := filepath.Join(tmpFiles, "raw-idea.md")
 	if err := os.WriteFile(rawIdeaPath, []byte("Rough requirement: align dual-label pipeline.\n"), 0o644); err != nil {
@@ -1008,7 +1008,7 @@ auto:
 	if err := createCmd.Execute(); err != nil {
 		t.Fatalf("andon issue create --design failed: %v", err)
 	}
-	assertDualLabels(github.LabelStateReady, github.LabelStageDesign)
+	assertDualLabels(github.LabelTaskReady, github.LabelStageDesignPending)
 
 	// Stage 1b: Generate Design task packet and verify embedded andon-design skill + RoleDesign hook guards
 	var designPkt bytes.Buffer
@@ -1019,21 +1019,21 @@ auto:
 		t.Fatalf("andon task design 72 failed: %v", err)
 	}
 	designPrompt := designPkt.String()
-	if !strings.HasPrefix(designPrompt, "# Task: Design Issue #72\n") || !strings.Contains(designPrompt, "stage:design") || !strings.Contains(designPrompt, "state:blocked") {
+	if !strings.HasPrefix(designPrompt, "# Task: Design Issue #72\n") || !strings.Contains(designPrompt, "stage::design::pending") || !strings.Contains(designPrompt, "stage::design::error") {
 		t.Fatalf("unexpected design task packet:\n%s", designPrompt)
 	}
 	designTranscript := writeTranscriptJSONL(t, tmpFiles, "design.jsonl", []string{userInputLine(t, designPrompt)})
-	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label state:blocked --remove-label state:ready", repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "allow" {
-		t.Fatalf("RoleDesign must be allowed to set state:blocked on bound issue, got %+v", d)
+	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label stage::design::error --remove-label stage::design::running", repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "allow" {
+		t.Fatalf("RoleDesign must be allowed to set stage::design::error on bound issue, got %+v", d)
 	}
-	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label stage:implement", repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("RoleDesign must be denied direct stage:* edits, got %+v", d)
+	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label stage::implement::pending", repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
+		t.Fatalf("RoleDesign must be denied non-design stage::* edits, got %+v", d)
 	}
 	if d := hook.Evaluate(makeToolPayload("write_file", map[string]any{"Path": filepath.Join(repoRoot, "README.md")}, repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
 		t.Fatalf("RoleDesign must be denied repo writes, got %+v", d)
 	}
 
-	// Stage 1c: Converge Issue contract via `andon issue update` -> (state:in-progress, stage:implement)
+	// Stage 1c: Converge Issue contract via `andon issue update` -> (task::in-progress, stage::implement::pending)
 	convergedPath := filepath.Join(tmpFiles, "converged-issue.md")
 	convergedBody := "```yaml\nscope:\n  - skills/\n  - tests/\ninvariants:\n  - \"dual labels stay mutually exclusive\"\nnon_goals:\n  - \"no board\"\nacceptance:\n  - \"full lifecycle passes\"\n```\n\n## 1. Goal\nAlign pipeline.\n"
 	if err := os.WriteFile(convergedPath, []byte(convergedBody), 0o644); err != nil {
@@ -1046,7 +1046,7 @@ auto:
 	if err := updateCmd.Execute(); err != nil {
 		t.Fatalf("andon issue update 72 failed: %v", err)
 	}
-	assertDualLabels(github.LabelStateInProgress, github.LabelStageImplement)
+	assertDualLabels(github.LabelTaskInProgress, github.LabelStageImplementPending)
 
 	// Stage 2: Implement dispatch via `andon task implement` + RoleImplement hook guards
 	var implPkt bytes.Buffer
@@ -1057,18 +1057,18 @@ auto:
 		t.Fatalf("andon task implement 72 failed: %v", err)
 	}
 	implPrompt := implPkt.String()
-	if !strings.HasPrefix(implPrompt, "# Task: Implement Issue #72\n") || !strings.Contains(implPrompt, "stage:verify") {
+	if !strings.HasPrefix(implPrompt, "# Task: Implement Issue #72\n") || !strings.Contains(implPrompt, "stage::verify::pending") {
 		t.Fatalf("unexpected implement task packet:\n%s", implPrompt)
 	}
 	implTranscript := writeTranscriptJSONL(t, tmpFiles, "impl.jsonl", []string{userInputLine(t, implPrompt)})
-	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label state:blocked", repoRoot, implTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
+	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label stage::implement::error", repoRoot, implTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
 		t.Fatalf("RoleImplement must be denied raw pipeline label mutation, got %+v", d)
 	}
 	if d := hook.Evaluate(makeRoleRunCmd("andon pr close 72 101", repoRoot, implTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
 		t.Fatalf("RoleImplement must be denied andon pr close, got %+v", d)
 	}
 
-	// Stage 2b: Open PR via `andon pr create` -> (state:in-progress, stage:verify)
+	// Stage 2b: Open PR via `andon pr create` -> (task::in-progress, stage::verify::pending)
 	prBodyPath := filepath.Join(tmpFiles, "pr.md")
 	if err := os.WriteFile(prBodyPath, []byte("```yaml\nissue: \"#72\"\ndeviations: none\nevidence:\n  - \"make test passed\"\n```\n\nImplemented.\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1080,7 +1080,7 @@ auto:
 	if err := prCreateCmd.Execute(); err != nil {
 		t.Fatalf("andon pr create failed: %v", err)
 	}
-	assertDualLabels(github.LabelStateInProgress, github.LabelStageVerify)
+	assertDualLabels(github.LabelTaskInProgress, github.LabelStageVerifyPending)
 
 	// Stage 3: Verify loop — Round 1 full verify, REQUEST_CHANGES -> rework push -> Round 2 incremental verify
 	var rev1Pkt bytes.Buffer
@@ -1091,7 +1091,7 @@ auto:
 		t.Fatalf("andon task verify round 1 failed: %v", err)
 	}
 	revPrompt := rev1Pkt.String()
-	if !strings.HasPrefix(revPrompt, "# Task: Verify PR #101 for Issue #72\n") || !strings.Contains(revPrompt, "name: andon-verify") || !strings.Contains(revPrompt, "stage:done") {
+	if !strings.HasPrefix(revPrompt, "# Task: Verify PR #101 for Issue #72\n") || !strings.Contains(revPrompt, "name: andon-verify") || !strings.Contains(revPrompt, "task::done") {
 		t.Fatalf("unexpected verify task packet:\n%s", revPrompt)
 	}
 	revTranscript := writeTranscriptJSONL(t, tmpFiles, "verify.jsonl", []string{userInputLine(t, revPrompt)})
@@ -1128,7 +1128,7 @@ auto:
 		t.Fatalf("unexpected round 2 incremental review payload: %+v", rev2JSON)
 	}
 
-	// Stage 4: Verify APPROVE on bbbb2222 + green CI -> `andon pr close` -> (state:done, stage:done)
+	// Stage 4: Verify APPROVE on bbbb2222 + green CI -> `andon pr close` -> (task::done, no stage::*)
 	mu.Lock()
 	prReviews = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: ` + "`REQUEST_CHANGES`" + `\n- Blocker: add edge-case test","submittedAt":"2026-12-05T10:00:00Z","commit":{"oid":"aaaa1111"}},{"state":"COMMENTED","body":"## Verdict: ` + "`APPROVE`" + `\nAll blockers resolved.","submittedAt":"2026-12-05T10:05:00Z","commit":{"oid":"bbbb2222"}}]`
 	mu.Unlock()
@@ -1140,20 +1140,20 @@ auto:
 	if err := closeCmd.Execute(); err != nil {
 		t.Fatalf("andon pr close 72 101 failed: %v", err)
 	}
-	assertDualLabels(github.LabelStateDone, github.LabelStageDone)
+	assertDualLabels(github.LabelTaskDone, "")
 
 	mu.Lock()
 	if issueState != "CLOSED" || prState != "MERGED" {
 		mu.Unlock()
 		t.Fatalf("expected CLOSED issue and MERGED PR after closeout, got issue=%s pr=%s", issueState, prState)
 	}
-	for _, lbl := range []string{github.LabelStateReady, github.LabelStageDesign} {
+	for _, lbl := range []string{github.LabelTaskReady, github.LabelStageDesignPending} {
 		if !ensuredLbls[lbl] {
 			mu.Unlock()
 			t.Fatalf("expected initial create label %q to be ensured via gh label create --force", lbl)
 		}
 	}
-	for _, lbl := range []string{github.LabelStateInProgress, github.LabelStageImplement, github.LabelStageVerify, github.LabelStateDone, github.LabelStageDone} {
+	for _, lbl := range []string{github.LabelTaskInProgress, github.LabelStageImplementPending, github.LabelStageVerifyPending, github.LabelTaskDone} {
 		if ensuredLbls[lbl] {
 			mu.Unlock()
 			t.Fatalf("expected optimistic transition to skip gh label create --force for %q when edit succeeds", lbl)
@@ -1161,19 +1161,19 @@ auto:
 	}
 	mu.Unlock()
 
-	// Blocked preservation invariant: `andon issue update` must NOT silently clear state:blocked.
+	// Design error convergence: `andon issue update` with valid contract advances stage::design::error -> (task::in-progress, stage::implement::pending).
 	mu.Lock()
 	issueState = "OPEN"
-	issueLabels = []string{github.LabelStateBlocked, github.LabelStageDesign}
+	issueLabels = []string{github.LabelTaskInProgress, github.LabelStageDesignError}
 	mu.Unlock()
 	var blockedUpdateOut bytes.Buffer
 	blockedUpdateCmd := cli.NewIssueCommand()
 	blockedUpdateCmd.SetOut(&blockedUpdateOut)
 	blockedUpdateCmd.SetArgs([]string{"update", "72", "--body-file", convergedPath, "--json"})
 	if err := blockedUpdateCmd.Execute(); err != nil {
-		t.Fatalf("andon issue update on blocked design issue failed: %v", err)
+		t.Fatalf("andon issue update on error design issue failed: %v", err)
 	}
-	assertDualLabels(github.LabelStateBlocked, github.LabelStageImplement)
+	assertDualLabels(github.LabelTaskInProgress, github.LabelStageImplementPending)
 }
 
 func TestCaptureOutputs_LargeWritesDoNotDeadlock(t *testing.T) {
