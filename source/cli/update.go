@@ -41,7 +41,7 @@ func NewUpdateCommand() *cobra.Command {
 	cmd.Flags().StringVar(&opts.Version, "version", "", "Target release version (e.g. v0.5.0); defaults to latest GitHub Release")
 	cmd.Flags().BoolVar(&opts.CLIOnly, "cli-only", false, "Update only the andon CLI binary without touching project skills")
 	cmd.Flags().BoolVar(&opts.SkillsOnly, "skills-only", false, "Sync only project-level .agents/skills/andon-* using the current binary")
-	cmd.Flags().BoolVar(&opts.Force, "force", false, "Force re-downloading the CLI binary even if already at the target version")
+	cmd.Flags().BoolVar(&opts.Force, "force", false, "Force downloading and replacing the CLI binary even if already at or ahead of the target version")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Preview CLI and skill updates without downloading or modifying files")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output structured JSON report")
 	return cmd

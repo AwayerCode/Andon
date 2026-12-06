@@ -120,19 +120,27 @@ func RunUpdate(ctx context.Context, opts UpdateOptions) (*UpdateReport, error) {
 			client = &http.Client{Timeout: 2 * time.Minute}
 		}
 
-		targetVer, err := resolveTargetVersion(ctx, client, opts, repo)
+		targetVer, explicitTarget, err := resolveTargetVersion(ctx, client, opts, repo)
 		if err != nil {
 			return nil, err
 		}
 		report.TargetVersion = targetVer
 
-		if !opts.Force && isSameSemVer(curVer, targetVer) {
+		cmp, comparable := compareSemVer(curVer, targetVer)
+		switch {
+		case !opts.Force && comparable && cmp == 0:
 			report.CLIStatus = "up-to-date"
 			report.CLIDetail = fmt.Sprintf("already at %s", targetVer)
-		} else if opts.DryRun {
+		case !opts.Force && comparable && cmp > 0:
+			if explicitTarget {
+				return nil, fmt.Errorf("refusing to downgrade from %s to %s without --force", curVer, targetVer)
+			}
+			report.CLIStatus = "up-to-date"
+			report.CLIDetail = fmt.Sprintf("already newer than latest release (%s > %s); pass --force to downgrade", curVer, targetVer)
+		case opts.DryRun:
 			report.CLIStatus = "would-update"
 			report.CLIDetail = fmt.Sprintf("would download %s (%s/%s) and replace %s", targetVer, goos, goarch, targetBin)
-		} else {
+		default:
 			sha, err := downloadVerifyAndReplaceBinary(ctx, client, opts, repo, targetVer, goos, goarch, targetBin)
 			if err != nil {
 				return nil, err
@@ -311,25 +319,26 @@ func normalizeReleaseVersion(raw string) (string, error) {
 	return s, nil
 }
 
-func isSameSemVer(current, target string) bool {
+func compareSemVer(current, target string) (int, bool) {
 	if strings.EqualFold(strings.TrimSpace(current), "dev") {
-		return false
+		return 0, false
 	}
 	a, errA := shared.ParseSemVer(current)
 	b, errB := shared.ParseSemVer(target)
 	if errA != nil || errB != nil {
-		return false
+		return 0, false
 	}
-	return shared.CompareSemVer(a, b) == 0
+	return shared.CompareSemVer(a, b), true
 }
 
-func resolveTargetVersion(ctx context.Context, client *http.Client, opts UpdateOptions, repo string) (string, error) {
+func resolveTargetVersion(ctx context.Context, client *http.Client, opts UpdateOptions, repo string) (string, bool, error) {
 	rawVer := strings.TrimSpace(opts.Version)
 	if rawVer == "" {
 		rawVer = strings.TrimSpace(os.Getenv("ANDON_VERSION"))
 	}
 	if rawVer != "" {
-		return normalizeReleaseVersion(rawVer)
+		ver, err := normalizeReleaseVersion(rawVer)
+		return ver, true, err
 	}
 
 	apiBase := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/")
@@ -339,18 +348,19 @@ func resolveTargetVersion(ctx context.Context, client *http.Client, opts UpdateO
 	apiURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
 	body, err := httpGetBytes(ctx, client, apiURL, "application/vnd.github+json", maxChecksumsBytes)
 	if err != nil {
-		return "", fmt.Errorf("failed to query latest release from %s: %w", apiURL, err)
+		return "", false, fmt.Errorf("failed to query latest release from %s: %w", apiURL, err)
 	}
 	var payload struct {
 		TagName string `json:"tag_name"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", fmt.Errorf("failed to decode release metadata from %s: %w", apiURL, err)
+		return "", false, fmt.Errorf("failed to decode release metadata from %s: %w", apiURL, err)
 	}
 	if strings.TrimSpace(payload.TagName) == "" {
-		return "", fmt.Errorf("latest release metadata from %s is missing tag_name", apiURL)
+		return "", false, fmt.Errorf("latest release metadata from %s is missing tag_name", apiURL)
 	}
-	return normalizeReleaseVersion(payload.TagName)
+	ver, err := normalizeReleaseVersion(payload.TagName)
+	return ver, false, err
 }
 
 func releaseAssetNames(version, goos, goarch string) (archiveName, binaryName string, err error) {

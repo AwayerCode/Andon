@@ -369,3 +369,114 @@ func TestUpdate_RetriesTransientEOFAndGatewayErrors(t *testing.T) {
 		t.Fatalf("unexpected retry outcome calls=%d report=%+v", tr.calls, report)
 	}
 }
+
+func TestUpdate_PreventsAccidentalDowngradeAndAllowsForce(t *testing.T) {
+	tarBytes := buildTestTarGz(t, map[string][]byte{"andon": []byte("older-v0.12.0-binary")})
+	tarName := "andon_v0.12.0_darwin_arm64.tar.gz"
+	sums := sha256Hex(tarBytes) + "  " + tarName + "\n"
+
+	archiveDownloads := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/AwayerCode/Andon/releases/latest":
+			_, _ = w.Write([]byte(`{"tag_name":"v0.12.0"}`))
+		case "/downloads/SHA256SUMS":
+			_, _ = w.Write([]byte(sums))
+		case "/downloads/" + tarName:
+			archiveDownloads++
+			_, _ = w.Write(tarBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	binDir := t.TempDir()
+	targetBin := filepath.Join(binDir, "andon")
+	if err := os.WriteFile(targetBin, []byte("newer-v0.13.1-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Default `andon update` when local (v0.13.1) > latest (v0.12.0) MUST NOT downgrade.
+	report, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		CurrentVersion: "v0.13.1",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     targetBin,
+		CLIOnly:        true,
+		APIBaseURL:     srv.URL,
+		DownloadBase:   srv.URL + "/downloads",
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("expected non-downgrade update to succeed as up-to-date, got: %v", err)
+	}
+	if report.CLIStatus != "up-to-date" || !strings.Contains(report.CLIDetail, "already newer than latest release") {
+		t.Fatalf("unexpected non-downgrade report: %+v", report)
+	}
+	if archiveDownloads != 0 {
+		t.Fatalf("expected 0 archive downloads when local > latest, got %d", archiveDownloads)
+	}
+	if got, _ := os.ReadFile(targetBin); string(got) != "newer-v0.13.1-binary" {
+		t.Fatalf("binary must remain untouched on downgrade guard, got %q", string(got))
+	}
+
+	// 2. Explicit `--version v0.12.0` without `--force` refuses to downgrade with a clear error.
+	if _, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		Version:        "v0.12.0",
+		CurrentVersion: "v0.13.1",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     targetBin,
+		CLIOnly:        true,
+		APIBaseURL:     srv.URL,
+		DownloadBase:   srv.URL + "/downloads",
+		HTTPClient:     srv.Client(),
+	}); err == nil || !strings.Contains(err.Error(), "refusing to downgrade from v0.13.1 to v0.12.0 without --force") {
+		t.Fatalf("expected explicit downgrade refusal error, got: %v", err)
+	}
+	if archiveDownloads != 0 {
+		t.Fatalf("expected 0 archive downloads on refused explicit downgrade, got %d", archiveDownloads)
+	}
+
+	// 3. Explicit `--version v0.12.0 --force` intentionally allows rollback.
+	forced, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		Version:        "v0.12.0",
+		Force:          true,
+		CurrentVersion: "v0.13.1",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     targetBin,
+		CLIOnly:        true,
+		APIBaseURL:     srv.URL,
+		DownloadBase:   srv.URL + "/downloads",
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("expected forced downgrade to succeed, got: %v", err)
+	}
+	if forced.CLIStatus != "updated" || archiveDownloads != 1 {
+		t.Fatalf("unexpected forced downgrade outcome: downloads=%d report=%+v", archiveDownloads, forced)
+	}
+	if got, _ := os.ReadFile(targetBin); string(got) != "older-v0.12.0-binary" {
+		t.Fatalf("expected replaced binary on forced downgrade, got %q", string(got))
+	}
+
+	// 4. Local dev build ahead of latest (`v0.12.0+dev.3`) stays up-to-date against v0.12.0.
+	aheadDev, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		CurrentVersion: "v0.12.0+dev.3",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     targetBin,
+		CLIOnly:        true,
+		APIBaseURL:     srv.URL,
+		DownloadBase:   srv.URL + "/downloads",
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("unexpected error for v0.12.0+dev.3 vs v0.12.0: %v", err)
+	}
+	if aheadDev.CLIStatus != "up-to-date" || archiveDownloads != 1 {
+		t.Fatalf("expected up-to-date without download for v0.12.0+dev.3, downloads=%d report=%+v", archiveDownloads, aheadDev)
+	}
+}
