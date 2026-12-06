@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/AwayerCode/Andon/source/cli"
@@ -875,6 +876,16 @@ var _ = α.Dummy
 			"package shared\nimport for \"fmt\"\n",
 			"package shared\nimport (\n\t_\n\t\"fmt\"\n)\n",
 			"package shared\n/* unclosed comment\n",
+			"package shared\nimport (;)\n",
+			"package shared\nimport (; \"fmt\")\n",
+			"package shared\nimport (\"fmt\";; \"os\")\n",
+			"package shared\nimport (\n\"fmt\"\n; \"os\"\n)\n",
+			"package shared\nimport (\"fmt\";;)\n",
+			"package shared\n// hello\x00world\nimport \"fmt\"\n",
+			"package shared\n/* \x00 */\nimport \"fmt\"\n",
+			"package shared\n// \xff\nimport \"fmt\"\n",
+			"package shared\n/* \xff */\nimport \"fmt\"\n",
+			"package shared\n// \xef\xbb\xbf\nimport \"fmt\"\n",
 		} {
 			root, archPath := makeSampleProject(t)
 			writeDesignFile(t, root, "source/shared/bad_syntax.go", badSrc)
@@ -882,6 +893,44 @@ var _ = α.Dummy
 			if r.ExitCode != design.ExitUncheckable {
 				t.Fatalf("expected ExitUncheckable for %q, got %+v", badSrc, r)
 			}
+		}
+	})
+
+	t.Run("extra_package_semicolons_match_imports_only_parser", func(t *testing.T) {
+		for _, src := range []string{
+			"package shared;; import \"example.com/sample/source/storage\"\n",
+			"package shared\n; import \"example.com/sample/source/storage\"\n",
+		} {
+			root, archPath := makeSampleProject(t)
+			writeDesignFile(t, root, "source/shared/extra_semi.go", src)
+			r := design.CheckImplementation(root, archPath)
+			if r.ExitCode != design.ExitPass {
+				t.Fatalf("expected ExitPass matching ImportsOnly for %q, got %+v", src, r)
+			}
+			for _, edge := range r.ObservedEdges {
+				if edge.File == "source/shared/extra_semi.go" {
+					t.Fatalf("expected ImportsOnly parser to stop at extra semicolon for %q, got edge %+v", src, edge)
+				}
+			}
+		}
+	})
+
+	t.Run("valid_utf8_comments_preserve_exact_import_lines", func(t *testing.T) {
+		root, archPath := makeSampleProject(t)
+		writeDesignFile(t, root, "source/shared/utf8_comment.go", "package shared\n// 中文注释\n/* multi\n   中文 */\nimport _ \"example.com/sample/source/storage\"\n")
+		r := design.CheckImplementation(root, archPath)
+		if r.ExitCode != design.ExitViolation {
+			t.Fatalf("expected ExitViolation, got %+v", r)
+		}
+		found := false
+		for _, v := range r.Violations {
+			if v.Rule == "dependency.forbidden" && v.Location == "source/shared/utf8_comment.go:5" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected dependency.forbidden at source/shared/utf8_comment.go:5, got %+v", r.Violations)
 		}
 	})
 
@@ -898,6 +947,70 @@ var _ = α.Dummy
 			t.Fatalf("expected ExitUncheckable for symlinked local import target, got %+v", r)
 		}
 	})
+}
+
+func TestDesignCheck_ArchitectureReadMethodsConcurrent(t *testing.T) {
+	arch := &design.Architecture{
+		SchemaVersion: 1,
+		SourceRoot:    "pkg/src",
+		Layers:        []design.Layer{{ID: "atomic", Responsibility: "Base"}},
+		Modules: []design.Module{
+			{ID: "shared", Layer: "atomic", Path: "shared"},
+			{ID: "ui-tui", Layer: "atomic", Path: "ui/tui"},
+			{ID: "root-mod", Layer: "atomic", Path: "."},
+		},
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				if m := arch.OwnerFile("pkg/src/shared/a.go"); m == nil || m.ID != "shared" {
+					t.Errorf("OwnerFile mismatch: %+v", m)
+				}
+				if m := arch.OwnerDir("pkg/src/ui/tui"); m == nil || m.ID != "ui-tui" {
+					t.Errorf("OwnerDir mismatch: %+v", m)
+				}
+				if m := arch.OwnerPackage("pkg/src"); m == nil || m.ID != "root-mod" {
+					t.Errorf("OwnerPackage mismatch: %+v", m)
+				}
+				if !arch.IsModuleAncestorDir("pkg/src/ui") {
+					t.Errorf("IsModuleAncestorDir mismatch")
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestDesignCheck_GoScannerRootDot(t *testing.T) {
+	modRoot := t.TempDir()
+	writeDesignFile(t, modRoot, "go.mod", "module example.com/rootdot\n\ngo 1.25.0\n")
+	subRoot := filepath.Join(modRoot, "sub")
+	writeDesignFile(t, subRoot, "shared/a.go", "package shared\n")
+	writeDesignFile(t, subRoot, "app/main.go", "package main\nimport _ \"example.com/rootdot/sub/shared\"\n")
+
+	arch := &design.Architecture{
+		SchemaVersion: 1,
+		SourceRoot:    ".",
+		Layers:        []design.Layer{{ID: "atomic", Responsibility: "Base"}},
+		Modules: []design.Module{
+			{ID: "shared", Layer: "atomic", Path: "shared"},
+			{ID: "app", Layer: "atomic", Path: "app", AllowedDependencies: []string{"shared"}},
+		},
+	}
+	var report design.CheckReport
+	if err := (design.GoScanner{}).Scan(subRoot, arch, &report); err != nil {
+		t.Fatalf("GoScanner.Scan failed: %v", err)
+	}
+	if len(report.Violations) != 0 {
+		t.Fatalf("expected 0 violations, got %+v", report.Violations)
+	}
+	if len(report.ObservedEdges) != 1 || report.ObservedEdges[0].File != "app/main.go" {
+		t.Fatalf("expected clean relative file path app/main.go, got %+v", report.ObservedEdges)
+	}
 }
 
 func makeSyntheticLargeRepo(tb testing.TB, numModules, filesPerModule int) (string, string) {

@@ -93,8 +93,9 @@ func (a *Architecture) ensureIndex() *archIndex {
 		a.index.sourceRoot == a.SourceRoot {
 		return a.index
 	}
-	a.index = buildArchIndex(a)
-	return a.index
+	// Do not mutate a.index lazily so concurrent read calls on unparsed
+	// Architecture struct literals remain race-free.
+	return buildArchIndex(a)
 }
 
 func (idx *archIndex) ownerNonRoot(rel string) *Module {
@@ -116,10 +117,7 @@ func (a *Architecture) ModuleRelPath(m Module) string {
 	return path.Join(a.SourceRoot, m.Path)
 }
 
-// OwnerFile returns the owning module for a regular file path relative to the repository root.
-// A module with path "." only owns direct children of source_root, never subdirectories.
-func (a *Architecture) OwnerFile(rel string) *Module {
-	idx := a.ensureIndex()
+func (idx *archIndex) ownerFile(a *Architecture, rel string) *Module {
 	if idx.hasOverlap {
 		var rootMod *Module
 		for i := range a.Modules {
@@ -147,10 +145,7 @@ func (a *Architecture) OwnerFile(rel string) *Module {
 	return nil
 }
 
-// OwnerDir returns the owning module for a directory path relative to the repository root.
-// Root modules (path ".") do not claim subdirectories under source_root.
-func (a *Architecture) OwnerDir(rel string) *Module {
-	idx := a.ensureIndex()
+func (idx *archIndex) ownerDir(a *Architecture, rel string) *Module {
 	if idx.hasOverlap {
 		for i := range a.Modules {
 			m := &a.Modules[i]
@@ -167,22 +162,42 @@ func (a *Architecture) OwnerDir(rel string) *Module {
 	return idx.ownerNonRoot(rel)
 }
 
-// OwnerPackage returns the owning module for a Go package directory path relative to the repository root.
-func (a *Architecture) OwnerPackage(pkgRel string) *Module {
-	if m := a.OwnerDir(pkgRel); m != nil {
+func (idx *archIndex) ownerPackage(a *Architecture, pkgRel string) *Module {
+	if m := idx.ownerDir(a, pkgRel); m != nil {
 		return m
 	}
 	if pkgRel == a.SourceRoot {
-		return a.ensureIndex().rootMod
+		return idx.rootMod
 	}
 	return nil
+}
+
+func (idx *archIndex) isModuleAncestorDir(rel string) bool {
+	_, ok := idx.ancestorDirs[rel]
+	return ok
+}
+
+// OwnerFile returns the owning module for a regular file path relative to the repository root.
+// A module with path "." only owns direct children of source_root, never subdirectories.
+func (a *Architecture) OwnerFile(rel string) *Module {
+	return a.ensureIndex().ownerFile(a, rel)
+}
+
+// OwnerDir returns the owning module for a directory path relative to the repository root.
+// Root modules (path ".") do not claim subdirectories under source_root.
+func (a *Architecture) OwnerDir(rel string) *Module {
+	return a.ensureIndex().ownerDir(a, rel)
+}
+
+// OwnerPackage returns the owning module for a Go package directory path relative to the repository root.
+func (a *Architecture) OwnerPackage(pkgRel string) *Module {
+	return a.ensureIndex().ownerPackage(a, pkgRel)
 }
 
 // IsModuleAncestorDir reports whether rel is a strict parent directory of at least one declared module.
 // For example, source/ui is an ancestor directory when modules declare paths ui/tui and ui/menubar.
 func (a *Architecture) IsModuleAncestorDir(rel string) bool {
-	_, ok := a.ensureIndex().ancestorDirs[rel]
-	return ok
+	return a.ensureIndex().isModuleAncestorDir(rel)
 }
 
 func (a *Architecture) layerByID(id string) (Layer, bool) {
@@ -403,8 +418,7 @@ func detectCycles(graph map[string][]string, kind string, report *CheckReport) {
 	}
 }
 
-func checkObservedEdge(a *Architecture, owner, to *Module, rel string, line int, observed map[string][]string, observedSeen map[string]map[string]struct{}, report *CheckReport) {
-	idx := a.ensureIndex()
+func checkObservedEdge(idx *archIndex, owner, to *Module, rel string, line int, observed map[string][]string, observedSeen map[string]map[string]struct{}, report *CheckReport) {
 	report.ObservedEdges = append(report.ObservedEdges, ObservedEdge{
 		From: owner.ID,
 		To:   to.ID,

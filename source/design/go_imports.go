@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 )
 
 // SourceScanner inspects source files under source_root and checks cross-module imports.
@@ -76,7 +77,7 @@ type targetResolution struct {
 
 // Scan verifies Go module metadata, source ownership under source_root, AST imports, and import cycles.
 func (GoScanner) Scan(repoRoot string, arch *Architecture, report *CheckReport) error {
-	arch.ensureIndex()
+	idx := arch.ensureIndex()
 
 	env, err := loadGoEnvironment(repoRoot, arch)
 	if err != nil {
@@ -104,6 +105,8 @@ func (GoScanner) Scan(repoRoot string, arch *Architecture, report *CheckReport) 
 		switch {
 		case p == sourceAbs:
 			rel = arch.SourceRoot
+		case arch.SourceRoot == "." && strings.HasPrefix(p, sourceAbsPrefix):
+			rel = filepath.ToSlash(p[len(sourceAbsPrefix):])
 		case strings.HasPrefix(p, sourceAbsPrefix):
 			rel = arch.SourceRoot + "/" + filepath.ToSlash(p[len(sourceAbsPrefix):])
 		default:
@@ -131,7 +134,7 @@ func (GoScanner) Scan(repoRoot string, arch *Architecture, report *CheckReport) 
 			if rel == arch.SourceRoot {
 				return nil
 			}
-			if arch.OwnerDir(rel) == nil && !arch.IsModuleAncestorDir(rel) {
+			if idx.ownerDir(arch, rel) == nil && !idx.isModuleAncestorDir(rel) {
 				unowned = append(unowned, unownedViolation{
 					beforeGoFile: len(goFiles),
 					rel:          rel,
@@ -148,7 +151,7 @@ func (GoScanner) Scan(repoRoot string, arch *Architecture, report *CheckReport) 
 		}
 
 		filesCount++
-		owner := arch.OwnerFile(rel)
+		owner := idx.ownerFile(arch, rel)
 		if owner == nil {
 			unowned = append(unowned, unownedViolation{
 				beforeGoFile: len(goFiles),
@@ -223,7 +226,7 @@ func (GoScanner) Scan(repoRoot string, arch *Architecture, report *CheckReport) 
 		if res.err != nil {
 			return fmt.Errorf("parse Go imports in %s: %w", gf.relPath, res.err)
 		}
-		if err := checkGoFileImports(arch, env, gf.owner, gf.relPath, res.imports, observed, observedSeen, verifiedDirs, targetCache, report); err != nil {
+		if err := checkGoFileImports(arch, idx, env, gf.owner, gf.relPath, res.imports, observed, observedSeen, verifiedDirs, targetCache, report); err != nil {
 			return err
 		}
 	}
@@ -244,7 +247,7 @@ func (GoScanner) Scan(repoRoot string, arch *Architecture, report *CheckReport) 
 	return nil
 }
 
-func resolveImportTarget(arch *Architecture, env *goEnvironment, target string, verifiedDirs map[string]bool, cache map[string]targetResolution) targetResolution {
+func resolveImportTarget(arch *Architecture, idx *archIndex, env *goEnvironment, target string, verifiedDirs map[string]bool, cache map[string]targetResolution) targetResolution {
 	if res, ok := cache[target]; ok {
 		return res
 	}
@@ -276,7 +279,7 @@ func resolveImportTarget(arch *Architecture, env *goEnvironment, target string, 
 		return res
 	}
 
-	to := arch.OwnerPackage(local)
+	to := idx.ownerPackage(arch, local)
 	if to == nil {
 		res := targetResolution{
 			failRule: "dependency.unowned",
@@ -316,14 +319,14 @@ func resolveImportTarget(arch *Architecture, env *goEnvironment, target string, 
 	return res
 }
 
-func checkGoFileImports(arch *Architecture, env *goEnvironment, owner *Module, rel string, imports []goImport, observed map[string][]string, observedSeen map[string]map[string]struct{}, verifiedDirs map[string]bool, targetCache map[string]targetResolution, report *CheckReport) error {
+func checkGoFileImports(arch *Architecture, idx *archIndex, env *goEnvironment, owner *Module, rel string, imports []goImport, observed map[string][]string, observedSeen map[string]map[string]struct{}, verifiedDirs map[string]bool, targetCache map[string]targetResolution, report *CheckReport) error {
 	for _, imp := range imports {
 		target := imp.Target
 		if target != env.Module && !strings.HasPrefix(target, env.Module+"/") {
 			continue
 		}
 
-		res := resolveImportTarget(arch, env, target, verifiedDirs, targetCache)
+		res := resolveImportTarget(arch, idx, env, target, verifiedDirs, targetCache)
 		if res.err != nil {
 			return res.err
 		}
@@ -337,7 +340,7 @@ func checkGoFileImports(arch *Architecture, env *goEnvironment, owner *Module, r
 		if res.to.ID == owner.ID {
 			continue
 		}
-		checkObservedEdge(arch, owner, res.to, rel, imp.Line, observed, observedSeen, report)
+		checkObservedEdge(idx, owner, res.to, rel, imp.Line, observed, observedSeen, report)
 	}
 	return nil
 }
@@ -383,6 +386,21 @@ func fastScanGoImports(data []byte) ([]goImport, bool) {
 	i := 0
 	line := 1
 
+	validCommentUTF8 := func(c []byte) bool {
+		for k := 0; k < len(c); {
+			if c[k] < utf8.RuneSelf {
+				k++
+				continue
+			}
+			r, w := utf8.DecodeRune(c[k:])
+			if (r == utf8.RuneError && w == 1) || r == 0xFEFF {
+				return false
+			}
+			k += w
+		}
+		return true
+	}
+
 	skipWSComments := func() bool {
 		for i < n {
 			c := data[i]
@@ -401,19 +419,41 @@ func fastScanGoImports(data []byte) ([]goImport, bool) {
 						return false
 					}
 					i += 2
+					start := i
+					nonASCII := false
 					for i < n && data[i] != '\n' {
+						if data[i] == 0 {
+							return false
+						}
+						if data[i] >= utf8.RuneSelf {
+							nonASCII = true
+						}
 						i++
+					}
+					if nonASCII && !validCommentUTF8(data[start:i]) {
+						return false
 					}
 				} else if data[i+1] == '*' {
 					if i+6 <= n && string(data[i:i+6]) == "/*line" {
 						return false
 					}
 					i += 2
+					start := i
 					closed := false
+					nonASCII := false
 					for i+1 < n {
+						if data[i] == 0 {
+							return false
+						}
+						if data[i] >= utf8.RuneSelf {
+							nonASCII = true
+						}
 						if data[i] == '\n' {
 							line++
 						} else if data[i] == '*' && data[i+1] == '/' {
+							if nonASCII && !validCommentUTF8(data[start:i]) {
+								return false
+							}
 							i += 2
 							closed = true
 							break
@@ -448,8 +488,8 @@ func fastScanGoImports(data []byte) ([]goImport, bool) {
 		for i < n && isIdentCont(data[i]) {
 			i++
 		}
-		// Fallback on non-ASCII UTF-8 identifiers.
-		if i < n && data[i] >= 0x80 {
+		// Fallback on NUL or non-ASCII UTF-8 immediately following an identifier.
+		if i < n && (data[i] == 0 || data[i] >= utf8.RuneSelf) {
 			return 0, 0, false
 		}
 		return start, i, true
@@ -521,18 +561,10 @@ func fastScanGoImports(data []byte) ([]goImport, bool) {
 		if !skipWSComments() {
 			return nil, false
 		}
-		sawSemi := false
-		for i < n && data[i] == ';' {
-			sawSemi = true
-			i++
-			if !skipWSComments() {
-				return nil, false
-			}
-		}
 		if i >= n {
 			return imports, true
 		}
-		if !sawSemi && line == prevEndLine {
+		if data[i] == ';' || line == prevEndLine {
 			return nil, false
 		}
 
@@ -559,15 +591,7 @@ func fastScanGoImports(data []byte) ([]goImport, bool) {
 				if !skipWSComments() {
 					return nil, false
 				}
-				specSemi := false
-				for i < n && data[i] == ';' {
-					specSemi = true
-					i++
-					if !skipWSComments() {
-						return nil, false
-					}
-				}
-				if i >= n {
+				if i >= n || data[i] == ';' {
 					return nil, false
 				}
 				if data[i] == ')' {
@@ -575,7 +599,7 @@ func fastScanGoImports(data []byte) ([]goImport, bool) {
 					prevEndLine = line
 					break
 				}
-				if !firstSpec && !specSemi && line == specPrevLine {
+				if !firstSpec && line == specPrevLine {
 					return nil, false
 				}
 				firstSpec = false
