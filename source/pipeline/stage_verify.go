@@ -106,7 +106,7 @@ func evaluateVerifyStage(in StageEvalInput, precomputed *prFacts, prContractChec
 		}
 	}
 
-	if len(facts.ci.Pending) > 0 {
+	if facts.approved && len(facts.ci.Pending) > 0 {
 		return StageEvalResult{
 			WorkKind:        WorkNone,
 			SchedulerStatus: SchedulerWaiting,
@@ -119,6 +119,13 @@ func evaluateVerifyStage(in StageEvalInput, precomputed *prFacts, prContractChec
 	detail := "ready for independent review"
 	if facts.rounds > 0 {
 		detail = fmt.Sprintf("ready for incremental re-review (round %d)", facts.rounds+1)
+	}
+	if len(facts.ci.Pending) > 0 {
+		if facts.rounds > 0 {
+			detail = fmt.Sprintf("ready for incremental re-review (round %d, CI pending)", facts.rounds+1)
+		} else {
+			detail = "ready for independent review (CI pending)"
+		}
 	}
 	return StageEvalResult{
 		WorkKind:     WorkVerifyReview,
