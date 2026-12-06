@@ -1160,3 +1160,48 @@ func TestPipelineController_DemoOptionsFixtures(t *testing.T) {
 		}
 	}
 }
+
+func TestPipelineController_ScanTimeoutAndRecovery(t *testing.T) {
+	var scanCalls atomic.Int32
+	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
+		Config:      &shared.Config{RepoRoot: "/tmp/demo", PR: shared.PRConfig{TargetBranch: "dev"}},
+		Interval:    time.Hour,
+		ScanTimeout: 80 * time.Millisecond,
+		ScanFn: func(ctx context.Context, cfg *shared.Config, _ pipeline.ScanOptions) (*pipeline.Snapshot, error) {
+			if scanCalls.Add(1) == 1 {
+				// Simulate a hung GitHub API call that blocks until scanCtx times out.
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return &pipeline.Snapshot{
+				RefreshedAt:  time.Now(),
+				RepoRoot:     cfg.RepoRoot,
+				TargetBranch: cfg.PR.TargetBranch,
+				Tasks: []pipeline.Task{
+					{IssueNumber: 91, IssueTitle: "Recovered task", State: pipeline.StateReady, Stage: pipeline.StageImplement},
+				},
+			}, nil
+		},
+	})
+	defer ctrl.Close()
+
+	waitPipelineUntil(t, 2*time.Second, "first hung scan times out and surfaces LastErr", func() bool {
+		return strings.Contains(ctrl.LastErr(), "timed out")
+	})
+
+	if !ctrl.Snapshot().RefreshedAt.IsZero() {
+		t.Fatalf("expected zero RefreshedAt before any scan succeeds, got %v", ctrl.Snapshot().RefreshedAt)
+	}
+
+	// Subsequent Refresh must succeed and clear LastErr cleanly.
+	if err := ctrl.Refresh(context.Background()); err != nil {
+		t.Fatalf("expected recovery Refresh to succeed, got %v", err)
+	}
+	if ctrl.LastErr() != "" {
+		t.Fatalf("expected LastErr cleared after successful refresh, got %q", ctrl.LastErr())
+	}
+	snap := ctrl.Snapshot()
+	if snap.RefreshedAt.IsZero() || len(snap.Tasks) != 1 || snap.Tasks[0].IssueNumber != 91 {
+		t.Fatalf("expected recovered snapshot with task #91, got %+v", snap)
+	}
+}

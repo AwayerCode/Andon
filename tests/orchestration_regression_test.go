@@ -77,27 +77,50 @@ func captureOutputs(t *testing.T, fn func() error) (stdout string, stderr string
 	}
 	rErr, wErr, err := os.Pipe()
 	if err != nil {
+		_ = rOut.Close()
+		_ = wOut.Close()
 		t.Fatal(err)
 	}
+
+	type readResult struct {
+		data []byte
+		err  error
+	}
+	outCh := make(chan readResult, 1)
+	errCh := make(chan readResult, 1)
+	// Drain both pipes concurrently so writes exceeding Windows' 4 KiB pipe buffer cannot deadlock.
+	go func() {
+		b, readErr := io.ReadAll(rOut)
+		_ = rOut.Close()
+		outCh <- readResult{data: b, err: readErr}
+	}()
+	go func() {
+		b, readErr := io.ReadAll(rErr)
+		_ = rErr.Close()
+		errCh <- readResult{data: b, err: readErr}
+	}()
+
 	os.Stdout = wOut
 	os.Stderr = wErr
-	runErr = fn()
-	_ = wOut.Close()
-	_ = wErr.Close()
-	os.Stdout = origStdout
-	os.Stderr = origStderr
+	func() {
+		defer func() {
+			_ = wOut.Close()
+			_ = wErr.Close()
+			os.Stdout = origStdout
+			os.Stderr = origStderr
+		}()
+		runErr = fn()
+	}()
 
-	outBytes, err := io.ReadAll(rOut)
-	_ = rOut.Close()
-	if err != nil {
-		t.Fatal(err)
+	outRes := <-outCh
+	if outRes.err != nil {
+		t.Fatal(outRes.err)
 	}
-	errBytes, err := io.ReadAll(rErr)
-	_ = rErr.Close()
-	if err != nil {
-		t.Fatal(err)
+	errRes := <-errCh
+	if errRes.err != nil {
+		t.Fatal(errRes.err)
 	}
-	return string(outBytes), string(errBytes), runErr
+	return string(outRes.data), string(errRes.data), runErr
 }
 
 func TestPRMerge_BlocksUnexemptTargetBranchAndAllowsExempt(t *testing.T) {
@@ -1145,4 +1168,23 @@ auto:
 		t.Fatalf("andon issue update on blocked design issue failed: %v", err)
 	}
 	assertDualLabels(github.LabelStateBlocked, github.LabelStageImplement)
+}
+
+func TestCaptureOutputs_LargeWritesDoNotDeadlock(t *testing.T) {
+	payload := strings.Repeat("0123456789abcdef", 8*1024) // 128 KiB > OS pipe buffer on Windows (4 KiB) and Unix (64 KiB)
+	stdout, stderr, err := captureOutputs(t, func() error {
+		if _, wErr := os.Stdout.WriteString(payload); wErr != nil {
+			return wErr
+		}
+		if _, wErr := os.Stderr.WriteString(payload); wErr != nil {
+			return wErr
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("captureOutputs returned error: %v", err)
+	}
+	if len(stdout) != len(payload) || len(stderr) != len(payload) {
+		t.Fatalf("captured lengths mismatch: stdout=%d stderr=%d want=%d", len(stdout), len(stderr), len(payload))
+	}
 }

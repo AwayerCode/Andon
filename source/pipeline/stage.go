@@ -30,6 +30,7 @@ const (
 
 	DefaultTimeoutGraceDelay = 15 * time.Second
 	DefaultManualGraceDelay  = 3 * time.Second
+	DefaultScanTimeout       = 45 * time.Second
 )
 
 var (

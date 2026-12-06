@@ -1146,3 +1146,72 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 		_ = fmt.Sprintf("checked %d files", len(entries))
 	})
 }
+
+func TestTUI_InitialLoadingAndSyncFailedStates(t *testing.T) {
+	zeroSnap := pipeline.Snapshot{
+		RepoRoot:     "/tmp/demo-repo",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOff,
+		Columns:      pipeline.DefaultPipeline().Columns(),
+		Tasks:        []pipeline.Task{},
+	}
+	ctrl := newSpyTUIController(zeroSnap)
+	ctrl.statusNote = "Syncing GitHub..."
+
+	m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+	cmd := m.Init()
+	defer m.Close()
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+
+	// Before any snapshot completes: col 0 displays Loading...
+	loadingPlain := ansi.Strip(m.View())
+	if !strings.Contains(loadingPlain, "Loading...") {
+		t.Fatalf("expected Loading... before first scan succeeds:\n%s", loadingPlain)
+	}
+
+	// Initial scan fails (RefreshedAt still zero, LastErr non-empty): col 0 displays Sync failed + [r] retry.
+	ctrl.mu.Lock()
+	ctrl.snap = zeroSnap
+	ctrl.lastErr = "github scan timed out after 45s: context deadline exceeded"
+	ctrl.statusNote = "Refresh failed: " + ctrl.lastErr
+	subCh := ctrl.subs[0]
+	ctrl.mu.Unlock()
+	subCh <- zeroSnap
+
+	// Extract waitForSnapshotCmd from Init's tea.BatchMsg (skip uiTickCmd to avoid sleeping 1s).
+	batch, ok := cmd().(tea.BatchMsg)
+	if !ok || len(batch) < 2 {
+		t.Fatalf("expected Init to return tea.BatchMsg with subscription cmd, got %T (len=%d)", cmd, len(batch))
+	}
+	_, nextCmd := m.Update(batch[1]())
+
+	failedPlain := ansi.Strip(m.View())
+	if !strings.Contains(failedPlain, "Sync failed") || !strings.Contains(failedPlain, "[r] retry") {
+		t.Fatalf("expected Sync failed + [r] retry when initial scan errors:\n%s", failedPlain)
+	}
+	if strings.Contains(failedPlain, "Loading...") {
+		t.Fatalf("expected Loading... replaced by Sync failed:\n%s", failedPlain)
+	}
+
+	// Once a scan succeeds with RefreshedAt set, col 0 transitions cleanly to Empty (not Loading... or Sync failed).
+	okSnap := zeroSnap
+	okSnap.RefreshedAt = time.Now()
+	ctrl.mu.Lock()
+	ctrl.snap = okSnap
+	ctrl.lastErr = ""
+	ctrl.statusNote = "Pipeline OFF · press [o] to start"
+	ctrl.mu.Unlock()
+	subCh <- okSnap
+	if nextCmd == nil {
+		t.Fatal("expected snapshotMsg Update to re-arm waitForSnapshotCmd")
+	}
+	_, _ = m.Update(nextCmd())
+
+	okPlain := ansi.Strip(m.View())
+	if strings.Contains(okPlain, "Loading...") || strings.Contains(okPlain, "Sync failed") {
+		t.Fatalf("expected neither Loading... nor Sync failed after successful scan:\n%s", okPlain)
+	}
+	if !strings.Contains(okPlain, "Empty") {
+		t.Fatalf("expected Empty placeholder after successful empty scan:\n%s", okPlain)
+	}
+}

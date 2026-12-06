@@ -49,6 +49,7 @@ type ControllerOptions struct {
 	StageTimeoutExplicit bool
 	IdleTimeout          time.Duration
 	IdleTimeoutExplicit  bool
+	ScanTimeout          time.Duration // <= 0 defaults to DefaultScanTimeout (45s)
 	ManualShutdownGrace  time.Duration // <= 0 defaults to DefaultManualGraceDelay (3s)
 	SubagentBrainRoot    string
 	TransientBackoffs    []time.Duration // nil defaults to [5s, 15s]
@@ -203,6 +204,7 @@ type Controller struct {
 	stageTimeoutExplicit bool
 	idleTimeout          time.Duration
 	idleTimeoutExplicit  bool
+	scanTimeout          time.Duration
 	manualShutdownGrace  time.Duration
 	subagentBrainRoot    string
 	transientBackoffs    []time.Duration
@@ -310,6 +312,11 @@ func NewController(ctx context.Context, opts ControllerOptions) *Controller {
 		manualGrace = DefaultManualGraceDelay
 	}
 
+	scanTimeout := opts.ScanTimeout
+	if scanTimeout <= 0 {
+		scanTimeout = DefaultScanTimeout
+	}
+
 	customPipeline := opts.Pipeline != nil
 	pipe := opts.Pipeline
 	if pipe == nil {
@@ -382,6 +389,7 @@ func NewController(ctx context.Context, opts ControllerOptions) *Controller {
 		stageTimeoutExplicit: opts.StageTimeoutExplicit,
 		idleTimeout:          opts.IdleTimeout,
 		idleTimeoutExplicit:  opts.IdleTimeoutExplicit,
+		scanTimeout:          scanTimeout,
 		manualShutdownGrace:  manualGrace,
 		subagentBrainRoot:    opts.SubagentBrainRoot,
 		transientBackoffs:    backoffs,
@@ -1004,9 +1012,16 @@ func (c *Controller) startScan() {
 	ctx := c.rootCtx
 	cfg := c.cfg
 	scanFn := c.scanFn
+	scanTimeout := c.scanTimeout
 
 	go func() {
-		snap, err := scanFn(ctx, cfg, opts)
+		scanCtx, cancel := context.WithTimeout(ctx, scanTimeout)
+		defer cancel()
+
+		snap, err := scanFn(scanCtx, cfg, opts)
+		if err != nil && errors.Is(scanCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			err = fmt.Errorf("github scan timed out after %s: %w", scanTimeout, err)
+		}
 		select {
 		case c.eventCh <- scanDoneEvent{seq: seq, snap: snap, err: err}:
 		case <-c.closedCh:

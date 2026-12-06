@@ -269,7 +269,6 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, uiTickCmd(interval)
 
 	case snapshotMsg:
-		m.hasSnapshot = true
 		m.syncFromController(msg.snap)
 		m.localNote = ""
 		columns := m.columns()

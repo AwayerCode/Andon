@@ -221,7 +221,11 @@ func (m *Model) renderColumn(colIdx int, col pipeline.ColumnSpec, tasks []pipeli
 	if len(tasks) == 0 {
 		emptyText := "Empty"
 		if !m.hasSnapshot && colIdx == 0 {
-			emptyText = "Loading..."
+			if strings.TrimSpace(m.lastErr) != "" {
+				emptyText = "Sync failed\n[r] retry"
+			} else {
+				emptyText = "Loading..."
+			}
 		}
 		emptyBox := lipgloss.NewStyle().
 			Width(cardW - 2).
