@@ -599,6 +599,47 @@ func TestDesignCheck_LiveAndonArchitectureAndProcessExitCodes(t *testing.T) {
 		t.Fatalf("expected non-empty declared and observed edges on live Andon repo: %+v", report)
 	}
 
+	// Verify architecture.yaml required_files reflect the complete module file inventory under source/.
+	liveArch, _, prepErr := design.PrepareRender(repoRoot, archFile, false)
+	if prepErr != nil || liveArch == nil {
+		t.Fatalf("PrepareRender on live architecture.yaml failed: %v", prepErr)
+	}
+	reqByModule := make(map[string]map[string]bool, len(liveArch.Modules))
+	for _, m := range liveArch.Modules {
+		set := make(map[string]bool, len(m.RequiredFiles))
+		for _, rf := range m.RequiredFiles {
+			set[rf] = true
+		}
+		reqByModule[m.ID] = set
+	}
+	sourceDir := filepath.Join(repoRoot, filepath.FromSlash(liveArch.SourceRoot))
+	if walkErr := filepath.WalkDir(sourceDir, func(abs string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		relRepo, err := filepath.Rel(repoRoot, abs)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(relRepo)
+		owner := liveArch.OwnerFile(relSlash)
+		if owner == nil {
+			t.Errorf("unowned file under source/: %s", relSlash)
+			return nil
+		}
+		modRel := liveArch.ModuleRelPath(*owner)
+		fileRelInMod := strings.TrimPrefix(relSlash, modRel+"/")
+		if !reqByModule[owner.ID][fileRelInMod] {
+			t.Errorf("module %q missing %q in architecture.yaml required_files (path: %s)", owner.ID, fileRelInMod, relSlash)
+		}
+		return nil
+	}); walkErr != nil {
+		t.Fatalf("walking source/ failed: %v", walkErr)
+	}
+
 	// Build real binary once in TempDir to verify deterministic OS exit codes 0 / 1 / 2.
 	binName := "andon"
 	if runtime.GOOS == "windows" {

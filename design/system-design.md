@@ -49,7 +49,7 @@ Andon/
 │   ├── cli/                # Cobra 命令绑定（root / init / setup / clear / doctor / update / auto / status / design / issue / pr / task / worktree / hook / skill）
 │   ├── ui/
 │   │   └── tui/            # Bubble Tea 交互式多列看板（各 Stage 列 + Done 列）
-│   ├── pipeline/           # 核心编排引擎（编译期禁止引入 bubbletea / lipgloss / purego）
+│   ├── pipeline/           # 核心编排引擎（编译期禁止引入 bubbletea / lipgloss）
 │   │   ├── model.go        #   PipelineState / Task / StageID / StageState / ColumnSpec / Snapshot 与标签解析
 │   │   ├── pipeline.go     #   可插拔 Stage 接口与有序阶段链管理（Add/InsertBefore/Replace/Remove/NextStage/Columns/Priority）
 │   │   ├── stage_design.go #   内置 DesignStage 实现（补充完善 Issue 契约）
@@ -82,7 +82,7 @@ Andon/
 
 - **零宿主耦合与无状态**：`andon` 仅依赖 `git` 与 `gh`，本地不写任何 JSON 注册表、版本锁或缓存。`issue` / `pr` / `task` / `status` 均实时查询 GitHub（通过复用连接的 HTTP/2 GraphQL/REST 客户端及 `gh` 回退，只读请求遇瞬态网络/TLS 错误最多自动重试 2 次）；`skill install` 通过归一化 CRLF 后的字节比对检测漂移；`worktree setup` 通过 `git worktree list --porcelain`（经 `EvalSymlinks` 归一化）定位主仓库，执行原子 CoW 克隆（macOS `cp -Rc` / Linux `cp -a --reflink=always`），失败自动清理 `.andon-tmp.*` 且不使用符号链接。
 - **单二进制内嵌资产与三级 Skill 查找**：`embed.go` 内嵌 `skills/andon-*/SKILL.md` 与 `examples/*`。技能管理（`andon skill install [--force] [--dry-run]` / `uninstall [--dry-run]`）严格限定于目标仓库下白名单内的 3 个 `<repoRoot>/.agents/skills/andon-*` 目录（不触碰同级其他自定义技能或 `~/.agents/skills/`）。`shared.ReadRoleSkill` 按三级顺序解析：`ANDON_SKILL_DIR`（严格模式、不回退）-> `<repoRoot>/.agents/skills/andon-<role>/SKILL.md` -> 内嵌 `SkillsFS`。
-- **统一项目配置（`andon.yaml`）**：位于目标仓库根目录（子 worktree 通过 `git rev-parse --git-common-dir` 回退读取 `<mainRepoRoot>/andon.yaml`，`hook` 内零子进程直接解析 `.git` 文件），开启 `KnownFields(true)` 严格校验。核心字段：`branches.{dev, prod}`、`auto.{parallel, interval, maxRounds, stageTimeout, idleTimeout, close, default, stages.{design, implement, verify}}`（每阶段支持 `{agent, model, effort, timeout}`），以及可选的 `minVersion` 和 `worktree.cloneDirs`。
+- **统一项目配置（`andon.yaml`）**：位于目标仓库根目录（子 worktree 通过 `git rev-parse --git-common-dir` 回退读取 `<mainRepoRoot>/andon.yaml`，`hook` 内零子进程直接解析 `.git` 文件），开启 `KnownFields(true)` 严格校验。核心字段：`branches.{dev, prod}`、`auto.{parallel, interval, maxRounds, stageTimeout, idleTimeout, close, default, stages.{design, implement, verify}}`（每阶段支持 `{agent, model, effort, timeout}`）、`issue.{contract, exemptLabels}`、`pr.{targetBranch, contract, exemptLabels}`，以及可选的 `minVersion` 和 `worktree.cloneDirs`。
 - **单向包依赖 DAG**：由 [architecture.yaml](architecture.yaml) 声明并由 `andon design check` 静态校验：`embed.go` -> `{shared, design}` -> `{github, hook, workspace}`；`{shared, github}` -> `task`；`{shared, github, task}` -> `pipeline` -> `ui/tui` -> `cli` -> `main`。`pipeline` 包在编译期强制零 UI 依赖。
 - **初始化、清理与诊断**：`andon init` 先做全量冲突预检，再写入 `andon.yaml`、托管 `# >>> andon >>>` 忽略规则、原生 fail-open `.agents/hooks.json`（`andon-workflow-gate`）和 `.agents/skills/andon-*`（TTY 下提供 Bubble Tea 交互式向导）。`andon clear` 对称移除仅由 Andon 托管的条目与文件。`andon doctor [--json]` 严格只读（`fail` 返回非零退出码，`warn` 不阻断）。
 - **PreToolUse 角色与防绕过护栏**：`andon hook pre-tool-use` 同时兼容 Antigravity 与 Claude Code 报文格式，命令不含 `gh` / `andon` / `git` 时走零 I/O 快路径，畸形输入 fail-open（`exit 0`）。无状态角色识别（`coordinator` / `design` / `implement` / `verify`，默认最小权限 `readonly`）强制执行：
