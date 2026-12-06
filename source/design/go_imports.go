@@ -5,12 +5,16 @@ import (
 	"fmt"
 	"go/parser"
 	"go/token"
+	"io"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 )
 
 // SourceScanner inspects source files under source_root and checks cross-module imports.
@@ -45,27 +49,70 @@ type goEnvironment struct {
 
 var errNoGoModule = errors.New("no Go module found")
 
+type goFileTask struct {
+	absPath string
+	relPath string
+	owner   *Module
+}
+
+type goFileResult struct {
+	imports []goImport
+	err     error
+}
+
+type unownedViolation struct {
+	beforeGoFile int
+	rel          string
+	msg          string
+}
+
+type targetResolution struct {
+	skipRoot bool
+	to       *Module
+	failRule string
+	failMsg  string
+	err      error
+}
+
 // Scan verifies Go module metadata, source ownership under source_root, AST imports, and import cycles.
 func (GoScanner) Scan(repoRoot string, arch *Architecture, report *CheckReport) error {
+	arch.ensureIndex()
+
 	env, err := loadGoEnvironment(repoRoot, arch)
 	if err != nil {
 		return err
 	}
 
-	observed := map[string][]string{}
+	verifiedDirs := make(map[string]bool, len(arch.Modules)+16)
+	if arch.SourceRoot != "." {
+		if _, err := regularPathWithDirs(repoRoot, arch.SourceRoot, verifiedDirs); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+
+	var goFiles []goFileTask
+	var unowned []unownedViolation
 	filesCount := 0
-	goFilesCount := 0
 
 	sourceAbs := filepath.Join(repoRoot, filepath.FromSlash(arch.SourceRoot))
+	sourceAbsPrefix := sourceAbs + string(filepath.Separator)
 	err = filepath.WalkDir(sourceAbs, func(p string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		rel, relErr := filepath.Rel(repoRoot, p)
-		if relErr != nil {
-			return relErr
+		var rel string
+		switch {
+		case p == sourceAbs:
+			rel = arch.SourceRoot
+		case strings.HasPrefix(p, sourceAbsPrefix):
+			rel = arch.SourceRoot + "/" + filepath.ToSlash(p[len(sourceAbsPrefix):])
+		default:
+			r, relErr := filepath.Rel(repoRoot, p)
+			if relErr != nil {
+				return relErr
+			}
+			rel = filepath.ToSlash(r)
 		}
-		rel = filepath.ToSlash(rel)
 
 		if entry.Name() == ".git" {
 			if entry.IsDir() {
@@ -80,11 +127,16 @@ func (GoScanner) Scan(repoRoot string, arch *Architecture, report *CheckReport) 
 			if entry.Name() == "vendor" {
 				return fmt.Errorf("vendor directories inside source_root are unsupported: %s", rel)
 			}
+			verifiedDirs[rel] = true
 			if rel == arch.SourceRoot {
 				return nil
 			}
 			if arch.OwnerDir(rel) == nil && !arch.IsModuleAncestorDir(rel) {
-				report.addFileViolation("structure.unowned", rel, 0, "undeclared directory outside managed modules")
+				unowned = append(unowned, unownedViolation{
+					beforeGoFile: len(goFiles),
+					rel:          rel,
+					msg:          "undeclared directory outside managed modules",
+				})
 			}
 			return nil
 		}
@@ -98,22 +150,87 @@ func (GoScanner) Scan(repoRoot string, arch *Architecture, report *CheckReport) 
 		filesCount++
 		owner := arch.OwnerFile(rel)
 		if owner == nil {
-			report.addFileViolation("structure.unowned", rel, 0, "stray file has no owning module")
+			unowned = append(unowned, unownedViolation{
+				beforeGoFile: len(goFiles),
+				rel:          rel,
+				msg:          "stray file has no owning module",
+			})
 			return nil
 		}
 		if !strings.HasSuffix(rel, ".go") {
 			return nil
 		}
 
-		goFilesCount++
-		imports, parseErr := readGoImports(p)
-		if parseErr != nil {
-			return fmt.Errorf("parse Go imports in %s: %w", rel, parseErr)
-		}
-		return checkGoFileImports(arch, env, owner, rel, imports, observed, report)
+		goFiles = append(goFiles, goFileTask{
+			absPath: p,
+			relPath: rel,
+			owner:   owner,
+		})
+		return nil
 	})
 	if err != nil {
 		return err
+	}
+
+	goFilesCount := len(goFiles)
+	results := make([]goFileResult, goFilesCount)
+	if goFilesCount > 0 {
+		workers := min(max(runtime.GOMAXPROCS(0), 1), goFilesCount)
+		if workers == 1 {
+			buf := make([]byte, 0, 32*1024)
+			for i, gf := range goFiles {
+				var imports []goImport
+				var parseErr error
+				imports, buf, parseErr = readGoImportsWithBuf(gf.absPath, buf)
+				results[i] = goFileResult{imports: imports, err: parseErr}
+			}
+		} else {
+			var next atomic.Int64
+			var wg sync.WaitGroup
+			wg.Add(workers)
+			for w := 0; w < workers; w++ {
+				go func() {
+					defer wg.Done()
+					buf := make([]byte, 0, 32*1024)
+					for {
+						i := int(next.Add(1) - 1)
+						if i >= goFilesCount {
+							return
+						}
+						var imports []goImport
+						var parseErr error
+						imports, buf, parseErr = readGoImportsWithBuf(goFiles[i].absPath, buf)
+						results[i] = goFileResult{imports: imports, err: parseErr}
+					}
+				}()
+			}
+			wg.Wait()
+		}
+	}
+
+	observed := make(map[string][]string)
+	observedSeen := make(map[string]map[string]struct{})
+	targetCache := make(map[string]targetResolution, len(arch.Modules))
+	uIdx := 0
+
+	for i, gf := range goFiles {
+		for uIdx < len(unowned) && unowned[uIdx].beforeGoFile == i {
+			u := unowned[uIdx]
+			report.addFileViolation("structure.unowned", u.rel, 0, u.msg)
+			uIdx++
+		}
+		res := results[i]
+		if res.err != nil {
+			return fmt.Errorf("parse Go imports in %s: %w", gf.relPath, res.err)
+		}
+		if err := checkGoFileImports(arch, env, gf.owner, gf.relPath, res.imports, observed, observedSeen, verifiedDirs, targetCache, report); err != nil {
+			return err
+		}
+	}
+	for uIdx < len(unowned) {
+		u := unowned[uIdx]
+		report.addFileViolation("structure.unowned", u.rel, 0, u.msg)
+		uIdx++
 	}
 
 	detectCycles(observed, "observed module", report)
@@ -127,77 +244,392 @@ func (GoScanner) Scan(repoRoot string, arch *Architecture, report *CheckReport) 
 	return nil
 }
 
-func checkGoFileImports(arch *Architecture, env *goEnvironment, owner *Module, rel string, imports []goImport, observed map[string][]string, report *CheckReport) error {
+func resolveImportTarget(arch *Architecture, env *goEnvironment, target string, verifiedDirs map[string]bool, cache map[string]targetResolution) targetResolution {
+	if res, ok := cache[target]; ok {
+		return res
+	}
+
+	modLocal := strings.TrimPrefix(strings.TrimPrefix(target, env.Module), "/")
+	localAbs := filepath.Join(env.ModuleRoot, filepath.FromSlash(modLocal))
+	localRel, err := filepath.Rel(env.RepoRoot, localAbs)
+	if err != nil {
+		res := targetResolution{err: err}
+		cache[target] = res
+		return res
+	}
+	local := filepath.ToSlash(localRel)
+
+	if local == ".." || strings.HasPrefix(local, "../") {
+		res := targetResolution{
+			failRule: "dependency.cross-scope",
+			failMsg:  "import leaves repository scope: " + target,
+		}
+		cache[target] = res
+		return res
+	}
+
+	// Allow importing the Go module root package outside source_root (e.g. root embed.go)
+	// only when it exists and contains zero imports back into source_root.
+	if local == "." && arch.SourceRoot != "." && env.HasRootPackage {
+		res := targetResolution{skipRoot: true}
+		cache[target] = res
+		return res
+	}
+
+	to := arch.OwnerPackage(local)
+	if to == nil {
+		res := targetResolution{
+			failRule: "dependency.unowned",
+			failMsg:  "local import outside managed modules: " + target,
+		}
+		cache[target] = res
+		return res
+	}
+
+	if !verifiedDirs[local] {
+		info, err := regularPathWithDirs(env.RepoRoot, local, verifiedDirs)
+		if err != nil {
+			if os.IsNotExist(err) {
+				res := targetResolution{
+					failRule: "dependency.missing",
+					failMsg:  "local import directory missing: " + target,
+				}
+				cache[target] = res
+				return res
+			}
+			res := targetResolution{err: err}
+			cache[target] = res
+			return res
+		}
+		if !info.IsDir() {
+			res := targetResolution{
+				failRule: "dependency.missing",
+				failMsg:  "local import target is not a directory: " + target,
+			}
+			cache[target] = res
+			return res
+		}
+	}
+
+	res := targetResolution{to: to}
+	cache[target] = res
+	return res
+}
+
+func checkGoFileImports(arch *Architecture, env *goEnvironment, owner *Module, rel string, imports []goImport, observed map[string][]string, observedSeen map[string]map[string]struct{}, verifiedDirs map[string]bool, targetCache map[string]targetResolution, report *CheckReport) error {
 	for _, imp := range imports {
 		target := imp.Target
 		if target != env.Module && !strings.HasPrefix(target, env.Module+"/") {
 			continue
 		}
 
-		modLocal := strings.TrimPrefix(strings.TrimPrefix(target, env.Module), "/")
-		localAbs := filepath.Join(env.ModuleRoot, filepath.FromSlash(modLocal))
-		localRel, err := filepath.Rel(env.RepoRoot, localAbs)
-		if err != nil {
-			return err
+		res := resolveImportTarget(arch, env, target, verifiedDirs, targetCache)
+		if res.err != nil {
+			return res.err
 		}
-		local := filepath.ToSlash(localRel)
-
-		if local == ".." || strings.HasPrefix(local, "../") {
-			report.addFileViolation("dependency.cross-scope", rel, imp.Line, "import leaves repository scope: "+target)
+		if res.skipRoot {
 			continue
 		}
-
-		// Allow importing the Go module root package outside source_root (e.g. root embed.go)
-		// only when it exists and contains zero imports back into source_root.
-		if local == "." && arch.SourceRoot != "." && env.HasRootPackage {
+		if res.failRule != "" {
+			report.addFileViolation(res.failRule, rel, imp.Line, res.failMsg)
 			continue
 		}
-
-		to := arch.OwnerPackage(local)
-		if to == nil {
-			report.addFileViolation("dependency.unowned", rel, imp.Line, "local import outside managed modules: "+target)
+		if res.to.ID == owner.ID {
 			continue
 		}
-
-		info, err := regularPath(env.RepoRoot, local)
-		if err != nil {
-			if os.IsNotExist(err) {
-				report.addFileViolation("dependency.missing", rel, imp.Line, "local import directory missing: "+target)
-				continue
-			}
-			return err
-		}
-		if !info.IsDir() {
-			report.addFileViolation("dependency.missing", rel, imp.Line, "local import target is not a directory: "+target)
-			continue
-		}
-
-		if to.ID == owner.ID {
-			continue
-		}
-		checkObservedEdge(arch, owner, to, rel, imp.Line, observed, report)
+		checkObservedEdge(arch, owner, res.to, rel, imp.Line, observed, observedSeen, report)
 	}
 	return nil
 }
 
 func readGoImports(file string) ([]goImport, error) {
-	fset := token.NewFileSet()
-	parsed, err := parser.ParseFile(fset, file, nil, parser.ImportsOnly)
+	imports, _, err := readGoImportsWithBuf(file, nil)
+	return imports, err
+}
+
+func readGoImportsWithBuf(file string, buf []byte) ([]goImport, []byte, error) {
+	data, err := readFileWithBuf(file, buf)
 	if err != nil {
-		return nil, err
+		return nil, data, err
+	}
+	if imports, ok := fastScanGoImports(data); ok {
+		return imports, data, nil
+	}
+	fset := token.NewFileSet()
+	parsed, err := parser.ParseFile(fset, file, data, parser.ImportsOnly)
+	if err != nil {
+		return nil, data, err
 	}
 	imports := make([]goImport, 0, len(parsed.Imports))
 	for _, imp := range parsed.Imports {
 		target, err := strconv.Unquote(imp.Path.Value)
 		if err != nil {
-			return nil, err
+			return nil, data, err
 		}
 		imports = append(imports, goImport{
 			Target: target,
 			Line:   fset.Position(imp.Pos()).Line,
 		})
 	}
-	return imports, nil
+	return imports, data, nil
+}
+
+// fastScanGoImports extracts Go import paths and 1-based line numbers for common
+// ASCII package/import headers without allocating an AST or token.FileSet.
+// Any non-trivial syntax, directive, or error returns ok=false so the caller
+// falls back to go/parser.ParseFile(..., parser.ImportsOnly).
+func fastScanGoImports(data []byte) ([]goImport, bool) {
+	n := len(data)
+	i := 0
+	line := 1
+
+	skipWSComments := func() bool {
+		for i < n {
+			c := data[i]
+			switch c {
+			case ' ', '\t', '\r':
+				i++
+			case '\n':
+				line++
+				i++
+			case '/':
+				if i+1 >= n {
+					return false
+				}
+				if data[i+1] == '/' {
+					if i+6 <= n && string(data[i:i+6]) == "//line" {
+						return false
+					}
+					i += 2
+					for i < n && data[i] != '\n' {
+						i++
+					}
+				} else if data[i+1] == '*' {
+					if i+6 <= n && string(data[i:i+6]) == "/*line" {
+						return false
+					}
+					i += 2
+					closed := false
+					for i+1 < n {
+						if data[i] == '\n' {
+							line++
+						} else if data[i] == '*' && data[i+1] == '/' {
+							i += 2
+							closed = true
+							break
+						}
+						i++
+					}
+					if !closed {
+						return false
+					}
+				} else {
+					return true
+				}
+			default:
+				return true
+			}
+		}
+		return true
+	}
+
+	isIdentStart := func(c byte) bool {
+		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+	}
+	isIdentCont := func(c byte) bool {
+		return isIdentStart(c) || (c >= '0' && c <= '9')
+	}
+	scanIdent := func() (int, int, bool) {
+		if i >= n || !isIdentStart(data[i]) {
+			return 0, 0, false
+		}
+		start := i
+		i++
+		for i < n && isIdentCont(data[i]) {
+			i++
+		}
+		// Fallback on non-ASCII UTF-8 identifiers.
+		if i < n && data[i] >= 0x80 {
+			return 0, 0, false
+		}
+		return start, i, true
+	}
+	scanQuoted := func() (string, bool) {
+		if i >= n || data[i] != '"' {
+			return "", false
+		}
+		i++
+		start := i
+		for i < n {
+			c := data[i]
+			if c == '"' {
+				s := string(data[start:i])
+				i++
+				return s, true
+			}
+			if c == '\\' || c == '\n' || c < 0x20 || c >= 0x80 {
+				return "", false
+			}
+			i++
+		}
+		return "", false
+	}
+
+	if !skipWSComments() {
+		return nil, false
+	}
+	s, e, ok := scanIdent()
+	if !ok || string(data[s:e]) != "package" {
+		return nil, false
+	}
+	if !skipWSComments() {
+		return nil, false
+	}
+	s, e, ok = scanIdent()
+	if !ok || (e-s == 1 && data[s] == '_') {
+		return nil, false
+	}
+	prevEndLine := line
+
+	var imports []goImport
+	for {
+		if !skipWSComments() {
+			return nil, false
+		}
+		sawSemi := false
+		for i < n && data[i] == ';' {
+			sawSemi = true
+			i++
+			if !skipWSComments() {
+				return nil, false
+			}
+		}
+		if i >= n {
+			return imports, true
+		}
+		if !sawSemi && line == prevEndLine {
+			return nil, false
+		}
+
+		s, e, ok := scanIdent()
+		if !ok {
+			return nil, false
+		}
+		switch string(data[s:e]) {
+		case "const", "var", "type", "func":
+			return imports, true
+		case "import":
+		default:
+			return nil, false
+		}
+
+		if !skipWSComments() {
+			return nil, false
+		}
+		if i < n && data[i] == '(' {
+			i++
+			firstSpec := true
+			specPrevLine := line
+			for {
+				if !skipWSComments() {
+					return nil, false
+				}
+				specSemi := false
+				for i < n && data[i] == ';' {
+					specSemi = true
+					i++
+					if !skipWSComments() {
+						return nil, false
+					}
+				}
+				if i >= n {
+					return nil, false
+				}
+				if data[i] == ')' {
+					i++
+					prevEndLine = line
+					break
+				}
+				if !firstSpec && !specSemi && line == specPrevLine {
+					return nil, false
+				}
+				firstSpec = false
+				specLine := line
+				if data[i] == '.' {
+					i++
+					if !skipWSComments() || line != specLine {
+						return nil, false
+					}
+				} else if data[i] != '"' {
+					if _, _, ok := scanIdent(); !ok {
+						return nil, false
+					}
+					if !skipWSComments() || line != specLine {
+						return nil, false
+					}
+				}
+				target, ok := scanQuoted()
+				if !ok {
+					return nil, false
+				}
+				imports = append(imports, goImport{Target: target, Line: specLine})
+				specPrevLine = line
+			}
+		} else {
+			specLine := line
+			if i >= n {
+				return nil, false
+			}
+			if data[i] == '.' {
+				i++
+				if !skipWSComments() || line != specLine {
+					return nil, false
+				}
+			} else if data[i] != '"' {
+				if _, _, ok := scanIdent(); !ok {
+					return nil, false
+				}
+				if !skipWSComments() || line != specLine {
+					return nil, false
+				}
+			}
+			target, ok := scanQuoted()
+			if !ok {
+				return nil, false
+			}
+			imports = append(imports, goImport{Target: target, Line: specLine})
+			prevEndLine = line
+		}
+	}
+}
+
+func readFileWithBuf(file string, buf []byte) ([]byte, error) {
+	f, err := os.Open(file)
+	if err != nil {
+		return buf, err
+	}
+	defer f.Close()
+
+	if cap(buf) < 8192 {
+		buf = make([]byte, 0, 32*1024)
+	} else {
+		buf = buf[:0]
+	}
+	for {
+		if len(buf) == cap(buf) {
+			grown := make([]byte, len(buf), cap(buf)*2)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, err := f.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err == io.EOF {
+			return buf, nil
+		}
+		if err != nil {
+			return buf, err
+		}
+	}
 }
 
 func loadGoEnvironment(repoRoot string, arch *Architecture) (*goEnvironment, error) {

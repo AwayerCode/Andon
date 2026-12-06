@@ -61,6 +61,8 @@ type Architecture struct {
 	SourceRoot    string   `yaml:"source_root" json:"source_root"`
 	Layers        []Layer  `yaml:"layers" json:"layers"`
 	Modules       []Module `yaml:"modules" json:"modules"`
+
+	index *archIndex
 }
 
 // DeclaredEdge represents a layer- or module-level dependency allowed by the spec.
@@ -241,9 +243,7 @@ func parseDesignBytes(data []byte, report *CheckReport) *Architecture {
 	}
 
 	var arch Architecture
-	rawDec := yaml.NewDecoder(bytes.NewReader(data))
-	rawDec.KnownFields(true)
-	if err := rawDec.Decode(&arch); err != nil {
+	if err := doc.Decode(&arch); err != nil {
 		report.addViolation("schema.decode", report.DesignFile, err.Error())
 		return nil
 	}

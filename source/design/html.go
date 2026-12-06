@@ -7,6 +7,7 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // makeDiagram assembles the ordered layout and its routed dependencies.
@@ -21,7 +22,7 @@ func RenderHTML(w io.Writer, d *Architecture, r CheckReport) error {
 	if d == nil {
 		return fmt.Errorf("cannot render nil architecture")
 	}
-	return page.Execute(w, makeDiagram(d, r))
+	return getPageTemplate().Execute(w, makeDiagram(d, r))
 }
 
 // PrepareRender validates the architecture YAML file and optionally runs live Go source checks.
@@ -110,9 +111,19 @@ func formatViolationLocation(v Violation) string {
 //go:embed architecture.html.tmpl
 var pageSource string
 
-var page = template.Must(template.New("architecture").Funcs(template.FuncMap{
-	"add":   func(a, b int) int { return a + b },
-	"lineY": func(y, i int) int { return y + 28 + i*23 },
-	"join":  strings.Join,
-	"locOf": formatViolationLocation,
-}).Parse(pageSource))
+var (
+	pageOnce sync.Once
+	pageTmpl *template.Template
+)
+
+func getPageTemplate() *template.Template {
+	pageOnce.Do(func() {
+		pageTmpl = template.Must(template.New("architecture").Funcs(template.FuncMap{
+			"add":   func(a, b int) int { return a + b },
+			"lineY": func(y, i int) int { return y + 28 + i*23 },
+			"join":  strings.Join,
+			"locOf": formatViolationLocation,
+		}).Parse(pageSource))
+	})
+	return pageTmpl
+}

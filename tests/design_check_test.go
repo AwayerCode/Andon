@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,7 +17,7 @@ import (
 	"github.com/AwayerCode/Andon/source/design"
 )
 
-func writeDesignFile(t *testing.T, root, rel, content string) string {
+func writeDesignFile(t testing.TB, root, rel, content string) string {
 	t.Helper()
 	p := filepath.Join(root, filepath.FromSlash(rel))
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -645,5 +646,324 @@ func TestDesignCheck_LiveAndonArchitectureAndProcessExitCodes(t *testing.T) {
 	var exitErr2 *exec.ExitError
 	if !errors.As(err, &exitErr2) || exitErr2.ExitCode() != 2 {
 		t.Fatalf("expected exit code 2, got err=%v output=%s", err, string(out2))
+	}
+}
+
+func TestDesignCheck_DeterminismAcrossParallelWorkers(t *testing.T) {
+	root := t.TempDir()
+
+	var yamlB strings.Builder
+	yamlB.WriteString(`schema_version: 1
+source_root: source
+layers:
+  - id: atomic
+    responsibility: "Base"
+    allowed_dependencies: []
+  - id: engine
+    responsibility: "Engine"
+    allowed_dependencies: [atomic]
+modules:
+  - id: alpha
+    layer: atomic
+    path: alpha
+    responsibility: "Alpha"
+    required_files: [f0.go]
+    allowed_dependencies: []
+  - id: beta
+    layer: atomic
+    path: beta
+    responsibility: "Beta"
+    required_files: [f0.go]
+    allowed_dependencies: [alpha]
+  - id: gamma
+    layer: engine
+    path: gamma
+    responsibility: "Gamma"
+    required_files: [f0.go]
+    allowed_dependencies: [alpha, beta]
+`)
+	archPath := writeDesignFile(t, root, "design/architecture.yaml", yamlB.String())
+	writeDesignFile(t, root, "go.mod", "module example.com/det\n\ngo 1.25.0\n")
+
+	// Interleave stray directories/files, missing package imports (repeated), file-as-pkg import,
+	// forbidden imports, layer violations, and valid imports across 45 Go files.
+	writeDesignFile(t, root, "source/00-stray-dir/stray.go", "package stray\n")
+	writeDesignFile(t, root, "source/mid-stray.txt", "stray\n")
+	writeDesignFile(t, root, "source/zz-stray-dir/stray.go", "package stray2\n")
+
+	for i := 0; i < 15; i++ {
+		alphaBody := "package alpha\n"
+		if i%3 == 0 {
+			// Repeated missing local package import + forbidden same-layer import + layer violation.
+			alphaBody += "import (\n\t_ \"example.com/det/source/alpha/missingpkg\"\n\t_ \"example.com/det/source/beta\"\n\t_ \"example.com/det/source/gamma\"\n)\n"
+		}
+		writeDesignFile(t, root, fmt.Sprintf("source/alpha/f%d.go", i), alphaBody)
+
+		betaBody := "package beta\nimport _ \"example.com/det/source/alpha\"\n"
+		if i == 5 {
+			betaBody += "import _ \"example.com/det/source/alpha/f0.go\"\n"
+		}
+		writeDesignFile(t, root, fmt.Sprintf("source/beta/f%d.go", i), betaBody)
+
+		gammaBody := "package gamma\nimport (\n\t_ \"example.com/det/source/alpha\"\n\t_ \"example.com/det/source/beta\"\n)\n"
+		writeDesignFile(t, root, fmt.Sprintf("source/gamma/f%d.go", i), gammaBody)
+	}
+
+	var refJSON []byte
+	var refText string
+	for run := 0; run < 10; run++ {
+		rep := design.CheckImplementation(root, archPath)
+		if rep.ExitCode != design.ExitViolation {
+			t.Fatalf("run %d: expected ExitViolation, got %+v", run, rep)
+		}
+		if !hasViolation(rep, "structure.unowned") ||
+			!hasViolation(rep, "dependency.missing") ||
+			!hasViolation(rep, "dependency.forbidden") ||
+			!hasViolation(rep, "dependency.layer") ||
+			!hasViolation(rep, "dependency.cycle") {
+			t.Fatalf("run %d: missing expected violation categories: %+v", run, rep.Violations)
+		}
+
+		b, err := json.Marshal(rep)
+		if err != nil {
+			t.Fatal(err)
+		}
+		txt := rep.FormatText()
+		if run == 0 {
+			refJSON = b
+			refText = txt
+		} else {
+			if !bytes.Equal(b, refJSON) {
+				t.Fatalf("run %d: non-deterministic CheckReport JSON:\ngot:  %s\nwant: %s", run, string(b), string(refJSON))
+			}
+			if txt != refText {
+				t.Fatalf("run %d: non-deterministic FormatText:\ngot:\n%s\nwant:\n%s", run, txt, refText)
+			}
+		}
+	}
+}
+
+func TestDesignCheck_OverlapWithHyphenatedSiblingAndOwnerLookups(t *testing.T) {
+	// Verify segment-order sorting catches overlaps even when a hyphenated sibling
+	// ("mod-extra", '-'=45 < '/'=47) sits lexicographically between "mod" and "mod/sub".
+	dir := t.TempDir()
+	yamlText := `schema_version: 1
+source_root: source
+layers:
+  - id: atomic
+    responsibility: "Base"
+    allowed_dependencies: []
+modules:
+  - id: mod-base
+    layer: atomic
+    path: mod
+    responsibility: "Base mod"
+    required_files: [a.go]
+    allowed_dependencies: []
+  - id: mod-extra
+    layer: atomic
+    path: mod-extra
+    responsibility: "Hyphenated sibling"
+    required_files: [b.go]
+    allowed_dependencies: []
+  - id: mod-sub
+    layer: atomic
+    path: mod/sub
+    responsibility: "Overlapping sub"
+    required_files: [c.go]
+    allowed_dependencies: []
+`
+	p := writeDesignFile(t, dir, "design/architecture.yaml", yamlText)
+	r := design.ValidateDesign(p)
+	if r.ExitCode != design.ExitViolation || !hasViolation(r, "path.overlap") {
+		t.Fatalf("expected path.overlap with hyphenated sibling present, got: %+v", r)
+	}
+
+	// Verify indexed OwnerFile / OwnerDir / OwnerPackage / IsModuleAncestorDir edge cases.
+	arch := &design.Architecture{
+		SchemaVersion: 1,
+		SourceRoot:    "pkg/src",
+		Layers: []design.Layer{
+			{ID: "atomic", Responsibility: "Base"},
+		},
+		Modules: []design.Module{
+			{ID: "shared", Layer: "atomic", Path: "shared"},
+			{ID: "ui-tui", Layer: "atomic", Path: "ui/tui"},
+			{ID: "root-mod", Layer: "atomic", Path: "."},
+		},
+	}
+
+	if got := arch.OwnerFile("pkg/src/shared/a.go"); got == nil || got.ID != "shared" {
+		t.Fatalf("OwnerFile shared mismatch: %+v", got)
+	}
+	if got := arch.OwnerFile("pkg/src/shared-extra/a.go"); got != nil {
+		t.Fatalf("OwnerFile must not prefix-match hyphenated sibling: %+v", got)
+	}
+	if got := arch.OwnerFile("pkg/src/ui/tui/view.go"); got == nil || got.ID != "ui-tui" {
+		t.Fatalf("OwnerFile ui-tui mismatch: %+v", got)
+	}
+	if got := arch.OwnerFile("pkg/src/ui/stray.go"); got != nil {
+		t.Fatalf("OwnerFile must not assign ancestor dir file to root module: %+v", got)
+	}
+	if got := arch.OwnerFile("pkg/src/main.go"); got == nil || got.ID != "root-mod" {
+		t.Fatalf("OwnerFile root-mod mismatch: %+v", got)
+	}
+	if got := arch.OwnerDir("pkg/src/ui/tui"); got == nil || got.ID != "ui-tui" {
+		t.Fatalf("OwnerDir ui-tui mismatch: %+v", got)
+	}
+	if got := arch.OwnerDir("pkg/src/ui"); got != nil {
+		t.Fatalf("OwnerDir ancestor dir must be nil: %+v", got)
+	}
+	if got := arch.OwnerPackage("pkg/src"); got == nil || got.ID != "root-mod" {
+		t.Fatalf("OwnerPackage source_root mismatch: %+v", got)
+	}
+	if !arch.IsModuleAncestorDir("pkg/src/ui") || !arch.IsModuleAncestorDir("pkg/src") || !arch.IsModuleAncestorDir("pkg") {
+		t.Fatal("expected IsModuleAncestorDir true for strict ancestor dirs")
+	}
+	if arch.IsModuleAncestorDir("pkg/src/ui/tui") || arch.IsModuleAncestorDir("pkg/src/u") || arch.IsModuleAncestorDir(".") {
+		t.Fatal("expected IsModuleAncestorDir false for module dir, partial prefix, and dot")
+	}
+}
+
+func TestDesignCheck_GoImportSyntaxEdgeCases(t *testing.T) {
+	t.Run("tricky_valid_import_syntax_and_exact_lines", func(t *testing.T) {
+		root, archPath := makeSampleProject(t)
+		// Exercises block comments with newlines, semicolons, multi-line comment before import,
+		// raw string literal, escaped string, non-ASCII alias, and //line fallback.
+		writeDesignFile(t, root, "source/shared/tricky.go", `/* header
+comment */
+package shared; import _ "fmt"
+import (
+	/* multi-line
+	   comment */
+	_ /* inline */ "example.com/sample/source/storage"
+	α "example.com/sample/source/pipeline"
+	_ `+"`os`"+`
+	_ "example.com/sample/source/\x75i/tui"
+)
+var _ = α.Dummy
+`)
+		r := design.CheckImplementation(root, archPath)
+		if r.ExitCode != design.ExitViolation {
+			t.Fatalf("expected ExitViolation, got %+v", r)
+		}
+		wantLocs := map[string]bool{
+			"source/shared/tricky.go:7":  false, // inline comment after alias on line 7
+			"source/shared/tricky.go:8":  false, // non-ASCII alias fallback
+			"source/shared/tricky.go:10": false, // escaped string fallback
+		}
+		for _, v := range r.Violations {
+			if v.Rule == "dependency.forbidden" {
+				if _, ok := wantLocs[v.Location]; ok {
+					wantLocs[v.Location] = true
+				}
+			}
+		}
+		for loc, seen := range wantLocs {
+			if !seen {
+				t.Fatalf("missing expected violation at %s; got %+v", loc, r.Violations)
+			}
+		}
+	})
+
+	t.Run("invalid_import_syntax_still_rejected_as_uncheckable", func(t *testing.T) {
+		for _, badSrc := range []string{
+			"package shared import \"fmt\"\n",
+			"package shared\nimport (\"fmt\" \"os\")\n",
+			"package shared\nimport (\n\t_\n\t\"fmt\"\n)\n",
+			"package shared\n/* unclosed comment\n",
+		} {
+			root, archPath := makeSampleProject(t)
+			writeDesignFile(t, root, "source/shared/bad_syntax.go", badSrc)
+			r := design.CheckImplementation(root, archPath)
+			if r.ExitCode != design.ExitUncheckable {
+				t.Fatalf("expected ExitUncheckable for %q, got %+v", badSrc, r)
+			}
+		}
+	})
+}
+
+func makeSyntheticLargeRepo(tb testing.TB, numModules, filesPerModule int) (string, string) {
+	tb.Helper()
+	root := tb.TempDir()
+
+	const numLayers = 5
+	var yamlB strings.Builder
+	yamlB.WriteString("schema_version: 1\nsource_root: source\nlayers:\n")
+	for l := 0; l < numLayers; l++ {
+		var deps []string
+		for prev := 0; prev < l; prev++ {
+			deps = append(deps, fmt.Sprintf("layer-%d", prev))
+		}
+		fmt.Fprintf(&yamlB, "  - id: layer-%d\n    responsibility: \"Layer %d\"\n    allowed_dependencies: [%s]\n",
+			l, l, strings.Join(deps, ", "))
+	}
+	yamlB.WriteString("modules:\n")
+
+	modsPerLayer := numModules / numLayers
+	type modSpec struct {
+		id   string
+		path string
+		deps []string
+	}
+	specs := make([]modSpec, numModules)
+	for m := 0; m < numModules; m++ {
+		layerIdx := m / modsPerLayer
+		if layerIdx >= numLayers {
+			layerIdx = numLayers - 1
+		}
+		id := fmt.Sprintf("mod-%03d", m)
+		modPath := fmt.Sprintf("g%d/m%03d", layerIdx, m)
+		var deps []string
+		// Each non-first module depends on up to 5 earlier modules (yielding ~900 edges for 200 modules).
+		for d := 1; d <= 5 && m-d >= 0; d++ {
+			target := m - d
+			// Keep dependencies valid across same or earlier layers.
+			if target >= 0 {
+				deps = append(deps, specs[target].id)
+			}
+		}
+		specs[m] = modSpec{id: id, path: modPath, deps: deps}
+
+		fmt.Fprintf(&yamlB, "  - id: %s\n    layer: layer-%d\n    path: %s\n    responsibility: \"Module %s\"\n    required_files: [f00.go]\n    allowed_dependencies: [%s]\n",
+			id, layerIdx, modPath, id, strings.Join(deps, ", "))
+	}
+
+	archPath := writeDesignFile(tb, root, "design/architecture.yaml", yamlB.String())
+	writeDesignFile(tb, root, "go.mod", "module example.com/large\n\ngo 1.25.0\n")
+
+	for m, sp := range specs {
+		var impB strings.Builder
+		impB.WriteString("import (\n\t\"fmt\"\n")
+		for _, depID := range sp.deps {
+			// Map mod-XXX back to path
+			var depIdx int
+			fmt.Sscanf(depID, "mod-%d", &depIdx)
+			impB.WriteString(fmt.Sprintf("\t_ \"example.com/large/source/%s\"\n", specs[depIdx].path))
+		}
+		impB.WriteString(")\n\nvar _ = fmt.Sprintf\n")
+		impSection := impB.String()
+
+		for f := 0; f < filesPerModule; f++ {
+			content := fmt.Sprintf("package m%03d\n\n%s", m, impSection)
+			if len(sp.deps) == 0 {
+				content = fmt.Sprintf("package m%03d\n\nimport \"fmt\"\n\nvar _ = fmt.Sprintf\n", m)
+			}
+			writeDesignFile(tb, root, fmt.Sprintf("source/%s/f%02d.go", sp.path, f), content)
+		}
+	}
+
+	return root, archPath
+}
+
+func BenchmarkCheckImplementationLarge(b *testing.B) {
+	root, archPath := makeSyntheticLargeRepo(b, 200, 10)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rep := design.CheckImplementation(root, archPath)
+		if rep.ExitCode != design.ExitPass {
+			b.Fatalf("expected ExitPass, got %+v", rep)
+		}
 	}
 }
