@@ -108,8 +108,11 @@ func TestAuto_CLIFlagsAndTimeoutValidation(t *testing.T) {
 	if f := cmd.Flags().Lookup("stage-timeout"); f == nil || f.DefValue != pipeline.DefaultStageTimeout.String() {
 		t.Fatalf("expected --stage-timeout flag with default %s, got %+v", pipeline.DefaultStageTimeout, f)
 	}
-	if f := cmd.Flags().Lookup("menubar"); f == nil {
-		t.Fatal("expected --menubar flag on andon auto")
+	if f := cmd.Flags().Lookup("menubar"); f != nil {
+		t.Fatal("did not expect removed --menubar flag on andon auto")
+	}
+	if f := cmd.Flags().Lookup("compact"); f != nil {
+		t.Fatal("did not expect removed --compact flag on andon auto")
 	}
 
 	badCases := []struct {

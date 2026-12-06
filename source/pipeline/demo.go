@@ -105,8 +105,8 @@ func NewDemoControllerOptions(maxParallel int, autoClose bool) ControllerOptions
 		},
 		{
 			number: 15,
-			title:  "Refine TUI compact column formatting",
-			body:   makeContract("source/ui/tui/compact.go"),
+			title:  "Refine TUI column card formatting",
+			body:   makeContract("source/ui/tui/view.go"),
 			url:    "https://github.com/example/demo/issues/15",
 			state:  "OPEN",
 			labels: []string{github.LabelStateReady, github.LabelStageImplement},

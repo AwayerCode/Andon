@@ -138,20 +138,14 @@ func (m *Model) renderClearButton() string {
 	return styleSwitchDim.Render("CLEAR")
 }
 
-// View renders the dynamic N-column Andon observation board derived from Snapshot.Columns
-// or the isolated vertical compact mode when terminal width < 76 cols or toggled.
+// View renders the dynamic N-column Andon observation board derived from Snapshot.Columns.
 func (m *Model) View() string {
 	columns := m.columns()
 	cols := m.columnBuckets(columns)
 	m.clampScrolls(columns, cols)
 	l := m.computeLayout(columns, cols)
 
-	var baseView string
-	if m.isCompactLayout() {
-		baseView = m.renderCompactView(columns, cols, l)
-	} else {
-		baseView = m.renderWideView(columns, cols, l)
-	}
+	baseView := m.renderWideView(columns, cols, l)
 
 	if m.branchModal != nil {
 		modal, modalBox, _, _ := m.buildBranchModal(l.totalW, l.totalH)

@@ -385,7 +385,7 @@ func TestDesignRender_LiveAndonArchitecture(t *testing.T) {
 	}
 	for _, modID := range []string{
 		"shared", "design", "github", "hook", "workspace",
-		"task", "pipeline", "ui-tui", "ui-menubar", "cli", "main",
+		"task", "pipeline", "ui-tui", "cli", "main",
 	} {
 		if !strings.Contains(html, `id="module-`+modID+`"`) {
 			t.Errorf("missing module %q in live Andon diagram", modID)

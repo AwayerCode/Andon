@@ -114,24 +114,12 @@ modules:
   - id: ui-tui
     layer: ui
     path: ui/tui
-    responsibility: "Bubble Tea interactive 4-column pipeline board and compact view"
+    responsibility: "Bubble Tea interactive multi-column pipeline board"
     required_files:
       - board.go
-      - compact.go
       - input.go
       - view.go
     allowed_dependencies: [shared, pipeline]
-
-  - id: ui-menubar
-    layer: ui
-    path: ui/menubar
-    responsibility: "macOS purego NSStatusBar monitor and multi-instance Unix socket IPC"
-    required_files:
-      - menubar_darwin.go
-      - menubar_ipc.go
-      - menubar_other.go
-      - menubar_state.go
-    allowed_dependencies: [pipeline]
 
   - id: cli
     layer: entry
@@ -154,13 +142,12 @@ modules:
       - task.go
       - update.go
       - worktree.go
-    allowed_dependencies: [shared, design, github, hook, workspace, task, pipeline, ui-tui, ui-menubar]
+    allowed_dependencies: [shared, design, github, hook, workspace, task, pipeline, ui-tui]
 
   - id: main
     layer: entry
     path: "."
-    responsibility: "Minimal binary entry point with signal handling and macOS main-thread lock"
+    responsibility: "Minimal binary entry point with signal handling"
     required_files:
       - main.go
-      - main_darwin.go
     allowed_dependencies: [cli]

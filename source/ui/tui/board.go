@@ -36,18 +36,11 @@ var _ Controller = (*pipeline.Controller)(nil)
 
 // Options configures the pure-observer Bubble Tea Kanban board.
 type Options struct {
-	Compact           bool
 	AgentLabel        string // fallback display label in inspection modal when no worker is active
 	AgentErr          string // optional startup warning when no headless agent is configured
 	SubagentBrainRoot string // optional override for read-only sub-agent transcript tailing
 	ProgramOptions    []tea.ProgramOption
 }
-
-// Layout width thresholds for switching between multi-column wide mode and vertical compact mode.
-const (
-	compactWidthThreshold = 76
-	minCompactWidth       = 22
-)
 
 type (
 	uiTickMsg   time.Time
@@ -88,11 +81,9 @@ type Model struct {
 	unsubFn    func()
 	subscribed bool
 
-	width         int
-	height        int
-	compactMode   bool
-	compactScroll int
-	colScroll     []int
+	width     int
+	height    int
+	colScroll []int
 
 	modalIssue  int
 	modalCol    int
@@ -117,14 +108,13 @@ func NewModel(ctx context.Context, ctrl Controller, opts Options) *Model {
 	}
 
 	m := &Model{
-		ctx:         ctx,
-		ctrl:        ctrl,
-		opts:        opts,
-		width:       120,
-		height:      34,
-		compactMode: opts.Compact,
-		active:      make(map[int]pipeline.ActiveWorkerInfo),
-		now:         time.Now(),
+		ctx:    ctx,
+		ctrl:   ctrl,
+		opts:   opts,
+		width:  120,
+		height: 34,
+		active: make(map[int]pipeline.ActiveWorkerInfo),
+		now:    time.Now(),
 	}
 
 	if ctrl != nil {
@@ -166,11 +156,6 @@ func (m *Model) Close() {
 // Snapshot returns the latest immutable pipeline.Snapshot observed by the model.
 func (m *Model) Snapshot() pipeline.Snapshot {
 	return m.snapshot
-}
-
-// IsCompact reports whether compact vertical layout is currently active.
-func (m *Model) IsCompact() bool {
-	return m.isCompactLayout()
 }
 
 func (m *Model) ensureSubscribed() {
@@ -358,10 +343,6 @@ func (m *Model) pipelineState() pipeline.PipelineState {
 	return pipeline.PipelineOff
 }
 
-func (m *Model) isCompactLayout() bool {
-	return m.compactMode || (m.width > 0 && m.width < compactWidthThreshold)
-}
-
 func (m *Model) hasAnyModal() bool {
 	return m.modalIssue != 0 || m.branchModal != nil || m.clearModal != nil
 }
@@ -527,11 +508,6 @@ func (m *Model) columnBuckets(columns []pipeline.ColumnSpec) [][]pipeline.Task {
 
 func (m *Model) clampScrolls(columns []pipeline.ColumnSpec, cols [][]pipeline.Task) {
 	m.ensureColScrollLen(len(columns))
-	if m.isCompactLayout() {
-		l := m.computeCompactLayout(columns, cols)
-		m.clampCompactScroll(columns, cols, l)
-		return
-	}
 	panelInnerH := maxInt(10, maxInt(20, m.height)-4)
 	for c := range columns {
 		maxVisible := m.maxVisibleCards(len(cols[c]), panelInnerH)

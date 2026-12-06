@@ -8,8 +8,8 @@ Andon 位于单个 Agent Runtime / Harness（如 Antigravity、Claude Code、Cod
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ Layer 4 · UI 观察层 (source/ui/{tui, menubar})                              │
-│   渲染四列看板 (Design | Implement | Verify | Done) 与状态栏                │
+│ Layer 4 · UI 观察层 (source/ui/tui)                                         │
+│   渲染四列看板 (Design | Implement | Verify | Done)                         │
 │   消费不可变 Snapshot 与 TaskLogs；发送幂等 Pipeline 控制指令               │
 └────────────────────────────────────┬────────────────────────────────────────┘
                                      │ Subscribe(Snapshot) + Command API
@@ -40,11 +40,9 @@ Andon/
 ├── design/                 # 核心设计文档（business-model.md / system-design.md）
 ├── source/                 # 纯 Go 实现（薄 CLI 入口 + 单向依赖领域包）
 │   ├── main.go             # 最小入口（信号取消 -> cli.Execute）
-│   ├── main_darwin.go      # macOS 锁定 OS 线程 0（runtime.LockOSThread）以承载 AppKit 菜单栏
-│   ├── cli/                # Cobra 命令绑定（root / init / clear / doctor / update / auto / status / issue / pr / task / worktree / hook / skill）
+│   ├── cli/                # Cobra 命令绑定（root / init / setup / clear / doctor / update / auto / status / design / issue / pr / task / worktree / hook / skill）
 │   ├── ui/
-│   │   ├── tui/            # Bubble Tea 交互式四列看板（Design | Implement | Verify | Done）
-│   │   └── menubar/        # macOS purego NSStatusBar 状态栏监控与多项目 Unix Socket IPC
+│   │   └── tui/            # Bubble Tea 交互式四列看板（Design | Implement | Verify | Done）
 │   ├── pipeline/           # 核心编排引擎（编译期禁止引入 bubbletea / lipgloss / purego）
 │   │   ├── model.go        #   PipelineState / Task / StageID / ColumnSpec / Snapshot 类型与双标签解析
 │   │   ├── pipeline.go     #   可插拔 Stage 接口与 Pipeline 有序阶段管理（Add/InsertBefore/Replace/Remove/NextStage/Columns/Priority）
@@ -69,7 +67,7 @@ Andon/
 ├── examples/               # 接入模板（andon.yaml / hooks.json）
 ├── deploy/                 # 带 SHA256 校验的安装脚本（install.sh / install.ps1）
 ├── embed.go                # 根包，导出内嵌 SkillsFS 与 ExamplesFS（零内部依赖）
-├── go.mod                  # 极简依赖（cobra、yaml.v3、bubbletea、lipgloss、purego）
+├── go.mod                  # 极简依赖（cobra、yaml.v3、bubbletea、lipgloss）
 └── Makefile                # install（CGO_ENABLED=0 + -ldflags）/ uninstall / build / dist / clean / test / tidy
 ```
 
@@ -78,7 +76,7 @@ Andon/
 - **零宿主耦合与无状态**：`andon` 仅依赖 `git` 与 `gh`，本地不写任何 JSON 注册表、版本锁或缓存。`issue` / `pr` / `task` / `status` 均实时查询 GitHub（只读 `gh` 调用遇瞬态网络/TLS 错误最多自动重试 2 次）；`skill install` 通过归一化 CRLF 后的字节比对检测漂移；`worktree setup` 通过 `git worktree list --porcelain`（经 `EvalSymlinks` 归一化）定位主仓库，执行原子 CoW 克隆（macOS `cp -Rc` / Linux `cp -a --reflink=always`），失败自动清理 `.andon-tmp.*` 且不使用符号链接。
 - **单二进制内嵌资产与三级 Skill 查找**：`embed.go` 内嵌 `skills/andon-*/SKILL.md` 与 `examples/*`。技能管理（`andon skill install [--force] [--dry-run]` / `uninstall [--dry-run]`）严格限定于目标仓库下白名单内的 3 个 `<repoRoot>/.agents/skills/andon-*` 目录（升级或卸载时可安全清理已退役旧版目录），绝不修改 `~/.agents/skills/`。`shared.ReadRoleSkill` 按三级顺序解析：`ANDON_SKILL_DIR`（严格模式、不回退）-> `<repoRoot>/.agents/skills/andon-<role>/SKILL.md` -> 内嵌 `SkillsFS`。
 - **统一项目配置（`andon.yaml`）**：位于目标仓库根目录（子 worktree 通过 `git rev-parse --git-common-dir` 回退读取 `<mainRepoRoot>/andon.yaml`，`hook` 内则零子进程直接解析 `.git` 文件），开启 `KnownFields(true)` 严格校验。核心字段：`branches.{dev, prod}`、`auto.{parallel, interval, maxRounds, stageTimeout, idleTimeout, close, default, stages.{design, implement, verify}}`（每阶段支持 `{agent, model, effort, timeout}`，保留 `stages.review` 作为 `stages.verify` 的向后兼容别名），以及可选的 `minVersion` 和 `worktree.cloneDirs`。
-- **单向包依赖 DAG**：`embed.go` -> `shared` -> `{github, hook, workspace}`；`{shared, github}` -> `task`；`{shared, github, task}` -> `pipeline` -> `ui/{tui, menubar}` -> `cli` -> `main`。`pipeline` 包在编译期强制零 UI 依赖。
+- **单向包依赖 DAG**：`embed.go` -> `shared` -> `{github, hook, workspace}`；`{shared, github}` -> `task`；`{shared, github, task}` -> `pipeline` -> `ui/tui` -> `cli` -> `main`。`pipeline` 包在编译期强制零 UI 依赖。
 - **初始化、清理与诊断**：`andon init` 先做全量冲突预检，再写入 `andon.yaml`、托管 `# >>> andon >>>` 忽略规则、原生 fail-open `.agents/hooks.json`（`andon-workflow-gate`）和 `.agents/skills/andon-*`（TTY 下提供 Bubble Tea 交互式分支/Agent/模型向导）。`andon clear` 对称移除仅由 Andon 托管的条目与文件。`andon doctor [--json]` 严格只读（`fail` 返回非零退出码，`warn` 不阻断）。
 - **PreToolUse 角色与防绕过护栏**：`andon hook pre-tool-use` 同时兼容 Antigravity（`toolCall` + `transcriptPath`）与 Claude Code（`tool_name` + `tool_input` + `transcript_path`）报文格式，命令不含 `gh` / `andon` / `git` 时走零 I/O 快路径，畸形输入 fail-open（`exit 0`）。无状态角色识别（`coordinator` / `design` / `implement` / `verify-isolated` / `verify-readonly`，校验默认最小权限 `readonly`）强制执行：
   1. 拦截裸 `gh issue create`、修改正文或越权修改 `state:*`/`stage:*` 标签的 `gh issue edit`、`gh pr create`（豁免项除外）与 `gh pr merge`；
@@ -118,7 +116,7 @@ Andon/
 ## 流水线引擎与实时观察层（`andon auto` / `andon status`）
 
 ```text
-andon auto [--agent "<cmd>"] [--parallel 2] [--interval 60s] [--max-rounds 3] [--stage-timeout <dur>] [--idle-timeout 5m] [--close] [--menubar] [--dry-run] [--demo] [--compact]
+andon auto [--agent "<cmd>"] [--parallel 2] [--interval 60s] [--max-rounds 3] [--stage-timeout <dur>] [--idle-timeout 5m] [--close] [--dry-run] [--demo]
 andon status [--max-rounds 3] [--json]
 ```
 
@@ -133,4 +131,4 @@ andon status [--max-rounds 3] [--json]
   - **三层 Scope 互斥锁**：(1) **打开 PR 强锁**：凡 `OpenPRCount > 0`（含 `state:blocked`）持续锁定 `Scope` 直至 PR 合并或关闭；(2) **写工位并发互斥**：运行中的 `stage:implement` 任务之间 `Scope` 严禁重叠；(3) **待实现顺序锁**：非阻断的 `stage:implement (OpenPRCount == 0)` 候选按 `IssueNumber` 升序占有 `Scope`（靠前任务在建出 PR 前若进入 `state:blocked` 则立即释放）。
   - **双维度返工上限**：同时限制 GitHub 累计 `REQUEST_CHANGES` 轮次与进程内 `Implement` 返工推送次数，任一超限即切为 `state:blocked`；收口、人工 `state:blocked` -> `state:ready` 恢复、人工外部推送新 `HeadOID`、清理或 `Off -> On` 时重置进程内计数（`Off -> On` 绝不越权解除持久化的 `state:blocked` 标签）。
   - **会话 `Done` 归档一致性**：当次会话进入 `state:done` + `stage:done` 的任务保留在 `Done` 列直至手动清理，屏蔽收口前陈旧扫描与合并后的列表短暂延迟；非 `Done` 且非运行中的任务一旦从打开列表消失即移除。
-- **对等 UI 观察者（`source/ui/{tui, menubar}`）**：`ui/tui` 渲染极简单色四列看板（**Design** | **Implement** | **Verify** | **Done**，与 `Task.stage` 严格 1:1 映射，缺失合法 stage 标签的 `state:blocked` 异常卡片兜底归入 `Design` 列；终端宽度 `< 76` 列时自动切换紧凑纵向布局），支持三信号状态胶囊及详情/切分支/清理弹窗。在 `darwin` 平台，`ui/menubar`（通过 `--menubar` 默认启用，其他系统无操作）在 OS 线程 0 运行 AppKit `NSStatusBar`（`NSApplicationActivationPolicyAccessory`），`Controller` 与 `ui/tui` 运行于子协程；多个 `andon auto` 实例通过 `os.TempDir()/andon-menubar-<uid>.sock` 原子竞选 Host/Client 并支持自动故障转移。
+- **UI 观察者（`source/ui/tui`）**：`ui/tui` 渲染极简单色四列看板（**Design** | **Implement** | **Verify** | **Done**，与 `Task.stage` 严格 1:1 映射，缺失合法 stage 标签的 `state:blocked` 异常卡片兜底归入 `Design` 列），支持三信号状态胶囊及详情/切分支/清理弹窗。

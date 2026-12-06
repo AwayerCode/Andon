@@ -343,75 +343,6 @@ func TestTUI_FourColumnMappingAndMalformedFallback(t *testing.T) {
 	}
 }
 
-func TestTUI_CompactLayoutActivationAndNarrowModals(t *testing.T) {
-	snap := pipeline.Snapshot{
-		RefreshedAt:  time.Now(),
-		RepoRoot:     "/tmp/demo-repo",
-		TargetBranch: "dev",
-		Pipeline:     pipeline.PipelineOff,
-		Tasks: []pipeline.Task{
-			{IssueNumber: 10, IssueTitle: "Design API schema", State: pipeline.StateReady, Stage: pipeline.StageDesign},
-			{IssueNumber: 11, IssueTitle: "Build parser", State: pipeline.StateBlocked, Stage: pipeline.StageImplement, BlockReason: "stuck"},
-			{IssueNumber: 12, IssueTitle: "Verify build", State: pipeline.StateInProgress, Stage: pipeline.StageVerify, SchedulerStatus: pipeline.SchedulerWaiting, WaitReason: "CI running"},
-			{IssueNumber: 13, IssueTitle: "Shipped feature", State: pipeline.StateDone, Stage: pipeline.StageDone},
-		},
-	}
-
-	ctrl := newSpyTUIController(snap)
-	ctrl.logs[10] = []string{"[demo] starting design for #10", "[demo] completed design"}
-
-	// Auto-activation threshold: width 76 -> wide, width 75 -> compact.
-	m := tui.NewModel(context.Background(), ctrl, tui.Options{})
-	_, _ = m.Update(tea.WindowSizeMsg{Width: 76, Height: 30})
-	if m.IsCompact() {
-		t.Fatal("expected width 76 to stay in wide 4-column layout")
-	}
-
-	_, _ = m.Update(tea.WindowSizeMsg{Width: 75, Height: 30})
-	if !m.IsCompact() {
-		t.Fatal("expected width 75 (< 76) to auto-activate compact vertical layout")
-	}
-
-	compactPlain := ansi.Strip(m.View())
-	for _, want := range []string{"Design", "Implement", "Verify", "Done", "#10", "#11", "blocked", "#12", "wait ci", "#13"} {
-		if !strings.Contains(compactPlain, want) {
-			t.Errorf("expected %q in compact view:\n%s", want, compactPlain)
-		}
-	}
-	// Compact layout stacks stations vertically (Design and Implement must NOT be on the same line).
-	for _, line := range strings.Split(compactPlain, "\n") {
-		if strings.Contains(line, "Design") && strings.Contains(line, "Implement") {
-			t.Fatalf("compact vertical view should stack columns vertically, found on same line: %q", line)
-		}
-	}
-
-	// Explicit --compact flag activates compact even on wide terminals.
-	mCompact := tui.NewModel(context.Background(), ctrl, tui.Options{Compact: true})
-	_, _ = mCompact.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
-	if !mCompact.IsCompact() {
-		t.Fatal("expected Compact: true to force compact vertical layout at width 140")
-	}
-	// 'v' key toggles compact mode back to wide on wide terminal.
-	_, _ = mCompact.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
-	if mCompact.IsCompact() {
-		t.Fatal("expected 'v' key to toggle compact mode off at width 140")
-	}
-
-	// Clicking a card in compact mode opens inspection modal showing logs without panicking.
-	_, _ = m.Update(tea.WindowSizeMsg{Width: 44, Height: 28})
-	// In compact layout: header=3 lines (y=0..2), Design box top border y=3, header y=4, divider y=5, card #10 at y=6..7.
-	_, _ = m.Update(tea.MouseMsg{X: 5, Y: 6, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
-	modalView := ansi.Strip(m.View())
-	if !strings.Contains(modalView, "Issue #10") || !strings.Contains(modalView, "starting design for #10") {
-		t.Fatalf("expected inspection modal with logs for Issue #10, got:\n%s", modalView)
-	}
-	// Esc closes modal.
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-	if strings.Contains(ansi.Strip(m.View()), "starting design for #10") {
-		t.Fatal("expected Esc to close inspection modal")
-	}
-}
-
 func TestTUI_IdempotentControlCommandsAndModals(t *testing.T) {
 	snap := pipeline.Snapshot{
 		RefreshedAt:  time.Now(),
@@ -691,22 +622,19 @@ func TestTUI_DemoControllerEndToEndLifecycleAndLiveLogs(t *testing.T) {
 		t.Fatalf("expected demo controller PipelineOff, got %q", ctrl.Snapshot().Pipeline)
 	}
 
-	// Verify headless tui.Run launches and exits cleanly on 'q' (both wide and compact).
-	for _, compact := range []bool{false, true} {
-		runCtrl := pipeline.NewController(ctx, pipeline.NewDemoControllerOptions(2, true))
-		var outBuf bytes.Buffer
-		err := tui.Run(ctx, runCtrl, tui.Options{
-			Compact: compact,
-			ProgramOptions: []tea.ProgramOption{
-				tea.WithInput(strings.NewReader("q")),
-				tea.WithOutput(&outBuf),
-				tea.WithoutRenderer(),
-			},
-		})
-		_ = runCtrl.Close()
-		if err != nil {
-			t.Fatalf("tui.Run(compact=%v) failed: %v", compact, err)
-		}
+	// Verify headless tui.Run launches and exits cleanly on 'q'.
+	runCtrl := pipeline.NewController(ctx, pipeline.NewDemoControllerOptions(2, true))
+	var outBuf bytes.Buffer
+	err := tui.Run(ctx, runCtrl, tui.Options{
+		ProgramOptions: []tea.ProgramOption{
+			tea.WithInput(strings.NewReader("q")),
+			tea.WithOutput(&outBuf),
+			tea.WithoutRenderer(),
+		},
+	})
+	_ = runCtrl.Close()
+	if err != nil {
+		t.Fatalf("tui.Run failed: %v", err)
 	}
 }
 
@@ -808,17 +736,7 @@ func TestTUI_DependsOnWaitPillAndDetailModal(t *testing.T) {
 		}
 	}
 
-	// Verify amber pill also renders in compact vertical layout.
-	_, _ = m.Update(tea.WindowSizeMsg{Width: 48, Height: 34})
-	compactPlain := ansi.Strip(m.View())
-	for _, want := range []string{"wait dep #10", "wait dep #10 +2", "wait dep #42"} {
-		if !strings.Contains(compactPlain, want) {
-			t.Fatalf("expected %q pill in compact view:\n%s", want, compactPlain)
-		}
-	}
-
-	// Switch back to wide and click card #11 in Implement column (col 1) to verify detail modal shows Deps.
-	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	// Click card #11 in Implement column (col 1) to verify detail modal shows Deps.
 	_, _ = m.Update(tea.MouseMsg{X: 40, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	modalPlain := ansi.Strip(m.View())
 	for _, want := range []string{"Issue #11", "Deps:   #10", "waiting on depends_on: #10"} {
@@ -846,7 +764,7 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 		{ID: pipeline.StageDone, Title: "Done"},
 	}
 
-	t.Run("three_columns_design_removed_wide_compact_scroll_hitboxes", func(t *testing.T) {
+	t.Run("three_columns_design_removed_scroll_hitboxes", func(t *testing.T) {
 		snap := pipeline.Snapshot{
 			RefreshedAt:  now,
 			RepoRoot:     "/tmp/demo-repo",
@@ -932,26 +850,9 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 			t.Fatalf("expected click on col 2 (Done) to open #104 modal:\n%s", ansi.Strip(m.View()))
 		}
 		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
-
-		// Compact layout on 3 columns (< 76 cols): vertical stack, keyboard j/k scroll, no Design header.
-		_, _ = m.Update(tea.WindowSizeMsg{Width: 48, Height: 18})
-		if !m.IsCompact() {
-			t.Fatal("expected compact mode at width 48")
-		}
-		compactTop := ansi.Strip(m.View())
-		if strings.Contains(compactTop, "Design") {
-			t.Fatalf("3-column compact view must not contain Design:\n%s", compactTop)
-		}
-		for i := 0; i < 12; i++ {
-			_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-		}
-		compactScrolled := ansi.Strip(m.View())
-		if !strings.Contains(compactScrolled, "#108") {
-			t.Fatalf("expected compact 'j' scrolling to reach #108 in 3-column mode:\n%s", compactScrolled)
-		}
 	})
 
-	t.Run("five_columns_custom_test_stage_wide_compact_scroll_hitboxes_and_resize", func(t *testing.T) {
+	t.Run("five_columns_custom_test_stage_scroll_hitboxes_and_resize", func(t *testing.T) {
 		snap5 := pipeline.Snapshot{
 			RefreshedAt:  now,
 			RepoRoot:     "/tmp/demo-repo",
@@ -1052,22 +953,7 @@ func TestTUI_DynamicNColumnBoard_3_4_5_Columns(t *testing.T) {
 			t.Fatalf("expected 5th column (Done) scroll to reveal #209:\n%s", ansi.Strip(m.View()))
 		}
 
-		// Compact layout on 5 columns: vertical stack renders all 5 titles including custom "Test".
-		_, _ = m.Update(tea.WindowSizeMsg{Width: 48, Height: 40})
-		compactPlain := ansi.Strip(m.View())
-		for _, want := range []string{"Design", "Implement", "Test", "Verify", "Done", "#204", "25s", "#206"} {
-			if !strings.Contains(compactPlain, want) {
-				t.Fatalf("expected %q in 5-column compact view:\n%s", want, compactPlain)
-			}
-		}
-		for _, line := range strings.Split(compactPlain, "\n") {
-			if strings.Contains(line, "Implement") && strings.Contains(line, "Test") {
-				t.Fatalf("5-column compact view should stack columns vertically, found on same line: %q", line)
-			}
-		}
-
 		// Transition live snapshot 5 cols -> 3 cols -> 4 cols while scrolled: must resize colScroll without panic.
-		_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 24})
 		ctrl.mu.Lock()
 		ctrl.snap = pipeline.Snapshot{
 			RefreshedAt: now.Add(time.Second),

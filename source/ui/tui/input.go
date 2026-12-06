@@ -93,9 +93,6 @@ func cardLayoutWidth(panelInnerW int) (cardOuterW int, padX int) {
 // computeLayout computes exact coordinates for the top ON/PAUSE/OFF switch,
 // REFRESH/CLEAR buttons, column scroll hitboxes, and single-click card hitboxes.
 func (m *Model) computeLayout(columns []pipeline.ColumnSpec, cols [][]pipeline.Task) boardLayout {
-	if m.isCompactLayout() {
-		return m.computeCompactLayout(columns, cols)
-	}
 	return m.computeWideLayout(columns, cols)
 }
 
@@ -224,19 +221,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "up", "k":
 		if m.modalIssue != 0 {
 			m.modalScroll++
-		} else if m.isCompactLayout() && m.compactScroll > 0 {
-			m.compactScroll--
 		}
 		return m, nil
 
 	case "down", "j":
 		if m.modalIssue != 0 && m.modalScroll > 0 {
 			m.modalScroll--
-		} else if m.isCompactLayout() {
-			columns := m.columns()
-			cols := m.columnBuckets(columns)
-			m.compactScroll++
-			m.clampCompactScroll(columns, cols, m.computeCompactLayout(columns, cols))
 		}
 		return m, nil
 
@@ -266,13 +256,6 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "r":
 		return m, m.triggerManualRefresh()
-
-	case "v":
-		if !m.hasAnyModal() {
-			m.compactMode = !m.compactMode
-			m.compactScroll = 0
-		}
-		return m, nil
 	}
 	return m, nil
 }
@@ -347,17 +330,8 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Mouse wheel scrolls whichever column the pointer is hovering over (or vertical compact body).
+	// Mouse wheel scrolls whichever column the pointer is hovering over.
 	if msg.Button == tea.MouseButtonWheelUp || msg.Button == tea.MouseButtonWheelDown {
-		if m.isCompactLayout() {
-			if msg.Button == tea.MouseButtonWheelUp && m.compactScroll > 0 {
-				m.compactScroll--
-			} else if msg.Button == tea.MouseButtonWheelDown {
-				m.compactScroll++
-			}
-			m.clampCompactScroll(columns, cols, l)
-			return m, nil
-		}
 		if c := m.columnAtX(l, msg.X); c >= 0 && c < len(cols) {
 			m.ensureColScrollLen(len(columns))
 			if msg.Button == tea.MouseButtonWheelUp && m.colScroll[c] > 0 {
