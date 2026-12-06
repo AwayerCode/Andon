@@ -1650,6 +1650,7 @@ func (c *Controller) handleWorkerDone(ev workerDoneEvent) {
 
 	// Exit code 0 alone never advances a stage: schedule post-exit scan to verify deliverable.
 	c.clearIssueRetry(rt)
+	rt.wip = nil
 	rt.pendingVerify = &pendingVerification{
 		WorkKind:   w.WorkKind,
 		StartTask:  w.StartTask,
@@ -1869,7 +1870,7 @@ func (c *Controller) handleLabelMutationDone(ev labelMutationDoneEvent) {
 		if ev.err == nil && ev.postedBlockedReason != "" {
 			rt.lastBlockedCommentReason = ev.postedBlockedReason
 		}
-		if shouldScan && !isHaltTargetState(ev.targetSt) {
+		if shouldScan && ev.targetSt != "" && ev.targetSt != StateBlocked {
 			rt.postMutMinScanSeq = rt.labelMinFreshScanSeq
 			rt.postMutTargetState = ev.targetSt
 			rt.postMutTargetStage = ev.targetSg
@@ -2102,6 +2103,13 @@ func (c *Controller) buildPublishedSnapshot() (Snapshot, []ActiveWorkerInfo, map
 					t.SchedulerStatus = SchedulerWaiting
 					t.WaitReason = fmt.Sprintf("retry %d/%d scheduled", rt.retries.attempts, len(c.effectiveTransientBackoffs()))
 					t.Detail = t.WaitReason
+				}
+				if (rt.mutating && rt.mutatingTargetState == StateError) ||
+					(rt.postMutMinScanSeq > 0 && c.lastScanSeq < rt.postMutMinScanSeq && rt.postMutTargetState == StateError) {
+					t.State = StateError
+					t.WorkKind = WorkNone
+					t.SchedulerStatus = SchedulerIdle
+					t.PendingAction = PendingActionNone
 				}
 				if rt.lastErr != "" && (t.State == StateBlocked || t.State == StateError) && t.BlockReason == "" {
 					t.BlockReason = rt.lastErr

@@ -53,7 +53,7 @@ type ClearResult struct {
 }
 
 var (
-	andonWorktreeBaseRe = regexp.MustCompile(`^issue-[1-9]\d*-(?:impl|pr-[1-9]\d*-review(?:-r[1-9]\d*)?)$`)
+	andonWorktreeBaseRe = regexp.MustCompile(`^issue-[1-9]\d*$`)
 	andonBranchNameRe   = regexp.MustCompile(`^(?:(?:feat|fix|andon)/issue-[1-9]\d*|subagent-|worktree-agent-)`)
 )
 
@@ -232,18 +232,36 @@ func ExecuteClear(ctx context.Context, repoRoot string, plan ClearPlan) ClearRes
 // RemoveWorktreeForBranch removes any Andon-managed isolated worktree checked out on branch
 // so `andon pr close` can delete the local branch cleanly.
 func RemoveWorktreeForBranch(ctx context.Context, repoRoot, branch string) {
-	if repoRoot == "" || strings.TrimSpace(branch) == "" {
+	RemoveTaskWorktree(ctx, repoRoot, 0, branch)
+}
+
+// RemoveTaskWorktree removes any Andon-managed isolated worktree matching the canonical
+// `<tmp>/andon-worktrees/issue-<N>` path (including detached HEAD worktrees) or checked out
+// on prBranch, then prunes stale git worktree metadata.
+func RemoveTaskWorktree(ctx context.Context, repoRoot string, issueNum int, prBranch string) {
+	branch := strings.TrimSpace(prBranch)
+	if repoRoot == "" || (issueNum <= 0 && branch == "") {
 		return
+	}
+	normTaskPath := ""
+	if issueNum > 0 {
+		normTaskPath = canonicalPath(TaskWorktreePath(issueNum))
 	}
 	removed := false
 	for _, wt := range listRepoWorktrees(ctx, repoRoot) {
-		if wt.Branch == branch && isAndonManagedWorktree(wt) {
-			if wt.Locked {
-				_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "unlock", wt.Path)
-			}
-			if _, _, err := shared.RunCommand(ctx, repoRoot, "git", "worktree", "remove", "--force", wt.Path); err == nil {
-				removed = true
-			}
+		if !isAndonManagedWorktree(wt) {
+			continue
+		}
+		matchPath := normTaskPath != "" && canonicalPath(wt.Path) == normTaskPath
+		matchBranch := branch != "" && wt.Branch == branch
+		if !matchPath && !matchBranch {
+			continue
+		}
+		if wt.Locked {
+			_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "unlock", wt.Path)
+		}
+		if _, _, err := shared.RunCommand(ctx, repoRoot, "git", "worktree", "remove", "--force", wt.Path); err == nil {
+			removed = true
 		}
 	}
 	if removed {
@@ -278,7 +296,7 @@ func canonicalPath(p string) string {
 }
 
 // InspectIssueWorktreeWIP performs a strictly read-only live inspection of any Andon-managed
-// isolated worktree associated with issueNumber (by `issue-<N>-impl` basename or branch match).
+// isolated worktree associated with issueNumber (by `issue-<N>` basename or branch match).
 // Returns nil when no matching existing worktree is found; never mutates git or filesystem state.
 func InspectIssueWorktreeWIP(ctx context.Context, repoRoot string, issueNumber int, prBranch string) *WorktreeWIP {
 	if repoRoot == "" || issueNumber <= 0 {
@@ -306,12 +324,12 @@ func InspectIssueWorktreeWIP(ctx context.Context, repoRoot string, issueNumber i
 		Path:            matched.Path,
 		Branch:          matched.Branch,
 		DirtyFiles:      dirtyFiles,
-		UnpushedCommits: countUnpushedCommits(ctx, repoRoot, matched.Path, matched.Branch),
+		UnpushedCommits: countUnpushedCommits(ctx, repoRoot, matched.Path, matched.Branch, prBranch),
 	}
 }
 
 func findIssueWorktree(ctx context.Context, repoRoot string, issueNumber int, prBranch string) (IsolatedWorktree, bool) {
-	implBase := fmt.Sprintf("issue-%d-impl", issueNumber)
+	taskBase := fmt.Sprintf("issue-%d", issueNumber)
 	featBranch := fmt.Sprintf("feat/issue-%d", issueNumber)
 	fixBranch := fmt.Sprintf("fix/issue-%d", issueNumber)
 	prBranch = strings.TrimSpace(prBranch)
@@ -325,7 +343,7 @@ func findIssueWorktree(ctx context.Context, repoRoot string, issueNumber int, pr
 		if err != nil || !info.IsDir() {
 			continue
 		}
-		if filepath.Base(wt.Path) == implBase {
+		if filepath.Base(wt.Path) == taskBase {
 			return wt, true
 		}
 		if branchMatch == nil && ((prBranch != "" && wt.Branch == prBranch) || wt.Branch == featBranch || wt.Branch == fixBranch) {
@@ -339,12 +357,16 @@ func findIssueWorktree(ctx context.Context, repoRoot string, issueNumber int, pr
 	return IsolatedWorktree{}, false
 }
 
-func countUnpushedCommits(ctx context.Context, repoRoot, wtPath, branch string) int {
-	if n, ok := revListCount(ctx, wtPath, "@{u}..HEAD"); ok {
-		return n
-	}
+func countUnpushedCommits(ctx context.Context, repoRoot, wtPath, branch, prBranch string) int {
 	if branch != "" {
+		if n, ok := revListCount(ctx, wtPath, "@{u}..HEAD"); ok {
+			return n
+		}
 		if n, ok := revListCount(ctx, wtPath, "origin/"+branch+"..HEAD"); ok {
+			return n
+		}
+	} else if pb := strings.TrimSpace(prBranch); pb != "" {
+		if n, ok := revListCount(ctx, wtPath, "origin/"+pb+"..HEAD"); ok {
 			return n
 		}
 	}

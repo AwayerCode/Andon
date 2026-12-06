@@ -390,7 +390,7 @@ func TestAuto_InspectIssueWorktreeWIP(t *testing.T) {
 	tmp := t.TempDir()
 	remoteDir := filepath.Join(tmp, "origin.git")
 	repoDir := filepath.Join(tmp, "repo")
-	wtDir := filepath.Join(tmp, "andon-worktrees", "issue-54-impl")
+	wtDir := filepath.Join(tmp, "andon-worktrees", "issue-54")
 
 	runGit := func(dir string, args ...string) string {
 		t.Helper()

@@ -156,15 +156,24 @@ func (VerifyStage) Execute(ctx context.Context, req StageExecRequest) error {
 			logs.Append("ERROR: " + err.Error())
 			return err
 		}
-		return runAgentProcess(ctx, req.Config.RepoRoot, t.WorkKind, req.Agent, prompt, logs)
+		workDir := req.Config.RepoRoot
+		if strings.TrimSpace(t.PRHeadOID) != "" {
+			wtPath, wtErr := PrepareVerifyWorktree(ctx, req.Config, t, logs)
+			if wtErr != nil {
+				logs.Append("ERROR: " + wtErr.Error())
+				return wtErr
+			}
+			workDir = wtPath
+		}
+		return runAgentProcess(ctx, workDir, t.WorkKind, req.Agent, prompt, logs)
 
 	case WorkVerifyCloseout:
 		if !req.AutoClose {
 			return fmt.Errorf("auto-close is disabled; refusing closeout for Issue #%d / PR #%d", t.IssueNumber, t.PRNumber)
 		}
 		logs.Append(fmt.Sprintf("Closing Issue #%d / PR #%d...", t.IssueNumber, t.PRNumber))
-		if t.PRHeadRef != "" && req.Config != nil && req.Config.RepoRoot != "" {
-			RemoveWorktreeForBranch(ctx, req.Config.RepoRoot, t.PRHeadRef)
+		if req.Config != nil && req.Config.RepoRoot != "" {
+			RemoveTaskWorktree(ctx, req.Config.RepoRoot, t.IssueNumber, t.PRHeadRef)
 		}
 		lw := &logLineWriter{logs: logs}
 		err := github.ClosePR(ctx, github.ClosePROptions{
