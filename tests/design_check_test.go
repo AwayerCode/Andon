@@ -869,7 +869,10 @@ var _ = α.Dummy
 	t.Run("invalid_import_syntax_still_rejected_as_uncheckable", func(t *testing.T) {
 		for _, badSrc := range []string{
 			"package shared import \"fmt\"\n",
+			"package func\nimport \"fmt\"\n",
 			"package shared\nimport (\"fmt\" \"os\")\n",
+			"package shared\nimport ( type \"fmt\" )\n",
+			"package shared\nimport for \"fmt\"\n",
 			"package shared\nimport (\n\t_\n\t\"fmt\"\n)\n",
 			"package shared\n/* unclosed comment\n",
 		} {
@@ -879,6 +882,20 @@ var _ = α.Dummy
 			if r.ExitCode != design.ExitUncheckable {
 				t.Fatalf("expected ExitUncheckable for %q, got %+v", badSrc, r)
 			}
+		}
+	})
+
+	t.Run("symlink_local_import_target_rejected", func(t *testing.T) {
+		root, archPath := makeSampleProject(t)
+		outside := t.TempDir()
+		writeDesignFile(t, outside, "ext.go", "package sub\n")
+		if err := os.Symlink(outside, filepath.Join(root, "source/shared/sub")); err != nil {
+			t.Skip(err)
+		}
+		writeDesignFile(t, root, "source/storage/use_sub.go", "package storage\nimport _ \"example.com/sample/source/shared/sub\"\n")
+		r := design.CheckImplementation(root, archPath)
+		if r.ExitCode != design.ExitUncheckable {
+			t.Fatalf("expected ExitUncheckable for symlinked local import target, got %+v", r)
 		}
 	})
 }

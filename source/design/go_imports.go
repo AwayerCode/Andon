@@ -474,6 +474,31 @@ func fastScanGoImports(data []byte) ([]goImport, bool) {
 		}
 		return "", false
 	}
+	scanImportSpec := func() (goImport, bool) {
+		specLine := line
+		if i >= n {
+			return goImport{}, false
+		}
+		if data[i] == '.' {
+			i++
+			if !skipWSComments() || line != specLine {
+				return goImport{}, false
+			}
+		} else if data[i] != '"' {
+			as, ae, ok := scanIdent()
+			if !ok || token.IsKeyword(string(data[as:ae])) {
+				return goImport{}, false
+			}
+			if !skipWSComments() || line != specLine {
+				return goImport{}, false
+			}
+		}
+		target, ok := scanQuoted()
+		if !ok {
+			return goImport{}, false
+		}
+		return goImport{Target: target, Line: specLine}, true
+	}
 
 	if !skipWSComments() {
 		return nil, false
@@ -486,7 +511,7 @@ func fastScanGoImports(data []byte) ([]goImport, bool) {
 		return nil, false
 	}
 	s, e, ok = scanIdent()
-	if !ok || (e-s == 1 && data[s] == '_') {
+	if !ok || (e-s == 1 && data[s] == '_') || token.IsKeyword(string(data[s:e])) {
 		return nil, false
 	}
 	prevEndLine := line
@@ -554,50 +579,19 @@ func fastScanGoImports(data []byte) ([]goImport, bool) {
 					return nil, false
 				}
 				firstSpec = false
-				specLine := line
-				if data[i] == '.' {
-					i++
-					if !skipWSComments() || line != specLine {
-						return nil, false
-					}
-				} else if data[i] != '"' {
-					if _, _, ok := scanIdent(); !ok {
-						return nil, false
-					}
-					if !skipWSComments() || line != specLine {
-						return nil, false
-					}
-				}
-				target, ok := scanQuoted()
+				imp, ok := scanImportSpec()
 				if !ok {
 					return nil, false
 				}
-				imports = append(imports, goImport{Target: target, Line: specLine})
+				imports = append(imports, imp)
 				specPrevLine = line
 			}
 		} else {
-			specLine := line
-			if i >= n {
-				return nil, false
-			}
-			if data[i] == '.' {
-				i++
-				if !skipWSComments() || line != specLine {
-					return nil, false
-				}
-			} else if data[i] != '"' {
-				if _, _, ok := scanIdent(); !ok {
-					return nil, false
-				}
-				if !skipWSComments() || line != specLine {
-					return nil, false
-				}
-			}
-			target, ok := scanQuoted()
+			imp, ok := scanImportSpec()
 			if !ok {
 				return nil, false
 			}
-			imports = append(imports, goImport{Target: target, Line: specLine})
+			imports = append(imports, imp)
 			prevEndLine = line
 		}
 	}
