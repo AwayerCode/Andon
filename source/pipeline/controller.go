@@ -96,16 +96,21 @@ type issueRuntime struct {
 	active               *activeWorker
 	pendingVerify        *pendingVerification
 	mutating             bool
+	mutatingTargetState  TaskState
+	mutatingTargetStage  StageID
+	postMutMinScanSeq    uint64
+	postMutTargetState   TaskState
+	postMutTargetStage   StageID
 	labelMinFreshScanSeq uint64
 	reworkAttempts       int
-	lastAgentHeadOID       string
-	lastObservedState      TaskState
-	retries                *retryState
-	done                   bool
-	doneScanSeq            uint64
-	doneTask               Task
-	lastErr                string
-	wip                    *WorktreeWIP
+	lastAgentHeadOID     string
+	lastObservedState    TaskState
+	retries              *retryState
+	done                 bool
+	doneScanSeq          uint64
+	doneTask             Task
+	lastErr              string
+	wip                  *WorktreeWIP
 }
 
 type subagentActivitySnapshot struct {
@@ -133,12 +138,14 @@ type (
 		wip      *WorktreeWIP
 	}
 	labelMutationDoneEvent struct {
-		issueNum   int
-		targetSt   TaskState
-		targetSg   StageID
-		err        error
-		wip        *WorktreeWIP
-		fromVerify bool
+		issueNum    int
+		targetSt    TaskState
+		targetSg    StageID
+		err         error
+		wip         *WorktreeWIP
+		fromVerify  bool
+		fromUnblock bool
+		reply       chan error
 	}
 	retryFiredEvent struct {
 		issueNum int
@@ -163,6 +170,11 @@ type (
 	}
 	cmdRefresh struct {
 		reply chan error
+	}
+	cmdUnblockIssue struct {
+		ctx      context.Context
+		issueNum int
+		reply    chan error
 	}
 	cmdPlanClear struct {
 		ctx   context.Context
@@ -609,6 +621,33 @@ func (c *Controller) Refresh(ctx context.Context) error {
 	}
 }
 
+// UnblockIssue transitions issueNum from state:blocked to state:ready (preserving stage:*)
+// via labelMutator.SetIssueLabels, resets per-issue in-memory transient counters, and
+// triggers a fresh GitHub scan regardless of PipelineState.
+func (c *Controller) UnblockIssue(ctx context.Context, issueNum int) error {
+	if issueNum <= 0 {
+		return fmt.Errorf("issue number must be positive, got %d", issueNum)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	reply := make(chan error, 1)
+	if !c.sendCmd(ctx, cmdUnblockIssue{ctx: ctx, issueNum: issueNum, reply: reply}) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return errors.New("controller is closed")
+	}
+	select {
+	case err := <-reply:
+		return err
+	case <-c.closedCh:
+		return errors.New("controller is closed")
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // PlanClear inspects active workers, Andon-managed worktrees, unused local branches,
 // and session archive counts without mutating disk or git state.
 func (c *Controller) PlanClear(ctx context.Context) (ClearPlan, error) {
@@ -772,6 +811,9 @@ func (c *Controller) handleCommand(raw any) bool {
 		}
 		c.refreshWaiters = append(c.refreshWaiters, refreshWaiter{minSeq: minSeq, ch: cmd.reply})
 
+	case cmdUnblockIssue:
+		c.applyUnblockIssue(cmd.ctx, cmd.issueNum, cmd.reply)
+
 	case cmdPlanClear:
 		openPRBranches := make(map[string]bool)
 		if c.lastScan != nil {
@@ -815,6 +857,14 @@ func (c *Controller) handleCommand(raw any) bool {
 
 	case cmdClearFinish:
 		c.stopAllRetryTimers()
+		for _, rt := range c.runtime {
+			rt.mutating = false
+			rt.mutatingTargetState = ""
+			rt.mutatingTargetStage = ""
+			rt.postMutMinScanSeq = 0
+			rt.postMutTargetState = ""
+			rt.postMutTargetStage = ""
+		}
 		c.runtime = make(map[int]*issueRuntime)
 		c.logsMu.Lock()
 		c.logsByIssue = make(map[int]*LogBuffer)
@@ -1060,6 +1110,13 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 	}
 	c.lastScan = ev.snap
 	c.lastScanSeq = ev.seq
+	for _, rt := range c.runtime {
+		if rt.postMutMinScanSeq > 0 && ev.seq >= rt.postMutMinScanSeq {
+			rt.postMutMinScanSeq = 0
+			rt.postMutTargetState = ""
+			rt.postMutTargetStage = ""
+		}
+	}
 
 	byIssue := make(map[int]Task, len(ev.snap.Tasks))
 	for _, t := range ev.snap.Tasks {
@@ -1130,7 +1187,8 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 
 	// Step B: Clean up disappeared non-Done, non-running tasks and detect human recoveries / external pushes.
 	for num, rt := range c.runtime {
-		if rt.done || rt.active != nil || rt.pendingVerify != nil || rt.mutating {
+		if rt.done || rt.active != nil || rt.pendingVerify != nil || rt.mutating ||
+			(rt.postMutMinScanSeq > 0 && ev.seq < rt.postMutMinScanSeq) {
 			continue
 		}
 		if _, stillOpen := byIssue[num]; !stillOpen {
@@ -1140,7 +1198,7 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 	}
 	for _, t := range ev.snap.Tasks {
 		rt := c.ensureRuntime(t.IssueNumber)
-		if rt.done {
+		if rt.done || (rt.postMutMinScanSeq > 0 && ev.seq < rt.postMutMinScanSeq) {
 			continue
 		}
 		// Human recovery: state:blocked -> state:ready resets in-memory counters.
@@ -1170,7 +1228,8 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 	if c.state == PipelineOn {
 		for _, t := range ev.snap.Tasks {
 			rt := c.runtime[t.IssueNumber]
-			if rt == nil || rt.done || rt.active != nil || rt.pendingVerify != nil || rt.mutating {
+			if rt == nil || rt.done || rt.active != nil || rt.pendingVerify != nil || rt.mutating ||
+				(rt.postMutMinScanSeq > 0 && ev.seq < rt.postMutMinScanSeq) {
 				continue
 			}
 			switch {
@@ -1281,7 +1340,8 @@ func (c *Controller) dispatchEligible() {
 		t := raw
 		rt := c.runtime[t.IssueNumber]
 		if rt != nil {
-			if rt.done || rt.active != nil || rt.pendingVerify != nil || rt.mutating {
+			if rt.done || rt.active != nil || rt.pendingVerify != nil || rt.mutating ||
+				(rt.postMutMinScanSeq > 0 && c.lastScanSeq < rt.postMutMinScanSeq) {
 				continue
 			}
 			if rt.retries != nil && !rt.retries.retryAt.IsZero() && now.Before(rt.retries.retryAt) {
@@ -1581,6 +1641,56 @@ func (c *Controller) handleWorkerDone(ev workerDoneEvent) {
 	c.requestScan()
 }
 
+type labelMutationParams struct {
+	issueNum    int
+	newState    TaskState
+	newStage    StageID
+	logLine     string
+	mutCtx      context.Context
+	cleanup     func()
+	prHeadRef   string
+	knownLabels []string
+	inspectWIP  bool
+	fromVerify  bool
+	fromUnblock bool
+	reply       chan error
+}
+
+func (c *Controller) applyUnblockIssue(ctx context.Context, issueNum int, reply chan error) {
+	rt := c.ensureRuntime(issueNum)
+	if rt.done {
+		reply <- fmt.Errorf("issue #%d is already done", issueNum)
+		return
+	}
+	if rt.active != nil || rt.mutating {
+		reply <- fmt.Errorf("issue #%d is currently busy", issueNum)
+		return
+	}
+
+	rt.postMutMinScanSeq = 0
+	rt.postMutTargetState = ""
+	rt.postMutTargetStage = ""
+
+	mutCtx, mutCancel := context.WithCancel(c.rootCtx)
+	stopWatch := context.AfterFunc(ctx, mutCancel)
+	cleanup := func() {
+		stopWatch()
+		mutCancel()
+	}
+
+	c.launchLabelMutation(rt, labelMutationParams{
+		issueNum:    issueNum,
+		newState:    StateReady,
+		logLine:     fmt.Sprintf("[label] -> state=%q (manual unblock)", StateReady),
+		mutCtx:      mutCtx,
+		cleanup:     cleanup,
+		fromUnblock: true,
+		reply:       reply,
+	})
+	c.statusNote = fmt.Sprintf("Unblocking Issue #%d (state:blocked -> state:ready)...", issueNum)
+	c.publishSnapshot()
+}
+
 func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newStage StageID, reason string, inspectWIP bool, fromVerify bool) {
 	rt := c.ensureRuntime(issueNum)
 	if rt.mutating {
@@ -1588,23 +1698,16 @@ func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newSta
 	}
 	canUseKnownLabels := rt.active == nil && !rt.mutating && rt.pendingVerify == nil &&
 		c.lastScanSeq > 0 && c.lastScanSeq >= rt.labelMinFreshScanSeq
-	rt.mutating = true
-	rt.labelMinFreshScanSeq = c.scanSeq + 1
 
-	logs := c.ensureLogBuffer(issueNum)
+	logLine := fmt.Sprintf("[label] -> state=%q stage=%q", newState, newStage)
 	if strings.TrimSpace(reason) != "" {
-		logs.Append(fmt.Sprintf("[label] -> state=%q stage=%q (%s)", newState, newStage, reason))
-	} else {
-		logs.Append(fmt.Sprintf("[label] -> state=%q stage=%q", newState, newStage))
+		logLine = fmt.Sprintf("[label] -> state=%q stage=%q (%s)", newState, newStage, reason)
 	}
 
 	mutCtx := c.runCtx
 	if mutCtx == nil {
 		mutCtx = c.rootCtx
 	}
-	cfg := c.cfg
-	mutator := c.labelMutator
-	inspectWIPFn := c.inspectWIPFn
 	prHeadRef := ""
 	var knownLabels []string
 	if c.lastScan != nil {
@@ -1618,16 +1721,47 @@ func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newSta
 			}
 		}
 	}
+
+	c.launchLabelMutation(rt, labelMutationParams{
+		issueNum:    issueNum,
+		newState:    newState,
+		newStage:    newStage,
+		logLine:     logLine,
+		mutCtx:      mutCtx,
+		prHeadRef:   prHeadRef,
+		knownLabels: knownLabels,
+		inspectWIP:  inspectWIP,
+		fromVerify:  fromVerify,
+	})
+}
+
+func (c *Controller) launchLabelMutation(rt *issueRuntime, p labelMutationParams) {
+	rt.mutating = true
+	rt.mutatingTargetState = p.newState
+	rt.mutatingTargetStage = p.newStage
+	rt.labelMinFreshScanSeq = c.scanSeq + 1
+
+	logs := c.ensureLogBuffer(p.issueNum)
+	if p.logLine != "" {
+		logs.Append(p.logLine)
+	}
+
+	cfg := c.cfg
+	mutator := c.labelMutator
+	inspectWIPFn := c.inspectWIPFn
 	repoRoot := ""
 	if cfg != nil {
 		repoRoot = cfg.RepoRoot
 	}
 
 	go func() {
+		if p.cleanup != nil {
+			defer p.cleanup()
+		}
 		var wip *WorktreeWIP
-		if inspectWIP && inspectWIPFn != nil && mutCtx.Err() == nil {
-			wipCtx, wipCancel := context.WithTimeout(mutCtx, 3*time.Second)
-			inspected := inspectWIPFn(wipCtx, repoRoot, issueNum, prHeadRef)
+		if p.inspectWIP && inspectWIPFn != nil && p.mutCtx.Err() == nil {
+			wipCtx, wipCancel := context.WithTimeout(p.mutCtx, 3*time.Second)
+			inspected := inspectWIPFn(wipCtx, repoRoot, p.issueNum, p.prHeadRef)
 			wipCancel()
 			if inspected != nil && (inspected.DirtyFiles > 0 || inspected.UnpushedCommits > 0) {
 				wip = inspected
@@ -1640,18 +1774,20 @@ func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newSta
 			}
 		}
 
-		err := setIssueLabelsWithKnown(mutCtx, mutator, cfg, issueNum, knownLabels, newState, newStage)
+		err := setIssueLabelsWithKnown(p.mutCtx, mutator, cfg, p.issueNum, p.knownLabels, p.newState, p.newStage)
 		if err != nil {
 			logs.Append("ERROR: label transition failed: " + err.Error())
 		}
 		select {
 		case c.eventCh <- labelMutationDoneEvent{
-			issueNum:   issueNum,
-			targetSt:   newState,
-			targetSg:   newStage,
-			err:        err,
-			wip:        wip,
-			fromVerify: fromVerify,
+			issueNum:    p.issueNum,
+			targetSt:    p.newState,
+			targetSg:    p.newStage,
+			err:         err,
+			wip:         wip,
+			fromVerify:  p.fromVerify,
+			fromUnblock: p.fromUnblock,
+			reply:       p.reply,
 		}:
 		case <-c.closedCh:
 		}
@@ -1659,15 +1795,34 @@ func (c *Controller) startLabelMutation(issueNum int, newState TaskState, newSta
 }
 
 func (c *Controller) handleLabelMutationDone(ev labelMutationDoneEvent) {
+	shouldScan := ev.err == nil && (c.state == PipelineOn || (c.state == PipelinePause && ev.fromVerify) || ev.fromUnblock)
 	rt, ok := c.runtime[ev.issueNum]
 	if ok {
 		rt.mutating = false
+		rt.mutatingTargetState = ""
+		rt.mutatingTargetStage = ""
 		rt.labelMinFreshScanSeq = c.scanSeq + 1
 		if ev.wip != nil {
 			rt.wip = ev.wip
 		}
+		if ev.err == nil && ev.fromUnblock {
+			rt.reworkAttempts = 0
+			rt.lastAgentHeadOID = ""
+			rt.lastErr = ""
+			rt.wip = nil
+			c.clearIssueRetry(rt)
+		}
 		if ev.err == nil && ev.targetSt != "" {
 			rt.lastObservedState = ev.targetSt
+		}
+		if shouldScan && ev.targetSt != StateBlocked {
+			rt.postMutMinScanSeq = rt.labelMinFreshScanSeq
+			rt.postMutTargetState = ev.targetSt
+			rt.postMutTargetStage = ev.targetSg
+		} else {
+			rt.postMutMinScanSeq = 0
+			rt.postMutTargetState = ""
+			rt.postMutTargetStage = ""
 		}
 	}
 	if ev.err != nil {
@@ -1676,13 +1831,23 @@ func (c *Controller) handleLabelMutationDone(ev labelMutationDoneEvent) {
 			c.statusNote = fmt.Sprintf("Label update failed for Issue #%d: %v", ev.issueNum, ev.err)
 		}
 		c.publishSnapshot()
+		if ev.reply != nil {
+			ev.reply <- ev.err
+		}
 		return
 	}
 
-	if c.state == PipelineOn || (c.state == PipelinePause && ev.fromVerify) {
+	if ev.fromUnblock {
+		c.lastErr = ""
+		c.statusNote = fmt.Sprintf("Unblocked Issue #%d -> state:ready; syncing GitHub...", ev.issueNum)
+	}
+	if shouldScan {
 		c.requestScan()
 	}
 	c.publishSnapshot()
+	if ev.reply != nil {
+		ev.reply <- nil
+	}
 }
 
 func (c *Controller) handleRetryFired(ev retryFiredEvent) {
@@ -1888,6 +2053,17 @@ func (c *Controller) buildPublishedSnapshot() (Snapshot, []ActiveWorkerInfo, map
 					t.BlockReason = rt.lastErr
 					t.Detail = rt.lastErr
 				}
+				if targetState, targetStage, transitioning := c.inFlightNonBlockTransition(rt); transitioning {
+					// Suppress stale pre-mutation consistency block badges while a non-block
+					// advance/route/unblock transition is in flight or awaiting its fresh scan.
+					t.PendingAction = PendingActionNone
+					t.BlockReason = ""
+					if targetStage != "" {
+						t.Detail = fmt.Sprintf("advancing to %s...", targetStage)
+					} else if targetState == StateReady {
+						t.Detail = "unblocking to ready..."
+					}
+				}
 			}
 			seenIssues[t.IssueNumber] = true
 			snap.Tasks = append(snap.Tasks, t)
@@ -1941,6 +2117,19 @@ func (c *Controller) buildPublishedSnapshot() (Snapshot, []ActiveWorkerInfo, map
 	})
 
 	return snap, activeInfo, wips
+}
+
+func (c *Controller) inFlightNonBlockTransition(rt *issueRuntime) (TaskState, StageID, bool) {
+	if rt == nil {
+		return "", "", false
+	}
+	if rt.mutating && rt.mutatingTargetState != StateBlocked {
+		return rt.mutatingTargetState, rt.mutatingTargetStage, true
+	}
+	if rt.postMutMinScanSeq > 0 && c.lastScanSeq < rt.postMutMinScanSeq && rt.postMutTargetState != StateBlocked {
+		return rt.postMutTargetState, rt.postMutTargetStage, true
+	}
+	return "", "", false
 }
 
 func (c *Controller) publishSnapshot() {
