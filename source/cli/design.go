@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -18,7 +19,7 @@ func NewDesignCommand() *cobra.Command {
 		Use:   "design",
 		Short: "Validate declarative architecture specs and Go package dependencies",
 	}
-	cmd.AddCommand(newDesignCheckCmd())
+	cmd.AddCommand(newDesignCheckCmd(), newDesignRenderCmd())
 	return cmd
 }
 
@@ -66,7 +67,80 @@ func newDesignCheckCmd() *cobra.Command {
 	return cmd
 }
 
-func runDesignCheck(fileFlag string, fileChanged, designOnly bool) design.CheckReport {
+func newDesignRenderCmd() *cobra.Command {
+	var (
+		fileFlag  string
+		outPath   string
+		withCheck bool
+	)
+
+	cmd := &cobra.Command{
+		Use:   "render",
+		Short: "Render a deterministic, self-contained interactive HTML architecture diagram",
+		Example: `  andon design render > architecture.html
+  andon design render --out /tmp/andon-arch.html
+  andon design render --with-check --out /tmp/andon-arch.html`,
+		Args:         cobra.NoArgs,
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			targetFile := resolveDesignFilePath(fileFlag, cmd.Flags().Changed("file"))
+
+			var (
+				arch    *design.Architecture
+				report  design.CheckReport
+				prepErr error
+			)
+			if withCheck {
+				absFile, err := filepath.Abs(targetFile)
+				if err != nil {
+					arch, report, prepErr = design.PrepareRender(".", targetFile, true)
+				} else {
+					repoRoot := resolveDesignRepoRoot(absFile)
+					arch, report, prepErr = design.PrepareRender(repoRoot, absFile, true)
+				}
+			} else {
+				arch, report, prepErr = design.PrepareRender("", targetFile, false)
+			}
+
+			if prepErr != nil {
+				errOut := cmd.ErrOrStderr()
+				fmt.Fprint(errOut, report.FormatTextWithColor(shouldUseColor(errOut)))
+				code := report.ExitCode
+				if code == design.ExitPass {
+					code = design.ExitViolation
+				}
+				return &exitCodeError{
+					code: code,
+					err:  fmt.Errorf("[andon-design] %w", prepErr),
+				}
+			}
+
+			var buf bytes.Buffer
+			if err := design.RenderHTML(&buf, arch, report); err != nil {
+				return fmt.Errorf("[andon-design] %w", err)
+			}
+
+			if outPath == "" {
+				if _, err := buf.WriteTo(cmd.OutOrStdout()); err != nil {
+					return fmt.Errorf("[andon-design] %w", err)
+				}
+				return nil
+			}
+
+			if err := writeFileAtomically(outPath, buf.Bytes()); err != nil {
+				return fmt.Errorf("[andon-design] %w", err)
+			}
+			return nil
+		},
+	}
+
+	cmd.Flags().StringVar(&fileFlag, "file", design.DefaultArchitectureFile, "Path to architecture YAML specification")
+	cmd.Flags().StringVar(&outPath, "out", "", "Write rendered HTML atomically to this file path instead of stdout")
+	cmd.Flags().BoolVar(&withCheck, "with-check", false, "Overlay live Go source check results onto rendered edges and module panels")
+	return cmd
+}
+
+func resolveDesignFilePath(fileFlag string, fileChanged bool) string {
 	targetFile := fileFlag
 	if !fileChanged && !filepath.IsAbs(fileFlag) {
 		if _, err := os.Lstat(fileFlag); os.IsNotExist(err) {
@@ -78,6 +152,53 @@ func runDesignCheck(fileFlag string, fileChanged, designOnly bool) design.CheckR
 			}
 		}
 	}
+	return targetFile
+}
+
+func writeFileAtomically(outPath string, data []byte) error {
+	if info, err := os.Stat(outPath); err == nil && info.IsDir() {
+		return fmt.Errorf("output path is a directory: %s", outPath)
+	}
+	dir := filepath.Dir(outPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".andon-design-render-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, outPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func runDesignCheck(fileFlag string, fileChanged, designOnly bool) design.CheckReport {
+	targetFile := resolveDesignFilePath(fileFlag, fileChanged)
 
 	if designOnly {
 		return design.ValidateDesign(targetFile)
