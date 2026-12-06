@@ -8,14 +8,20 @@ Andon 位于单个 Agent Runtime / Harness（如 Antigravity、Claude Code、Cod
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ Layer 4 · UI 观察层 (source/ui/tui)                                         │
+│ Layer 4 · 入口层 (entry: source/main.go, source/cli)                        │
+│   薄 Cobra CLI 命令树与信号处理入口，装配 UI、流水线引擎与原子能力          │
+└────────────────────────────────────┬────────────────────────────────────────┘
+                                     │ 装配与调用
+                                     ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│ Layer 3 · UI 观察层 (ui: source/ui/tui)                                     │
 │   渲染流水线看板 (各 Stage 列 + Done 列)                                    │
 │   消费不可变 Snapshot 与 TaskLogs；发送幂等 Pipeline 控制与异常恢复指令     │
 └────────────────────────────────────┬────────────────────────────────────────┘
                                      │ Subscribe(Snapshot) + Command API
                                      ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ Layer 3 · 流水线引擎层 (source/pipeline — 零 UI 依赖)                       │
+│ Layer 2 · 流水线引擎层 (pipeline: source/pipeline — 零 UI 依赖)             │
 │   领域类型 (Pipeline / Task / Stage)、只读 GitHub 扫描与 depends_on 校验、  │
 │   可插拔阶段执行 (Design / Implement / Verify)、看门狗、重试、标签同步与    │
 │   单协程 Controller 主循环                                                  │
@@ -23,15 +29,15 @@ Andon 位于单个 Agent Runtime / Harness（如 Antigravity、Claude Code、Cod
                                      │ 无状态原子能力
                                      ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
-│ Layer 2 · 无状态原子能力层 (source/{shared,design,github,task,hook,workspace})│
+│ Layer 1 · 原子能力层 (atomic: {shared,design,github,task,hook,workspace})   │
 │   契约与架构校验、Issue/PR/标签门禁、任务上下文包、CoW Worktree 初始化、    │
 │   PreToolUse 角色权限门禁                                                   │
 └────────────────────────────────────┬────────────────────────────────────────┘
                                      │ 实时查询 / 变更
                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ Layer 1 · 唯一持久化真源 (GitHub Issues/PRs/Reviews/CI + 本地 Git)          │
-└─────────────────────────────────────────────────────────────────────────────┘
+┌ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┐
+│ External · 唯一持久化真源 (GitHub Issues/PRs/Reviews/CI + 本地 Git)         │
+└ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ─ ┘
 ```
 
 ```text
@@ -99,7 +105,7 @@ Andon/
 | **`Task.state`** | 互斥标签：`task::ready` / `task::in-progress` / `task::done` |
 | **`Task.stage` 及阶段状态** | 互斥标签：`stage::<阶段名>::<pending \| waiting \| running \| error>`（如 `stage::implement::running`；`task::done` 时移除 `stage::*`） |
 
-- **入线与标签完整性**：既不带 `task::*` 也不带 `stage::*` 的普通 Issue 视为非产线任务忽略。未完成任务（`task::ready` 或 `task::in-progress`）必须携带 1 枚合法 `task::*` 标签和 1 枚合法 `stage::<name>::<state>` 标签；已完成任务（`task::done`）不携带任何 `stage::*` 标签。任一维度缺失、重复或格式非法，直接置为 `stage::<name>::error`（缺失阶段名时归入首阶段 `stage::<first>::error`，保留原 `task::*`）。
+- **入线与标签完整性**：既不带 `task::*` 也不带 `stage::*` 的普通 Issue 视为非产线任务忽略。未完成任务（`task::ready` 或 `task::in-progress`）必须携带 1 枚合法 `task::*` 标签和 1 枚合法 `stage::<name>::<state>` 标签；已完成任务（`task::done`）不携带任何 `stage::*` 标签。任一维度缺失、重复或格式非法，直接置为 `stage::<name>::error`（缺失阶段名时归入首阶段 `stage::<first>::error`）；未完成任务保留原 `task::*`，`task::done` 冲突时同步退回 `task::in-progress`（确保 `task::done` 永不与 `stage::*` 共存）。
 - **只读 `Scan` 与标签同步边界**：
   - `pipeline.Scan` **严格只读**（零 GitHub 写操作），保证 `andon status` 与 `Pipeline == Off` 观察模式不改动远端。`Scan` 校验标签与事实一致性、解析 `depends_on` 依赖图、结合进程活跃 worker 与 PR/CI 事实计算最新阶段状态，并输出待同步的标签变更。
   - 标签写入发生在：(1) `Controller` 运行期同步（派发置 `task::in-progress` + `stage::<name>::running`；外部条件未就绪置 `stage::<name>::waiting`、就绪置回 `stage::<name>::pending`；切 `Off` 中止进程或重启发现无本地活跃 worker 的残留 `::running` 时重置回 `stage::<name>::pending`；遇异常置 `stage::<name>::error` 并在评论写明原因，保留原 `task::*` 不变）；(2) 半自动 CLI 命令；(3) 人工排障或面板恢复操作（将 `stage::<name>::error` 改回 `stage::<name>::pending`）。
@@ -108,9 +114,9 @@ Andon/
   - `andon issue update`：`Design` 阶段 Issue 补全合法 YAML 契约后，更新为 `task::in-progress` + `stage::implement::pending`。
   - `andon pr create`：在 `Implement` 阶段创建非 Draft 关联 PR 后，更新为 `task::in-progress` + `stage::verify::pending`。
   - `andon pr close`：在 `Verify` 阶段合并 PR 并关闭 Issue 后，移除 `stage::*` 标签并设为 `task::done`。
-- **标签与事实一致性门禁**（凡不符直接置为 `stage::<name>::error`，保留原 `task::*` 定位现场）：
+- **标签与事实一致性门禁**（未完成任务不符时置为 `stage::<name>::error` 并保留原 `task::*`；`task::done` 不符时退回 `task::in-progress` + `stage::<last>::error`，避免 `task::done` 与 `stage::*` 共存导致恢复死循环）：
   - **`Design`（`stage::design::*`）**：须满足 `OpenPRCount == 0` 且尚无合法 YAML 契约。
-  - **`Implement`（`stage::implement::*`）**：须满足 Issue 契约合法且 `OpenPRCount <= 1`；若 `OpenPRCount == 1`，关联 PR 契约须合法，且处于 Draft（置 `stage::implement::waiting`）或存在待处理项（代码冲突、CI 失败、或当前 `HEAD` 被 `REQUEST_CHANGES` 且未超最大返工轮次）。
+  - **`Implement`（`stage::implement::*`）**：须满足 Issue 契约合法且 `OpenPRCount <= 1`；若 `OpenPRCount == 1`，关联 PR 契约须合法：处于 Draft 置 `stage::implement::waiting`，存在待处理项（代码冲突、CI 失败、或当前 `HEAD` 被 `REQUEST_CHANGES` 且未超最大返工轮次）留在 `Implement`，若已是非 Draft 且无待处理项（例如推完 PR 后未写回标签即崩溃或切 `Off`）则自动补齐推进至 `task::in-progress` + `stage::verify::pending`。
   - **`Verify`（`stage::verify::*`）**：须满足 `OpenPRCount == 1`、Issue/PR 契约均合法且非 Draft。CI 失败、代码冲突或当前 `HEAD` 被 `REQUEST_CHANGES` 时打回 `stage::implement::pending`（若已达最大返工轮次则置 `stage::verify::error`）。
   - **`task::done`**：须无任何 `stage::*` 标签、`OpenPRCount == 0` 且 Issue 已关闭。
 
@@ -121,7 +127,7 @@ andon auto [--agent "<cmd>"] [--parallel 2] [--interval 60s] [--max-rounds 3] [-
 andon status [--max-rounds 3] [--json]
 ```
 
-- **Controller 与观察契约（`source/pipeline`）**：单协程 `Controller` 持有 `PipelineState`（`Off` / `Pause` / `On`，默认启动于 `Off`，切 `On` 前校验当前主仓分支为 `branches.dev`）及按 Issue 索引的私有运行态表（在跑 worker 句柄、瞬态重试次数、返工次数 + `lastAgentHeadOID`、`doneScanSeq`）。`Pause` 时停止派发新任务，允许运行中阶段完成并写回标签；`Off` 时在 `<= 3s` 内终止运行中进程，将其 `stage::<name>::running` 重置回 `stage::<name>::pending` 并保留现场。对外提供幂等控制指令（`SetPipelineState`、`SwitchToDevAndStart`、`Refresh`、`UnblockIssue` 将 `stage::<name>::error` 恢复为 `stage::<name>::pending`、`PlanClear`、`ExecuteClear`、`Close`）、不可变 `Snapshot()` / `Subscribe()` 及线程安全的 `TaskLogs(issueNum)`。
+- **Controller 与观察契约（`source/pipeline`）**：单协程 `Controller` 持有 `PipelineState`（`Off` / `Pause` / `On`，默认启动于 `Off`，切 `On` 前校验当前主仓分支为 `branches.dev`）及按 Issue 索引的私有运行态表（在跑 worker 句柄、瞬态重试次数、返工次数 + `lastAgentHeadOID`、`doneScanSeq`）。`Pause` 时停止派发新任务，允许运行中阶段完成并写回标签；`Off` 时在 `<= 3s` 内终止运行中进程，按远端最新事实同步标签并保留现场（阶段产出未达成则将 `stage::<name>::running` 重置回 `stage::<name>::pending`；若终止前已完成远端写入如 PR 已创建或已合并，则按事实推进至下一阶段或 `task::done`）。对外提供幂等控制指令（`SetPipelineState`、`SwitchToDevAndStart`、`Refresh`、`UnblockIssue` 将 `stage::<name>::error` 恢复为 `stage::<name>::pending`、`PlanClear`、`ExecuteClear`、`Close`）、不可变 `Snapshot()` / `Subscribe()` 及线程安全的 `TaskLogs(issueNum)`。
 - **单任务 Worktree 复用与默认三阶段执行（`Pipeline` / `Stage`）**：`Pipeline` 管理有序 `[]Stage`（默认 `DesignStage` -> `ImplementStage` -> `VerifyStage`），按离完成距离由近及远拉动派发（`Verify` 合并关单 > `Verify` 独立审查 > `Implement` 返工 > `Implement` 首次 > `Design`）。每个任务至多维护一个外部隔离 Worktree `<tmp>/andon-worktrees/issue-<N>`，在 `Implement` 与 `Verify` 之间直接复用：
   - **`Design`（`stage::design::*`）**：在主仓 `RepoRoot` 只读调研代码，通过 `andon issue update <issue#>` 写入合法 YAML 契约后推进至 `stage::implement::pending`；需求缺信息或矛盾时写明评论并置 `stage::design::error`。
   - **`Implement`（`stage::implement::*`）**：在 `<tmp>/andon-worktrees/issue-<N>` 内执行首次实现或返工修复（配置 `cloneDirs` 时自动执行 CoW `worktree setup`）——`OpenPRCount == 0` 时创建 `feat/issue-<N>` 分支并打开非 Draft PR；`OpenPRCount == 1` 时检出 PR 分支解决代码冲突、CI 失败或 `REQUEST_CHANGES` 并推送新 `HeadOID`，随后推进至 `stage::verify::pending`。
@@ -130,6 +136,6 @@ andon status [--max-rounds 3] [--json]
   - **隔离并行与 `depends_on` 依赖校验**：无依赖的 `Task` 在各自独立的单任务 Worktree 中默认并行执行；存在先后耦合的任务通过 Issue YAML 契约的 `depends_on` 声明前置 `Task`。`Scan` 执行 O(V+E) Tarjan 强连通分量环路检测并核验前置状态：前置未完成时置为 `stage::<name>::waiting`；前置全部关闭且为 `task::done` 时自动放行；存在自依赖、循环依赖、目标不存在、或前置已关闭但无 `task::done`（中途作废）时，直接置 `stage::<name>::error`。
   - **超时与瞬态重试**：空闲看门狗（`--idle-timeout`，默认 `5m`）与分阶段总时长上限（`design: 10m`、`implement`: 首次 `25m` / 返工 `15m`、`verify`: 审查 `10m` / 合并关单 `5m`）保护进程不挂死；启动 `45s` 内瞬态网络/启动错误自动重试 2 次（退避 `5s`、`15s`）；异常退出时保留并检测单任务 Worktree 现场。
   - **产出核验**：worker 退出码为 `0` 后必须经重新扫描确认阶段真实产出（`Design`：合法 Issue 契约或已显式置 `stage::design::error`；`Implement`：新非 Draft 关联 PR 或新 `HeadOID`；`Verify`：绑定 `StartHeadOID` 的 Review 结论或已完成合并关单；审查期间若外部并发推送新 `HeadOID` 则自然延续到新提交），未达成真实产出直接置 `stage::<name>::error`。
-  - **双维度返工上限**：同时统计 GitHub 累计 `REQUEST_CHANGES` 轮次与进程内 `Implement` 返工推送次数，任一达 `maxRounds` 即置 `stage::<name>::error` 并评论说明原因；合并关单、从 `::error` 恢复、人工外部推送新 `HeadOID`、清理或 `Off -> On` 时重置进程内计数（`Off -> On` 不自动解除线上的 `::error`）。
+  - **双维度返工上限**：同时统计 GitHub `REQUEST_CHANGES` 轮次与进程内 `Implement` 返工推送次数，任一达 `maxRounds` 即置 `stage::<name>::error` 并评论说明原因。为保证人工恢复可生效且本地无状态，GitHub 维度仅统计最近一次 `::error` 恢复锚点（恢复事件时间戳/恢复评论）或人工外部推送新 `HeadOID` 之后的 `REQUEST_CHANGES` 轮次；进程内计数在合并关单、从 `::error` 恢复、人工外部推送新 `HeadOID`、清理或 `Off -> On` 时重置（`Off -> On` 不自动解除线上的 `::error`）。
   - **会话 `Done` 归档一致性**：当次会话完成并进入 `task::done` 的任务保留在看板 `Done` 列直至手动清理，屏蔽合并瞬间的列表查询延迟。
 - **UI 观察者（`source/ui/tui`）**：按 `Pipeline.stages` 渲染各阶段列及末尾 `Done` 已完成列，卡片直接展示 `Stage` 四态胶囊，详情弹窗支持查看实时日志、保留的 Worktree WIP 现场及一键将 `stage::<name>::error` 恢复回 `stage::<name>::pending`。
