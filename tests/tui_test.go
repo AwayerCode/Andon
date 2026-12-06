@@ -41,12 +41,14 @@ type spyTUIController struct {
 	refreshErr  error
 	planErr     error
 	clearErr    error
+	unblockErr  error
 
 	setStateCalls []pipeline.PipelineState
 	switchCalls   int
 	refreshCalls  int
 	planCalls     int
 	clearCalls    int
+	unblockCalls  []int
 	closeCalls    int
 	unsubCalls    int
 }
@@ -191,6 +193,24 @@ func (s *spyTUIController) ExecuteClear(_ context.Context, _ pipeline.ClearPlan)
 	s.snap.Pipeline = pipeline.PipelineOff
 	s.statusNote = "Cleared local state"
 	return s.clearResult, nil
+}
+
+func (s *spyTUIController) UnblockIssue(_ context.Context, issueNum int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.unblockCalls = append(s.unblockCalls, issueNum)
+	if s.unblockErr != nil {
+		return s.unblockErr
+	}
+	for i := range s.snap.Tasks {
+		if s.snap.Tasks[i].IssueNumber == issueNum {
+			s.snap.Tasks[i].State = pipeline.StateReady
+			s.snap.Tasks[i].BlockReason = ""
+			s.snap.Tasks[i].PendingAction = ""
+		}
+	}
+	s.statusNote = fmt.Sprintf("Unblocked Issue #%d", issueNum)
+	return nil
 }
 
 func (s *spyTUIController) Close() error {
@@ -1686,4 +1706,338 @@ func TestTUI_StatusFirstCompactCardsExhaustivePills(t *testing.T) {
 	if !strings.Contains(offPlain, "ready") {
 		t.Fatalf("expected 'ready' status pill when pipeline is OFF:\n%s", offPlain)
 	}
+}
+
+func findRenderedTokenCoords(view string, token string) (x1, x2, y int, ok bool) {
+	lines := strings.Split(ansi.Strip(view), "\n")
+	for row, line := range lines {
+		byteIdx := strings.Index(line, token)
+		if byteIdx < 0 {
+			continue
+		}
+		prefixW := lipgloss.Width(line[:byteIdx])
+		tokenW := lipgloss.Width(token)
+		return prefixW, prefixW + tokenW - 1, row, true
+	}
+	return 0, 0, 0, false
+}
+
+func TestTUI_BlockedModalRetryButtonClickAndHotkey(t *testing.T) {
+	now := time.Now()
+
+	t.Run("mouse_click_and_in_flight_guard_and_success_refresh", func(t *testing.T) {
+		snap := pipeline.Snapshot{
+			RefreshedAt:  now,
+			RepoRoot:     "/tmp/demo-repo",
+			TargetBranch: "dev",
+			Pipeline:     pipeline.PipelineOff,
+			Tasks: []pipeline.Task{
+				{
+					IssueNumber: 30,
+					IssueTitle:  "Blocked task for mouse retry",
+					State:       pipeline.StateBlocked,
+					Stage:       pipeline.StageImplement,
+					BlockReason: "ambiguous design contract",
+				},
+			},
+		}
+		ctrl := newSpyTUIController(snap)
+		m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+
+		// Click card #30 in Implement column (col 1, x=35, y=5).
+		_, _ = m.Update(tea.MouseMsg{X: 35, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		modalView := m.View()
+		if !strings.Contains(ansi.Strip(modalView), "[Retry / Unblock]") {
+			t.Fatalf("expected [Retry / Unblock] button in blocked card modal:\n%s", ansi.Strip(modalView))
+		}
+
+		x1, x2, y, ok := findRenderedTokenCoords(modalView, "[Retry / Unblock]")
+		if !ok {
+			t.Fatalf("failed to locate [Retry / Unblock] in modal view")
+		}
+
+		// Click adjacent padding outside button (2 columns right of padded button, still inside modal) -> no unblock, modal stays open.
+		_, adjCmd := m.Update(tea.MouseMsg{X: x2 + 3, Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if adjCmd != nil {
+			t.Fatalf("expected nil cmd when clicking outside button inside modal")
+		}
+		if len(ctrl.unblockCalls) != 0 {
+			t.Fatalf("expected 0 UnblockIssue calls on non-button click, got %v", ctrl.unblockCalls)
+		}
+		if !strings.Contains(ansi.Strip(m.View()), "Issue #30") {
+			t.Fatalf("expected modal to remain open when clicking inside modal footer hint")
+		}
+
+		// Click [Retry / Unblock] -> dispatches async UnblockIssue cmd and enters Unblocking... state.
+		_, unblockCmd := m.Update(tea.MouseMsg{X: (x1 + x2) / 2, Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if unblockCmd == nil {
+			t.Fatal("expected non-nil async cmd when clicking [Retry / Unblock]")
+		}
+		inFlightView := m.View()
+		inFlightPlain := ansi.Strip(inFlightView)
+		if !strings.Contains(inFlightPlain, "Unblocking...") {
+			t.Fatalf("expected Unblocking... button while unblock is in flight:\n%s", inFlightPlain)
+		}
+		if !strings.Contains(inFlightPlain, "Unblocking Issue #30...") {
+			t.Fatalf("expected status bar to show Unblocking Issue #30...:\n%s", inFlightPlain)
+		}
+
+		// Duplicate click & duplicate 'u' keypress while in flight must be ignored.
+		ux1, ux2, uy, ok := findRenderedTokenCoords(inFlightView, "Unblocking...")
+		if !ok {
+			t.Fatal("failed to locate Unblocking... button")
+		}
+		_, dupClickCmd := m.Update(tea.MouseMsg{X: (ux1 + ux2) / 2, Y: uy, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if dupClickCmd != nil {
+			t.Fatal("expected duplicate click while Unblocking... to return nil cmd")
+		}
+		_, dupKeyCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		if dupKeyCmd != nil {
+			t.Fatal("expected duplicate 'u' keypress while Unblocking... to return nil cmd")
+		}
+
+		// Deliver async unblockResultMsg.
+		runTUICmd(m, unblockCmd)
+		if len(ctrl.unblockCalls) != 1 || ctrl.unblockCalls[0] != 30 {
+			t.Fatalf("expected UnblockIssue(30) called once, got %v", ctrl.unblockCalls)
+		}
+
+		afterPlain := ansi.Strip(m.View())
+		if strings.Contains(afterPlain, "[Retry / Unblock]") || strings.Contains(afterPlain, "Unblocking...") {
+			t.Fatalf("expected retry button removed after task transitions to ready:\n%s", afterPlain)
+		}
+		if !strings.Contains(afterPlain, "Unblocked Issue #30 (-> state:ready)") {
+			t.Fatalf("expected success status note in view:\n%s", afterPlain)
+		}
+		if !strings.Contains(afterPlain, "ready · implement") {
+			t.Fatalf("expected refreshed modal state 'ready · implement':\n%s", afterPlain)
+		}
+	})
+
+	t.Run("hotkey_u_on_blocked_modal_and_noop_when_modal_closed", func(t *testing.T) {
+		snap := pipeline.Snapshot{
+			RefreshedAt:  now,
+			RepoRoot:     "/tmp/demo-repo",
+			TargetBranch: "dev",
+			Pipeline:     pipeline.PipelineOff,
+			Tasks: []pipeline.Task{
+				{
+					IssueNumber: 31,
+					IssueTitle:  "Blocked design task",
+					State:       pipeline.StateBlocked,
+					Stage:       pipeline.StageDesign,
+					BlockReason: "needs clarification",
+				},
+			},
+		}
+		ctrl := newSpyTUIController(snap)
+		m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+
+		// Pressing 'u' with no modal open must be a no-op.
+		_, noopCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		if noopCmd != nil || len(ctrl.unblockCalls) != 0 {
+			t.Fatalf("expected 'u' with no modal open to be a no-op")
+		}
+
+		// Click card #31 in Design column (col 0, x=10, y=5).
+		_, _ = m.Update(tea.MouseMsg{X: 10, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+		if !strings.Contains(ansi.Strip(m.View()), "[Retry / Unblock]") {
+			t.Fatalf("expected [Retry / Unblock] in Design blocked card modal")
+		}
+
+		_, keyCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		if keyCmd == nil {
+			t.Fatal("expected non-nil cmd when pressing 'u' in blocked card modal")
+		}
+		runTUICmd(m, keyCmd)
+		if len(ctrl.unblockCalls) != 1 || ctrl.unblockCalls[0] != 31 {
+			t.Fatalf("expected UnblockIssue(31) called once via 'u' hotkey, got %v", ctrl.unblockCalls)
+		}
+		if !strings.Contains(ansi.Strip(m.View()), "Unblocked Issue #31 (-> state:ready)") {
+			t.Fatalf("expected status note after hotkey unblock:\n%s", ansi.Strip(m.View()))
+		}
+	})
+
+	t.Run("non_blocked_and_actively_running_cards_never_show_or_trigger_unblock", func(t *testing.T) {
+		snap := pipeline.Snapshot{
+			RefreshedAt:  now,
+			RepoRoot:     "/tmp/demo-repo",
+			TargetBranch: "dev",
+			Pipeline:     pipeline.PipelineOn,
+			Tasks: []pipeline.Task{
+				{IssueNumber: 41, IssueTitle: "Ready task", State: pipeline.StateReady, Stage: pipeline.StageDesign},
+				{IssueNumber: 42, IssueTitle: "Error task", State: pipeline.StateError, Stage: pipeline.StageImplement, Detail: "exit 1"},
+				{IssueNumber: 43, IssueTitle: "Stale block reason on ready", State: pipeline.StateReady, Stage: pipeline.StageVerify, BlockReason: "stale reason"},
+				{IssueNumber: 44, IssueTitle: "Done task", State: pipeline.StateDone, Stage: pipeline.StageDone},
+				{IssueNumber: 45, IssueTitle: "Running task with blocked label", State: pipeline.StateBlocked, Stage: pipeline.StageImplement, SchedulerStatus: pipeline.SchedulerRunning},
+			},
+		}
+		ctrl := newSpyTUIController(snap)
+		ctrl.active = []pipeline.ActiveWorkerInfo{
+			{IssueNumber: 45, IssueTitle: "Running task with blocked label", Stage: pipeline.StageImplement, StartedAt: now.Add(-5 * time.Second)},
+		}
+
+		m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 30})
+
+		// Open each card modal via click coordinates:
+		// Width=140, 4 cols -> panelOuterW=34, stride=35; col centers ~ 17, 52, 87, 122.
+		// Col 0: #41 (y=5)
+		// Col 1: #42 (y=5), #45 (y=8)
+		// Col 2: #43 (y=5)
+		// Col 3: #44 (y=5)
+		clicks := []struct {
+			issue int
+			x, y  int
+		}{
+			{41, 17, 5},
+			{42, 52, 5},
+			{45, 52, 8},
+			{43, 87, 5},
+			{44, 122, 5},
+		}
+		for _, tc := range clicks {
+			_, _ = m.Update(tea.MouseMsg{X: tc.x, Y: tc.y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+			plain := ansi.Strip(m.View())
+			if !strings.Contains(plain, fmt.Sprintf("Issue #%d", tc.issue)) {
+				t.Fatalf("click (%d,%d) did not open Issue #%d modal:\n%s", tc.x, tc.y, tc.issue, plain)
+			}
+			if strings.Contains(plain, "[Retry") || strings.Contains(plain, "Unblocking...") {
+				t.Fatalf("non-unblockable Issue #%d modal must not render retry button:\n%s", tc.issue, plain)
+			}
+			_, uCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+			if uCmd != nil {
+				t.Fatalf("pressing 'u' on non-unblockable Issue #%d must return nil cmd", tc.issue)
+			}
+			_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+		}
+		if len(ctrl.unblockCalls) != 0 {
+			t.Fatalf("expected 0 UnblockIssue calls for non-blocked/running cards, got %v", ctrl.unblockCalls)
+		}
+	})
+
+	t.Run("unblock_error_surfaces_in_localNote_and_allows_retry", func(t *testing.T) {
+		snap := pipeline.Snapshot{
+			RefreshedAt:  now,
+			RepoRoot:     "/tmp/demo-repo",
+			TargetBranch: "dev",
+			Pipeline:     pipeline.PipelineOff,
+			Tasks: []pipeline.Task{
+				{
+					IssueNumber: 50,
+					IssueTitle:  "Blocked task failing unblock",
+					State:       pipeline.StateBlocked,
+					Stage:       pipeline.StageImplement,
+					BlockReason: "blocked",
+				},
+			},
+		}
+		ctrl := newSpyTUIController(snap)
+		ctrl.unblockErr = errors.New("github 502 bad gateway")
+
+		m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+		_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+		_, _ = m.Update(tea.MouseMsg{X: 35, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+
+		_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		runTUICmd(m, cmd)
+
+		errPlain := ansi.Strip(m.View())
+		if !strings.Contains(errPlain, "Unblock #50 failed: github 502 bad gateway") {
+			t.Fatalf("expected unblock error surfaced in status bar (m.localNote):\n%s", errPlain)
+		}
+		if !strings.Contains(errPlain, "Issue #50") || !strings.Contains(errPlain, "[Retry / Unblock]") {
+			t.Fatalf("expected modal to remain open with [Retry / Unblock] re-enabled after error:\n%s", errPlain)
+		}
+
+		// Subsequent retry succeeds once transient error clears.
+		ctrl.unblockErr = nil
+		_, retryCmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'u'}})
+		runTUICmd(m, retryCmd)
+		if len(ctrl.unblockCalls) != 2 {
+			t.Fatalf("expected 2 UnblockIssue calls after retry, got %v", ctrl.unblockCalls)
+		}
+		if !strings.Contains(ansi.Strip(m.View()), "Unblocked Issue #50 (-> state:ready)") {
+			t.Fatalf("expected success note after retry:\n%s", ansi.Strip(m.View()))
+		}
+	})
+
+	t.Run("narrow_width_modal_button_fit_and_synchronized_hitbox", func(t *testing.T) {
+		for _, width := range []int{40, 44, 48, 56, 80} {
+			snap := pipeline.Snapshot{
+				RefreshedAt:  now,
+				RepoRoot:     "/tmp/demo-repo",
+				TargetBranch: "dev",
+				Pipeline:     pipeline.PipelineOff,
+				Tasks: []pipeline.Task{
+					{
+						IssueNumber: 60,
+						IssueTitle:  "Narrow split pane blocked issue",
+						State:       pipeline.StateBlocked,
+						Stage:       pipeline.StageImplement,
+						BlockReason: "needs input",
+					},
+				},
+			}
+			ctrl := newSpyTUIController(snap)
+			for i := 1; i <= 25; i++ {
+				ctrl.logs[60] = append(ctrl.logs[60], fmt.Sprintf("log line %d", i))
+			}
+
+			m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+			_, _ = m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+
+			// Open card #60 by clicking inside column 1 (panelOuterW = (width-colGap*3)/4).
+			col1X := (width / 4) + 2
+			_, _ = m.Update(tea.MouseMsg{X: col1X, Y: 4, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+
+			modalView := m.View()
+			for lineIdx, line := range strings.Split(modalView, "\n") {
+				if w := lipgloss.Width(line); w > width {
+					t.Fatalf("width=%d line %d exceeds terminal width (%d > %d):\n%s", width, lineIdx, w, width, ansi.Strip(modalView))
+				}
+			}
+
+			// Locate rendered button token ([Retry] on narrow widths, [Retry / Unblock] on wider).
+			btnToken := "[Retry / Unblock]"
+			x1, x2, y, ok := findRenderedTokenCoords(modalView, btnToken)
+			if !ok {
+				btnToken = "[Retry]"
+				x1, x2, y, ok = findRenderedTokenCoords(modalView, btnToken)
+			}
+			if !ok {
+				t.Fatalf("width=%d missing retry button in modal:\n%s", width, ansi.Strip(modalView))
+			}
+
+			// Verify 1 column outside the padded button hitbox (x1-2 and x2+2) does NOT trigger UnblockIssue.
+			// Note: padded button spans [x1-1 .. x2+1].
+			_, leftOutCmd := m.Update(tea.MouseMsg{X: x1 - 2, Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+			if leftOutCmd != nil {
+				t.Fatalf("width=%d click left of button hitbox unexpectedly returned cmd", width)
+			}
+			_, rightOutCmd := m.Update(tea.MouseMsg{X: x2 + 2, Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+			if rightOutCmd != nil {
+				t.Fatalf("width=%d click right of button hitbox unexpectedly returned cmd", width)
+			}
+
+			// Click leftmost padded cell (x1-1) -> triggers unblock!
+			_, cmd := m.Update(tea.MouseMsg{X: x1 - 1, Y: y, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+			if cmd == nil {
+				t.Fatalf("width=%d click on button left edge (%d,%d) returned nil cmd", width, x1-1, y)
+			}
+			inFlightView := m.View()
+			for lineIdx, line := range strings.Split(inFlightView, "\n") {
+				if w := lipgloss.Width(line); w > width {
+					t.Fatalf("width=%d in-flight line %d exceeds terminal width (%d > %d):\n%s", width, lineIdx, w, width, ansi.Strip(inFlightView))
+				}
+			}
+
+			runTUICmd(m, cmd)
+			if len(ctrl.unblockCalls) != 1 || ctrl.unblockCalls[0] != 60 {
+				t.Fatalf("width=%d expected UnblockIssue(60), got %v", width, ctrl.unblockCalls)
+			}
+		}
+	})
 }

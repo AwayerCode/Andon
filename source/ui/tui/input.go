@@ -319,6 +319,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	case "r":
 		return m, m.triggerManualRefresh()
+
+	case "u":
+		if m.modalIssue != 0 {
+			return m, m.unblockModalIssueCmd(m.modalIssue)
+		}
+		return m, nil
 	}
 	return m, nil
 }
@@ -396,7 +402,10 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
-			_, modalBox := m.buildLogModal(l.totalW, l.totalH)
+			_, modalBox, retryBtn := m.buildLogModal(l.totalW, l.totalH)
+			if retryBtn.x2 >= retryBtn.x1 && retryBtn.contains(msg.X, msg.Y) {
+				return m, m.unblockModalIssueCmd(m.modalIssue)
+			}
 			closeBtn := rect{x1: modalBox.x2 - 4, y1: modalBox.y1 + 1, x2: modalBox.x2 - 1, y2: modalBox.y1 + 1}
 			if !modalBox.contains(msg.X, msg.Y) || closeBtn.contains(msg.X, msg.Y) {
 				m.closeLogModal()
