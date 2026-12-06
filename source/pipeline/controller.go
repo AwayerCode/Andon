@@ -2108,6 +2108,20 @@ func (c *Controller) buildPublishedSnapshot() (Snapshot, []ActiveWorkerInfo, map
 					t.WaitReason = fmt.Sprintf("retry %d/%d scheduled", rt.retries.attempts, len(c.effectiveTransientBackoffs()))
 					t.Detail = t.WaitReason
 				}
+				if c.inFlightErrorOverlay(rt) {
+					// Surface in-flight or not-yet-scanned StateError immediately so observers
+					// never see a failed idle worker flash back to ready/in-progress before the fresh scan lands.
+					t.State = StateError
+					t.WorkKind = WorkNone
+					t.SchedulerStatus = SchedulerIdle
+					t.PendingAction = PendingActionNone
+					t.PendingRouteTarget = ""
+					t.WaitReason = ""
+					if rt.lastErr != "" {
+						t.BlockReason = rt.lastErr
+						t.Detail = rt.lastErr
+					}
+				}
 				if rt.lastErr != "" && (t.State == StateBlocked || t.State == StateError) && t.BlockReason == "" {
 					t.BlockReason = rt.lastErr
 					t.Detail = rt.lastErr
@@ -2183,6 +2197,16 @@ func (c *Controller) buildPublishedSnapshot() (Snapshot, []ActiveWorkerInfo, map
 
 func isHaltTargetState(st TaskState) bool {
 	return st == StateBlocked || st == StateError
+}
+
+func (c *Controller) inFlightErrorOverlay(rt *issueRuntime) bool {
+	if rt == nil {
+		return false
+	}
+	if rt.mutating {
+		return rt.mutatingTargetState == StateError
+	}
+	return rt.lastObservedState == StateError && c.lastScanSeq < rt.labelMinFreshScanSeq
 }
 
 func (c *Controller) inFlightNonBlockTransition(rt *issueRuntime) (TaskState, StageID, bool) {

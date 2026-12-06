@@ -2277,6 +2277,23 @@ func TestPipelineController_ExecutionFailureMarksStateErrorAndRecovers(t *testin
 
 	var attempts701 atomic.Int32
 	var done702 atomic.Bool
+	mutEntered701 := make(chan struct{})
+	releaseMut701 := make(chan struct{})
+	var holdMutOnce sync.Once
+
+	mutator := pipeline.LabelMutatorFunc(func(ctx context.Context, cfg *shared.Config, issueNum int, newState pipeline.TaskState, newStage pipeline.StageID) error {
+		if issueNum == 701 && newState == pipeline.StateError {
+			holdMutOnce.Do(func() {
+				close(mutEntered701)
+				select {
+				case <-releaseMut701:
+				case <-ctx.Done():
+				}
+			})
+		}
+		return sim.mutator().SetIssueLabels(ctx, cfg, issueNum, newState, newStage)
+	})
+
 	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 		Config:            sim.cfg,
 		Agent:             pipeline.AgentSpec{Name: "sim-agent"},
@@ -2298,7 +2315,7 @@ func TestPipelineController_ExecutionFailureMarksStateErrorAndRecovers(t *testin
 			}
 			return nil
 		},
-		LabelMutator:  sim.mutator(),
+		LabelMutator:  mutator,
 		CheckBranchFn: simOnDevCheck,
 		InspectWIPFn: func(_ context.Context, _ string, issueNum int, _ string) *pipeline.WorktreeWIP {
 			return &pipeline.WorktreeWIP{
@@ -2314,16 +2331,45 @@ func TestPipelineController_ExecutionFailureMarksStateErrorAndRecovers(t *testin
 		t.Fatal(err)
 	}
 
+	// Verify optimistic halt-state overlay: even WHILE the async state:error label mutation is still held in flight
+	// (before GitHub labels update or post-mutation scan runs), Snapshot publishes StateError + lastErr cleanly.
+	select {
+	case <-mutEntered701:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for #701 state:error label mutation to start")
+	}
+	waitPipelineUntil(t, 2*time.Second, "in-flight StateError snapshot overlay published while mutation held", func() bool {
+		for _, tk := range ctrl.Snapshot().Tasks {
+			if tk.IssueNumber == 701 {
+				return tk.State == pipeline.StateError &&
+					tk.WorkKind == pipeline.WorkNone &&
+					tk.SchedulerStatus == pipeline.SchedulerIdle &&
+					tk.PendingAction == pipeline.PendingActionNone &&
+					strings.Contains(tk.Detail, "exit status 1")
+			}
+		}
+		return false
+	})
+	close(releaseMut701)
+
 	// #701 fails -> marked state:error (NOT state:blocked), preserving stage:implement and WIP;
 	// #702 runs independently without being stalled by #701.
 	waitPipelineUntil(t, 3*time.Second, "#701 marked state:error and #702 succeeds independently", func() bool {
 		lbls701 := sim.getIssueLabels(701)
 		wip701 := ctrl.TaskWIP(701)
-		return slices.Contains(lbls701, github.LabelStateError) &&
-			!slices.Contains(lbls701, github.LabelStateBlocked) &&
-			slices.Contains(lbls701, github.LabelStageImplement) &&
-			wip701 != nil && wip701.DirtyFiles == 1 &&
-			done702.Load()
+		if !slices.Contains(lbls701, github.LabelStateError) ||
+			slices.Contains(lbls701, github.LabelStateBlocked) ||
+			!slices.Contains(lbls701, github.LabelStageImplement) ||
+			wip701 == nil || wip701.DirtyFiles != 1 ||
+			!done702.Load() {
+			return false
+		}
+		for _, tk := range ctrl.Snapshot().Tasks {
+			if tk.IssueNumber == 701 {
+				return tk.State == pipeline.StateError && strings.Contains(tk.Detail, "exit status 1")
+			}
+		}
+		return false
 	})
 
 	// Snapshot overlays lastErr onto the errored task.
