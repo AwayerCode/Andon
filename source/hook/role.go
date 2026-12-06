@@ -33,6 +33,15 @@ const (
 	workspaceModePrefix   = "- Workspace Mode:"
 	workspaceModeIsolated = "- Workspace Mode: isolated"
 	workspaceModeNewChild = "- Workspace Mode: new-child"
+
+	maxPreambleLines    = 64
+	maxPreambleRawLines = 256
+	maxPreambleBytes    = 256 * 1024
+
+	maxHeaderLines     = 128
+	maxHeaderBytes     = 128 * 1024
+	maxVerifyModeLines = 32
+	maxVerifyModeBytes = 8 * 1024
 )
 
 var (
@@ -63,30 +72,32 @@ func detectSession(payload Payload) sessionInfo {
 }
 
 func detectSessionFromTranscript(transcriptPath string) (sessionInfo, bool) {
+	isCompactTranscript := filepath.Base(transcriptPath) == "transcript.jsonl"
 	content, truncated, ok := readInitialPrompt(transcriptPath)
 	if !ok {
 		return sessionInfo{}, false
 	}
-	// Compact transcript.jsonl may truncate the middle of long worker prompts
-	// (cutting out "- Workspace Mode: ..." or the task header itself). When
-	// truncated, always prefer the sibling transcript_full.jsonl before falling
-	// back to the truncated content.
-	if truncated && filepath.Base(transcriptPath) == "transcript.jsonl" {
+
+	// Attempt header classification on the compact prefix first. Only fall back
+	// to sibling transcript_full.jsonl when truncation leaves the role or Verify
+	// workspace mode unresolved inside the header window.
+	info, matched, needsFull := classifyUserInputCompact(content, truncated && isCompactTranscript)
+	if needsFull {
 		fullPath := filepath.Join(filepath.Dir(transcriptPath), "transcript_full.jsonl")
 		if fullContent, _, fullOK := readInitialPrompt(fullPath); fullOK {
 			return classifyUserInput(fullContent)
 		}
 	}
-	return classifyUserInput(content)
+	return info, matched
 }
 
 type transcriptLine struct {
-	StepIndex       *int     `json:"step_index"`
-	Type            string   `json:"type"`
-	Content         any      `json:"content"`
-	Message         any      `json:"message"`
-	Text            string   `json:"text"`
-	TruncatedFields []string `json:"truncated_fields"`
+	StepIndex       *int            `json:"step_index"`
+	Type            string          `json:"type"`
+	Content         json.RawMessage `json:"content"`
+	Message         json.RawMessage `json:"message"`
+	Text            string          `json:"text"`
+	TruncatedFields []string        `json:"truncated_fields"`
 }
 
 func readInitialPrompt(path string) (content string, truncated bool, ok bool) {
@@ -96,28 +107,20 @@ func readInitialPrompt(path string) (content string, truncated bool, ok bool) {
 	}
 	defer f.Close()
 
+	checkTruncated := filepath.Base(path) == "transcript.jsonl"
 	reader := bufio.NewReader(f)
 	jsonIndex := 0
-	for {
+	rawLines := 0
+	bytesRead := 0
+	for jsonIndex < maxPreambleLines && rawLines < maxPreambleRawLines && bytesRead < maxPreambleBytes {
 		line, err := reader.ReadBytes('\n')
 		if len(line) > 0 {
-			if entry, parsed := parseTranscriptEntry(line); parsed {
-				entryType := strings.ToUpper(strings.TrimSpace(entry.Type))
-				isFirstJSON := jsonIndex == 0
+			bytesRead += len(line)
+			rawLines++
+			if text, trunc, matched, isJSON := parseInitialPromptLine(line, jsonIndex == 0, checkTruncated); isJSON {
 				jsonIndex++
-
-				isInitialSystem := isFirstJSON &&
-					entryType == "SYSTEM_MESSAGE" &&
-					(entry.StepIndex == nil || *entry.StepIndex == 0)
-				if entryType == "USER_INPUT" || entryType == "USER" || isInitialSystem {
-					text := extractEntryText(entry.Content)
-					if text == "" {
-						text = extractEntryText(entry.Message)
-					}
-					if text == "" {
-						text = entry.Text
-					}
-					return text, hasTruncatedContent(entry.TruncatedFields, text), true
+				if matched {
+					return text, trunc, true
 				}
 			}
 		}
@@ -131,56 +134,119 @@ func readInitialPrompt(path string) (content string, truncated bool, ok bool) {
 	return "", false, false
 }
 
-func parseTranscriptEntry(raw []byte) (transcriptLine, bool) {
-	var zero transcriptLine
+func hasCandidateEntryType(trimmed []byte, isFirstJSON bool) bool {
+	if bytes.Contains(trimmed, []byte("USER")) ||
+		bytes.Contains(trimmed, []byte("user")) ||
+		bytes.Contains(trimmed, []byte("User")) ||
+		bytes.Contains(trimmed, []byte(`\u`)) {
+		return true
+	}
+	if isFirstJSON {
+		if bytes.Contains(trimmed, []byte("SYSTEM_MESSAGE")) ||
+			bytes.Contains(trimmed, []byte("system_message")) ||
+			bytes.Contains(trimmed, []byte("System_Message")) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseInitialPromptLine(raw []byte, isFirstJSON, checkTruncated bool) (text string, truncated bool, matched bool, isJSON bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 {
-		return zero, false
+		return "", false, false, false
 	}
 
 	// Support double-escaped JSON lines (a JSON string wrapping a JSON object).
 	if trimmed[0] == '"' {
+		if len(trimmed) > 4096 && !hasCandidateEntryType(trimmed, isFirstJSON) {
+			return "", false, false, true
+		}
 		var inner string
 		if err := json.Unmarshal(trimmed, &inner); err != nil {
-			return zero, false
+			return "", false, false, false
 		}
 		trimmed = bytes.TrimSpace([]byte(inner))
 		if len(trimmed) == 0 || trimmed[0] != '{' {
-			return zero, false
+			return "", false, false, false
 		}
 	} else if trimmed[0] != '{' {
-		return zero, false
+		return "", false, false, false
+	}
+
+	if len(trimmed) > 4096 && trimmed[len(trimmed)-1] == '}' && !hasCandidateEntryType(trimmed, isFirstJSON) {
+		return "", false, false, true
 	}
 
 	var entry transcriptLine
 	if err := json.Unmarshal(trimmed, &entry); err != nil {
-		return zero, false
+		return "", false, false, false
 	}
-	return entry, true
+
+	entryType := strings.ToUpper(strings.TrimSpace(entry.Type))
+	isInitialSystem := isFirstJSON &&
+		entryType == "SYSTEM_MESSAGE" &&
+		(entry.StepIndex == nil || *entry.StepIndex == 0)
+	if entryType != "USER_INPUT" && entryType != "USER" && !isInitialSystem {
+		return "", false, false, true
+	}
+
+	text = extractRawMessageText(entry.Content)
+	if text == "" {
+		text = extractRawMessageText(entry.Message)
+	}
+	if text == "" {
+		text = entry.Text
+	}
+	if checkTruncated {
+		truncated = hasTruncatedContent(entry.TruncatedFields, text)
+	}
+	return text, truncated, true, true
 }
 
-func extractEntryText(v any) string {
-	switch val := v.(type) {
-	case string:
-		return val
-	case []any:
-		var b strings.Builder
-		for _, item := range val {
-			if s := extractEntryText(item); s != "" {
-				if b.Len() > 0 {
-					b.WriteByte('\n')
-				}
-				b.WriteString(s)
-			}
-		}
-		return b.String()
-	case map[string]any:
-		if s, ok := val["text"].(string); ok {
+func extractRawMessageText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	switch trimmed[0] {
+	case '"':
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
 			return s
 		}
-		if c, ok := val["content"]; ok {
-			if s := extractEntryText(c); s != "" {
-				return s
+	case '[':
+		var items []json.RawMessage
+		if err := json.Unmarshal(trimmed, &items); err == nil {
+			var b strings.Builder
+			for _, item := range items {
+				if s := extractRawMessageText(item); s != "" {
+					if b.Len() > 0 {
+						b.WriteByte('\n')
+					}
+					b.WriteString(s)
+				}
+			}
+			return b.String()
+		}
+	case '{':
+		var obj struct {
+			Text    json.RawMessage `json:"text"`
+			Content json.RawMessage `json:"content"`
+		}
+		if err := json.Unmarshal(trimmed, &obj); err == nil {
+			if len(obj.Text) > 0 {
+				if txt := bytes.TrimSpace(obj.Text); len(txt) > 0 && txt[0] == '"' {
+					var s string
+					if err := json.Unmarshal(txt, &s); err == nil {
+						return s
+					}
+				}
+			}
+			if len(obj.Content) > 0 {
+				if s := extractRawMessageText(obj.Content); s != "" {
+					return s
+				}
 			}
 		}
 	}
@@ -193,39 +259,118 @@ func hasTruncatedContent(fields []string, text string) bool {
 			return true
 		}
 	}
+	if len(text) > maxHeaderBytes {
+		text = text[:maxHeaderBytes]
+	}
 	return strings.Contains(text, "<truncated ")
 }
 
 func classifyUserInput(content string) (sessionInfo, bool) {
+	info, matched, _ := classifyUserInputCompact(content, false)
+	return info, matched
+}
+
+func truncBeforeTaskHeader(rawLine string) bool {
+	truncIdx := strings.Index(rawLine, "<truncated ")
+	if truncIdx < 0 {
+		return false
+	}
+	taskIdx := strings.Index(rawLine, "# Task:")
+	return taskIdx < 0 || truncIdx < taskIdx
+}
+
+func classifyUserInputCompact(content string, checkTruncated bool) (info sessionInfo, matched bool, needsFull bool) {
 	if content == "" {
-		return sessionInfo{}, false
+		return sessionInfo{}, false, checkTruncated
 	}
 
 	// Strictly require line-anchored task headers (allowing an optional leading
 	// <USER_REQUEST> tag or [Message] ... content= envelope on the same line)
 	// so coordinator conversations that quote task headers inline are never
 	// misclassified as sub-workers.
-	lines := strings.Split(content, "\n")
-	for i, rawLine := range lines {
+	pos := 0
+	lineNum := 0
+	sawTruncMarker := false
+	exhaustedWindow := false
+
+	for pos < len(content) {
+		if lineNum >= maxHeaderLines || pos >= maxHeaderBytes {
+			exhaustedWindow = true
+			break
+		}
+
+		windowLen := len(content) - pos
+		if limit := maxHeaderBytes - pos; windowLen > limit {
+			windowLen = limit
+		}
+		window := content[pos : pos+windowLen]
+
+		var rawLine string
+		if nl := strings.IndexByte(window, '\n'); nl >= 0 {
+			rawLine = window[:nl]
+			pos += nl + 1
+		} else if pos+windowLen < len(content) {
+			rawLine = window
+			pos = len(content)
+			exhaustedWindow = true
+		} else {
+			rawLine = window
+			pos = len(content)
+		}
+		lineNum++
+
 		line := strings.TrimSpace(rawLine)
-		if strings.HasPrefix(line, userRequestOpenTag) {
-			line = strings.TrimSpace(strings.TrimPrefix(line, userRequestOpenTag))
+		if line != "" {
+			if strings.HasPrefix(line, userRequestOpenTag) {
+				line = strings.TrimSpace(strings.TrimPrefix(line, userRequestOpenTag))
+			}
+			if strings.HasPrefix(line, "[Message]") {
+				if loc := messageEnvelopePrefixRe.FindStringIndex(line); loc != nil {
+					line = strings.TrimSpace(line[loc[1]:])
+				}
+			}
+
+			if strings.HasPrefix(line, "# Task:") {
+				var matchedInfo sessionInfo
+				var isMatch, isVerify bool
+				if m := designTaskHeaderRe.FindStringSubmatch(line); m != nil {
+					issueNum, _ := strconv.Atoi(m[1])
+					matchedInfo = sessionInfo{role: RoleDesign, boundIssue: issueNum}
+					isMatch = true
+				} else if verifyTaskHeaderRe.MatchString(line) {
+					isMatch = true
+					isVerify = true
+				} else if implementTaskHeaderRe.MatchString(line) {
+					matchedInfo = sessionInfo{role: RoleImplement}
+					isMatch = true
+				}
+
+				if isMatch {
+					if isVerify {
+						role, modeExplicit, reachedSnapshot, truncInVerify := classifyVerifyWorkspaceModeWindow(content[pos:], checkTruncated)
+						matchedInfo = sessionInfo{role: role}
+						if checkTruncated && (sawTruncMarker || truncBeforeTaskHeader(rawLine) || (!modeExplicit && (!reachedSnapshot || truncInVerify))) {
+							return matchedInfo, true, true
+						}
+						return matchedInfo, true, false
+					}
+					if checkTruncated && (sawTruncMarker || truncBeforeTaskHeader(rawLine)) {
+						return matchedInfo, true, true
+					}
+					return matchedInfo, true, false
+				}
+			}
 		}
-		if loc := messageEnvelopePrefixRe.FindStringIndex(line); loc != nil {
-			line = strings.TrimSpace(line[loc[1]:])
-		}
-		if m := designTaskHeaderRe.FindStringSubmatch(line); m != nil {
-			issueNum, _ := strconv.Atoi(m[1])
-			return sessionInfo{role: RoleDesign, boundIssue: issueNum}, true
-		}
-		if verifyTaskHeaderRe.MatchString(line) {
-			return sessionInfo{role: classifyVerifyWorkspaceMode(lines[i+1:])}, true
-		}
-		if implementTaskHeaderRe.MatchString(line) {
-			return sessionInfo{role: RoleImplement}, true
+
+		if checkTruncated && !sawTruncMarker && strings.Contains(rawLine, "<truncated ") {
+			sawTruncMarker = true
 		}
 	}
-	return sessionInfo{}, false
+
+	if checkTruncated && (sawTruncMarker || !exhaustedWindow) {
+		return sessionInfo{}, false, true
+	}
+	return sessionInfo{}, false, false
 }
 
 func matchesModePrefix(line, prefix string) bool {
@@ -239,23 +384,47 @@ func matchesModePrefix(line, prefix string) bool {
 	return rest[0] == ' ' || rest[0] == '\t' || rest[0] == '('
 }
 
-func classifyVerifyWorkspaceMode(lines []string) Role {
+func classifyVerifyWorkspaceModeWindow(rest string, checkTruncated bool) (role Role, modeExplicit bool, reachedSnapshot bool, sawTrunc bool) {
 	// Least-privilege default: only explicit "isolated" or legacy "new-child"
 	// before "## Authoritative Issue Snapshot" elevates to RoleVerifyIsolated;
 	// "readonly", legacy "reuse-impl"/"current", or missing mode stays RoleVerifyReadonly.
-	for _, rawLine := range lines {
+	pos := 0
+	lineNum := 0
+	for pos < len(rest) && lineNum < maxVerifyModeLines && pos < maxVerifyModeBytes {
+		windowLen := len(rest) - pos
+		if limit := maxVerifyModeBytes - pos; windowLen > limit {
+			windowLen = limit
+		}
+		window := rest[pos : pos+windowLen]
+
+		var rawLine string
+		if nl := strings.IndexByte(window, '\n'); nl >= 0 {
+			rawLine = window[:nl]
+			pos += nl + 1
+		} else {
+			rawLine = window
+			pos = len(rest)
+		}
+		lineNum++
+
 		line := strings.TrimSpace(rawLine)
 		if line == "## Authoritative Issue Snapshot" {
-			break
+			return RoleVerifyReadonly, false, true, false
 		}
 		if strings.HasPrefix(line, workspaceModePrefix) {
 			if matchesModePrefix(line, workspaceModeIsolated) || matchesModePrefix(line, workspaceModeNewChild) {
-				return RoleVerifyIsolated
+				return RoleVerifyIsolated, true, false, false
 			}
-			return RoleVerifyReadonly
+			if checkTruncated && strings.Contains(line, "<truncated ") {
+				return RoleVerifyReadonly, false, false, true
+			}
+			return RoleVerifyReadonly, true, false, false
+		}
+		if checkTruncated && strings.Contains(line, "<truncated ") {
+			return RoleVerifyReadonly, false, false, true
 		}
 	}
-	return RoleVerifyReadonly
+	return RoleVerifyReadonly, false, false, false
 }
 
 func detectRoleFromCwd(cwd string) (Role, bool) {

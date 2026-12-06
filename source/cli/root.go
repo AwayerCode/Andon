@@ -11,6 +11,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/AwayerCode/Andon/source/hook"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -103,6 +104,10 @@ func ExitCodeOf(err error) (int, bool) {
 
 // Execute builds and runs the root `andon` command with the given context.
 func Execute(ctx context.Context) error {
+	if len(os.Args) == 3 && os.Args[1] == "hook" && os.Args[2] == "pre-tool-use" {
+		hook.RunPreToolUse(os.Stdin, os.Stdout, nil)
+		return nil
+	}
 	err := NewRootCommand().ExecuteContext(ctx)
 	if err != nil {
 		if code, ok := ExitCodeOf(err); ok && code != 1 {

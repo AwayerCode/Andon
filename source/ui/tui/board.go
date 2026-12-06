@@ -48,6 +48,14 @@ type (
 		snap pipeline.Snapshot
 	}
 	subClosedMsg struct{}
+	subagentTailMsg struct {
+		gen     uint64
+		convID  string
+		mod     time.Time
+		size    int64
+		lines   []string
+		changed bool
+	}
 
 	stateChangeResultMsg struct {
 		target pipeline.PipelineState
@@ -91,6 +99,13 @@ type Model struct {
 	branchModal *pipeline.BranchCheck
 	clearModal  *pipeline.ClearPlan
 
+	subagentTailGen     uint64
+	subagentTailConvID  string
+	subagentTailMod     time.Time
+	subagentTailSize    int64
+	subagentTailLines   []string
+	subagentTailLoading bool
+
 	refreshing  bool
 	hasSnapshot bool
 	snapshot    pipeline.Snapshot
@@ -103,6 +118,7 @@ type Model struct {
 
 // NewModel constructs a Bubble Tea observer bound to ctrl.
 func NewModel(ctx context.Context, ctrl Controller, opts Options) *Model {
+	ensureStyles()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -250,6 +266,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		interval := time.Second
 		if m.modalIssue != 0 {
 			interval = 500 * time.Millisecond
+			if _, running := m.active[m.modalIssue]; !running && m.subagentTailConvID != "" {
+				m.clearSubagentTail()
+			}
+			if tailCmd := m.pollSubagentTailCmd(); tailCmd != nil {
+				return m, tea.Batch(uiTickCmd(interval), tailCmd)
+			}
 		}
 		return m, uiTickCmd(interval)
 
@@ -258,7 +280,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.localNote = ""
 		columns := m.columns()
 		m.clampScrolls(columns, m.columnBuckets(columns))
-		return m, waitForSnapshotCmd(m.ctx, m.subCh)
+		subCmd := waitForSnapshotCmd(m.ctx, m.subCh)
+		if m.modalIssue != 0 {
+			if _, running := m.active[m.modalIssue]; !running && m.subagentTailConvID != "" {
+				m.clearSubagentTail()
+			}
+			if tailCmd := m.pollSubagentTailCmd(); tailCmd != nil {
+				return m, tea.Batch(subCmd, tailCmd)
+			}
+		}
+		return m, subCmd
+
+	case subagentTailMsg:
+		if msg.gen != m.subagentTailGen {
+			return m, nil
+		}
+		m.subagentTailLoading = false
+		if msg.changed {
+			m.subagentTailConvID = msg.convID
+			m.subagentTailMod = msg.mod
+			m.subagentTailSize = msg.size
+			m.subagentTailLines = msg.lines
+		}
+		return m, nil
 
 	case subClosedMsg:
 		m.subCh = nil
@@ -348,10 +392,88 @@ func (m *Model) hasAnyModal() bool {
 }
 
 func (m *Model) closeAllModals() {
-	m.modalIssue = 0
-	m.modalScroll = 0
+	m.closeLogModal()
 	m.branchModal = nil
 	m.clearModal = nil
+}
+
+func (m *Model) openLogModal(issueNum, col int) tea.Cmd {
+	m.clearSubagentTail()
+	m.modalIssue = issueNum
+	m.modalCol = col
+	m.modalScroll = 0
+	return m.pollSubagentTailCmd()
+}
+
+func (m *Model) closeLogModal() {
+	m.modalIssue = 0
+	m.modalScroll = 0
+	m.clearSubagentTail()
+}
+
+func (m *Model) clearSubagentTail() {
+	m.subagentTailGen++
+	m.subagentTailConvID = ""
+	m.subagentTailMod = time.Time{}
+	m.subagentTailSize = 0
+	m.subagentTailLines = nil
+	m.subagentTailLoading = false
+}
+
+func (m *Model) pollSubagentTailCmd() tea.Cmd {
+	if m.modalIssue == 0 || m.ctrl == nil || m.subagentTailLoading {
+		return nil
+	}
+	if _, running := m.active[m.modalIssue]; !running {
+		return nil
+	}
+	subagents := m.ctrl.TaskSubagents(m.modalIssue)
+	if len(subagents) == 0 {
+		if m.subagentTailConvID != "" {
+			m.clearSubagentTail()
+		}
+		return nil
+	}
+	sub := subagents[len(subagents)-1]
+	if strings.TrimSpace(sub.ConversationID) == "" {
+		return nil
+	}
+
+	m.subagentTailGen++
+	gen := m.subagentTailGen
+	m.subagentTailLoading = true
+
+	brainRoot := m.opts.SubagentBrainRoot
+	convID := sub.ConversationID
+	prevConvID := m.subagentTailConvID
+	prevMod := m.subagentTailMod
+	prevSize := m.subagentTailSize
+
+	return func() tea.Msg {
+		mod, size, ok := pipeline.SubagentTranscriptActivity(brainRoot, convID)
+		if !ok {
+			if prevConvID == "" || (convID == prevConvID && prevMod.IsZero() && prevSize == 0) {
+				return subagentTailMsg{gen: gen, changed: false}
+			}
+			return subagentTailMsg{
+				gen:     gen,
+				convID:  convID,
+				changed: true,
+			}
+		}
+		if convID == prevConvID && mod.Equal(prevMod) && size == prevSize {
+			return subagentTailMsg{gen: gen, changed: false}
+		}
+		lines := pipeline.ReadSubagentTranscriptTail(brainRoot, convID, 8)
+		return subagentTailMsg{
+			gen:     gen,
+			convID:  convID,
+			mod:     mod,
+			size:    size,
+			lines:   lines,
+			changed: true,
+		}
+	}
 }
 
 func (m *Model) dispatchPipelineState(target pipeline.PipelineState) tea.Cmd {
