@@ -1101,3 +1101,425 @@ func TestTUI_InitialLoadingAndSyncFailedStates(t *testing.T) {
 		t.Fatalf("expected Empty placeholder after successful empty scan:\n%s", okPlain)
 	}
 }
+
+func TestTUI_MouseMotionAndReleaseShortCircuit(t *testing.T) {
+	now := time.Now()
+	snap := pipeline.Snapshot{
+		RefreshedAt:  now,
+		RepoRoot:     "/tmp/demo-repo",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOff,
+		Tasks: []pipeline.Task{
+			{IssueNumber: 1, IssueTitle: "First task", State: pipeline.StateReady, Stage: pipeline.StageDesign},
+			{IssueNumber: 2, IssueTitle: "Second task", State: pipeline.StateReady, Stage: pipeline.StageImplement},
+		},
+	}
+	ctrl := newSpyTUIController(snap)
+	m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 24})
+
+	baselineView := m.View()
+	topLine := ansi.Strip(strings.Split(baselineView, "\n")[0])
+	onIdx := strings.Index(topLine, "ON")
+	if onIdx < 0 {
+		t.Fatalf("could not locate ON button in top bar %q", topLine)
+	}
+
+	ignoredMsgs := []tea.MouseMsg{
+		// Hover motion over ON button, card, and arbitrary board coordinates.
+		{X: onIdx + 1, Y: 0, Action: tea.MouseActionMotion, Button: tea.MouseButtonNone},
+		{X: 10, Y: 5, Action: tea.MouseActionMotion, Button: tea.MouseButtonLeft},
+		// Button release over ON button and card.
+		{X: onIdx + 1, Y: 0, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft},
+		{X: 10, Y: 5, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft},
+		// Unhandled buttons over active hitboxes.
+		{X: onIdx + 1, Y: 0, Action: tea.MouseActionPress, Button: tea.MouseButtonMiddle},
+		{X: 10, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonRight},
+		{X: 10, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonWheelLeft},
+	}
+
+	for i, msg := range ignoredMsgs {
+		_, cmd := m.Update(msg)
+		if cmd != nil {
+			t.Fatalf("case %d (%v): expected nil cmd for ignored mouse event, got non-nil", i, msg)
+		}
+		if len(ctrl.setStateCalls) != 0 || ctrl.refreshCalls != 0 || ctrl.planCalls != 0 {
+			t.Fatalf("case %d (%v): ignored mouse event triggered controller side effects", i, msg)
+		}
+		if got := m.View(); got != baselineView {
+			t.Fatalf("case %d (%v): ignored mouse event altered rendered view", i, msg)
+		}
+	}
+
+	// Open modal for #1, then confirm motion/release outside modal does NOT close or mutate it.
+	_, _ = m.Update(tea.MouseMsg{X: 10, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	modalView := m.View()
+	if !strings.Contains(ansi.Strip(modalView), "Issue #1") {
+		t.Fatalf("expected Issue #1 modal to open on left click")
+	}
+	for _, msg := range []tea.MouseMsg{
+		{X: 0, Y: 0, Action: tea.MouseActionMotion, Button: tea.MouseButtonNone},
+		{X: 0, Y: 0, Action: tea.MouseActionRelease, Button: tea.MouseButtonLeft},
+		{X: 0, Y: 0, Action: tea.MouseActionRelease, Button: tea.MouseButtonRight},
+	} {
+		_, cmd := m.Update(msg)
+		if cmd != nil {
+			t.Fatalf("modal %v: expected nil cmd", msg)
+		}
+		if m.View() != modalView {
+			t.Fatalf("modal %v: altered modal view unexpectedly", msg)
+		}
+	}
+
+	// AST guard: verify handleMouse filters Action/Button before columnBuckets/clampScrolls/computeLayout.
+	inputPath := filepath.Join("..", "source", "ui", "tui", "input.go")
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, inputPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", inputPath, err)
+	}
+	var handleMouseDecl *ast.FuncDecl
+	for _, decl := range file.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Name.Name == "handleMouse" {
+			handleMouseDecl = fn
+			break
+		}
+	}
+	if handleMouseDecl == nil {
+		t.Fatal("handleMouse not found in input.go")
+	}
+	firstLayoutPos := token.NoPos
+	firstGuardReturnPos := token.NoPos
+	ast.Inspect(handleMouseDecl.Body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.ReturnStmt:
+			if firstGuardReturnPos == token.NoPos {
+				firstGuardReturnPos = node.Pos()
+			}
+		case *ast.SelectorExpr:
+			switch node.Sel.Name {
+			case "columnBuckets", "clampScrolls", "computeLayout":
+				if firstLayoutPos == token.NoPos {
+					firstLayoutPos = node.Pos()
+				}
+			}
+		}
+		return true
+	})
+	if firstGuardReturnPos == token.NoPos || firstLayoutPos == token.NoPos || firstGuardReturnPos > firstLayoutPos {
+		t.Fatalf("expected early return guard in handleMouse before columnBuckets/clampScrolls/computeLayout")
+	}
+}
+
+func TestTUI_AsyncStatGatedSubagentTranscriptTailAndStyleOptimization(t *testing.T) {
+	// 1. Structural/AST invariants on view.go:
+	//    - zero synchronous ReadSubagentTranscriptTail / SubagentTranscriptActivity calls in view.go
+	//    - zero package-level lipgloss.NewStyle() calls
+	//    - zero per-column/per-card lipgloss.NewStyle() calls inside renderColumn/renderCard
+	//    - renderTopBarControls called at most once in renderTopBar and never in topBarLeftRendered
+	viewPath := filepath.Join("..", "source", "ui", "tui", "view.go")
+	fset := token.NewFileSet()
+	viewFile, err := parser.ParseFile(fset, viewPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", viewPath, err)
+	}
+	for _, decl := range viewFile.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			if d.Tok == token.VAR {
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, val := range vs.Values {
+						ast.Inspect(val, func(n ast.Node) bool {
+							if sel, ok := n.(*ast.SelectorExpr); ok && sel.Sel.Name == "NewStyle" {
+								t.Errorf("package-level var in view.go still calls lipgloss.NewStyle() eagerly at %s", fset.Position(sel.Pos()))
+							}
+							return true
+						})
+					}
+				}
+			}
+		case *ast.FuncDecl:
+			topBarCtrlCalls := 0
+			ast.Inspect(d.Body, func(n ast.Node) bool {
+				sel, ok := n.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				switch sel.Sel.Name {
+				case "ReadSubagentTranscriptTail", "SubagentTranscriptActivity":
+					t.Errorf("view.go function %s must not call %s synchronously", d.Name.Name, sel.Sel.Name)
+				case "NewStyle":
+					if d.Name.Name != "initStyles" {
+						t.Errorf("view.go function %s must reuse lazily initialized styles instead of calling NewStyle()", d.Name.Name)
+					}
+				case "renderTopBarControls", "buildTopBarControls":
+					if d.Name.Name == "topBarLeftRendered" {
+						t.Errorf("topBarLeftRendered must accept precomputed controls width rather than calling %s", sel.Sel.Name)
+					}
+					if d.Name.Name == "renderTopBar" {
+						topBarCtrlCalls++
+					}
+				}
+				return true
+			})
+			if d.Name.Name == "renderTopBar" && topBarCtrlCalls > 1 {
+				t.Errorf("renderTopBar calls renderTopBarControls %d times; want at most 1", topBarCtrlCalls)
+			}
+		}
+	}
+
+	// 2. Runtime behavior: View() performs zero disk reads; async tea.Cmd updates tail only when (modTime, size) or convID changes.
+	brainRoot := t.TempDir()
+	conv1 := "subconv1-aaaa-bbbb-cccc"
+	logsDir1 := filepath.Join(brainRoot, conv1, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir1, 0o755); err != nil {
+		t.Fatalf("mkdir logsDir1: %v", err)
+	}
+	transcript1 := filepath.Join(logsDir1, "transcript.jsonl")
+	lineInitial := `{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo initial-step"}}]}` + "\n"
+	if err := os.WriteFile(transcript1, []byte(lineInitial), 0o644); err != nil {
+		t.Fatalf("write transcript1: %v", err)
+	}
+	stat1, err := os.Stat(transcript1)
+	if err != nil {
+		t.Fatalf("stat transcript1: %v", err)
+	}
+
+	now := time.Now()
+	snap := pipeline.Snapshot{
+		RefreshedAt:  now,
+		RepoRoot:     "/tmp/demo-repo",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOn,
+		Tasks: []pipeline.Task{
+			{
+				IssueNumber:     42,
+				IssueTitle:      "Subagent inspected task",
+				State:           pipeline.StateInProgress,
+				Stage:           pipeline.StageImplement,
+				SchedulerStatus: pipeline.SchedulerRunning,
+			},
+		},
+	}
+	ctrl := newSpyTUIController(snap)
+	ctrl.active = []pipeline.ActiveWorkerInfo{
+		{
+			IssueNumber: 42,
+			IssueTitle:  "Subagent inspected task",
+			Stage:       pipeline.StageImplement,
+			Agent:       pipeline.AgentSpec{Name: "claude"},
+			StartedAt:   now.Add(-10 * time.Second),
+		},
+	}
+	ctrl.logs[42] = []string{"[worker] started implement stage"}
+	ctrl.subagents[42] = []pipeline.SubagentRef{{ConversationID: conv1, Role: "Codebase Researcher"}}
+
+	m := tui.NewModel(context.Background(), ctrl, tui.Options{SubagentBrainRoot: brainRoot})
+	initCmd := m.Init()
+	defer m.Close()
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 120, Height: 28})
+
+	initBatch, ok := initCmd().(tea.BatchMsg)
+	if !ok || len(initBatch) < 1 {
+		t.Fatalf("expected Init to return tea.BatchMsg, got %T", initCmd)
+	}
+
+	// Open modal by clicking card #42 in Implement column (col 1: x=35, y=5).
+	_, openCmd := m.Update(tea.MouseMsg{X: 35, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if openCmd == nil {
+		t.Fatal("expected opening modal on active subagent task to return async tail polling cmd")
+	}
+
+	// Before async cmd delivers subagentTailMsg, View() must NOT synchronously read transcript.jsonl from disk.
+	beforeAsyncPlain := ansi.Strip(m.View())
+	if !strings.Contains(beforeAsyncPlain, "Issue #42") || !strings.Contains(beforeAsyncPlain, "[worker] started implement stage") {
+		t.Fatalf("expected modal header and worker log before async tail:\n%s", beforeAsyncPlain)
+	}
+	if strings.Contains(beforeAsyncPlain, "initial-step") || strings.Contains(beforeAsyncPlain, "── subagent") {
+		t.Fatalf("View() synchronously read subagent transcript before async cmd completed:\n%s", beforeAsyncPlain)
+	}
+
+	// Deliver async subagentTailMsg -> View() now displays subagent tail.
+	_, _ = m.Update(openCmd())
+	afterAsyncPlain := ansi.Strip(m.View())
+	if !strings.Contains(afterAsyncPlain, "── subagent: Codebase Researcher (subconv1) ──") || !strings.Contains(afterAsyncPlain, "echo initial-step") {
+		t.Fatalf("expected async subagent tail in modal view:\n%s", afterAsyncPlain)
+	}
+
+	// Overwrite transcript with SAME byte length and SAME modTime:
+	// 1) View() must NOT pick it up.
+	// 2) uiTickMsg stat-gate sees identical (modTime, size) and must NOT re-read transcript.jsonl.
+	lineSameStat := `{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo stealth-step"}}]}` + "\n"
+	if len(lineSameStat) != len(lineInitial) {
+		t.Fatalf("test setup bug: lineSameStat len %d != lineInitial len %d", len(lineSameStat), len(lineInitial))
+	}
+	if err := os.WriteFile(transcript1, []byte(lineSameStat), 0o644); err != nil {
+		t.Fatalf("overwrite transcript1: %v", err)
+	}
+	if err := os.Chtimes(transcript1, stat1.ModTime(), stat1.ModTime()); err != nil {
+		t.Fatalf("chtimes transcript1: %v", err)
+	}
+	if strings.Contains(ansi.Strip(m.View()), "stealth-step") {
+		t.Fatal("View() read transcript synchronously after overwrite")
+	}
+
+	tickMsg1 := initBatch[0]()
+	_, tickCmd1 := m.Update(tickMsg1)
+	tickBatch1, ok := tickCmd1().(tea.BatchMsg)
+	if !ok || len(tickBatch1) < 2 {
+		t.Fatalf("expected uiTickMsg while modal open to batch tick + subagent tail poll, got %T", tickCmd1)
+	}
+	_, _ = m.Update(tickBatch1[1]())
+	if strings.Contains(ansi.Strip(m.View()), "stealth-step") {
+		t.Fatal("expected stat-gate to skip ReadSubagentTranscriptTail when (modTime, size) did not change")
+	}
+
+	// Now append a new line (changes both size and modTime):
+	// View() must still show cached tail until the next async poll delivers the update.
+	lineAppended := lineSameStat + `{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo updated-step"}}]}` + "\n"
+	if err := os.WriteFile(transcript1, []byte(lineAppended), 0o644); err != nil {
+		t.Fatalf("append transcript1: %v", err)
+	}
+	if strings.Contains(ansi.Strip(m.View()), "updated-step") {
+		t.Fatal("View() read updated transcript synchronously before async poll")
+	}
+
+	tickMsg2 := tickBatch1[0]()
+	_, tickCmd2 := m.Update(tickMsg2)
+	tickBatch2, ok := tickCmd2().(tea.BatchMsg)
+	if !ok || len(tickBatch2) < 2 {
+		t.Fatalf("expected second uiTickMsg batch, got %T", tickCmd2)
+	}
+	_, _ = m.Update(tickBatch2[1]())
+	updatedPlain := ansi.Strip(m.View())
+	if !strings.Contains(updatedPlain, "echo updated-step") {
+		t.Fatalf("expected async poll after size/modTime change to display updated-step:\n%s", updatedPlain)
+	}
+
+	// Switch conversation ID to a second subagent -> async poll fetches new convID.
+	conv2 := "subconv2-dddd-eeee-ffff"
+	logsDir2 := filepath.Join(brainRoot, conv2, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir2, 0o755); err != nil {
+		t.Fatalf("mkdir logsDir2: %v", err)
+	}
+	lineConv2 := `{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo second-conv"}}]}` + "\n"
+	if err := os.WriteFile(filepath.Join(logsDir2, "transcript.jsonl"), []byte(lineConv2), 0o644); err != nil {
+		t.Fatalf("write transcript2: %v", err)
+	}
+	ctrl.mu.Lock()
+	ctrl.subagents[42] = append(ctrl.subagents[42], pipeline.SubagentRef{ConversationID: conv2, Role: "Verifier"})
+	ctrl.mu.Unlock()
+
+	tickMsg3 := tickBatch2[0]()
+	_, tickCmd3 := m.Update(tickMsg3)
+	tickBatch3, ok := tickCmd3().(tea.BatchMsg)
+	if !ok || len(tickBatch3) < 2 {
+		t.Fatalf("expected third uiTickMsg batch, got %T", tickCmd3)
+	}
+	_, _ = m.Update(tickBatch3[1]())
+	conv2Plain := ansi.Strip(m.View())
+	if !strings.Contains(conv2Plain, "── subagent: Verifier (subconv2) ──") || !strings.Contains(conv2Plain, "echo second-conv") {
+		t.Fatalf("expected switched subagent conv2 tail:\n%s", conv2Plain)
+	}
+
+	// Close modal via Esc and reopen: cached subagent tail must be cleared on close.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	_, reopenCmd := m.Update(tea.MouseMsg{X: 35, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if reopenCmd == nil {
+		t.Fatal("expected reopen modal cmd")
+	}
+	reopenBeforeAsync := ansi.Strip(m.View())
+	if strings.Contains(reopenBeforeAsync, "second-conv") {
+		t.Fatalf("expected cached subagent tail to be cleared when modal closed:\n%s", reopenBeforeAsync)
+	}
+}
+
+func BenchmarkTUI_UpdateMouseActionMotion(b *testing.B) {
+	now := time.Now()
+	tasks := make([]pipeline.Task, 0, 12)
+	for i := 1; i <= 12; i++ {
+		tasks = append(tasks, pipeline.Task{
+			IssueNumber: i,
+			IssueTitle:  fmt.Sprintf("Benchmark task %d", i),
+			State:       pipeline.StateReady,
+			Stage:       pipeline.StageImplement,
+		})
+	}
+	ctrl := newSpyTUIController(pipeline.Snapshot{
+		RefreshedAt:  now,
+		RepoRoot:     "/tmp/demo-repo",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOn,
+		Tasks:        tasks,
+	})
+	m := tui.NewModel(context.Background(), ctrl, tui.Options{})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	motionMsg := tea.MouseMsg{X: 42, Y: 10, Action: tea.MouseActionMotion, Button: tea.MouseButtonNone}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = m.Update(motionMsg)
+	}
+}
+
+func BenchmarkTUI_ViewWithOpenSubagentModal(b *testing.B) {
+	brainRoot := b.TempDir()
+	convID := "benchconv-1111-2222"
+	logsDir := filepath.Join(brainRoot, convID, ".system_generated", "logs")
+	if err := os.MkdirAll(logsDir, 0o755); err != nil {
+		b.Fatalf("mkdir logsDir: %v", err)
+	}
+	var sb strings.Builder
+	for i := 0; i < 200; i++ {
+		fmt.Fprintf(&sb, `{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"run_command","args":{"CommandLine":"echo bench-%d"}}]}`+"\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(logsDir, "transcript.jsonl"), []byte(sb.String()), 0o644); err != nil {
+		b.Fatalf("write transcript: %v", err)
+	}
+
+	now := time.Now()
+	ctrl := newSpyTUIController(pipeline.Snapshot{
+		RefreshedAt:  now,
+		RepoRoot:     "/tmp/demo-repo",
+		TargetBranch: "dev",
+		Pipeline:     pipeline.PipelineOn,
+		Tasks: []pipeline.Task{
+			{
+				IssueNumber:     77,
+				IssueTitle:      "Benchmark open subagent modal",
+				State:           pipeline.StateInProgress,
+				Stage:           pipeline.StageImplement,
+				SchedulerStatus: pipeline.SchedulerRunning,
+			},
+		},
+	})
+	ctrl.active = []pipeline.ActiveWorkerInfo{
+		{
+			IssueNumber: 77,
+			IssueTitle:  "Benchmark open subagent modal",
+			Stage:       pipeline.StageImplement,
+			Agent:       pipeline.AgentSpec{Name: "claude"},
+			StartedAt:   now.Add(-15 * time.Second),
+		},
+	}
+	ctrl.logs[77] = []string{"[worker] line 1", "[worker] line 2", "[worker] line 3"}
+	ctrl.subagents[77] = []pipeline.SubagentRef{{ConversationID: convID, Role: "Researcher"}}
+
+	m := tui.NewModel(context.Background(), ctrl, tui.Options{SubagentBrainRoot: brainRoot})
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 34})
+	_, openCmd := m.Update(tea.MouseMsg{X: 40, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
+	if openCmd != nil {
+		_, _ = m.Update(openCmd())
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = m.View()
+	}
+}
