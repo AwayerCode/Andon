@@ -202,11 +202,15 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 	}
 
 	// 1. Language step first -> pick Chinese -> enters Hub directly
+	// Also verify default model/effort was auto-selected from discovered agy models.
 	m := cli.NewInitWizardModel(input)
 	if m.StepName() != "language" {
 		t.Fatalf("expected initial step=language, got %q", m.StepName())
 	}
-	m = sendWizardKeys(m, "enter") // Chinese -> Hub (cursor starts at hubConfirm = 7)
+	if m.Result().Auto.Default != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("expected auto-selected concrete default role, got %+v", m.Result().Auto.Default)
+	}
+	m = sendWizardKeys(m, "enter") // Chinese -> Hub (cursor starts at hubConfirm = 8)
 	if m.StepName() != "hub" || !strings.Contains(m.View(), "项目配置") {
 		t.Fatalf("expected Chinese hub view, step=%q view=%q", m.StepName(), m.View())
 	}
@@ -229,8 +233,8 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 		t.Fatalf("expected hub with ignore=exclude, step=%q ignore=%q", m.StepName(), m.Result().Ignore)
 	}
 
-	// 3. Edit default model (down 1 to hubDefault=4) -> pick gemini-4-neon-high (down 1 from Default) -> auto-fills high and returns straight to Hub (skips effort!)
-	m = sendWizardKeys(m, "down", "enter", "down", "enter")
+	// 3. Edit default model (down 1 to hubDefault=4) -> cursor starts on pre-selected gemini-4-neon-high; press enter -> auto-fills high and returns straight to Hub (skips effort!)
+	m = sendWizardKeys(m, "down", "enter", "enter")
 	if m.StepName() != "hub" {
 		t.Fatalf("suffixed agy model must skip effort and return directly to hub, got %q", m.StepName())
 	}
@@ -412,5 +416,108 @@ func TestInitWizard_AsyncModelLoadAndAgyRetry(t *testing.T) {
 	m = nextModel.(cli.InitWizardModel)
 	if !strings.Contains(m.View(), "Gemini 4 Neon (High)") {
 		t.Fatalf("expected live-populated agy model after retry, view:\n%s", m.View())
+	}
+	if m.Result().Auto.Default != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("expected async model discovery to auto-select concrete default, got %+v", m.Result().Auto.Default)
+	}
+}
+
+func TestInitWizard_SetupPrePopulationAndPreservation(t *testing.T) {
+	initialCfg := &shared.Config{
+		Branches: shared.BranchesConfig{
+			Dev:  "staging",
+			Prod: "release",
+		},
+		Auto: shared.AutoConfig{
+			Parallel: 6,
+			Interval: "45s",
+			Default: shared.AgentRoleConfig{
+				Agent:  "codex",
+				Model:  "gpt-6.1-sol",
+				Effort: "medium",
+			},
+			Stages: shared.AutoStagesConfig{
+				Design: shared.AgentRoleConfig{
+					Agent:  "agy",
+					Model:  "gemini-4-neon-high",
+					Effort: "high",
+				},
+				Review: shared.AgentRoleConfig{
+					Agent:  "codex",
+					Model:  "gpt-6.1-sol",
+					Effort: "high",
+				},
+			},
+		},
+	}
+
+	m := cli.NewInitWizardModel(cli.InitWizardInput{
+		RepoRoot:      "/tmp/repo",
+		Branches:      workspace.BranchDetection{Branches: []string{"main", "dev"}, DefaultProd: "main", DefaultDev: "dev"},
+		Agents:        []workspace.AgentInfo{{Name: "agy", Installed: true}, {Name: "codex", Installed: true}},
+		Ignore:        workspace.IgnoreModeExclude,
+		InitialConfig: initialCfg,
+		Mode:          "setup",
+		FetchModels: func(agent string) []workspace.ModelOption {
+			if agent == "agy" {
+				return []workspace.ModelOption{{ID: "gemini-4-neon-xhigh", DisplayName: "Gemini 4 Neon (XHigh)", InferredEffort: "xhigh"}}
+			}
+			return []workspace.ModelOption{{ID: "gpt-6.2-sol", DisplayName: "GPT-6.2-Sol", DefaultEffort: "high"}}
+		},
+	})
+
+	// Simulate async model discovery finishing -> must NOT overwrite InitialConfig's default role!
+	initCmd := m.Init()
+	if initCmd != nil {
+		msg := initCmd()
+		if bm, ok := msg.(tea.BatchMsg); ok {
+			for _, sub := range bm {
+				next, _ := m.Update(sub())
+				m = next.(cli.InitWizardModel)
+			}
+		} else {
+			next, _ := m.Update(msg)
+			m = next.(cli.InitWizardModel)
+		}
+	}
+
+	if !strings.Contains(m.View(), "Andon Setup") {
+		t.Fatalf("expected setup title on language view, got:\n%s", m.View())
+	}
+	m = sendWizardKeys(m, "down", "enter") // English -> Hub
+	view := m.View()
+	for _, want := range []string{
+		"Andon Setup · Reconfigure Project",
+		"release",
+		"staging",
+		"6",
+		".git/info/exclude",
+		"codex · gpt-6.1-sol (medium)",
+		"agy · gemini-4-neon-high (high)",
+		"codex · gpt-6.1-sol (high)",
+		"preserves .agents/hooks.json and project skills",
+	} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("setup hub view missing pre-populated %q:\n%s", want, view)
+		}
+	}
+
+	// Confirm immediately -> verify pre-populated values and legacy review -> verify normalization
+	m = sendWizardKeys(m, "enter")
+	res := m.Result()
+	if !res.Confirmed || res.Cancelled {
+		t.Fatalf("expected confirmed setup wizard result, got %+v", res)
+	}
+	if res.ProdBranch != "release" || res.DevBranch != "staging" || res.Ignore != workspace.IgnoreModeExclude {
+		t.Fatalf("unexpected branch/ignore result: %+v", res)
+	}
+	if res.Auto.Parallel != 6 || res.Auto.Interval != "45s" {
+		t.Fatalf("unexpected auto scalar preservation: %+v", res.Auto)
+	}
+	if res.Auto.Default != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium"}) {
+		t.Fatalf("async fetch must not overwrite InitialConfig default, got %+v", res.Auto.Default)
+	}
+	if res.Auto.Stages.Verify != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "high"}) {
+		t.Fatalf("expected legacy review normalized into verify, got %+v", res.Auto.Stages.Verify)
 	}
 }

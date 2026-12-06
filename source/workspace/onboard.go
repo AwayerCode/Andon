@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -40,9 +42,13 @@ type OnboardOptions struct {
 
 // ConfigRenderSpec specifies all configurable fields rendered into a generated andon.yaml.
 type ConfigRenderSpec struct {
+	MinVersion string
 	DevBranch  string
 	ProdBranch string
 	Auto       shared.AutoConfig
+	Issue      *shared.IssueConfig
+	PR         *shared.PRConfig
+	Worktree   *shared.WorktreeConfig
 }
 
 // DefaultInitAutoConfig returns the default auto pipeline configuration used by non-interactive `andon init`.
@@ -467,39 +473,137 @@ func RenderConfigYAMLWithSpec(spec ConfigRenderSpec) string {
 		parallel = 2
 	}
 
-	verifyRole := spec.Auto.Stages.Verify
-	if verifyRole.Agent == "" && verifyRole.Model == "" && verifyRole.Effort == "" {
-		verifyRole = spec.Auto.Stages.Review
-	}
-
 	var b strings.Builder
 	b.WriteString("# Andon project pipeline configuration\n\n")
+	if minVer := strings.TrimSpace(spec.MinVersion); minVer != "" {
+		fmt.Fprintf(&b, "minVersion: %s\n\n", formatYAMLScalar(minVer))
+	}
 	b.WriteString("branches:\n")
 	fmt.Fprintf(&b, "  dev: %s\n", formatYAMLScalar(devBranch))
 	fmt.Fprintf(&b, "  prod: %s\n\n", formatYAMLScalar(prodBranch))
 
 	b.WriteString("auto:\n")
 	fmt.Fprintf(&b, "  parallel: %d\n", parallel)
+	if interval := strings.TrimSpace(spec.Auto.Interval); interval != "" {
+		fmt.Fprintf(&b, "  interval: %s\n", formatYAMLScalar(interval))
+	}
+	if spec.Auto.MaxRounds > 0 {
+		fmt.Fprintf(&b, "  maxRounds: %d\n", spec.Auto.MaxRounds)
+	}
+	if stageTimeout := strings.TrimSpace(spec.Auto.StageTimeout); stageTimeout != "" {
+		fmt.Fprintf(&b, "  stageTimeout: %s\n", formatYAMLScalar(stageTimeout))
+	}
+	if idleTimeout := strings.TrimSpace(spec.Auto.IdleTimeout); idleTimeout != "" {
+		fmt.Fprintf(&b, "  idleTimeout: %s\n", formatYAMLScalar(idleTimeout))
+	}
+	if spec.Auto.Close != nil {
+		fmt.Fprintf(&b, "  close: %t\n", *spec.Auto.Close)
+	}
 	b.WriteString("  default:\n")
-	fmt.Fprintf(&b, "    agent: %s\n", formatYAMLScalar(strings.TrimSpace(spec.Auto.Default.Agent)))
-	fmt.Fprintf(&b, "    model: %s\n", formatYAMLScalar(strings.TrimSpace(spec.Auto.Default.Model)))
-	fmt.Fprintf(&b, "    effort: %s\n", formatYAMLScalar(strings.TrimSpace(spec.Auto.Default.Effort)))
+	writeRoleFieldsYAML(&b, "    ", spec.Auto.Default, spec.Auto.Default.Timeout)
 	b.WriteString("  stages:\n")
-	writeStageRoleYAML(&b, "design", spec.Auto.Stages.Design)
-	writeStageRoleYAML(&b, "implement", spec.Auto.Stages.Implement)
+
+	designRole := spec.Auto.EffectiveStageAgent("design")
+	designRole.Timeout = spec.Auto.Stages.Design.Timeout
+	writeStageRoleYAML(&b, "design", designRole)
+
+	implRole := spec.Auto.EffectiveStageAgent("implement")
+	implRole.Timeout = spec.Auto.Stages.Implement.Timeout
+	writeStageRoleYAML(&b, "implement", implRole)
+
+	verifyRole := spec.Auto.EffectiveStageAgent("verify")
+	verifyTimeout := strings.TrimSpace(spec.Auto.Stages.Verify.Timeout)
+	if verifyTimeout == "" {
+		verifyTimeout = strings.TrimSpace(spec.Auto.Stages.Review.Timeout)
+	}
+	verifyRole.Timeout = verifyTimeout
 	writeStageRoleYAML(&b, "verify", verifyRole)
 
-	b.WriteString("\n# Optional: relative dependency directories to CoW-clone via `andon worktree setup`\n")
-	b.WriteString("# worktree:\n")
-	b.WriteString("#   cloneDirs: [node_modules]\n")
+	writeOptionalIssueAndPRYAML(&b, spec.Issue, spec.PR)
+
+	if spec.Worktree != nil && len(spec.Worktree.CloneDirs) > 0 {
+		b.WriteString("\nworktree:\n")
+		b.WriteString("  cloneDirs:\n")
+		for _, dir := range spec.Worktree.CloneDirs {
+			fmt.Fprintf(&b, "    - %s\n", formatYAMLScalar(dir))
+		}
+	} else {
+		b.WriteString("\n# Optional: relative dependency directories to CoW-clone via `andon worktree setup`\n")
+		b.WriteString("# worktree:\n")
+		b.WriteString("#   cloneDirs: [node_modules]\n")
+	}
 	return b.String()
+}
+
+func writeRoleFieldsYAML(b *strings.Builder, indent string, role shared.AgentRoleConfig, timeout string) {
+	fmt.Fprintf(b, "%sagent: %s\n", indent, formatYAMLScalar(strings.TrimSpace(role.Agent)))
+	fmt.Fprintf(b, "%smodel: %s\n", indent, formatYAMLScalar(strings.TrimSpace(role.Model)))
+	fmt.Fprintf(b, "%seffort: %s\n", indent, formatYAMLScalar(strings.TrimSpace(role.Effort)))
+	if t := strings.TrimSpace(timeout); t != "" {
+		fmt.Fprintf(b, "%stimeout: %s\n", indent, formatYAMLScalar(t))
+	}
 }
 
 func writeStageRoleYAML(b *strings.Builder, name string, role shared.AgentRoleConfig) {
 	fmt.Fprintf(b, "    %s:\n", name)
-	fmt.Fprintf(b, "      agent: %s\n", formatYAMLScalar(strings.TrimSpace(role.Agent)))
-	fmt.Fprintf(b, "      model: %s\n", formatYAMLScalar(strings.TrimSpace(role.Model)))
-	fmt.Fprintf(b, "      effort: %s\n", formatYAMLScalar(strings.TrimSpace(role.Effort)))
+	writeRoleFieldsYAML(b, "      ", role, role.Timeout)
+}
+
+func writeOptionalIssueAndPRYAML(b *strings.Builder, issue *shared.IssueConfig, pr *shared.PRConfig) {
+	type renderIssue struct {
+		ExemptLabels *[]string  `yaml:"exemptLabels,omitempty"`
+		Contract     *yaml.Node `yaml:"contract,omitempty"`
+	}
+	type renderPR struct {
+		TargetBranch string     `yaml:"targetBranch,omitempty"`
+		ExemptLabels *[]string  `yaml:"exemptLabels,omitempty"`
+		Contract     *yaml.Node `yaml:"contract,omitempty"`
+	}
+	type renderExtra struct {
+		Issue *renderIssue `yaml:"issue,omitempty"`
+		PR    *renderPR    `yaml:"pr,omitempty"`
+	}
+
+	var extra renderExtra
+	if issue != nil && (issue.ExemptLabels != nil || issue.Contract.Kind != 0) {
+		ri := &renderIssue{}
+		if issue.ExemptLabels != nil {
+			labels := make([]string, len(issue.ExemptLabels))
+			copy(labels, issue.ExemptLabels)
+			ri.ExemptLabels = &labels
+		}
+		if issue.Contract.Kind != 0 {
+			c := issue.Contract
+			ri.Contract = &c
+		}
+		extra.Issue = ri
+	}
+	if pr != nil && (strings.TrimSpace(pr.TargetBranch) != "" || pr.ExemptLabels != nil || pr.Contract.Kind != 0) {
+		rp := &renderPR{
+			TargetBranch: strings.TrimSpace(pr.TargetBranch),
+		}
+		if pr.ExemptLabels != nil {
+			labels := make([]string, len(pr.ExemptLabels))
+			copy(labels, pr.ExemptLabels)
+			rp.ExemptLabels = &labels
+		}
+		if pr.Contract.Kind != 0 {
+			c := pr.Contract
+			rp.Contract = &c
+		}
+		extra.PR = rp
+	}
+	if extra.Issue == nil && extra.PR == nil {
+		return
+	}
+	raw, err := yaml.Marshal(extra)
+	if err != nil {
+		return
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed != "" {
+		b.WriteString("\n" + trimmed + "\n")
+	}
 }
 
 func formatYAMLScalar(s string) string {

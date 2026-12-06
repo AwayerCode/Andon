@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -56,13 +57,15 @@ type wizardChoice struct {
 
 // InitWizardInput supplies pre-detected repository branches, agents, and dynamic model catalogs.
 type InitWizardInput struct {
-	RepoRoot    string
-	Branches    workspace.BranchDetection
-	Agents      []workspace.AgentInfo
-	Models      map[string][]workspace.ModelOption // keyed by agent name ("agy", "codex")
-	FetchModels func(agentName string) []workspace.ModelOption
-	Ignore      workspace.IgnoreMode
-	NoSkills    bool
+	RepoRoot      string
+	Branches      workspace.BranchDetection
+	Agents        []workspace.AgentInfo
+	Models        map[string][]workspace.ModelOption // keyed by agent name ("agy", "codex")
+	FetchModels   func(agentName string) []workspace.ModelOption
+	Ignore        workspace.IgnoreMode
+	NoSkills      bool
+	InitialConfig *shared.Config
+	Mode          string // "init" (default) or "setup"
 }
 
 type wizardModelsLoadedMsg struct {
@@ -104,8 +107,9 @@ type InitWizardModel struct {
 	ignoreMode workspace.IgnoreMode
 
 	// Async model loading state
-	loadingAgents map[string]bool
-	failedAgents  map[string]bool
+	loadingAgents       map[string]bool
+	failedAgents        map[string]bool
+	defaultModelTouched bool
 
 	confirmed      bool
 	cancelled      bool
@@ -123,6 +127,7 @@ func NewInitWizardModel(input InitWizardInput) InitWizardModel {
 		models[k] = v
 	}
 	input.Models = models
+	input.Branches.Branches = append([]string(nil), input.Branches.Branches...)
 
 	loading := make(map[string]bool)
 	if input.FetchModels != nil {
@@ -145,19 +150,94 @@ func NewInitWizardModel(input InitWizardInput) InitWizardModel {
 		loadingAgents: loading,
 		failedAgents:  make(map[string]bool),
 	}
+	if input.InitialConfig != nil {
+		cfg := input.InitialConfig
+		if s := strings.TrimSpace(cfg.Branches.Prod); s != "" {
+			m.prodBranch = s
+		}
+		if s := strings.TrimSpace(cfg.Branches.Dev); s != "" {
+			m.devBranch = s
+		}
+		m.auto = workspace.NormalizeSetupAutoConfig(cfg.Auto)
+		if m.auto.Parallel <= 0 {
+			m.auto.Parallel = 2
+		}
+		if m.auto.Default.Agent == "" {
+			for _, a := range input.Agents {
+				if a.Installed {
+					m.auto.Default.Agent = a.Name
+					break
+				}
+			}
+		}
+		if m.auto.Default.Agent == "" {
+			m.auto.Default.Agent = "agy"
+		}
+		m.defaultModelTouched = true
+	} else {
+		for _, a := range input.Agents {
+			if a.Installed {
+				m.auto.Default.Agent = a.Name
+				break
+			}
+		}
+		if len(input.Models[m.auto.Default.Agent]) > 0 {
+			applyRecommendedDefaultModel(&m.auto.Default, input.Models[m.auto.Default.Agent])
+		}
+	}
+
 	if m.prodBranch == "" {
 		m.prodBranch = "main"
 	}
 	if m.devBranch == "" {
 		m.devBranch = m.prodBranch
 	}
-	for _, a := range input.Agents {
-		if a.Installed {
-			m.auto.Default.Agent = a.Name
-			break
+	m.input.Branches.Branches = appendUniqueString(m.input.Branches.Branches, m.prodBranch)
+	m.input.Branches.Branches = appendUniqueString(m.input.Branches.Branches, m.devBranch)
+	return m
+}
+
+func appendUniqueString(items []string, val string) []string {
+	if val == "" {
+		return items
+	}
+	for _, item := range items {
+		if item == val {
+			return items
 		}
 	}
-	return m
+	return append(items, val)
+}
+
+func applyRecommendedDefaultModel(role *shared.AgentRoleConfig, models []workspace.ModelOption) {
+	if role == nil || len(models) == 0 {
+		return
+	}
+	rec := models[0]
+	role.Model = rec.ID
+	switch {
+	case rec.InferredEffort != "":
+		role.Effort = rec.InferredEffort
+	case rec.DefaultEffort != "":
+		role.Effort = rec.DefaultEffort
+	case len(rec.SupportedEfforts) > 0:
+		role.Effort = pickDefaultEffort(rec.SupportedEfforts)
+	}
+}
+
+func pickDefaultEffort(supported []string) string {
+	for _, preferred := range []string{"high", "medium"} {
+		for _, s := range supported {
+			if s == preferred {
+				return preferred
+			}
+		}
+	}
+	return supported[0]
+}
+
+func (m InitWizardModel) isSetupMode() bool {
+	return strings.EqualFold(strings.TrimSpace(m.input.Mode), "setup")
 }
 
 // Result returns the current selection snapshot from the wizard.
@@ -300,6 +380,9 @@ func (m InitWizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(v.models) > 0 {
 			m.input.Models[v.agent] = v.models
 			delete(m.failedAgents, v.agent)
+			if !m.defaultModelTouched && m.auto.Default.Model == "" && v.agent == m.auto.Default.Agent {
+				applyRecommendedDefaultModel(&m.auto.Default, v.models)
+			}
 		} else {
 			m.failedAgents[v.agent] = true
 		}
@@ -459,14 +542,9 @@ func (m InitWizardModel) updatePickParallel(key string) (tea.Model, tea.Cmd) {
 		m.subCursor = (m.subCursor + 1) % len(choices)
 	case "enter", " ":
 		if m.subCursor >= 0 && m.subCursor < len(choices) {
-			switch choices[m.subCursor].Value {
-			case "1":
-				m.auto.Parallel = 1
-			case "3":
-				m.auto.Parallel = 3
-			case "4":
-				m.auto.Parallel = 4
-			default:
+			if n, err := strconv.Atoi(choices[m.subCursor].Value); err == nil && n > 0 {
+				m.auto.Parallel = n
+			} else {
 				m.auto.Parallel = 2
 			}
 		}
@@ -552,6 +630,9 @@ func (m InitWizardModel) updatePickModel(key string) (tea.Model, tea.Cmd) {
 				Model:  picked.Value,
 				Effort: picked.Model.InferredEffort,
 			}
+			if m.editingSlot == -1 {
+				m.defaultModelTouched = true
+			}
 			m.view = viewHub
 			return m, nil
 		}
@@ -562,10 +643,10 @@ func (m InitWizardModel) updatePickModel(key string) (tea.Model, tea.Cmd) {
 		m.view = viewPickEffort
 		effortChoices := m.effortChoices()
 		m.subCursor = 0
-		if picked.Model != nil && picked.Model.DefaultEffort != "" {
-			m.subCursor = findChoiceIndex(effortChoices, picked.Model.DefaultEffort)
-		} else if role.Effort != "" && role.Agent == activeAgent && role.Model == picked.Value {
+		if role.Effort != "" && role.Agent == activeAgent && role.Model == picked.Value {
 			m.subCursor = findChoiceIndex(effortChoices, role.Effort)
+		} else if picked.Model != nil && picked.Model.DefaultEffort != "" {
+			m.subCursor = findChoiceIndex(effortChoices, picked.Model.DefaultEffort)
 		}
 	}
 	return m, nil
@@ -600,6 +681,9 @@ func (m InitWizardModel) updatePickEffort(key string) (tea.Model, tea.Cmd) {
 				Model:  modelID,
 				Effort: choices[m.subCursor].Value,
 			}
+			if m.editingSlot == -1 {
+				m.defaultModelTouched = true
+			}
 		}
 		m.view = viewHub
 	}
@@ -627,12 +711,17 @@ func (m InitWizardModel) branchChoices() []wizardChoice {
 }
 
 func (m InitWizardModel) parallelChoices() []wizardChoice {
-	return []wizardChoice{
+	choices := []wizardChoice{
 		{Label: "1", Value: "1", Hint: m.tr("串行执行", "serial")},
 		{Label: "2", Value: "2", Hint: m.tr("推荐", "recommended")},
 		{Label: "3", Value: "3"},
 		{Label: "4", Value: "4"},
 	}
+	if m.auto.Parallel > 4 {
+		val := fmt.Sprintf("%d", m.auto.Parallel)
+		choices = append(choices, wizardChoice{Label: val, Value: val, Hint: m.tr("当前值", "current")})
+	}
+	return choices
 }
 
 func (m InitWizardModel) ignoreChoices() []wizardChoice {
@@ -784,7 +873,11 @@ func (m InitWizardModel) View() string {
 
 	switch m.view {
 	case viewLanguage:
-		b.WriteString(titleStyle.Render("Andon Init") + "\n\n")
+		langTitle := "Andon Init"
+		if m.isSetupMode() {
+			langTitle = "Andon Setup"
+		}
+		b.WriteString(titleStyle.Render(langTitle) + "\n\n")
 		b.WriteString(sectionStyle.Render("选择引导语言 / Select language:") + "\n\n")
 		langs := []string{"中文", "English"}
 		for i, lbl := range langs {
@@ -798,8 +891,14 @@ func (m InitWizardModel) View() string {
 		return b.String()
 
 	case viewHub:
-		b.WriteString(titleStyle.Render(m.tr("Andon Init · 项目配置", "Andon Init · Project Setup")) + "\n")
-		b.WriteString(dimStyle.Render(m.tr("已自动探测当前分支与本机 Agent，点击任意项即可修改：", "Auto-detected branches & local agents. Select any item to edit:")) + "\n\n")
+		hubTitle := m.tr("Andon Init · 项目配置", "Andon Init · Project Setup")
+		hubSubtitle := m.tr("已自动探测当前分支与本机 Agent，点击任意项即可修改：", "Auto-detected branches & local agents. Select any item to edit:")
+		if m.isSetupMode() {
+			hubTitle = m.tr("Andon Setup · 重新配置", "Andon Setup · Reconfigure Project")
+			hubSubtitle = m.tr("已加载现有 andon.yaml 配置，选择任意项即可修改：", "Loaded existing andon.yaml configuration. Select any item to edit:")
+		}
+		b.WriteString(titleStyle.Render(hubTitle) + "\n")
+		b.WriteString(dimStyle.Render(hubSubtitle) + "\n\n")
 
 		type hubRow struct {
 			idx     int
@@ -851,9 +950,14 @@ func (m InitWizardModel) View() string {
 			}
 		}
 
-		filesNote := m.tr("将生成：andon.yaml、.agents/hooks.json、5 个项目 skills", "Will write: andon.yaml, .agents/hooks.json, 5 project skills")
-		if m.input.NoSkills {
-			filesNote = m.tr("将生成：andon.yaml、.agents/hooks.json（跳过 skills）", "Will write: andon.yaml, .agents/hooks.json (--no-skills)")
+		var filesNote string
+		if m.isSetupMode() {
+			filesNote = m.tr("将更新：andon.yaml 与忽略规则（保留 .agents/hooks.json 与项目 skills）", "Will update: andon.yaml and ignore rules (preserves .agents/hooks.json and project skills)")
+		} else {
+			filesNote = m.tr("将生成：andon.yaml、.agents/hooks.json、5 个项目 skills", "Will write: andon.yaml, .agents/hooks.json, 5 project skills")
+			if m.input.NoSkills {
+				filesNote = m.tr("将生成：andon.yaml、.agents/hooks.json（跳过 skills）", "Will write: andon.yaml, .agents/hooks.json (--no-skills)")
+			}
 		}
 		b.WriteString("\n" + dimStyle.Render(filesNote) + "\n")
 		b.WriteString(dimStyle.Render(m.tr("↑/↓ 移动 · Enter 修改/确认 · Backspace 切换语言 · Esc 取消", "↑/↓ move · Enter edit/confirm · Backspace language · Esc cancel")) + "\n")
