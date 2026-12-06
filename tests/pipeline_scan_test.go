@@ -753,13 +753,13 @@ func TestPipelineScan_ThreeTierScopeLocks(t *testing.T) {
 		t.Fatal("sibling prefix source/a vs source/ab must not conflict")
 	}
 
-	t.Run("tier1_open_pr_strong_lock_including_blocked", func(t *testing.T) {
+	t.Run("open_pr_in_verify_or_blocked_does_not_block_implement", func(t *testing.T) {
 		issues := []github.IssueSummary{
-			// Blocked issue WITH an open PR -> STILL holds Tier 1 lock!
+			// Blocked issue WITH an open PR must NOT stall overlapping implement candidates
 			makeIssueSummary(t, 10, "Blocked with open PR", testIssueContractBody("source/alpha"), "OPEN", "state:blocked", "stage:implement"),
-			// Active verify PR holds Tier 1 lock
+			// Active verify PR must NOT stall overlapping implement candidates
 			makeIssueSummary(t, 11, "Verify open PR", testIssueContractBody("source/beta"), "OPEN", "state:in-progress", "stage:verify"),
-			// Candidates overlapping #10 and #11 must wait; disjoint #14 stays idle
+			// Candidates overlapping #10 and #11 stay dispatchable in isolated worktrees
 			makeIssueSummary(t, 12, "Impl overlaps blocked PR", testIssueContractBody("source/alpha/file.go"), "OPEN", "state:ready", "stage:implement"),
 			makeIssueSummary(t, 13, "Impl overlaps verify PR", testIssueContractBody("source/beta/sub"), "OPEN", "state:ready", "stage:implement"),
 			makeIssueSummary(t, 14, "Impl disjoint", testIssueContractBody("source/gamma"), "OPEN", "state:ready", "stage:implement"),
@@ -773,12 +773,12 @@ func TestPipelineScan_ThreeTierScopeLocks(t *testing.T) {
 		snap := pipeline.EvaluateSnapshot(cfg, issues, prs, pipeline.ScanOptions{})
 
 		t12 := testFindTask(t, snap, 12)
-		if t12.SchedulerStatus != pipeline.SchedulerWaiting || t12.ConflictWith != 10 || t12.IsDispatchable() {
-			t.Fatalf("#12 should wait on Tier 1 lock from blocked PR #10, got %+v", t12)
+		if t12.SchedulerStatus != pipeline.SchedulerIdle || t12.ConflictWith != 0 || !t12.IsDispatchable() {
+			t.Fatalf("#12 should remain dispatchable even when blocked PR #10 overlaps scope, got %+v", t12)
 		}
 		t13 := testFindTask(t, snap, 13)
-		if t13.SchedulerStatus != pipeline.SchedulerWaiting || t13.ConflictWith != 11 || t13.IsDispatchable() {
-			t.Fatalf("#13 should wait on Tier 1 lock from verify PR #11, got %+v", t13)
+		if t13.SchedulerStatus != pipeline.SchedulerIdle || t13.ConflictWith != 0 || !t13.IsDispatchable() {
+			t.Fatalf("#13 should remain dispatchable even when verify PR #11 overlaps scope, got %+v", t13)
 		}
 		t14 := testFindTask(t, snap, 14)
 		if t14.SchedulerStatus != pipeline.SchedulerIdle || t14.ConflictWith != 0 || !t14.IsDispatchable() {
@@ -786,17 +786,14 @@ func TestPipelineScan_ThreeTierScopeLocks(t *testing.T) {
 		}
 	})
 
-	t.Run("tier2_concurrent_write_lock_for_running_implement", func(t *testing.T) {
+	t.Run("running_implement_does_not_block_overlapping_isolated_worktrees", func(t *testing.T) {
 		issues := []github.IssueSummary{
 			// #20 is currently running in stage:implement (passed via ScanOptions.Running)
 			makeIssueSummary(t, 20, "Running impl", testIssueContractBody("source/shared"), "OPEN", "state:in-progress", "stage:implement"),
-			// #15 has lower issue number than #20, initial implement, overlaps #20 -> blocked by Tier 2!
+			// #15 and #21 overlap #20's scope -> still dispatchable in isolated worktrees
 			makeIssueSummary(t, 15, "Earlier initial overlaps running", testIssueContractBody("source/shared/config.go"), "OPEN", "state:ready", "stage:implement"),
-			// #21 has open PR (rework) overlapping running #20 -> blocked by Tier 2!
 			makeIssueSummary(t, 21, "Rework overlaps running", testIssueContractBody("source/shared/exec.go"), "OPEN", "state:in-progress", "stage:implement"),
-			// #22 is running in stage:verify -> read-only, does NOT hold Tier 2 write lock!
 			makeIssueSummary(t, 22, "Running verify", testIssueContractBody("source/verify_only"), "OPEN", "state:in-progress", "stage:verify"),
-			// #23 is rework overlapping running verify #22 -> NOT blocked by Tier 2!
 			makeIssueSummary(t, 23, "Rework overlaps running verify", testIssueContractBody("source/verify_only/a.go"), "OPEN", "state:in-progress", "stage:implement"),
 		}
 		prs := []github.PRSummary{
@@ -810,7 +807,7 @@ func TestPipelineScan_ThreeTierScopeLocks(t *testing.T) {
 
 		snap := pipeline.EvaluateSnapshot(cfg, issues, prs, pipeline.ScanOptions{
 			Running: []pipeline.RunningTask{
-				{IssueNumber: 20, Stage: pipeline.StageImplement}, // scope resolved automatically from scanned task
+				{IssueNumber: 20, Stage: pipeline.StageImplement},
 				{IssueNumber: 22, Stage: pipeline.StageVerify, Scope: []string{"source/verify_only"}},
 			},
 		})
@@ -820,12 +817,12 @@ func TestPipelineScan_ThreeTierScopeLocks(t *testing.T) {
 			t.Fatalf("#20 should be SchedulerRunning without self-conflict, got %+v", t20)
 		}
 		t15 := testFindTask(t, snap, 15)
-		if t15.SchedulerStatus != pipeline.SchedulerWaiting || t15.ConflictWith != 20 {
-			t.Fatalf("#15 should wait on Tier 2 lock from running #20, got %+v", t15)
+		if t15.SchedulerStatus != pipeline.SchedulerIdle || t15.ConflictWith != 0 || !t15.IsDispatchable() {
+			t.Fatalf("#15 should be dispatchable without pessimistic scope lock, got %+v", t15)
 		}
 		t21 := testFindTask(t, snap, 21)
-		if t21.SchedulerStatus != pipeline.SchedulerWaiting || t21.ConflictWith != 20 {
-			t.Fatalf("#21 rework should wait on Tier 2 lock from running #20, got %+v", t21)
+		if t21.SchedulerStatus != pipeline.SchedulerIdle || t21.ConflictWith != 0 || !t21.IsDispatchable() {
+			t.Fatalf("#21 rework should be dispatchable without pessimistic scope lock, got %+v", t21)
 		}
 		t22 := testFindTask(t, snap, 22)
 		if t22.SchedulerStatus != pipeline.SchedulerRunning {
@@ -833,13 +830,11 @@ func TestPipelineScan_ThreeTierScopeLocks(t *testing.T) {
 		}
 		t23 := testFindTask(t, snap, 23)
 		if t23.SchedulerStatus != pipeline.SchedulerIdle || t23.ConflictWith != 0 || !t23.IsDispatchable() {
-			t.Fatalf("#23 rework should not be blocked by read-only running verify #22, got %+v", t23)
+			t.Fatalf("#23 rework should be dispatchable, got %+v", t23)
 		}
 	})
 
-	t.Run("tier3_pending_order_lock_and_blocked_release", func(t *testing.T) {
-		// #30 is state:blocked with OpenPRCount == 0 -> releases Tier 3 lock!
-		// #31 claims source/mod (lowest non-blocked IssueNumber), so #32 waits on #31.
+	t.Run("overlapping_pending_candidates_dispatch_in_parallel", func(t *testing.T) {
 		issues := []github.IssueSummary{
 			makeIssueSummary(t, 32, "Later candidate", testIssueContractBody("source/mod/b.go"), "OPEN", "state:ready", "stage:implement"),
 			makeIssueSummary(t, 30, "Blocked earliest no PR", testIssueContractBody("source/mod"), "OPEN", "state:blocked", "stage:implement"),
@@ -850,11 +845,11 @@ func TestPipelineScan_ThreeTierScopeLocks(t *testing.T) {
 
 		t31 := testFindTask(t, snap, 31)
 		if t31.SchedulerStatus != pipeline.SchedulerIdle || t31.ConflictWith != 0 || !t31.IsDispatchable() {
-			t.Fatalf("#31 should be unblocked since earlier #30 is state:blocked with 0 PRs, got %+v", t31)
+			t.Fatalf("#31 should be dispatchable, got %+v", t31)
 		}
 		t32 := testFindTask(t, snap, 32)
-		if t32.SchedulerStatus != pipeline.SchedulerWaiting || t32.ConflictWith != 31 || t32.IsDispatchable() {
-			t.Fatalf("#32 should wait on Tier 3 lock from #31, got %+v", t32)
+		if t32.SchedulerStatus != pipeline.SchedulerIdle || t32.ConflictWith != 0 || !t32.IsDispatchable() {
+			t.Fatalf("#32 should also be dispatchable without pessimistic scope lock, got %+v", t32)
 		}
 	})
 }

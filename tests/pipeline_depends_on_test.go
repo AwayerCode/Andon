@@ -345,7 +345,7 @@ func TestPipelineDependsOn_Tier3ScopeNonStarvationAndTier1Retention(t *testing.T
 		}
 	})
 
-	t.Run("open_pr_keeps_tier1_strong_lock", func(t *testing.T) {
+	t.Run("open_pr_does_not_block_overlapping_candidate", func(t *testing.T) {
 		issues := []github.IssueSummary{
 			makeIssueSummary(t, 10, "Prereq", testIssueContractBodyWithDeps("", "source/prereq"), "OPEN", "state:ready", "stage:implement"),
 			makeIssueSummary(t, 11, "Dep-blocked with open PR", testIssueContractBodyWithDeps("[10]", "source/shared"), "OPEN", "state:in-progress", "stage:verify"),
@@ -372,8 +372,8 @@ func TestPipelineDependsOn_Tier3ScopeNonStarvationAndTier1Retention(t *testing.T
 		}
 
 		t12 := testFindTask(t, snap, 12)
-		if t12.SchedulerStatus != pipeline.SchedulerWaiting || t12.ConflictWith != 11 || !strings.Contains(t12.WaitReason, "open PR") {
-			t.Fatalf("expected #12 held by Tier 1 open-PR lock from #11, got %+v", t12)
+		if t12.SchedulerStatus != pipeline.SchedulerIdle || t12.ConflictWith != 0 || !t12.IsDispatchable() {
+			t.Fatalf("expected #12 NOT blocked by overlapping open PR #11 (only depends_on gates ordering), got %+v", t12)
 		}
 	})
 }

@@ -631,9 +631,11 @@ func PlanDispatch(tasks []Task, activeIssues map[int]bool, activeWriteScopes [][
 }
 
 // PlanDispatchWithPipeline selects the next batch of tasks eligible to launch right now, enforcing maxParallel,
-// pull-based priority order (already reflected in tasks), autoClose gating, Tier 1 open-PR locks,
-// and Tier 2 concurrent write locks across all stages with WritesCode() == true.
-func PlanDispatchWithPipeline(p *Pipeline, tasks []Task, activeIssues map[int]bool, activeWriteScopes [][]string, maxParallel int, autoClose bool) []Task {
+// pull-based priority order (already reflected in tasks), and autoClose gating.
+// Because each task runs in an isolated git worktree (with automatic merge-conflict rework if needed),
+// overlapping Issue scopes do not pessimistically block concurrent dispatch; use explicit `depends_on`
+// in the Issue YAML contract when strict sequential ordering is required.
+func PlanDispatchWithPipeline(p *Pipeline, tasks []Task, activeIssues map[int]bool, _ [][]string, maxParallel int, autoClose bool) []Task {
 	if p == nil {
 		p = DefaultPipeline()
 	}
@@ -643,38 +645,6 @@ func PlanDispatchWithPipeline(p *Pipeline, tasks []Task, activeIssues map[int]bo
 	slots := maxParallel - len(activeIssues)
 	if slots <= 0 {
 		return nil
-	}
-
-	writeScopes := make([][]string, 0, len(activeWriteScopes))
-	writeScopes = append(writeScopes, activeWriteScopes...)
-
-	type openPROwner struct {
-		issueNum int
-		scope    []string
-	}
-	var openPRs []openPROwner
-	for _, t := range tasks {
-		if t.OpenPRCount > 0 {
-			openPRs = append(openPRs, openPROwner{issueNum: t.IssueNumber, scope: t.Scope})
-		}
-	}
-
-	conflictsWithAny := func(scope []string, scopes [][]string) bool {
-		for _, ws := range scopes {
-			if ScopesConflict(scope, ws) {
-				return true
-			}
-		}
-		return false
-	}
-
-	conflictsWithOpenPR := func(issueNum int, scope []string) bool {
-		for _, o := range openPRs {
-			if o.issueNum != issueNum && ScopesConflict(scope, o.scope) {
-				return true
-			}
-		}
-		return false
 	}
 
 	var batch []Task
@@ -687,15 +657,6 @@ func PlanDispatchWithPipeline(p *Pipeline, tasks []Task, activeIssues map[int]bo
 		}
 		if t.WorkKind == WorkVerifyCloseout && !autoClose {
 			continue
-		}
-		if p.WritesCode(t.Stage) {
-			if t.OpenPRCount == 0 && conflictsWithOpenPR(t.IssueNumber, t.Scope) {
-				continue
-			}
-			if conflictsWithAny(t.Scope, writeScopes) {
-				continue
-			}
-			writeScopes = append(writeScopes, t.Scope)
 		}
 		batch = append(batch, t)
 	}

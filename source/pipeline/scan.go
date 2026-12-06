@@ -30,7 +30,7 @@ type ScanOptions struct {
 }
 
 // Scan queries live open Issues and open PRs from GitHub and evaluates dual-label integrity,
-// strict label-vs-fact consistency gates, 3-tier scope locks, and pull-based dispatch ordering.
+// strict label-vs-fact consistency gates, depends_on DAG prerequisites, and pull-based dispatch ordering.
 // Scan is strictly read-only and never performs any GitHub write mutations.
 func Scan(ctx context.Context, cfg *shared.Config, opts ScanOptions) (*Snapshot, error) {
 	if cfg == nil {
@@ -73,8 +73,10 @@ func Scan(ctx context.Context, cfg *shared.Config, opts ScanOptions) (*Snapshot,
 }
 
 // EvaluateSnapshot computes a deterministic, read-only pipeline Snapshot from fetched GitHub
-// Issues and PRs using dual-label integrity checks, strict consistency gates, 3-tier scope locks,
+// Issues and PRs using dual-label integrity checks, strict consistency gates, depends_on gating,
 // and pull-based priority sorting.
+// Tasks execute in isolated git worktrees and rely on explicit depends_on for ordering plus
+// automatic merge-conflict rework rather than pessimistic file-scope mutual-exclusion locks.
 func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []github.PRSummary, opts ScanOptions) *Snapshot {
 	pipe := opts.Pipeline
 	if pipe == nil {
@@ -302,9 +304,6 @@ func EvaluateSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []gi
 			}
 		}
 	}
-
-	// Enforce 3-tier scope mutual-exclusion locks before final priority sorting.
-	pipe.ApplyScopeLocks(snap.Tasks, opts.Running)
 
 	// Sort deterministically by pull-based priority, then ascending IssueNumber.
 	sort.SliceStable(snap.Tasks, func(i, j int) bool {

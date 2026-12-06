@@ -330,14 +330,14 @@ func TestPipelineStage_PlanDispatch(t *testing.T) {
 		{IssueNumber: 6, State: pipeline.StateReady, Stage: pipeline.StageDesign, Scope: []string{"source/d"}, WorkKind: pipeline.WorkDesign, SchedulerStatus: pipeline.SchedulerIdle},
 	}
 
-	// autoClose=false skips #1; #2 (review) + #3 (rework) + #5 (disjoint initial) + #6 (read-only design) selected;
-	// #4 conflicts with #3 (both Tier 1 open PR and Tier 2 write scope "source/c").
+	// autoClose=false skips #1; #2 (review), #3 (rework), #4 (overlapping scope — allowed in isolated worktree),
+	// and #5 (initial) are dispatched in pull-priority order up to maxParallel=4.
 	batch := pipeline.PlanDispatch(tasks, map[int]bool{}, nil, 4, false)
 	if len(batch) != 4 {
 		t.Fatalf("expected 4 tasks dispatched, got %d: %+v", len(batch), batch)
 	}
 	gotIDs := []int{batch[0].IssueNumber, batch[1].IssueNumber, batch[2].IssueNumber, batch[3].IssueNumber}
-	wantIDs := []int{2, 3, 5, 6}
+	wantIDs := []int{2, 3, 4, 5}
 	for i := range wantIDs {
 		if gotIDs[i] != wantIDs[i] {
 			t.Fatalf("batch IDs = %v, want %v", gotIDs, wantIDs)
