@@ -3,8 +3,10 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -63,6 +65,7 @@ func NewRootCommand() *cobra.Command {
 		NewPRCommand(),
 		NewTaskCommand(),
 		NewWorktreeCommand(),
+		NewDesignCommand(),
 	)
 	addGrouped(groupSetup,
 		NewInitCommand(),
@@ -81,9 +84,33 @@ func NewRootCommand() *cobra.Command {
 	return root
 }
 
+type exitCodeError struct {
+	code int
+	err  error
+}
+
+func (e *exitCodeError) Error() string { return e.err.Error() }
+func (e *exitCodeError) Unwrap() error { return e.err }
+
+// ExitCodeOf returns an explicit non-zero CLI exit code carried by err, if any.
+func ExitCodeOf(err error) (int, bool) {
+	var target *exitCodeError
+	if errors.As(err, &target) {
+		return target.code, true
+	}
+	return 0, false
+}
+
 // Execute builds and runs the root `andon` command with the given context.
 func Execute(ctx context.Context) error {
-	return NewRootCommand().ExecuteContext(ctx)
+	err := NewRootCommand().ExecuteContext(ctx)
+	if err != nil {
+		if code, ok := ExitCodeOf(err); ok && code != 1 {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(code)
+		}
+	}
+	return err
 }
 
 func writeJSON(w io.Writer, v any) error {

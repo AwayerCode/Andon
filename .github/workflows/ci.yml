@@ -30,6 +30,9 @@ jobs:
       - name: Vet
         run: go vet ./...
 
+      - name: Architecture Design Check
+        run: go run ./source design check
+
       - name: Check POSIX Installer Syntax
         run: sh -n deploy/install.sh
 
