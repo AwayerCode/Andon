@@ -39,6 +39,7 @@ type boardLayout struct {
 	panelInnerW int
 	panelInnerH int
 	colBoxes    []rect
+	topBar      string
 	switches    []switchHit
 	refreshBtn  rect
 	clearBtn    rect
@@ -97,6 +98,7 @@ func (m *Model) computeLayout(columns []pipeline.ColumnSpec, cols [][]pipeline.T
 }
 
 func (m *Model) computeWideLayout(columns []pipeline.ColumnSpec, cols [][]pipeline.Task) boardLayout {
+	ensureStyles()
 	if len(columns) == 0 {
 		columns = pipeline.DefaultPipeline().Columns()
 	}
@@ -126,9 +128,12 @@ func (m *Model) computeWideLayout(columns []pipeline.ColumnSpec, cols [][]pipeli
 	}
 
 	// Top bar ON / PAUSE / OFF switch segments + REFRESH + CLEAR action buttons on y = 0.
-	curX := m.topBarControlsStartX(boardOuterW)
-	for _, seg := range lineSwitchSegments {
-		w := lipgloss.Width(m.renderSwitchSegment(seg))
+	controls, switchWidths, refreshW, clearW := m.buildTopBarControls()
+	left := m.topBarLeftRendered(boardOuterW, lipgloss.Width(controls))
+	l.topBar = left + "   " + controls
+	curX := lipgloss.Width(left) + 3
+	for i, seg := range lineSwitchSegments {
+		w := switchWidths[i]
 		l.switches = append(l.switches, switchHit{
 			state: seg.state,
 			box:   rect{x1: curX, y1: 0, x2: curX + w - 1, y2: 0},
@@ -136,10 +141,8 @@ func (m *Model) computeWideLayout(columns []pipeline.ColumnSpec, cols [][]pipeli
 		curX += w + 1
 	}
 	curX++ // extra visual separation before action buttons
-	refreshW := lipgloss.Width(m.renderRefreshButton())
 	l.refreshBtn = rect{x1: curX, y1: 0, x2: curX + refreshW - 1, y2: 0}
 	curX += refreshW + 1
-	clearW := lipgloss.Width(m.renderClearButton())
 	l.clearBtn = rect{x1: curX, y1: 0, x2: curX + clearW - 1, y2: 0}
 
 	for c := 0; c < n; c++ {
@@ -261,6 +264,20 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	// Return immediately on motion, release, and unhandled buttons before
+	// computing column buckets, clamping scrolls, or building layout hitboxes.
+	if msg.Action != tea.MouseActionPress {
+		return m, nil
+	}
+	switch msg.Button {
+	case tea.MouseButtonLeft, tea.MouseButtonRight, tea.MouseButtonWheelUp, tea.MouseButtonWheelDown:
+	default:
+		return m, nil
+	}
+	if msg.Button == tea.MouseButtonRight && !m.hasAnyModal() {
+		return m, nil
+	}
+
 	columns := m.columns()
 	cols := m.columnBuckets(columns)
 	m.clampScrolls(columns, cols)
@@ -315,16 +332,14 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonRight {
-			m.modalIssue = 0
-			m.modalScroll = 0
+			m.closeLogModal()
 			return m, nil
 		}
 		if msg.Action == tea.MouseActionPress && msg.Button == tea.MouseButtonLeft {
 			_, modalBox := m.buildLogModal(l.totalW, l.totalH)
 			closeBtn := rect{x1: modalBox.x2 - 4, y1: modalBox.y1 + 1, x2: modalBox.x2 - 1, y2: modalBox.y1 + 1}
 			if !modalBox.contains(msg.X, msg.Y) || closeBtn.contains(msg.X, msg.Y) {
-				m.modalIssue = 0
-				m.modalScroll = 0
+				m.closeLogModal()
 			}
 		}
 		return m, nil
@@ -366,10 +381,7 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	// 2. Single-click any card to open its floating detail / live log modal.
 	for _, ch := range l.cards {
 		if ch.box.contains(msg.X, msg.Y) {
-			m.modalIssue = ch.task.IssueNumber
-			m.modalCol = ch.col
-			m.modalScroll = 0
-			return m, nil
+			return m, m.openLogModal(ch.task.IssueNumber, ch.col)
 		}
 	}
 
