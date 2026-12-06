@@ -211,6 +211,10 @@ func TestAuto_LiveConsoleStreamParsingSubagentAndLogCapacity(t *testing.T) {
 	}
 
 	// 3. End-to-end ExecuteTask stream-json processing: text_delta accumulation + subagent UUID tracking.
+	streamTmp := t.TempDir()
+	t.Setenv("TMPDIR", streamTmp)
+	t.Setenv("TMP", streamTmp)
+	t.Setenv("TEMP", streamTmp)
 	_, cfg := setupTestRepo(t)
 	validIssueBody := "```yaml\\nscope: [source/pipeline]\\ninvariants: [keep]\\nnon_goals: [none]\\nacceptance: [pass]\\n```\\nDetails"
 	validPRBody := "```yaml\\nissue: \\\"#39\\\"\\ndeviations: none\\nevidence: [ok]\\n```"
@@ -221,6 +225,15 @@ func TestAuto_LiveConsoleStreamParsingSubagentAndLogCapacity(t *testing.T) {
 			return `{"number":39,"title":"Live console","body":"` + validIssueBody + `","url":"https://github.com/o/r/issues/39","state":"OPEN","labels":[]}`, "", nil
 		case strings.HasPrefix(cmdStr, "gh pr view 139 "):
 			return `{"number":139,"title":"Live console PR","body":"` + validPRBody + `","url":"https://github.com/o/r/pull/139","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/issue-39","headRefOid":"cafe1234","reviews":[],"comments":[],"statusCheckRollup":[]}`, "", nil
+		case cmdStr == "git cat-file -e cafe1234^{commit}", cmdStr == "git worktree list --porcelain":
+			return "", "", nil
+		case strings.HasPrefix(cmdStr, "git worktree add --detach "):
+			if len(args) >= 4 {
+				_ = os.MkdirAll(args[3], 0o755)
+			}
+			return "", "", nil
+		case name == "cp":
+			return "", "", nil
 		default:
 			return "", "", errors.New("unexpected command: " + cmdStr)
 		}
@@ -400,7 +413,7 @@ func TestAuto_InspectIssueWorktreeWIP(t *testing.T) {
 	tmp := t.TempDir()
 	remoteDir := filepath.Join(tmp, "origin.git")
 	repoDir := filepath.Join(tmp, "repo")
-	wtDir := filepath.Join(tmp, "andon-worktrees", "issue-54-impl")
+	wtDir := filepath.Join(tmp, "andon-worktrees", "issue-54")
 
 	runGit := func(dir string, args ...string) string {
 		t.Helper()
@@ -498,5 +511,15 @@ func TestAuto_InspectIssueWorktreeWIP(t *testing.T) {
 	// 7. Read-only invariant: dirty file still untouched on disk.
 	if _, err := os.Stat(filepath.Join(wtDir, "wip.go")); err != nil {
 		t.Fatalf("expected InspectIssueWorktreeWIP not to mutate worktree files: %v", err)
+	}
+
+	// 8. Detached HEAD worktree at pushed commit reports Branch="" and 0 unpushed commits when prBranch is supplied.
+	runGit(wtDir, "push", "origin", "feat/issue-54")
+	headSHA := runGit(wtDir, "rev-parse", "HEAD")
+	runGit(wtDir, "checkout", "--force", "--detach", headSHA)
+	runGit(wtDir, "clean", "-fd")
+	detachedClean := pipeline.InspectIssueWorktreeWIP(ctx, repoDir, 54, "feat/issue-54")
+	if detachedClean == nil || detachedClean.Branch != "" || detachedClean.DirtyFiles != 0 || detachedClean.UnpushedCommits != 0 {
+		t.Fatalf("expected clean detached WIP with 0 unpushed commits, got %+v", detachedClean)
 	}
 }

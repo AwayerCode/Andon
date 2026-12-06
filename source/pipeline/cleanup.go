@@ -53,7 +53,7 @@ type ClearResult struct {
 }
 
 var (
-	andonWorktreeBaseRe = regexp.MustCompile(`^issue-[1-9]\d*-(?:impl|pr-[1-9]\d*-review(?:-r[1-9]\d*)?)$`)
+	andonWorktreeBaseRe = regexp.MustCompile(`^issue-[1-9]\d*$`)
 	andonBranchNameRe   = regexp.MustCompile(`^(?:(?:feat|fix|andon)/issue-[1-9]\d*|subagent-|worktree-agent-)`)
 )
 
@@ -229,26 +229,53 @@ func ExecuteClear(ctx context.Context, repoRoot string, plan ClearPlan) ClearRes
 	return res
 }
 
+// RemoveTaskWorktree removes the Andon-managed isolated worktree for issueNum
+// (matching `<tmp>/andon-worktrees/issue-<N>`, basename `issue-<N>`, or checked-out prBranch/task branch),
+// including when HEAD is detached after Verify, and prunes git worktree metadata.
+func RemoveTaskWorktree(ctx context.Context, repoRoot string, issueNum int, prBranch string) {
+	prBranch = strings.TrimSpace(prBranch)
+	if repoRoot == "" || (issueNum <= 0 && prBranch == "") {
+		return
+	}
+	var wantNormPath, wantBase, featBranch, fixBranch string
+	if issueNum > 0 {
+		wantNormPath = canonicalPath(TaskWorktreePath(issueNum))
+		wantBase = fmt.Sprintf("issue-%d", issueNum)
+		featBranch = fmt.Sprintf("feat/issue-%d", issueNum)
+		fixBranch = fmt.Sprintf("fix/issue-%d", issueNum)
+	}
+
+	matchedAny := false
+	for _, wt := range listRepoWorktrees(ctx, repoRoot) {
+		if !isAndonManagedWorktree(wt) {
+			continue
+		}
+		matchPath := wantNormPath != "" && canonicalPath(wt.Path) == wantNormPath
+		matchBase := wantBase != "" && filepath.Base(wt.Path) == wantBase
+		matchBranch := (prBranch != "" && wt.Branch == prBranch) ||
+			(featBranch != "" && wt.Branch == featBranch) ||
+			(fixBranch != "" && wt.Branch == fixBranch)
+		if !matchPath && !matchBase && !matchBranch {
+			continue
+		}
+		matchedAny = true
+		if wt.Locked {
+			_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "unlock", wt.Path)
+		}
+		_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "remove", "--force", wt.Path)
+	}
+	if matchedAny {
+		_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "prune")
+	}
+}
+
 // RemoveWorktreeForBranch removes any Andon-managed isolated worktree checked out on branch
 // so `andon pr close` can delete the local branch cleanly.
 func RemoveWorktreeForBranch(ctx context.Context, repoRoot, branch string) {
 	if repoRoot == "" || strings.TrimSpace(branch) == "" {
 		return
 	}
-	removed := false
-	for _, wt := range listRepoWorktrees(ctx, repoRoot) {
-		if wt.Branch == branch && isAndonManagedWorktree(wt) {
-			if wt.Locked {
-				_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "unlock", wt.Path)
-			}
-			if _, _, err := shared.RunCommand(ctx, repoRoot, "git", "worktree", "remove", "--force", wt.Path); err == nil {
-				removed = true
-			}
-		}
-	}
-	if removed {
-		_, _, _ = shared.RunCommand(ctx, repoRoot, "git", "worktree", "prune")
-	}
+	RemoveTaskWorktree(ctx, repoRoot, 0, branch)
 }
 
 func canonicalPath(p string) string {
@@ -278,7 +305,7 @@ func canonicalPath(p string) string {
 }
 
 // InspectIssueWorktreeWIP performs a strictly read-only live inspection of any Andon-managed
-// isolated worktree associated with issueNumber (by `issue-<N>-impl` basename or branch match).
+// isolated worktree associated with issueNumber (by `<tmp>/andon-worktrees/issue-<N>`, `issue-<N>` basename, or branch match).
 // Returns nil when no matching existing worktree is found; never mutates git or filesystem state.
 func InspectIssueWorktreeWIP(ctx context.Context, repoRoot string, issueNumber int, prBranch string) *WorktreeWIP {
 	if repoRoot == "" || issueNumber <= 0 {
@@ -302,20 +329,27 @@ func InspectIssueWorktreeWIP(ctx context.Context, repoRoot string, issueNumber i
 		}
 	}
 
+	effectiveBranch := matched.Branch
+	if effectiveBranch == "" {
+		effectiveBranch = strings.TrimSpace(prBranch)
+	}
+
 	return &WorktreeWIP{
 		Path:            matched.Path,
 		Branch:          matched.Branch,
 		DirtyFiles:      dirtyFiles,
-		UnpushedCommits: countUnpushedCommits(ctx, repoRoot, matched.Path, matched.Branch),
+		UnpushedCommits: countUnpushedCommits(ctx, repoRoot, matched.Path, effectiveBranch),
 	}
 }
 
 func findIssueWorktree(ctx context.Context, repoRoot string, issueNumber int, prBranch string) (IsolatedWorktree, bool) {
-	implBase := fmt.Sprintf("issue-%d-impl", issueNumber)
+	wantNormPath := canonicalPath(TaskWorktreePath(issueNumber))
+	taskBase := fmt.Sprintf("issue-%d", issueNumber)
 	featBranch := fmt.Sprintf("feat/issue-%d", issueNumber)
 	fixBranch := fmt.Sprintf("fix/issue-%d", issueNumber)
 	prBranch = strings.TrimSpace(prBranch)
 
+	var baseMatch *IsolatedWorktree
 	var branchMatch *IsolatedWorktree
 	for _, wt := range listRepoWorktrees(ctx, repoRoot) {
 		if !isAndonManagedWorktree(wt) {
@@ -325,13 +359,20 @@ func findIssueWorktree(ctx context.Context, repoRoot string, issueNumber int, pr
 		if err != nil || !info.IsDir() {
 			continue
 		}
-		if filepath.Base(wt.Path) == implBase {
+		if canonicalPath(wt.Path) == wantNormPath {
 			return wt, true
+		}
+		if baseMatch == nil && filepath.Base(wt.Path) == taskBase {
+			copyWT := wt
+			baseMatch = &copyWT
 		}
 		if branchMatch == nil && ((prBranch != "" && wt.Branch == prBranch) || wt.Branch == featBranch || wt.Branch == fixBranch) {
 			copyWT := wt
 			branchMatch = &copyWT
 		}
+	}
+	if baseMatch != nil {
+		return *baseMatch, true
 	}
 	if branchMatch != nil {
 		return *branchMatch, true

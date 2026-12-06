@@ -34,12 +34,12 @@ func TestBlockReason_CommentFormatAndExtraction(t *testing.T) {
 		}
 
 		withWIP := pipeline.FormatBlockedComment(pipeline.StageVerify, "post-exit verify failed", &pipeline.WorktreeWIP{
-			Path:            "/tmp/andon-wt/issue-12-impl",
+			Path:            "/tmp/andon-wt/issue-12",
 			Branch:          "feat/issue-12",
 			DirtyFiles:      3,
 			UnpushedCommits: 2,
 		})
-		if !strings.Contains(withWIP, "- WIP: `/tmp/andon-wt/issue-12-impl` (`feat/issue-12`, 3 dirty file(s), 2 unpushed commit(s))") {
+		if !strings.Contains(withWIP, "- WIP: `/tmp/andon-wt/issue-12` (`feat/issue-12`, 3 dirty file(s), 2 unpushed commit(s))") {
 			t.Fatalf("missing or malformed WIP line:\n%s", withWIP)
 		}
 
@@ -349,7 +349,7 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 		InspectWIPFn: func(_ context.Context, _ string, issueNumber int, _ string) *pipeline.WorktreeWIP {
 			if issueNumber == 11 {
 				return &pipeline.WorktreeWIP{
-					Path:            "/tmp/andon-wt/issue-11-impl",
+					Path:            "/tmp/andon-wt/issue-11",
 					Branch:          "feat/issue-11",
 					DirtyFiles:      2,
 					UnpushedCommits: 1,
@@ -394,7 +394,7 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 	if strings.Contains(c10, "- WIP:") {
 		t.Fatalf("did not expect WIP line for #10:\n%s", c10)
 	}
-	if !strings.Contains(c11, "(`stage:implement`):") || !strings.Contains(c11, "- WIP: `/tmp/andon-wt/issue-11-impl` (`feat/issue-11`, 2 dirty file(s), 1 unpushed commit(s))") {
+	if !strings.Contains(c11, "(`stage:implement`):") || !strings.Contains(c11, "- WIP: `/tmp/andon-wt/issue-11` (`feat/issue-11`, 2 dirty file(s), 1 unpushed commit(s))") {
 		t.Fatalf("expected stage:implement and WIP summary in #11 comment:\n%s", c11)
 	}
 

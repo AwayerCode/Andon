@@ -151,20 +151,31 @@ func (VerifyStage) Execute(ctx context.Context, req StageExecRequest) error {
 			return fmt.Errorf("repository config and RepoRoot are required")
 		}
 		logs.Append(fmt.Sprintf("Generating verify task packet for Issue #%d / PR #%d (readonly)...", t.IssueNumber, t.PRNumber))
-		prompt, err := task.BuildVerifyPacket(ctx, req.Config, t.IssueNumber, t.PRNumber, "readonly")
+		pkt, err := task.BuildVerifyPacketWithMeta(ctx, req.Config, t.IssueNumber, t.PRNumber, "readonly")
 		if err != nil {
 			logs.Append("ERROR: " + err.Error())
 			return err
 		}
-		return runAgentProcess(ctx, req.Config.RepoRoot, t.WorkKind, req.Agent, prompt, logs)
+		if strings.TrimSpace(pkt.HeadRefOID) != "" {
+			t.PRHeadOID = pkt.HeadRefOID
+		}
+		if strings.TrimSpace(pkt.HeadRefName) != "" {
+			t.PRHeadRef = pkt.HeadRefName
+		}
+		worktreePath, err := PrepareVerifyWorktree(ctx, req.Config, t, logs)
+		if err != nil {
+			logs.Append("ERROR: " + err.Error())
+			return err
+		}
+		return runAgentProcess(ctx, worktreePath, t.WorkKind, req.Agent, pkt.Prompt, logs)
 
 	case WorkVerifyCloseout:
 		if !req.AutoClose {
 			return fmt.Errorf("auto-close is disabled; refusing closeout for Issue #%d / PR #%d", t.IssueNumber, t.PRNumber)
 		}
 		logs.Append(fmt.Sprintf("Closing Issue #%d / PR #%d...", t.IssueNumber, t.PRNumber))
-		if t.PRHeadRef != "" && req.Config != nil && req.Config.RepoRoot != "" {
-			RemoveWorktreeForBranch(ctx, req.Config.RepoRoot, t.PRHeadRef)
+		if req.Config != nil && req.Config.RepoRoot != "" {
+			RemoveTaskWorktree(ctx, req.Config.RepoRoot, t.IssueNumber, t.PRHeadRef)
 		}
 		lw := &logLineWriter{logs: logs}
 		err := github.ClosePR(ctx, github.ClosePROptions{

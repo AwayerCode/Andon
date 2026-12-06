@@ -194,7 +194,7 @@ func TestPipelineWorktreePerf_InProcessCoWAndBatchedProbes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepareImplementWorktree failed: %v", err)
 	}
-	defer pipeline.RemoveWorktreeForBranch(ctx, mainRepo, "feat/issue-1001")
+	defer pipeline.RemoveTaskWorktree(ctx, mainRepo, 1001, "feat/issue-1001")
 
 	mu.Lock()
 	freshCmds := append([]recordedCmd(nil), (*cmds)...)
@@ -736,19 +736,19 @@ func BenchmarkPrepareImplementWorktreeReuse(b *testing.B) {
 	b.Setenv("TMP", tmp)
 	b.Setenv("TEMP", tmp)
 
-	// Point ImplWorktreePath(42) to existing directory by placing it at <tmp>/andon-worktrees/issue-42-impl.
-	implWT := pipeline.ImplWorktreePath(42)
-	if err := os.MkdirAll(filepath.Join(implWT, ".agents"), 0o755); err != nil {
+	// Point TaskWorktreePath(42) to existing directory by placing it at <tmp>/andon-worktrees/issue-42.
+	taskWT := pipeline.TaskWorktreePath(42)
+	if err := os.MkdirAll(filepath.Join(taskWT, ".agents"), 0o755); err != nil {
 		b.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(implWT, "web", "node_modules"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(taskWT, "web", "node_modules"), 0o755); err != nil {
 		b.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(implWT, ".agents", "hooks.json"), hooks, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(taskWT, ".agents", "hooks.json"), hooks, 0o644); err != nil {
 		b.Fatal(err)
 	}
 
-	porcelain := fmt.Sprintf("worktree %s\nHEAD 1111\nbranch refs/heads/dev\n\nworktree %s\nHEAD 2222\nbranch refs/heads/feat/issue-42\n", mainRepo, implWT)
+	porcelain := fmt.Sprintf("worktree %s\nHEAD 1111\nbranch refs/heads/dev\n\nworktree %s\nHEAD 2222\nbranch refs/heads/feat/issue-42\n", mainRepo, taskWT)
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
 		if name == "git" && len(args) >= 2 && args[0] == "worktree" && args[1] == "list" {
 			return porcelain, "", nil

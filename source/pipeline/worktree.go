@@ -18,20 +18,16 @@ func WorktreesBaseDir() string {
 	return filepath.Join(os.TempDir(), "andon-worktrees")
 }
 
-// ImplWorktreePath returns the deterministic external worktree path `<tmp>/andon-worktrees/issue-<N>-impl`.
-func ImplWorktreePath(issueNum int) string {
-	return filepath.Join(WorktreesBaseDir(), fmt.Sprintf("issue-%d-impl", issueNum))
+// TaskWorktreePath returns the deterministic single-task external worktree path `<tmp>/andon-worktrees/issue-<N>`.
+func TaskWorktreePath(issueNum int) string {
+	return filepath.Join(WorktreesBaseDir(), fmt.Sprintf("issue-%d", issueNum))
 }
 
-// ReviewWorktreePath returns the deterministic external worktree path `<tmp>/andon-worktrees/issue-<N>-pr-<M>-review`.
-func ReviewWorktreePath(issueNum, prNum int) string {
-	return filepath.Join(WorktreesBaseDir(), fmt.Sprintf("issue-%d-pr-%d-review", issueNum, prNum))
-}
-
-// PrepareImplementWorktree deterministically creates or reuses `<tmp>/andon-worktrees/issue-<N>-impl`
+// PrepareImplementWorktree deterministically creates or reuses `<tmp>/andon-worktrees/issue-<N>`
 // on branch `feat/issue-<N>` (created from `origin/<dev>` if available, else `<dev>`) without touching
 // the main repository branch or working tree, syncs gitignored hook configs, and executes in-process
-// atomic CoW cloning when `worktree.cloneDirs` is configured.
+// atomic CoW cloning when `worktree.cloneDirs` is configured. If the existing task worktree is on
+// detached HEAD (e.g. after Verify), it switches cleanly onto `feat/issue-<N>`.
 func PrepareImplementWorktree(ctx context.Context, cfg *shared.Config, issueNum int, logs *LogBuffer) (string, error) {
 	if cfg == nil || strings.TrimSpace(cfg.RepoRoot) == "" {
 		return "", fmt.Errorf("repository config and RepoRoot are required")
@@ -40,7 +36,7 @@ func PrepareImplementWorktree(ctx context.Context, cfg *shared.Config, issueNum 
 		return "", fmt.Errorf("issue number must be positive, got %d", issueNum)
 	}
 
-	wtPath := ImplWorktreePath(issueNum)
+	wtPath := TaskWorktreePath(issueNum)
 	branch := fmt.Sprintf("feat/issue-%d", issueNum)
 	dev := configuredDevBranchForConfig(cfg)
 
@@ -54,8 +50,50 @@ func PrepareImplementWorktree(ctx context.Context, cfg *shared.Config, issueNum 
 		if registered == nil {
 			return "", fmt.Errorf("worktree path %s already exists and is not a registered git worktree for %s; inspect or remove it manually", wtPath, cfg.RepoRoot)
 		}
-		if registered.Branch == "" || cfg.IsProtectedBranch(registered.Branch) {
-			return "", fmt.Errorf("existing worktree %s is on protected or detached branch %q; clean up before retrying", wtPath, registered.Branch)
+		if registered.Branch != "" && cfg.IsProtectedBranch(registered.Branch) {
+			return "", fmt.Errorf("existing worktree %s is on protected branch %q; clean up before retrying", wtPath, registered.Branch)
+		}
+		if registered.Branch == "" {
+			if !isWorktreeClean(ctx, wtPath) {
+				return "", fmt.Errorf("existing worktree %s has uncommitted changes on detached HEAD; clean up before retrying", wtPath)
+			}
+			curMain := mainBranch
+			if !foundMain {
+				curMain = shared.CurrentBranch(ctx, cfg.RepoRoot)
+			}
+			if curMain == branch {
+				return "", fmt.Errorf("branch %q is currently checked out in main repository %s", branch, cfg.RepoRoot)
+			}
+			if err := ensureBranchAvailableElsewhere(worktrees, normWTPath, branch); err != nil {
+				return "", err
+			}
+			if dev != "" && hasRemoteOrigin(ctx, cfg.RepoRoot) {
+				_, _, _ = shared.RunCommand(ctx, cfg.RepoRoot, "git", "fetch", "origin", dev)
+			}
+			queryRefs := []string{"refs/heads/" + branch, "refs/remotes/origin/" + branch}
+			if dev != "" {
+				queryRefs = append(queryRefs, "refs/remotes/origin/"+dev, "refs/heads/"+dev)
+			}
+			refs := gitExistingRefs(ctx, cfg.RepoRoot, queryRefs...)
+			switch {
+			case refs["refs/heads/"+branch]:
+				if _, _, err := shared.RunCommand(ctx, wtPath, "git", "switch", branch); err != nil {
+					return "", fmt.Errorf("failed to switch worktree %s to %s: %w", wtPath, branch, err)
+				}
+			case refs["refs/remotes/origin/"+branch]:
+				if _, _, err := shared.RunCommand(ctx, wtPath, "git", "switch", "-c", branch, "--track", "origin/"+branch); err != nil {
+					return "", fmt.Errorf("failed to check out origin/%s in worktree %s: %w", branch, wtPath, err)
+				}
+			default:
+				startPoint := resolveImplementStartPointFromRefs(refs, dev)
+				if _, _, err := shared.RunCommand(ctx, wtPath, "git", "switch", "--no-track", "-c", branch, startPoint); err != nil {
+					return "", fmt.Errorf("failed to switch worktree %s onto new branch %s from %s: %w", wtPath, branch, startPoint, err)
+				}
+			}
+			appendWorktreeLog(logs, fmt.Sprintf("Switched isolated worktree %s from detached HEAD to branch %s", wtPath, branch))
+			syncProjectHookConfigs(ctx, cfg.RepoRoot, wtPath, logs)
+			maybeRunWorktreeSetup(ctx, cfg, wtPath, logs)
+			return wtPath, nil
 		}
 		appendWorktreeLog(logs, fmt.Sprintf("Reusing isolated worktree %s (branch: %s)", wtPath, registered.Branch))
 		syncProjectHookConfigs(ctx, cfg.RepoRoot, wtPath, logs)
@@ -108,9 +146,10 @@ func PrepareImplementWorktree(ctx context.Context, cfg *shared.Config, issueNum 
 	return wtPath, nil
 }
 
-// PrepareReworkWorktree deterministically prepares `<tmp>/andon-worktrees/issue-<N>-impl`
-// checked out on `t.PRHeadRef` (fetching and fast-forwarding `origin/<PRHeadRef>` when available)
-// without modifying or switching branches in the main repository working tree.
+// PrepareReworkWorktree deterministically prepares `<tmp>/andon-worktrees/issue-<N>`
+// checked out on `t.PRHeadRef` (fetching and fast-forwarding `origin/<PRHeadRef>` when available,
+// including switching cleanly from a detached Verify checkout) without modifying or switching
+// branches in the main repository working tree.
 func PrepareReworkWorktree(ctx context.Context, cfg *shared.Config, t Task, logs *LogBuffer) (string, error) {
 	if cfg == nil || strings.TrimSpace(cfg.RepoRoot) == "" {
 		return "", fmt.Errorf("repository config and RepoRoot are required")
@@ -148,7 +187,7 @@ func PrepareReworkWorktree(ctx context.Context, cfg *shared.Config, t Task, logs
 		return "", fmt.Errorf("failed to fetch PR branch %s from origin: %w", branch, fetchErr)
 	}
 
-	wtPath := ImplWorktreePath(t.IssueNumber)
+	wtPath := TaskWorktreePath(t.IssueNumber)
 	normWTPath := canonicalPath(wtPath)
 	registered := findWorktreeByPath(worktrees, normWTPath)
 
@@ -165,7 +204,11 @@ func PrepareReworkWorktree(ctx context.Context, cfg *shared.Config, t Task, logs
 				return "", fmt.Errorf("existing worktree %s is on protected branch %q; clean up before retrying", wtPath, registered.Branch)
 			}
 			if !isWorktreeClean(ctx, wtPath) {
-				return "", fmt.Errorf("existing worktree %s has uncommitted changes on branch %q; cannot switch to PR branch %q", wtPath, registered.Branch, branch)
+				branchLabel := registered.Branch
+				if branchLabel == "" {
+					branchLabel = "(detached HEAD)"
+				}
+				return "", fmt.Errorf("existing worktree %s has uncommitted changes on branch %q; cannot switch to PR branch %q", wtPath, branchLabel, branch)
 			}
 			if err := ensureBranchAvailableElsewhere(worktrees, normWTPath, branch); err != nil {
 				return "", err
@@ -223,6 +266,96 @@ func PrepareReworkWorktree(ctx context.Context, cfg *shared.Config, t Task, logs
 	return wtPath, nil
 }
 
+// PrepareVerifyWorktree deterministically prepares `<tmp>/andon-worktrees/issue-<N>`
+// for read-only Verify review: reuses the existing task worktree (or initializes it detached
+// when absent, e.g. for a semi-auto PR), fetches `origin <PRHeadRef>` when needed, force-syncs
+// to `t.PRHeadOID` (`git checkout --force --detach <PRHeadOID>` + `git clean -fd`), propagates
+// gitignored hook configs, and runs CoW setup without mutating the main repository working tree.
+func PrepareVerifyWorktree(ctx context.Context, cfg *shared.Config, t Task, logs *LogBuffer) (string, error) {
+	if cfg == nil || strings.TrimSpace(cfg.RepoRoot) == "" {
+		return "", fmt.Errorf("repository config and RepoRoot are required")
+	}
+	if t.IssueNumber <= 0 {
+		return "", fmt.Errorf("issue number must be positive, got %d", t.IssueNumber)
+	}
+	headOID := strings.TrimSpace(t.PRHeadOID)
+	if headOID == "" {
+		return "", fmt.Errorf("PR #%d is missing head commit OID (PRHeadOID)", t.PRNumber)
+	}
+	if strings.HasPrefix(headOID, "-") {
+		return "", fmt.Errorf("invalid PR head commit OID %q", headOID)
+	}
+	headRef := strings.TrimSpace(t.PRHeadRef)
+
+	if !hasCommitObject(ctx, cfg.RepoRoot, headOID) {
+		if hasRemoteOrigin(ctx, cfg.RepoRoot) {
+			var fetchErr error
+			if headRef != "" && !strings.HasPrefix(headRef, "-") {
+				_, _, fetchErr = shared.RunCommand(ctx, cfg.RepoRoot, "git", "fetch", "origin", headRef)
+			}
+			if !hasCommitObject(ctx, cfg.RepoRoot, headOID) {
+				if _, _, oidFetchErr := shared.RunCommand(ctx, cfg.RepoRoot, "git", "fetch", "origin", headOID); oidFetchErr != nil && fetchErr == nil {
+					fetchErr = oidFetchErr
+				}
+			}
+			if !hasCommitObject(ctx, cfg.RepoRoot, headOID) && fetchErr != nil {
+				return "", fmt.Errorf("failed to fetch commit %s for PR #%d from origin: %w", headOID, t.PRNumber, fetchErr)
+			}
+		}
+		if !hasCommitObject(ctx, cfg.RepoRoot, headOID) {
+			return "", fmt.Errorf("PR #%d head commit %q is not available locally or on origin", t.PRNumber, headOID)
+		}
+	}
+
+	worktrees, _, _ := listRepoWorktreesWithMain(ctx, cfg.RepoRoot)
+	wtPath := TaskWorktreePath(t.IssueNumber)
+	normWTPath := canonicalPath(wtPath)
+	registered := findWorktreeByPath(worktrees, normWTPath)
+
+	_, statErr := os.Lstat(wtPath)
+	switch {
+	case statErr == nil:
+		if registered == nil {
+			return "", fmt.Errorf("worktree path %s already exists and is not a registered git worktree for %s; inspect or remove it manually", wtPath, cfg.RepoRoot)
+		}
+		if registered.Branch != "" && cfg.IsProtectedBranch(registered.Branch) {
+			return "", fmt.Errorf("existing worktree %s is on protected branch %q; clean up before retrying", wtPath, registered.Branch)
+		}
+		if _, _, err := shared.RunCommand(ctx, wtPath, "git", "checkout", "--force", "--detach", headOID); err != nil {
+			return "", fmt.Errorf("failed to detach worktree %s at %s: %w", wtPath, headOID, err)
+		}
+		if _, _, err := shared.RunCommand(ctx, wtPath, "git", "clean", "-fd"); err != nil {
+			return "", fmt.Errorf("failed to clean worktree %s: %w", wtPath, err)
+		}
+		appendWorktreeLog(logs, fmt.Sprintf("Synced isolated worktree %s to detached HEAD %s", wtPath, shortOID(headOID)))
+		syncProjectHookConfigs(ctx, cfg.RepoRoot, wtPath, logs)
+		maybeRunWorktreeSetup(ctx, cfg, wtPath, logs)
+		return wtPath, nil
+
+	case !errors.Is(statErr, os.ErrNotExist):
+		return "", fmt.Errorf("failed to inspect worktree path %s: %w", wtPath, statErr)
+	}
+
+	if registered != nil {
+		_, _, _ = shared.RunCommand(ctx, cfg.RepoRoot, "git", "worktree", "prune")
+	}
+	if err := os.MkdirAll(WorktreesBaseDir(), 0o755); err != nil {
+		return "", fmt.Errorf("failed to create worktree base directory %s: %w", WorktreesBaseDir(), err)
+	}
+	if _, _, err := shared.RunCommand(ctx, cfg.RepoRoot, "git", "worktree", "add", "--detach", wtPath, headOID); err != nil {
+		return "", fmt.Errorf("failed to create verify worktree %s at %s: %w", wtPath, headOID, err)
+	}
+	appendWorktreeLog(logs, fmt.Sprintf("Created isolated verify worktree %s at detached HEAD %s", wtPath, shortOID(headOID)))
+	syncProjectHookConfigs(ctx, cfg.RepoRoot, wtPath, logs)
+	maybeRunWorktreeSetup(ctx, cfg, wtPath, logs)
+	return wtPath, nil
+}
+
+func hasCommitObject(ctx context.Context, repoRoot, oid string) bool {
+	_, _, err := shared.RunCommand(ctx, repoRoot, "git", "cat-file", "-e", oid+"^{commit}")
+	return err == nil
+}
+
 var projectHookConfigRelPaths = []string{
 	filepath.Join(".agents", "hooks.json"),
 	filepath.Join(".claude", "settings.json"),
@@ -238,8 +371,8 @@ type hookConfigCandidate struct {
 }
 
 // syncProjectHookConfigs propagates untracked, gitignored project-local PreToolUse hook configs
-// from repoRoot into an external child worktree so directly spawned implement/rework agents retain
-// full PreToolUse guardrails while keeping `git status --porcelain` completely clean.
+// from repoRoot into an external child worktree so directly spawned implement/rework/verify agents
+// retain full PreToolUse guardrails while keeping `git status --porcelain` completely clean.
 func syncProjectHookConfigs(ctx context.Context, repoRoot, wtPath string, logs *LogBuffer) {
 	if strings.TrimSpace(repoRoot) == "" || strings.TrimSpace(wtPath) == "" {
 		return

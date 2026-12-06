@@ -34,19 +34,41 @@ type verifyPacketResult struct {
 	reviewMode                 string
 	workspaceMode              string
 	sinceSHA                   string
+	headRefName                string
 	headRefOID                 string
 	inlinedPriorRequestChanges bool
 	prompt                     string
 }
 
+// VerifyPacket holds the rendered verify task packet and authoritative PR head metadata.
+type VerifyPacket struct {
+	Prompt      string
+	HeadRefName string
+	HeadRefOID  string
+}
+
 // BuildVerifyPacket validates Issue/PR contracts, guards against redundant re-reviews,
 // and returns the full or incremental headless verify task packet.
 func BuildVerifyPacket(ctx context.Context, cfg *shared.Config, issueNum, prNum int, workspaceMode string) (string, error) {
-	res, err := prepareVerifyPacket(ctx, cfg, issueNum, prNum, "", false, workspaceMode)
+	pkt, err := BuildVerifyPacketWithMeta(ctx, cfg, issueNum, prNum, workspaceMode)
 	if err != nil {
 		return "", err
 	}
-	return res.prompt, nil
+	return pkt.Prompt, nil
+}
+
+// BuildVerifyPacketWithMeta validates Issue/PR contracts, guards against redundant re-reviews,
+// and returns both the rendered verify prompt and the live PR head ref/OID.
+func BuildVerifyPacketWithMeta(ctx context.Context, cfg *shared.Config, issueNum, prNum int, workspaceMode string) (VerifyPacket, error) {
+	res, err := prepareVerifyPacket(ctx, cfg, issueNum, prNum, "", false, workspaceMode)
+	if err != nil {
+		return VerifyPacket{}, err
+	}
+	return VerifyPacket{
+		Prompt:      res.prompt,
+		HeadRefName: res.headRefName,
+		HeadRefOID:  res.headRefOID,
+	}, nil
 }
 
 func prepareVerifyPacket(ctx context.Context, cfg *shared.Config, issueNum, prNum int, explicitSince string, sinceChanged bool, rawWorkspaceMode string) (verifyPacketResult, error) {
@@ -230,8 +252,8 @@ func prepareVerifyPacket(ctx context.Context, cfg *shared.Config, issueNum, prNu
 		workspaceLine = fmt.Sprintf("- Workspace Mode: isolated (dedicated isolated worktree: inspect directly via `gh pr diff %d`; only if you need to run adversarial samples or reproduce a suspected edge case, run `gh pr checkout %d` inside this isolated worktree and execute targeted unit tests)",
 			prInfo.Number, prInfo.Number)
 	} else {
-		workspaceLine = fmt.Sprintf("- Workspace Mode: readonly (read-only static/diff review: the current workspace may still be on `%s` rather than the PR branch — **never rely on reading working-tree files directly to judge PR code, never modify or create files, and never switch branches**; run `git fetch origin %s %s` first, then inspect read-only via `gh pr diff %d`, `%s`, and `git show %s:<path>`)",
-			prInfo.BaseRefName, prInfo.BaseRefName, prInfo.HeadRefName, prInfo.Number, diffHint, prInfo.HeadRefOID)
+		workspaceLine = fmt.Sprintf("- Workspace Mode: readonly (read-only static/diff review: `andon auto` force-syncs the isolated task worktree `issue-%d` to `%s`, while standalone `RepoRoot` callers may still be on `%s` rather than the PR branch — in standalone `RepoRoot` **never rely on reading working-tree files directly to judge PR code**, and in all cases **never modify or create files, and never switch branches**; run `git fetch origin %s %s` if needed, and inspect read-only via `gh pr diff %d`, `%s`, and `git show %s:<path>`)",
+			iss.Number, prInfo.HeadRefOID, prInfo.BaseRefName, prInfo.BaseRefName, prInfo.HeadRefName, prInfo.Number, diffHint, prInfo.HeadRefOID)
 	}
 
 	verifyGuide, err := shared.ReadRoleSkill(cfg.RepoRoot, "verify")
@@ -273,6 +295,7 @@ func prepareVerifyPacket(ctx context.Context, cfg *shared.Config, issueNum, prNu
 		reviewMode:                 reviewMode,
 		workspaceMode:              workspaceMode,
 		sinceSHA:                   sinceSHA,
+		headRefName:                prInfo.HeadRefName,
 		headRefOID:                 prInfo.HeadRefOID,
 		inlinedPriorRequestChanges: shouldInlinePriorReq,
 		prompt:                     prompt,

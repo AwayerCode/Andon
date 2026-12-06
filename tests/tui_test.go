@@ -507,7 +507,7 @@ func TestTUI_MouseControlsWIPBannerAndModalScroll(t *testing.T) {
 	}
 	ctrl := newSpyTUIController(snap)
 	ctrl.wips[30] = &pipeline.WorktreeWIP{
-		Path:            "/tmp/wt/issue-30-impl",
+		Path:            "/tmp/wt/issue-30",
 		Branch:          "feat/issue-30",
 		DirtyFiles:      3,
 		UnpushedCommits: 1,
@@ -557,7 +557,7 @@ func TestTUI_MouseControlsWIPBannerAndModalScroll(t *testing.T) {
 	// Single-click card #30 in Implement column (col 1): panelOuterW = (120-3)/4 = 29, col 1 starts at x=30, first card y=4..9.
 	_, _ = m.Update(tea.MouseMsg{X: 35, Y: 5, Action: tea.MouseActionPress, Button: tea.MouseButtonLeft})
 	modalPlain := ansi.Strip(m.View())
-	if !strings.Contains(modalPlain, "Issue #30") || !strings.Contains(modalPlain, "WIP preserved: /tmp/wt/issue-30-impl") {
+	if !strings.Contains(modalPlain, "Issue #30") || !strings.Contains(modalPlain, "WIP preserved: /tmp/wt/issue-30") {
 		t.Fatalf("expected WIP preservation banner in inspection modal, got:\n%s", modalPlain)
 	}
 	if !strings.Contains(modalPlain, "Lines ") {

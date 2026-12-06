@@ -10,7 +10,7 @@ import (
 )
 
 // ImplementStage implements the built-in code-writing Implement stage (`stage:implement`),
-// handling both initial implementation and rework fixes in isolated external worktrees.
+// handling both initial implementation and rework fixes in the single-task external worktree `<tmp>/andon-worktrees/issue-<N>`.
 type ImplementStage struct{}
 
 // Name returns StageImplement.

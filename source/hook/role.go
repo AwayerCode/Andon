@@ -49,8 +49,7 @@ var (
 	verifyTaskHeaderRe      = regexp.MustCompile(`^# Task: (?:Verify|Review) PR #[1-9]\d*(?:\b|$)`)
 	implementTaskHeaderRe   = regexp.MustCompile(`^# Task: Implement Issue #[1-9]\d*(?:\b|$)`)
 	messageEnvelopePrefixRe = regexp.MustCompile(`^\[Message\](?:\s+\S+)*\s+content=`)
-	verifyWorktreeSegmentRe = regexp.MustCompile(`^issue-[1-9]\d*-pr-[1-9]\d*-(?:verify|review)(?:-r[1-9]\d*)?$`)
-	implWorktreeSegmentRe   = regexp.MustCompile(`^issue-[1-9]\d*-impl$`)
+	taskWorktreeSegmentRe   = regexp.MustCompile(`^issue-[1-9]\d*$`)
 )
 
 // DetectRole infers the session role purely from PreToolUse payload metadata
@@ -435,16 +434,59 @@ func detectRoleFromCwd(cwd string) (Role, bool) {
 	normalized := strings.ReplaceAll(trimmed, "\\", "/")
 	parts := strings.Split(normalized, "/")
 
-	// Check verify/review worktree naming first, then implement worktree naming.
 	for i := len(parts) - 1; i >= 0; i-- {
-		if verifyWorktreeSegmentRe.MatchString(parts[i]) {
-			return RoleVerifyIsolated, true
-		}
-	}
-	for i := len(parts) - 1; i >= 0; i-- {
-		if implWorktreeSegmentRe.MatchString(parts[i]) {
+		if taskWorktreeSegmentRe.MatchString(parts[i]) {
+			wtRoot := strings.Join(parts[:i+1], "/")
+			if strings.HasPrefix(normalized, "/") && !strings.HasPrefix(wtRoot, "/") {
+				wtRoot = "/" + wtRoot
+			}
+			if isDetachedGitHead(filepath.FromSlash(wtRoot)) {
+				return RoleVerifyReadonly, true
+			}
 			return RoleImplement, true
 		}
 	}
 	return "", false
+}
+
+// isDetachedGitHead inspects `<wtRoot>/.git` (regular `gitdir:` file or `.git/` directory)
+// with zero subprocesses and returns true when HEAD is detached (raw commit OID rather than `ref:`).
+func isDetachedGitHead(wtRoot string) bool {
+	if wtRoot == "" {
+		return false
+	}
+	gitEntry := filepath.Join(wtRoot, ".git")
+	info, err := os.Stat(gitEntry)
+	if err != nil {
+		return false
+	}
+	gitDir := gitEntry
+	if !info.IsDir() {
+		raw, err := os.ReadFile(gitEntry)
+		if err != nil {
+			return false
+		}
+		line := strings.TrimSpace(string(raw))
+		if !strings.HasPrefix(line, "gitdir:") {
+			return false
+		}
+		gitDir = strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+		if gitDir == "" {
+			return false
+		}
+		gitDir = filepath.FromSlash(gitDir)
+		if !filepath.IsAbs(gitDir) {
+			gitDir = filepath.Join(wtRoot, gitDir)
+		}
+		gitDir = filepath.Clean(gitDir)
+	}
+	headRaw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return false
+	}
+	headLine := strings.TrimSpace(string(headRaw))
+	if headLine == "" || strings.HasPrefix(headLine, "ref:") {
+		return false
+	}
+	return true
 }

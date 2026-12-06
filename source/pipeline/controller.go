@@ -1166,6 +1166,7 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 
 		switch outcome.Action {
 		case OutcomeAdvance:
+			rt.wip = nil
 			nextStage := outcome.TargetStage
 			if nextStage == "" {
 				nextStage = c.pipeline.NextStage(pv.StartTask.Stage)
@@ -1185,6 +1186,7 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 				rt.lastErr = reason
 				c.startLabelMutation(num, StateBlocked, "", reason, outcome.InspectWIP, true)
 			} else {
+				rt.wip = nil
 				c.startLabelMutation(num, StateInProgress, target, outcome.Reason, false, true)
 			}
 		case OutcomeComplete:
@@ -1198,6 +1200,9 @@ func (c *Controller) handleScanDone(ev scanDoneEvent) {
 		case OutcomeNone:
 			// Confirmed with labels already aligned (e.g., APPROVE waiting for closeout,
 			// explicit state:blocked/state:error, or concurrent external push).
+			if postTask.State != StateError && postTask.State != StateBlocked {
+				rt.wip = nil
+			}
 		}
 	}
 

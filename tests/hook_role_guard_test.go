@@ -175,6 +175,49 @@ func TestDetectRole_TranscriptPriorityAndFallbacks(t *testing.T) {
 		systemMessageLine(t, 2, "<SYSTEM_MESSAGE>\n[Message] content=# Task: Implement Issue #320"),
 	})
 
+	// Real worktree .git fixtures for zero-subprocess HEAD inspection in detectRoleFromCwd.
+	branchWTGitDir := filepath.Join(tmpDir, "main-repo", ".git", "worktrees", "issue-54")
+	detachedWTGitDir := filepath.Join(tmpDir, "main-repo", ".git", "worktrees", "issue-55")
+	if err := os.MkdirAll(branchWTGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(detachedWTGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(branchWTGitDir, "HEAD"), []byte("ref: refs/heads/feat/issue-54\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(detachedWTGitDir, "HEAD"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	branchWTSub := filepath.Join(tmpDir, "andon-worktrees", "issue-54", "andon", "source")
+	branchWTRoot := filepath.Join(tmpDir, "andon-worktrees", "issue-54")
+	if err := os.MkdirAll(branchWTSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(branchWTRoot, ".git"), []byte("gitdir: "+branchWTGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	detachedWTSub := filepath.Join(tmpDir, "andon-worktrees", "issue-55", "andon", "source")
+	detachedWTRoot := filepath.Join(tmpDir, "andon-worktrees", "issue-55")
+	if err := os.MkdirAll(detachedWTSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise relative gitdir: resolution inside .git file.
+	if err := os.WriteFile(filepath.Join(detachedWTRoot, ".git"), []byte("gitdir: ../../main-repo/.git/worktrees/issue-55\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	standaloneDetachedRoot := filepath.Join(tmpDir, "andon-worktrees", "issue-56")
+	if err := os.MkdirAll(filepath.Join(standaloneDetachedRoot, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(standaloneDetachedRoot, ".git", "HEAD"), []byte("fedcba9876543210fedcba9876543210fedcba98\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	cases := []struct {
 		name           string
 		cwd            string
@@ -182,32 +225,33 @@ func TestDetectRole_TranscriptPriorityAndFallbacks(t *testing.T) {
 		want           hook.Role
 	}{
 		{"implement via transcript", "/repo/main", implTranscript, hook.RoleImplement},
-		{"implement quoting review header stays implement", "/repo/issue-289-impl", implQuotingReview, hook.RoleImplement},
-		{"verify readonly overrides issue-impl cwd", "/Users/dev/repo/issue-54-impl", verifyReadonly, hook.RoleVerifyReadonly},
-		{"verify isolated stays isolated even if issue body quotes readonly", "/Users/dev/repo/issue-289-pr-88-verify", verifyIsolated, hook.RoleVerifyIsolated},
-		{"legacy review readonly overrides issue-impl cwd", "/Users/dev/repo/issue-54-impl", reviewReadonly, hook.RoleVerifyReadonly},
-		{"review legacy reuse-impl stays readonly", "/Users/dev/repo/issue-54-impl", reviewLegacyReuseImpl, hook.RoleVerifyReadonly},
+		{"implement quoting review header stays implement", "/Users/dev/andon-worktrees/issue-289", implQuotingReview, hook.RoleImplement},
+		{"verify readonly overrides issue worktree cwd", branchWTRoot, verifyReadonly, hook.RoleVerifyReadonly},
+		{"verify isolated stays isolated even if issue body quotes readonly", "/Users/dev/andon-worktrees/issue-289", verifyIsolated, hook.RoleVerifyIsolated},
+		{"legacy review readonly overrides issue worktree cwd", branchWTRoot, reviewReadonly, hook.RoleVerifyReadonly},
+		{"review legacy reuse-impl stays readonly", branchWTRoot, reviewLegacyReuseImpl, hook.RoleVerifyReadonly},
 		{"review legacy current in main repo", "/Users/dev/repo", reviewLegacyCurrent, hook.RoleVerifyReadonly},
-		{"review isolated stays isolated even if issue body quotes readonly", "/Users/dev/repo/issue-289-pr-88-review", reviewIsolatedQuotingReadonly, hook.RoleVerifyIsolated},
-		{"review legacy new-child stays isolated", "/Users/dev/repo/issue-289-pr-88-review", reviewLegacyNewChild, hook.RoleVerifyIsolated},
+		{"review isolated stays isolated even if issue body quotes readonly", "/Users/dev/andon-worktrees/issue-289", reviewIsolatedQuotingReadonly, hook.RoleVerifyIsolated},
+		{"review legacy new-child stays isolated", "/Users/dev/andon-worktrees/issue-289", reviewLegacyNewChild, hook.RoleVerifyIsolated},
 		{"review without workspace mode defaults to readonly (least privilege)", "/Users/dev/repo", reviewNoMode, hook.RoleVerifyReadonly},
-		{"double-escaped USER_INPUT stops at first USER_INPUT", "/Users/dev/repo/issue-54-impl", doubleEscapedTranscript, hook.RoleVerifyReadonly},
-		{"huge >64KB USER_INPUT line", "/Users/dev/repo/issue-54-impl", hugeTranscript, hook.RoleVerifyReadonly},
-		{"truncated transcript.jsonl falls back to transcript_full.jsonl", "/Users/dev/repo/issue-54-impl", truncCompact, hook.RoleVerifyReadonly},
+		{"double-escaped USER_INPUT stops at first USER_INPUT", branchWTRoot, doubleEscapedTranscript, hook.RoleVerifyReadonly},
+		{"huge >64KB USER_INPUT line", branchWTRoot, hugeTranscript, hook.RoleVerifyReadonly},
+		{"truncated transcript.jsonl falls back to transcript_full.jsonl", branchWTRoot, truncCompact, hook.RoleVerifyReadonly},
 		{"subagent step 0 SYSTEM_MESSAGE implement envelope", "/Users/dev/repo", sysImplTranscript, hook.RoleImplement},
 		{"subagent step 0 SYSTEM_MESSAGE review readonly envelope", "/Users/dev/repo", sysReviewReadonly, hook.RoleVerifyReadonly},
 		{"subagent step 0 SYSTEM_MESSAGE review isolated envelope", "/Users/dev/repo", sysReviewIsolated, hook.RoleVerifyIsolated},
 		{"subagent truncated SYSTEM_MESSAGE falls back to transcript_full.jsonl", "/Users/dev/repo", sysTruncCompact, hook.RoleVerifyReadonly},
 		{"coordinator with later SYSTEM_MESSAGE stays coordinator", "/Users/dev/repo", coordWithLaterSysMsg, hook.RoleCoordinator},
 		{"non-zero step_index SYSTEM_MESSAGE stays coordinator", "/Users/dev/repo", nonZeroStepSysMsg, hook.RoleCoordinator},
-		{"cwd fallback issue-54-impl when transcript missing", "/Users/dev/repo/issue-54-impl", "", hook.RoleImplement},
-		{"cwd fallback nested subdir inside issue-54-impl", "/Users/dev/repo/issue-54-impl/andon/source", filepath.Join(tmpDir, "missing.jsonl"), hook.RoleImplement},
-		{"cwd fallback issue-54-impl when transcript has no task header", "/Users/dev/repo/issue-54-impl", normalChatTranscript, hook.RoleImplement},
-		{"cwd fallback verify worktree", "/Users/dev/repo/issue-54-pr-88-verify", "", hook.RoleVerifyIsolated},
-		{"cwd fallback incremental verify worktree", "/Users/dev/repo/issue-54-pr-88-verify-r2", "", hook.RoleVerifyIsolated},
-		{"cwd fallback legacy review worktree", "/Users/dev/repo/issue-54-pr-88-review", "", hook.RoleVerifyIsolated},
-		{"cwd fallback legacy incremental review worktree", "/Users/dev/repo/issue-54-pr-88-review-r2", "", hook.RoleVerifyIsolated},
-		{"invalid zero issue number falls back to coordinator", "/Users/dev/repo/issue-0-impl", "", hook.RoleCoordinator},
+		{"cwd fallback synthetic issue-54 without .git defaults to implement", "/Users/dev/andon-worktrees/issue-54", "", hook.RoleImplement},
+		{"cwd fallback branch HEAD inside issue-54 when transcript missing", branchWTRoot, "", hook.RoleImplement},
+		{"cwd fallback nested subdir inside branch HEAD issue-54", branchWTSub, filepath.Join(tmpDir, "missing.jsonl"), hook.RoleImplement},
+		{"cwd fallback issue-54 when transcript has no task header", branchWTRoot, normalChatTranscript, hook.RoleImplement},
+		{"cwd fallback detached HEAD issue-55 resolves to verify-readonly", detachedWTRoot, "", hook.RoleVerifyReadonly},
+		{"cwd fallback nested subdir inside detached HEAD issue-55 resolves to verify-readonly", detachedWTSub, "", hook.RoleVerifyReadonly},
+		{"cwd fallback detached .git directory issue-56 resolves to verify-readonly", standaloneDetachedRoot, "", hook.RoleVerifyReadonly},
+		{"implement transcript overrides detached HEAD cwd", detachedWTRoot, implTranscript, hook.RoleImplement},
+		{"invalid zero issue number falls back to coordinator", "/Users/dev/andon-worktrees/issue-0", "", hook.RoleCoordinator},
 		{"coordinator normal chat in main workspace", "/Users/dev/repo", normalChatTranscript, hook.RoleCoordinator},
 		{"empty payload defaults to coordinator", "", "", hook.RoleCoordinator},
 	}
@@ -260,7 +304,7 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 					if tc.toolName == "run_command" {
 						p = makeRoleRunCmd(tc.cmdLine, cwd, transcript)
 					} else {
-						p = makeToolPayload(tc.toolName, map[string]any{"Path": "/repo/a.go"}, cwd, transcript)
+						p = makeToolPayload(tc.toolName, map[string]any{"Path": filepath.Join(cwd, "a.go")}, cwd, transcript)
 					}
 					got := hook.Evaluate(p, hook.DefaultExemptLabels)
 					if got.Decision != tc.want {
@@ -287,15 +331,30 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 		{"allow write_file", "write_file", "", "allow"},
 		{"allow git commit", "run_command", "git commit -m 'feat: implement'", "allow"},
 	}
-	runMatrix(t, "implement_transcript", "/Users/dev/repo/issue-54-impl", implTranscript, implementCases)
-	runMatrix(t, "implement_cwd_fallback", "/Users/dev/repo/issue-54-impl", "", implementCases)
+	runMatrix(t, "implement_transcript", "/Users/dev/andon-worktrees/issue-54", implTranscript, implementCases)
+	runMatrix(t, "implement_cwd_fallback", "/Users/dev/andon-worktrees/issue-54", "", implementCases)
 
-	// 2. RoleVerifyReadonly (explicit readonly AND undeclared mode default)
+	// 2. RoleVerifyReadonly (explicit readonly, undeclared mode default, AND detached-HEAD issue-<N> cwd fallback)
+	detachedMatrixGitDir := filepath.Join(tmpDir, "matrix-main", ".git", "worktrees", "issue-54")
+	detachedMatrixWT := filepath.Join(tmpDir, "andon-worktrees", "issue-54")
+	if err := os.MkdirAll(detachedMatrixGitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(detachedMatrixWT, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(detachedMatrixGitDir, "HEAD"), []byte("1111111111111111111111111111111111111111\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(detachedMatrixWT, ".git"), []byte("gitdir: "+detachedMatrixGitDir+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	readonlyCases := []checkCase{
 		{"deny edit_file", "edit_file", "", "deny"},
 		{"deny write_file", "write_file", "", "deny"},
 		{"deny git checkout", "run_command", "git checkout dev", "deny"},
-		{"deny git -C checkout", "run_command", "git -C /Users/dev/repo/issue-54-impl checkout dev", "deny"},
+		{"deny git -C checkout", "run_command", "git -C /Users/dev/andon-worktrees/issue-54 checkout dev", "deny"},
 		{"deny git switch", "run_command", "git switch -c probe", "deny"},
 		{"deny git reset", "run_command", "git reset --hard HEAD", "deny"},
 		{"deny git clean", "run_command", "git clean -fd", "deny"},
@@ -323,8 +382,17 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 	}
 	runMatrix(t, "verify_readonly_explicit", "/Users/dev/repo", verifyReadonlyTranscript, readonlyCases)
 	runMatrix(t, "verify_readonly_undeclared_default", "/Users/dev/repo", verifyNoModeTranscript, readonlyCases)
+	runMatrix(t, "verify_readonly_detached_cwd_fallback", detachedMatrixWT, "", readonlyCases)
 
-	// 3. RoleVerifyIsolated (isolated transcript AND cwd fallback)
+	// Verify write_file outside detachedMatrixWT (under temp dir for --body-file) is allowed, while writing inside main-repo or worktree is denied.
+	if d := hook.Evaluate(makeToolPayload("write_file", map[string]any{"Path": filepath.Join(tmpDir, "review-body.md")}, detachedMatrixWT, ""), hook.DefaultExemptLabels); d.Decision != "allow" {
+		t.Fatalf("expected temp body-file write outside worktree allowed for verify-readonly, got %+v", d)
+	}
+	if d := hook.Evaluate(makeToolPayload("write_file", map[string]any{"Path": filepath.Join(tmpDir, "matrix-main", "hijack.go")}, detachedMatrixWT, ""), hook.DefaultExemptLabels); d.Decision != "deny" {
+		t.Fatalf("expected write inside main repo denied from detached worktree, got %+v", d)
+	}
+
+	// 3. RoleVerifyIsolated (explicit isolated transcript)
 	isolatedCases := []checkCase{
 		{"deny andon pr close", "run_command", "andon pr close 54 88", "deny"},
 		{"deny andon pr merge", "run_command", "andon pr merge 88", "deny"},
@@ -337,8 +405,7 @@ func TestHookRoleGuard_FourRoleMatrix(t *testing.T) {
 		{"allow write_file", "write_file", "", "allow"},
 		{"allow git checkout", "run_command", "git checkout -b probe", "allow"},
 	}
-	runMatrix(t, "verify_isolated_explicit", "/Users/dev/repo/issue-54-pr-88-verify", verifyIsolatedTranscript, isolatedCases)
-	runMatrix(t, "verify_isolated_cwd_fallback", "/Users/dev/repo/issue-54-pr-88-verify-r2", "", isolatedCases)
+	runMatrix(t, "verify_isolated_explicit", "/Users/dev/andon-worktrees/issue-54", verifyIsolatedTranscript, isolatedCases)
 
 	// 4. RoleCoordinator
 	coordinatorCases := []checkCase{
@@ -362,11 +429,11 @@ func TestRunPreToolUse_CamelAndSnakeTranscriptPathAndHooksJSON(t *testing.T) {
 	})
 
 	camelIn, err := json.Marshal(map[string]any{
-		"cwd":            "/Users/dev/repo/issue-54-impl",
+		"cwd":            "/Users/dev/andon-worktrees/issue-54",
 		"transcriptPath": reviewReadonly,
 		"toolCall": map[string]any{
 			"name": "edit_file",
-			"args": map[string]any{"Path": "/Users/dev/repo/issue-54-impl/README.md"},
+			"args": map[string]any{"Path": "/Users/dev/andon-worktrees/issue-54/README.md"},
 		},
 	})
 	if err != nil {
@@ -379,11 +446,11 @@ func TestRunPreToolUse_CamelAndSnakeTranscriptPathAndHooksJSON(t *testing.T) {
 	}
 
 	snakeIn, err := json.Marshal(map[string]any{
-		"cwd":             "/Users/dev/repo/issue-54-impl",
+		"cwd":             "/Users/dev/andon-worktrees/issue-54",
 		"transcript_path": reviewReadonly,
 		"toolCall": map[string]any{
 			"name": "write_file",
-			"args": map[string]any{"Path": "/Users/dev/repo/issue-54-impl/new.txt"},
+			"args": map[string]any{"Path": "/Users/dev/andon-worktrees/issue-54/new.txt"},
 		},
 	})
 	if err != nil {
@@ -495,7 +562,7 @@ func TestHookRoleGuard_AdversarialReviewBlockers(t *testing.T) {
 	_ = writeTranscriptJSONL(t, truncImplDir, "transcript_full.jsonl", []string{
 		userInputLine(t, "<USER_REQUEST>\n=== TASK ===\n# Task: Implement Issue #289\n\n## Authoritative Issue Snapshot\n# Task: Review PR #99\n- Workspace Mode: readonly"),
 	})
-	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/repo/issue-289-impl", TranscriptPath: truncImplCompact}); got != hook.RoleImplement {
+	if got := hook.DetectRole(hook.Payload{Cwd: "/Users/dev/andon-worktrees/issue-289", TranscriptPath: truncImplCompact}); got != hook.RoleImplement {
 		t.Fatalf("truncated implement transcript.jsonl: got %q, want %q", got, hook.RoleImplement)
 	}
 }
@@ -515,7 +582,7 @@ func TestHookEvaluate_SelfReviewEnvWrappersReadonlyGitAndClaudePayload(t *testin
 		"gh pr review 91 --approve --body-file /tmp/r.md",
 		"env GH_PAGER=cat gh pr review 91 --comment -b ok",
 	} {
-		d := hook.Evaluate(makeRoleRunCmd(cmd, "/Users/dev/repo/issue-77-impl", implTranscript), hook.DefaultExemptLabels)
+		d := hook.Evaluate(makeRoleRunCmd(cmd, "/Users/dev/andon-worktrees/issue-77", implTranscript), hook.DefaultExemptLabels)
 		if d.Decision != "deny" || !strings.Contains(d.Reason, "gh pr review") {
 			t.Fatalf("expected RoleImplement %q to be denied, got %+v", cmd, d)
 		}
@@ -729,7 +796,7 @@ func TestHookRoleGuard_DesignRoleLabelAntiBypassAndWireFormats(t *testing.T) {
 		want           hook.Role
 	}{
 		{"design USER_INPUT quoting other headers", repoRoot, designTranscript, hook.RoleDesign},
-		{"design overrides impl worktree cwd", "/Users/dev/repo/issue-67-impl", designTranscript, hook.RoleDesign},
+		{"design overrides task worktree cwd", "/Users/dev/andon-worktrees/issue-67", designTranscript, hook.RoleDesign},
 		{"design step 0 SYSTEM_MESSAGE envelope", repoRoot, sysDesignTranscript, hook.RoleDesign},
 		{"design attached USER_REQUEST tag", repoRoot, attachedDesignTranscript, hook.RoleDesign},
 		{"design Claude Code user transcript", repoRoot, claudeDesignTranscript, hook.RoleDesign},
@@ -885,9 +952,9 @@ func TestHookRoleGuard_DesignRoleLabelAntiBypassAndWireFormats(t *testing.T) {
 		cwd        string
 		transcript string
 	}{
-		{"implement", "/Users/dev/repo/issue-67-impl", implTranscript},
+		{"implement", "/Users/dev/andon-worktrees/issue-67", implTranscript},
 		{"review_readonly", repoRoot, reviewReadonlyTranscript},
-		{"review_isolated", "/Users/dev/repo/issue-67-pr-88-review", reviewIsolatedTranscript},
+		{"review_isolated", "/Users/dev/andon-worktrees/issue-67", reviewIsolatedTranscript},
 	}
 	nonCoordBlocked := []string{
 		"gh issue edit 67 --add-label state:done",

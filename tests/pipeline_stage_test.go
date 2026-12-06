@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/AwayerCode/Andon/source/hook"
 	"github.com/AwayerCode/Andon/source/pipeline"
 	"github.com/AwayerCode/Andon/source/shared"
 )
@@ -487,9 +488,9 @@ func TestPipelineStage_WorktreeAndCleanupRealGit(t *testing.T) {
 
 	// Use a unique issue number based on PID/time to avoid colliding with real /tmp worktrees.
 	issueNum := 900000 + (os.Getpid() % 50000)
-	wtPath := pipeline.ImplWorktreePath(issueNum)
+	wtPath := pipeline.TaskWorktreePath(issueNum)
 	defer func() {
-		pipeline.RemoveWorktreeForBranch(ctx, repo, "feat/issue-"+strings.TrimSpace(jsonInt(issueNum)))
+		pipeline.RemoveTaskWorktree(ctx, repo, issueNum, "feat/issue-"+strings.TrimSpace(jsonInt(issueNum)))
 		_ = os.RemoveAll(wtPath)
 	}()
 
@@ -611,4 +612,322 @@ func TestPipelineStage_RealProcessManualShutdownUnder3s(t *testing.T) {
 	if elapsed > 2*time.Second {
 		t.Fatalf("manual process-group shutdown took %s, expected <= 2s (bound 400ms)", elapsed)
 	}
+}
+
+func TestPipelineStage_SingleTaskWorktreeReuseLifecycle(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	originDir := filepath.Join(tmp, "origin.git")
+	mainRepo := filepath.Join(tmp, "repo")
+	peerRepo := filepath.Join(tmp, "peer")
+	wtTmp := filepath.Join(tmp, "wt-tmp")
+	if err := os.MkdirAll(wtTmp, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", wtTmp)
+	t.Setenv("TMP", wtTmp)
+	t.Setenv("TEMP", wtTmp)
+	emptyGlobalIgnore := filepath.Join(tmp, "empty-ignore")
+	if err := os.WriteFile(emptyGlobalIgnore, []byte(""), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GIT_CONFIG_GLOBAL", emptyGlobalIgnore)
+	t.Setenv("XDG_CONFIG_HOME", tmp)
+
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		if dir != "" {
+			cmd.Dir = dir
+		}
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Andon Test",
+			"GIT_AUTHOR_EMAIL=andon@example.com",
+			"GIT_COMMITTER_NAME=Andon Test",
+			"GIT_COMMITTER_EMAIL=andon@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v (dir=%q) failed: %v\n%s", args, dir, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit("", "init", "--bare", originDir)
+	runGit("", "clone", originDir, mainRepo)
+	runGit(mainRepo, "checkout", "-b", "dev")
+	if err := os.WriteFile(filepath.Join(mainRepo, ".gitignore"), []byte(".agents/hooks.json\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "README.md"), []byte("base\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(mainRepo, ".agents", "skills", "andon-verify"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, ".agents", "skills", "andon-verify", "SKILL.md"), []byte("---\nname: andon-verify\n---\n# Verify\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mainRepo, "andon.yaml"), []byte("branches:\n  dev: dev\n  prod: main\nissue:\n  contract:\n    scope: [source/a]\npr:\n  targetBranch: dev\n  contract:\n    issue: \"#1\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(mainRepo, "add", ".gitignore", "README.md", ".agents/skills/andon-verify/SKILL.md", "andon.yaml")
+	runGit(mainRepo, "commit", "-m", "initial")
+	runGit(mainRepo, "push", "-u", "origin", "dev")
+	runGit(originDir, "symbolic-ref", "HEAD", "refs/heads/dev")
+
+	// Gitignored PreToolUse hook config in mainRepo.
+	hooksV1 := `{"hooks":{"PreToolUse":[{"command":"andon hook pre-tool-use"}]}}`
+	if err := os.WriteFile(filepath.Join(mainRepo, ".agents", "hooks.json"), []byte(hooksV1), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := shared.LoadConfigFromFile(mainRepo, filepath.Join(mainRepo, "andon.yaml"))
+	if err != nil {
+		t.Fatalf("LoadConfigFromFile failed: %v", err)
+	}
+
+	assertMainRepoUntouched := func() {
+		t.Helper()
+		if cur := runGit(mainRepo, "branch", "--show-current"); cur != "dev" {
+			t.Fatalf("main repo branch mutated: got %q, want dev", cur)
+		}
+		if st := runGit(mainRepo, "status", "--porcelain"); st != "" {
+			t.Fatalf("main repo working tree mutated:\n%s", st)
+		}
+	}
+
+	// 1. Implement creates <tmp>/andon-worktrees/issue-116 on feat/issue-116.
+	wantWT := pipeline.TaskWorktreePath(116)
+	if filepath.Base(wantWT) != "issue-116" {
+		t.Fatalf("TaskWorktreePath(116) = %q, expected basename issue-116", wantWT)
+	}
+	implWT, err := pipeline.PrepareImplementWorktree(ctx, cfg, 116, &pipeline.LogBuffer{})
+	if err != nil {
+		t.Fatalf("PrepareImplementWorktree failed: %v", err)
+	}
+	if implWT != wantWT {
+		t.Fatalf("implWT = %q, want %q", implWT, wantWT)
+	}
+	assertMainRepoUntouched()
+
+	// CWD hook detection on branch HEAD resolves to RoleImplement.
+	if role := hook.DetectRole(hook.Payload{Cwd: implWT}); role != hook.RoleImplement {
+		t.Fatalf("DetectRole(branch HEAD) = %q, want %q", role, hook.RoleImplement)
+	}
+
+	// Commit v1 on feat/issue-116, push to origin, then dirty tracked + staged + untracked leftovers.
+	if err := os.WriteFile(filepath.Join(implWT, "feature.go"), []byte("package f // v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(implWT, "add", "feature.go")
+	runGit(implWT, "commit", "-m", "feat: v1")
+	shaV1 := runGit(implWT, "rev-parse", "HEAD")
+	runGit(implWT, "push", "-u", "origin", "feat/issue-116")
+
+	if err := os.WriteFile(filepath.Join(implWT, "README.md"), []byte("dirty tracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(implWT, "staged_leftover.go"), []byte("package s\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(implWT, "add", "staged_leftover.go")
+	if err := os.MkdirAll(filepath.Join(implWT, "untracked_dir"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(implWT, "untracked_dir", "scratch.txt"), []byte("scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Update mainRepo hook config to hooksV2 and verify PrepareVerifyWorktree propagates it while force-resetting dirty leftovers.
+	hooksV2 := `{"hooks":{"PreToolUse":[{"command":"andon hook pre-tool-use --v2"}]}}`
+	if err := os.WriteFile(filepath.Join(mainRepo, ".agents", "hooks.json"), []byte(hooksV2), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Verify reuses <tmp>/andon-worktrees/issue-116, detaches HEAD at shaV1, cleans dirty tracked/staged/untracked files, and syncs hooks.
+	verifyWT, err := pipeline.PrepareVerifyWorktree(ctx, cfg, pipeline.Task{
+		IssueNumber: 116,
+		PRNumber:    200,
+		PRHeadRef:   "feat/issue-116",
+		PRHeadOID:   shaV1,
+	}, &pipeline.LogBuffer{})
+	if err != nil {
+		t.Fatalf("PrepareVerifyWorktree failed: %v", err)
+	}
+	if verifyWT != wantWT {
+		t.Fatalf("verifyWT = %q, want %q", verifyWT, wantWT)
+	}
+	if gotHEAD := runGit(verifyWT, "rev-parse", "HEAD"); gotHEAD != shaV1 {
+		t.Fatalf("verify HEAD = %q, want %q", gotHEAD, shaV1)
+	}
+	if curBranch := runGit(verifyWT, "branch", "--show-current"); curBranch != "" {
+		t.Fatalf("expected detached HEAD in verify worktree, got branch %q", curBranch)
+	}
+	if st := runGit(verifyWT, "status", "--porcelain"); st != "" {
+		t.Fatalf("expected completely clean verify worktree after force-sync, got:\n%s", st)
+	}
+	if _, err := os.Stat(filepath.Join(verifyWT, "staged_leftover.go")); !os.IsNotExist(err) {
+		t.Fatalf("expected staged leftover removed, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(verifyWT, "untracked_dir")); !os.IsNotExist(err) {
+		t.Fatalf("expected untracked dir removed, stat err=%v", err)
+	}
+	gotHooks, err := os.ReadFile(filepath.Join(verifyWT, ".agents", "hooks.json"))
+	if err != nil || string(gotHooks) != hooksV2 {
+		t.Fatalf("expected updated .agents/hooks.json in verify worktree, got %q (err=%v)", string(gotHooks), err)
+	}
+	assertMainRepoUntouched()
+
+	// Zero-subprocess CWD hook detection on detached HEAD resolves to RoleVerifyReadonly!
+	if role := hook.DetectRole(hook.Payload{Cwd: verifyWT}); role != hook.RoleVerifyReadonly {
+		t.Fatalf("DetectRole(detached HEAD) = %q, want %q", role, hook.RoleVerifyReadonly)
+	}
+
+	// Ensure only 1 directory exists under WorktreesBaseDir().
+	entries, err := os.ReadDir(pipeline.WorktreesBaseDir())
+	if err != nil || len(entries) != 1 || entries[0].Name() != "issue-116" {
+		t.Fatalf("expected single issue-116 worktree dir, got %v (err=%v)", entries, err)
+	}
+
+	// 3. Rework (Verify -> Implement) switches the SAME <tmp>/andon-worktrees/issue-116 from detached HEAD back onto feat/issue-116!
+	// Push v2 from an external peer clone first so PrepareReworkWorktree also exercises fetch + fast-forward from detached HEAD.
+	runGit("", "clone", "-b", "feat/issue-116", originDir, peerRepo)
+	if err := os.WriteFile(filepath.Join(peerRepo, "feature.go"), []byte("package f // v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(peerRepo, "add", "feature.go")
+	runGit(peerRepo, "commit", "-m", "feat: v2 from peer")
+	shaV2 := runGit(peerRepo, "rev-parse", "HEAD")
+	runGit(peerRepo, "push", "origin", "feat/issue-116")
+
+	reworkWT, err := pipeline.PrepareReworkWorktree(ctx, cfg, pipeline.Task{
+		IssueNumber: 116,
+		PRNumber:    200,
+		PRHeadRef:   "feat/issue-116",
+		PRHeadOID:   shaV2,
+	}, &pipeline.LogBuffer{})
+	if err != nil {
+		t.Fatalf("PrepareReworkWorktree from detached HEAD failed: %v", err)
+	}
+	if reworkWT != wantWT {
+		t.Fatalf("reworkWT = %q, want %q", reworkWT, wantWT)
+	}
+	if curBranch := runGit(reworkWT, "branch", "--show-current"); curBranch != "feat/issue-116" {
+		t.Fatalf("expected rework worktree switched onto feat/issue-116, got %q", curBranch)
+	}
+	if gotHEAD := runGit(reworkWT, "rev-parse", "HEAD"); gotHEAD != shaV2 {
+		t.Fatalf("expected rework worktree fast-forwarded to %s, got %s", shaV2, gotHEAD)
+	}
+	if role := hook.DetectRole(hook.Payload{Cwd: reworkWT}); role != hook.RoleImplement {
+		t.Fatalf("DetectRole(rework branch HEAD) = %q, want %q", role, hook.RoleImplement)
+	}
+
+	// Push v3 from peerRepo (not yet fetched in mainRepo) so second Verify exercises remote fetch of missing PRHeadOID,
+	// AND test VerifyStage.Execute(WorkVerifyReview) launching the agent inside <tmp>/andon-worktrees/issue-116!
+	if err := os.WriteFile(filepath.Join(peerRepo, "feature.go"), []byte("package f // v3\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(peerRepo, "add", "feature.go")
+	runGit(peerRepo, "commit", "-m", "feat: v3 from peer")
+	shaV3 := runGit(peerRepo, "rev-parse", "HEAD")
+	runGit(peerRepo, "push", "origin", "feat/issue-116")
+
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ghStub := filepath.Join(binDir, "gh")
+	ghScript := "#!/bin/sh\nif [ \"$1\" = \"issue\" ]; then\n  printf '%s\\n' '{\"number\":116,\"title\":\"Test\",\"body\":\"```yaml\\nscope: [source/a]\\n```\",\"url\":\"https://example.com/issues/116\",\"state\":\"OPEN\",\"labels\":[{\"name\":\"state:in-progress\"},{\"name\":\"stage:verify\"}]}'\n  exit 0\nfi\nif [ \"$1\" = \"pr\" ]; then\n  printf '%s\\n' '{\"number\":200,\"title\":\"PR\",\"body\":\"```yaml\\nissue: \\\"#116\\\"\\n```\",\"url\":\"https://example.com/pull/200\",\"state\":\"OPEN\",\"isDraft\":false,\"headRefName\":\"feat/issue-116\",\"headRefOid\":\"" + shaV3 + "\",\"baseRefName\":\"dev\",\"reviews\":[],\"comments\":[],\"statusCheckRollup\":[]}'\n  exit 0\nfi\nexit 1\n"
+	if err := os.WriteFile(ghStub, []byte(ghScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agentOutFile := filepath.Join(tmp, "verify-agent-cwd.txt")
+	agentStub := filepath.Join(binDir, "verify-spy-agent")
+	agentScript := "#!/bin/sh\nprintf '%s|%s\\n' \"$(pwd -P)\" \"$(git rev-parse HEAD)\" > " + strconvQuote(agentOutFile) + "\n"
+	if err := os.WriteFile(agentStub, []byte(agentScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	execLogs := &pipeline.LogBuffer{}
+	if err := pipeline.ExecuteTask(ctx, cfg, pipeline.AgentSpec{Name: "verify-spy-agent"}, pipeline.Task{
+		IssueNumber: 116,
+		PRNumber:    200,
+		PRHeadRef:   "feat/issue-116",
+		PRHeadOID:   shaV3,
+		Stage:       pipeline.StageVerify,
+		WorkKind:    pipeline.WorkVerifyReview,
+	}, false, execLogs); err != nil {
+		t.Fatalf("VerifyStage.Execute(WorkVerifyReview) failed: %v (logs=%v)", err, execLogs.Lines())
+	}
+	agentRecordedBytes, err := os.ReadFile(agentOutFile)
+	if err != nil {
+		t.Fatalf("expected verify agent output file: %v", err)
+	}
+	wantCanonWT, _ := filepath.EvalSymlinks(wantWT)
+	parts := strings.Split(strings.TrimSpace(string(agentRecordedBytes)), "|")
+	if len(parts) != 2 || parts[0] != wantCanonWT || parts[1] != shaV3 {
+		t.Fatalf("VerifyStage.Execute ran in %v, want cwd=%q head=%q", parts, wantCanonWT, shaV3)
+	}
+	assertMainRepoUntouched()
+
+	// Also verify PrepareImplementWorktree switches cleanly from detached HEAD onto feat/issue-116 (and rejects dirty detached HEAD).
+	if err := os.WriteFile(filepath.Join(wantWT, "dirty.txt"), []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pipeline.PrepareImplementWorktree(ctx, cfg, 116, nil); err == nil {
+		t.Fatal("expected PrepareImplementWorktree to reject dirty detached HEAD")
+	}
+	_ = os.Remove(filepath.Join(wantWT, "dirty.txt"))
+	if _, err := pipeline.PrepareImplementWorktree(ctx, cfg, 116, nil); err != nil {
+		t.Fatalf("expected PrepareImplementWorktree to switch clean detached HEAD onto feat/issue-116: %v", err)
+	}
+	if curBranch := runGit(wantWT, "branch", "--show-current"); curBranch != "feat/issue-116" {
+		t.Fatalf("expected feat/issue-116 after PrepareImplementWorktree switch, got %q", curBranch)
+	}
+
+	// Switch back to Verify detached HEAD, then verify RemoveTaskWorktree cleans up detached <tmp>/andon-worktrees/issue-116!
+	if _, err := pipeline.PrepareVerifyWorktree(ctx, cfg, pipeline.Task{
+		IssueNumber: 116,
+		PRNumber:    200,
+		PRHeadRef:   "feat/issue-116",
+		PRHeadOID:   shaV3,
+	}, nil); err != nil {
+		t.Fatalf("PrepareVerifyWorktree failed: %v", err)
+	}
+	pipeline.RemoveTaskWorktree(ctx, mainRepo, 116, "feat/issue-116")
+	if _, err := os.Stat(wantWT); !os.IsNotExist(err) {
+		t.Fatalf("expected closeout RemoveTaskWorktree to remove detached worktree %s", wantWT)
+	}
+
+	// 4. Semi-auto PR: PrepareVerifyWorktree initializes <tmp>/andon-worktrees/issue-117 detached when absent,
+	// and PlanClear + ExecuteClear remove it even when HEAD is detached!
+	semiWT, err := pipeline.PrepareVerifyWorktree(ctx, cfg, pipeline.Task{
+		IssueNumber: 117,
+		PRNumber:    201,
+		PRHeadRef:   "feat/issue-116",
+		PRHeadOID:   shaV3,
+	}, nil)
+	if err != nil {
+		t.Fatalf("semi-auto PrepareVerifyWorktree failed: %v", err)
+	}
+	if semiWT != pipeline.TaskWorktreePath(117) {
+		t.Fatalf("semiWT = %q, want %q", semiWT, pipeline.TaskWorktreePath(117))
+	}
+	if _, err := os.Stat(filepath.Join(semiWT, ".agents", "hooks.json")); err != nil {
+		t.Fatalf("expected .agents/hooks.json propagated in semi-auto verify worktree: %v", err)
+	}
+	plan := pipeline.PlanClear(ctx, cfg, map[string]bool{"feat/issue-116": true})
+	if len(plan.Worktrees) != 1 {
+		t.Fatalf("expected 1 detached semi-auto worktree in PlanClear, got %+v", plan.Worktrees)
+	}
+	clearRes := pipeline.ExecuteClear(ctx, mainRepo, plan)
+	if clearRes.RemovedWorktrees != 1 {
+		t.Fatalf("expected ExecuteClear to remove detached worktree, got %+v", clearRes)
+	}
+	if _, err := os.Stat(semiWT); !os.IsNotExist(err) {
+		t.Fatalf("expected detached semi-auto worktree %s removed by ExecuteClear", semiWT)
+	}
+	assertMainRepoUntouched()
 }
