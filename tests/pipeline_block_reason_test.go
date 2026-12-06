@@ -273,6 +273,9 @@ func (blockWIPTestStage) Verify(pipeline.StageVerifyInput) pipeline.StageOutcome
 }
 
 func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
+	// Ensure offline controller tests never depend on host agent CLIs (agy/claude/codex) on PATH.
+	t.Setenv("PATH", t.TempDir())
+
 	sim := newSimGitHub()
 	// Issue 10: consistency gate block (stage:design already has valid YAML contract).
 	sim.addIssue(10, "Already contracted design", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageDesign)
@@ -334,6 +337,7 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 		Config:        sim.cfg,
 		Pipeline:      pipe,
+		Agent:         pipeline.AgentSpec{Name: "sim-agent"},
 		MaxParallel:   2,
 		Interval:      50 * time.Millisecond,
 		ScanFn:        scanFn,
@@ -434,6 +438,7 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 	sim.setIssueLabelsDirect(10, github.LabelStateReady, github.LabelStageImplement)
 	ctrlRestarted := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 		Config:         sim.cfg,
+		Agent:          pipeline.AgentSpec{Name: "sim-agent"},
 		MaxParallel:    1,
 		Interval:       50 * time.Millisecond,
 		ScanFn:         scanFn,
@@ -455,9 +460,27 @@ func TestBlockReason_ControllerPostsCommentWIPAndDeduplicates(t *testing.T) {
 	if countAfterRestart != 3 {
 		t.Fatalf("expected restarted controller to avoid duplicate block comment (count=3), got %d", countAfterRestart)
 	}
+
+	// Verify UnblockIssue clears stale BlockReason during transition and preserves comment
+	// deduplication if re-blocked with the same reason vs posting on a new reason.
+	if err := ctrlRestarted.UnblockIssue(context.Background(), 10); err != nil {
+		t.Fatalf("UnblockIssue(10) failed: %v", err)
+	}
+	waitPipelineUntil(t, 2*time.Second, "restarted controller re-blocks #10 after UnblockIssue without duplicate comment", func() bool {
+		return slices.Contains(sim.getIssueLabels(10), github.LabelStateBlocked)
+	})
+	time.Sleep(40 * time.Millisecond)
+	mu.Lock()
+	countAfterUnblockSameReason := len(comments)
+	mu.Unlock()
+	if countAfterUnblockSameReason != 3 {
+		t.Fatalf("expected duplicate block comment to be skipped after UnblockIssue (count=3), got %d", countAfterUnblockSameReason)
+	}
 }
 
 func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+
 	t.Run("comment_failure_does_not_prevent_state_blocked", func(t *testing.T) {
 		sim := newSimGitHub()
 		sim.addIssue(20, "Contracted design", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageDesign)
@@ -465,6 +488,7 @@ func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
 		var commentAttempts atomic.Int32
 		ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 			Config:        sim.cfg,
+			Agent:         pipeline.AgentSpec{Name: "sim-agent"},
 			MaxParallel:   1,
 			Interval:      50 * time.Millisecond,
 			ScanFn:        sim.scanFn(),
@@ -515,6 +539,7 @@ func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
 		sim.addIssue(21, "Blocked with mock mutator", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageDesign)
 		ctrlMock := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 			Config:        sim.cfg,
+			Agent:         pipeline.AgentSpec{Name: "sim-agent"},
 			MaxParallel:   1,
 			Interval:      50 * time.Millisecond,
 			ScanFn:        sim.scanFn(),
@@ -537,6 +562,7 @@ func TestBlockReason_CommentFailureIsolatedAndDefaultsRespected(t *testing.T) {
 		sim2.addIssue(22, "Blocked with default mutator", testIssueContractBody("source/a"), github.LabelStateReady, github.LabelStageDesign)
 		ctrlDefault := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 			Config:        sim2.cfg,
+			Agent:         pipeline.AgentSpec{Name: "sim-agent"},
 			MaxParallel:   1,
 			Interval:      50 * time.Millisecond,
 			ScanFn:        sim2.scanFn(),
@@ -563,6 +589,7 @@ func TestSnapshot_EphemeralConcurrencyMetadata(t *testing.T) {
 
 	ctrl := pipeline.NewController(context.Background(), pipeline.ControllerOptions{
 		Config:        sim.cfg,
+		Agent:         pipeline.AgentSpec{Name: "sim-agent"},
 		MaxParallel:   2,
 		Interval:      50 * time.Millisecond,
 		ScanFn:        sim.scanFn(),
