@@ -2227,14 +2227,20 @@ func TestPipelineController_UnblockIssue(t *testing.T) {
 			ScanFn:            scanFn,
 			LabelMutator:      sim.mutator(),
 			CheckBranchFn:     simOnDevCheck,
-			ExecFn: func(_ context.Context, _ *shared.Config, _ pipeline.AgentSpec, tk pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
-				if tk.WorkKind != pipeline.WorkImplementInitial {
+			ExecFn: func(ctx context.Context, _ *shared.Config, _ pipeline.AgentSpec, tk pipeline.Task, _ bool, _ *pipeline.LogBuffer) error {
+				switch tk.WorkKind {
+				case pipeline.WorkImplementInitial:
+					sim.createPR(tk.IssueNumber, "sha-u3", false, pendingCIChecks())
+					execDone.Store(true)
+					return nil
+				case pipeline.WorkVerifyReview:
+					// Parallel verify review runs while CI is pending; hold until ctrl.Close()
+					// so #603 remains in (state:in-progress, stage:verify).
+					<-ctx.Done()
+					return ctx.Err()
+				default:
 					return fmt.Errorf("unexpected workKind %q", tk.WorkKind)
 				}
-				// Pending CI keeps stage:verify in SchedulerWaiting once advanced.
-				sim.createPR(tk.IssueNumber, "sha-u3", false, pendingCIChecks())
-				execDone.Store(true)
-				return nil
 			},
 		})
 		defer ctrl.Close()
