@@ -1,0 +1,4 @@
+interface:
+  display_name: "直白表达与写作"
+  short_description: "站在用户立场思考，直奔本质，用大白话表达，排除铺垫、防御性废话与黑话。"
+  default_prompt: "使用 $write-clearly 站在我的认知立场内部思考；所有回复与写作均直奔本质、用平实直白的自然语言表达，排除铺垫、防御性废话、举例凑篇幅与黑话。"

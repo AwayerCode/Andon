@@ -7,12 +7,15 @@
 ## 1. 关系
 
 ```text
-Pipeline (1) ──编排──▶ (1..*) Stage 定义（默认：Design → Implement ⇄ Verify → Done）
-Pipeline (1) ──管控──▶ (0..*) Task
-                               ├── 依赖 (0..*) Task（depends_on，无依赖则完全独立）
-                               ├── 绑定 (1)    Issue（任务内容与状态 · 唯一权威）
-                               ├── 绑定 (0..1) PR（交付产物）
-                               └── 处于 (1)    Stage（含该 Stage 自身状态）
+Pipeline（产线）
+ ├── 阶段链：按顺序串联多个 Stage（默认：Design → Implement → Verify）
+ └── 任务集：管理多个独立的 Task
+
+Task（任务）
+ ├── 唯一对应 1 个 Issue（记录任务内容与状态）
+ ├── 最多关联 1 个 PR（记录交付产物）
+ ├── 可选依赖其他前置 Task（前置全部完成后才可执行）
+ └── 未完成时处于 1 个 Stage，完成后（Done）不再处于任何 Stage
 ```
 
 ---
@@ -21,45 +24,43 @@ Pipeline (1) ──管控──▶ (0..*) Task
 
 ### `Pipeline`（产线）
 - **属性**
-  - `state`: `Off`（停止：立即中止全部运行中 Stage 并保留现场） | `Pause`（暂停：不派发新任务，允许运行中 Stage 完成） | `On`（运行）
-  - `stages`: 有序可插拔的阶段链（默认 `Design → Implement → Verify → Done`）
+  - `state`: `Off`（停止：立即中止全部运行中 `Stage` 回退为 `Pending` 并保留现场） | `Pause`（暂停：不派发新任务，允许运行中 `Stage` 完成） | `On`（运行）
+  - `stages`: 有序可插拔的阶段链（默认 `Design → Implement → Verify`）
 - **行为**
   - 启动（`On`）、暂停（`Pause`）、停止（`Off`）、按并发度调度可执行 `Task`
 
 ### `Task`（任务）
 - **属性**
   - `state`: `Ready`（未开始） | `InProgress`（进行中） | `Done`（已完成）
-  - `stage`: 当前所处的 `Stage`（及其状态）
-  - `depends_on`: 前置依赖的 `Task`（`0..*`）
-  - `issue`: 绑定的 `Issue`（`1`）
-  - `pr`: 绑定的 `PR`（`0..1`）
+  - `stage`: 当前所处的 `Stage` 及其状态（`Done` 时为空）
+  - `depends_on`: 可选的前置依赖 `Task` 列表
+  - `issue`: 唯一对应的 `Issue`
+  - `pr`: 关联的 `PR`（未创建时为空，最多 1 个）
 - **行为**
   - 推进阶段、打回、完成
 
 ### `Stage`（阶段）
-每个 `Stage` 只记录可停留的状态；执行出错、超时、需求缺信息或超最大返工轮次等异常统一置为 **`Error`**（原地暂停、保留现场并写明原因，等待人工处理后恢复）。
-
-- **`Design`**（按格式要求完善 `Issue`）
-  - 状态：`Pending` | `Running` | `Error`
-  - 流转：完成 → 推进 `Implement`
-- **`Implement`**（根据 `Issue` 产出或修改 `PR`）
-  - 状态：`Pending` | `Running` | `Error`
-  - 流转：完成 → 推进 `Verify`
-- **`Verify`**（对照 `Issue` 验收 `PR` 并收口）
-  - 状态：`Pending` | `Running` | `WaitCI` | `Error`
-  - 流转：CI 与审查均通过 → 合并关单进入 `Done`；不通过 → 打回 `Implement`
-- **`Done`**（终态）
-  - 已完成交付收口，无子状态
+- **通用状态**（所有阶段共享同一套可停留状态，完成后立即驱动 `Task` 流转）
+  - `Pending`：就绪待派发
+  - `Waiting`：等待外部条件（前置 `depends_on` 未完成、CI 运行中、待人工确认合入等）
+  - `Running`：正在执行
+  - `Error`：异常停机（执行出错、超时、需求缺信息、超最大返工轮次、循环依赖、前置作废或状态与 `Issue`/`PR` 事实不符；原地暂停保现场并写明原因）
+- **通用行为**
+  - 执行、等待（`Waiting`）、异常停机（`Error`）、人工恢复（`Error → Pending`）
+- **默认阶段链**
+  - **`Design`**（按格式要求完善 `Issue`）：完成 → 推进 `Implement`
+  - **`Implement`**（根据 `Issue` 产出或修改 `PR`）：完成 → 推进 `Verify`
+  - **`Verify`**（对照 `Issue` 验收 `PR` 并合并关单）：CI 与审查均通过且无冲突 → 合并关单，`Task` 进入 `Done`；CI 失败、审查不通过或代码冲突 → 打回 `Implement`
 
 ---
 
 ## 3. 核心约束
 
-1. **`Issue` 唯一权威（双标签）**：任务内容、前置依赖、`Task` 状态与当前 `Stage` 状态均记录在 `Issue` 上，严格以此为准。
+1. **`Issue` 唯一权威**：任务内容、前置依赖、`Task` 状态与所处 `Stage` 状态均以 `Issue` 为唯一权威；状态与 `Issue` / `PR` 事实不符直接置 `Error`。
 2. **三层状态联动**：
-   - `Pipeline`: `Off` / `Pause` / `On`（`Off` 立即停止所有运行中 `Stage` 并保现场）
-   - `Task`: `Ready` / `InProgress` / `Done`（首次执行进入 `InProgress`，最终阶段通过进入 `Done`）
-   - `Stage`: 仅记录本阶段可停留的状态，完成后驱动 `Task` 推进或打回
-3. **异常原地暂停、互不影响**：任意阶段遇到异常置 `Stage = Error`，原地暂停保现场，不打回上一阶段，不影响其他 `Task` 与 `Pipeline`；仅验收不通过时由 `Verify` 打回 `Implement`。
-4. **任务独立与依赖等待**：不同 `Task` 默认独立并行；仅显式 `depends_on` 作为调度前置条件（前置未 `Done` 自动等待，全部 `Done` 自动放行）。
+   - `Pipeline`: `Off` / `Pause` / `On`（`Off` 立即中止所有 `Running` 阶段回退为 `Pending` 并保现场）
+   - `Task`: `Ready` / `InProgress` / `Done`（首次执行进入 `InProgress`，最终阶段通过后退出阶段链并进入 `Done`）
+   - `Stage`: 统一维护 `Pending` / `Waiting` / `Running` / `Error`，完成后驱动 `Task` 推进、打回或完成
+3. **异常原地暂停与人工恢复**：任意阶段遇异常置 `Stage = Error`，原地暂停保现场，不打回上一阶段，不影响其他 `Task` 与 `Pipeline`，仅在人工处理后恢复为 `Pending`；仅验收未通过（CI 失败、审查不通过或代码冲突）时由 `Verify` 打回 `Implement`。
+4. **任务独立与依赖等待**：不同 `Task` 默认独立并行；仅显式 `depends_on` 作为调度前置条件（前置未 `Done` 自动进入 `Waiting`，全部 `Done` 自动放行；存在循环依赖或前置作废时直接置 `Error`）。
 5. **单一产物**：正常流转下，一个 `Task` 最多绑定 1 个 `PR`。
