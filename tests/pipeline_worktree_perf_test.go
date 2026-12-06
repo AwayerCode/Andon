@@ -221,12 +221,58 @@ func TestPipelineWorktreePerf_InProcessCoWAndBatchedProbes(t *testing.T) {
 		t.Fatalf("expected exactly 1 batched `git check-ignore` call, got %d", got)
 	}
 	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
-		if got := countSubcommands(freshCmds, "cp", ""); got != 1 {
-			t.Fatalf("expected 1 in-process `cp` CoW call, got %d", got)
+		var cpCmds []recordedCmd
+		for _, c := range freshCmds {
+			if c.name == "cp" {
+				cpCmds = append(cpCmds, c)
+			}
 		}
-		clonedData, readErr := os.ReadFile(filepath.Join(wtPath, "web", "node_modules", "pkg", "dep.js"))
-		if readErr != nil || string(clonedData) != "module.exports = 1;\n" {
-			t.Fatalf("expected CoW cloned dep.js in worktree, got %q (err=%v)", string(clonedData), readErr)
+		if len(cpCmds) != 1 {
+			t.Fatalf("expected 1 in-process `cp` CoW call, got %d (%+v)", len(cpCmds), cpCmds)
+		}
+		wantFlagPrefix := "-Rc"
+		if runtime.GOOS == "linux" {
+			wantFlagPrefix = "-a --reflink=always"
+		}
+		if gotArgs := strings.Join(cpCmds[0].args, " "); !strings.HasPrefix(gotArgs, wantFlagPrefix+" ") {
+			t.Fatalf("unexpected CoW cp args %q, want prefix %q", gotArgs, wantFlagPrefix)
+		}
+		depPath := filepath.Join(wtPath, "web", "node_modules", "pkg", "dep.js")
+		if clonedData, readErr := os.ReadFile(depPath); readErr == nil {
+			if string(clonedData) != "module.exports = 1;\n" {
+				t.Fatalf("expected CoW cloned dep.js in worktree, got %q", string(clonedData))
+			}
+		} else {
+			// Host filesystem (e.g., ext4/tmpfs/overlayfs on Linux CI) does not support reflink:
+			// verify strict no-fallback + temp cleanup invariant, then materialize dir for warm-reuse check.
+			if !os.IsNotExist(readErr) {
+				t.Fatalf("unexpected error reading %s: %v", depPath, readErr)
+			}
+			if _, stErr := os.Lstat(filepath.Join(wtPath, "web", "node_modules")); !os.IsNotExist(stErr) {
+				t.Fatalf("CoW failure must not fall back to copy or symlink, stat err=%v", stErr)
+			}
+			webEntries, rdErr := os.ReadDir(filepath.Join(wtPath, "web"))
+			if rdErr != nil {
+				t.Fatal(rdErr)
+			}
+			for _, e := range webEntries {
+				if strings.Contains(e.Name(), ".andon-tmp.") {
+					t.Fatalf("expected staging temp dir cleaned up after CoW failure, found %q", e.Name())
+				}
+			}
+			foundCoWWarn := false
+			for _, line := range logs.Lines() {
+				if strings.Contains(line, "[worktree][warn] CoW clone of web/node_modules failed; skipped") {
+					foundCoWWarn = true
+					break
+				}
+			}
+			if !foundCoWWarn {
+				t.Fatalf("expected CoW failure warning in logs, got: %v", logs.Lines())
+			}
+			if err := os.MkdirAll(filepath.Join(wtPath, "web", "node_modules"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 
@@ -476,28 +522,213 @@ func TestSharedCoW_AtomicCleanupAndNoFallback(t *testing.T) {
 	}
 }
 
+// Regression test covering PrepareImplementWorktree's in-process CoW path on both
+// non-reflink filesystems (e.g. Linux ext4/overlayfs CI runners) and CoW-capable filesystems.
+func TestPipelineWorktreePerf_InProcessCoWUnsupportedFSAndSuccessPath(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX cp CoW executor test only applies on darwin/linux")
+	}
+
+	setupRepo := func(t *testing.T) string {
+		t.Helper()
+		tmp := t.TempDir()
+		mainRepo := filepath.Join(tmp, "repo")
+		wtTmp := filepath.Join(tmp, "wt-tmp")
+		if err := os.MkdirAll(wtTmp, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("TMPDIR", wtTmp)
+		t.Setenv("TMP", wtTmp)
+		t.Setenv("TEMP", wtTmp)
+		emptyGlobalIgnore := filepath.Join(tmp, "empty-ignore")
+		if err := os.WriteFile(emptyGlobalIgnore, []byte(""), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("GIT_CONFIG_GLOBAL", emptyGlobalIgnore)
+		t.Setenv("XDG_CONFIG_HOME", tmp)
+
+		if err := os.MkdirAll(filepath.Join(mainRepo, "web", "node_modules", "pkg"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mainRepo, "web", "placeholder.txt"), []byte("keep\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mainRepo, ".gitignore"), []byte("web/node_modules/\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		runGit := func(args ...string) {
+			t.Helper()
+			cmd := exec.Command("git", args...)
+			cmd.Dir = mainRepo
+			cmd.Env = append(os.Environ(),
+				"GIT_AUTHOR_NAME=Andon Test",
+				"GIT_AUTHOR_EMAIL=andon@example.com",
+				"GIT_COMMITTER_NAME=Andon Test",
+				"GIT_COMMITTER_EMAIL=andon@example.com",
+			)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+			}
+		}
+		runGit("init", "-b", "dev")
+		runGit("add", ".gitignore", "web/placeholder.txt")
+		runGit("commit", "-m", "init")
+
+		if err := os.WriteFile(filepath.Join(mainRepo, "web", "node_modules", "pkg", "dep.js"), []byte("module.exports = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return mainRepo
+	}
+
+	spyWithCPHandler := func(t *testing.T, onCP func(tmpStage string) (string, string, error)) (*[]recordedCmd, *sync.Mutex, func()) {
+		t.Helper()
+		var (
+			mu   sync.Mutex
+			cmds []recordedCmd
+		)
+		restore := shared.SetCommandExecutor(func(ctx context.Context, dir, stdin, name string, args ...string) (string, string, error) {
+			mu.Lock()
+			cmds = append(cmds, recordedCmd{dir: dir, name: name, args: append([]string(nil), args...)})
+			mu.Unlock()
+			if name == "cp" {
+				return onCP(args[len(args)-1])
+			}
+			cmd := exec.CommandContext(ctx, name, args...)
+			if dir != "" {
+				cmd.Dir = dir
+			}
+			if stdin != "" {
+				cmd.Stdin = strings.NewReader(stdin)
+			}
+			var stdoutBuf, stderrBuf bytes.Buffer
+			cmd.Stdout = &stdoutBuf
+			cmd.Stderr = &stderrBuf
+			err := cmd.Run()
+			return strings.TrimSpace(stdoutBuf.String()), strings.TrimSpace(stderrBuf.String()), err
+		})
+		return &cmds, &mu, restore
+	}
+
+	t.Run("unsupported_reflink_no_fallback", func(t *testing.T) {
+		ctx := context.Background()
+		mainRepo := setupRepo(t)
+		cfg := &shared.Config{
+			RepoRoot: mainRepo,
+			Branches: shared.BranchesConfig{Dev: "dev", Prod: "main"},
+			PR:       shared.PRConfig{TargetBranch: "dev"},
+			Worktree: shared.WorktreeConfig{CloneDirs: []string{"web/node_modules"}},
+		}
+
+		cmds, mu, restore := spyWithCPHandler(t, func(tmpStage string) (string, string, error) {
+			_ = os.MkdirAll(filepath.Join(tmpStage, "pkg"), 0o755)
+			_ = os.WriteFile(filepath.Join(tmpStage, "pkg", "partial.js"), []byte("partial"), 0o644)
+			return "", "cp: failed to clone: Operation not supported", errors.New("exit 1")
+		})
+		defer restore()
+
+		logs := &pipeline.LogBuffer{}
+		wtPath, err := pipeline.PrepareImplementWorktree(ctx, cfg, 1003, logs)
+		if err != nil {
+			t.Fatalf("PrepareImplementWorktree failed: %v", err)
+		}
+		defer pipeline.RemoveWorktreeForBranch(ctx, mainRepo, "feat/issue-1003")
+
+		mu.Lock()
+		recorded := append([]recordedCmd(nil), (*cmds)...)
+		mu.Unlock()
+		if got := countAndonCommands(recorded); got != 0 {
+			t.Fatalf("expected 0 nested andon invocations, got %d", got)
+		}
+		if got := countSubcommands(recorded, "cp", ""); got != 1 {
+			t.Fatalf("expected 1 cp invocation, got %d", got)
+		}
+		if _, err := os.Lstat(filepath.Join(wtPath, "web", "node_modules")); !os.IsNotExist(err) {
+			t.Fatalf("expected no fallback directory or symlink on CoW failure, stat err=%v", err)
+		}
+		entries, err := os.ReadDir(filepath.Join(wtPath, "web"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.Contains(e.Name(), ".andon-tmp.") {
+				t.Fatalf("expected temp staging dir cleaned up, found %q", e.Name())
+			}
+		}
+		warned := false
+		for _, line := range logs.Lines() {
+			if strings.Contains(line, "[worktree][warn] CoW clone of web/node_modules failed; skipped") {
+				warned = true
+				break
+			}
+		}
+		if !warned {
+			t.Fatalf("expected CoW failure warning in logs, got %v", logs.Lines())
+		}
+	})
+
+	t.Run("simulated_cow_success_and_warm_reuse", func(t *testing.T) {
+		ctx := context.Background()
+		mainRepo := setupRepo(t)
+		cfg := &shared.Config{
+			RepoRoot: mainRepo,
+			Branches: shared.BranchesConfig{Dev: "dev", Prod: "main"},
+			PR:       shared.PRConfig{TargetBranch: "dev"},
+			Worktree: shared.WorktreeConfig{CloneDirs: []string{"web/node_modules"}},
+		}
+
+		cmds, mu, restore := spyWithCPHandler(t, func(tmpStage string) (string, string, error) {
+			if err := os.MkdirAll(filepath.Join(tmpStage, "pkg"), 0o755); err != nil {
+				return "", "", err
+			}
+			if err := os.WriteFile(filepath.Join(tmpStage, "pkg", "dep.js"), []byte("module.exports = 1;\n"), 0o644); err != nil {
+				return "", "", err
+			}
+			return "", "", nil
+		})
+		defer restore()
+
+		logs := &pipeline.LogBuffer{}
+		wtPath, err := pipeline.PrepareImplementWorktree(ctx, cfg, 1004, logs)
+		if err != nil {
+			t.Fatalf("PrepareImplementWorktree failed: %v", err)
+		}
+		defer pipeline.RemoveWorktreeForBranch(ctx, mainRepo, "feat/issue-1004")
+
+		data, err := os.ReadFile(filepath.Join(wtPath, "web", "node_modules", "pkg", "dep.js"))
+		if err != nil || string(data) != "module.exports = 1;\n" {
+			t.Fatalf("expected cloned dep.js in worktree, got %q (err=%v)", string(data), err)
+		}
+
+		mu.Lock()
+		*cmds = nil
+		mu.Unlock()
+
+		if _, err := pipeline.PrepareImplementWorktree(ctx, cfg, 1004, &pipeline.LogBuffer{}); err != nil {
+			t.Fatalf("warm reuse PrepareImplementWorktree failed: %v", err)
+		}
+		mu.Lock()
+		reuseCmds := append([]recordedCmd(nil), (*cmds)...)
+		mu.Unlock()
+
+		if len(reuseCmds) != 1 || reuseCmds[0].name != "git" || len(reuseCmds[0].args) == 0 || reuseCmds[0].args[0] != "worktree" {
+			t.Fatalf("expected warm reuse to execute ONLY 1 git worktree list command, got %+v", reuseCmds)
+		}
+	})
+}
+
 func BenchmarkPrepareImplementWorktreeReuse(b *testing.B) {
 	ctx := context.Background()
 	tmp := b.TempDir()
 	mainRepo := filepath.Join(tmp, "repo")
-	wtPath := filepath.Join(tmp, "wt")
 	if err := os.MkdirAll(filepath.Join(mainRepo, ".agents"), 0o755); err != nil {
 		b.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(mainRepo, "web", "node_modules"), 0o755); err != nil {
 		b.Fatal(err)
 	}
-	if err := os.MkdirAll(filepath.Join(wtPath, ".agents"), 0o755); err != nil {
-		b.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(wtPath, "web", "node_modules"), 0o755); err != nil {
-		b.Fatal(err)
-	}
 	hooks := []byte(`{"hooks":{}}`)
 	if err := os.WriteFile(filepath.Join(mainRepo, ".agents", "hooks.json"), hooks, 0o644); err != nil {
-		b.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(wtPath, ".agents", "hooks.json"), hooks, 0o644); err != nil {
 		b.Fatal(err)
 	}
 
