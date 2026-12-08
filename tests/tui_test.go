@@ -860,7 +860,7 @@ func TestTUI_CLIBoardAndStatusTUIFlags(t *testing.T) {
 	if _, _, err := runRootCLI([]string{"board", "--rework-limit", "5", "--claim-timeout", "45m", "--refresh", "15s"}, ""); err != nil {
 		t.Fatalf("andon board with test runner failed: %v", err)
 	}
-	if _, _, err := runRootCLI([]string{"status", "--tui", "--rework-limit", "4", "--claim-timeout", "20m"}, ""); err != nil {
+	if _, _, err := runRootCLI([]string{"status", "--tui", "--rework-limit", "4"}, ""); err != nil {
 		t.Fatalf("andon status --tui with test runner failed: %v", err)
 	}
 	if len(captured) != 2 {
@@ -869,7 +869,7 @@ func TestTUI_CLIBoardAndStatusTUIFlags(t *testing.T) {
 	if captured[0].ReworkLimit != 5 || captured[0].ClaimTimeout != 45*time.Minute || captured[0].RefreshInterval != 15*time.Second || captured[0].Loader == nil || captured[0].Recover == nil {
 		t.Fatalf("unexpected options for `andon board`: %+v", captured[0])
 	}
-	if captured[1].ReworkLimit != 4 || captured[1].ClaimTimeout != 20*time.Minute || captured[1].Loader == nil || captured[1].Recover == nil {
+	if captured[1].ReworkLimit != 4 || captured[1].Loader == nil || captured[1].Recover == nil {
 		t.Fatalf("unexpected options for `andon status --tui`: %+v", captured[1])
 	}
 

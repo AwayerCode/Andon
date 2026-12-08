@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"fmt"
+
 	"github.com/spf13/cobra"
 
 	"github.com/AwayerCode/Andon/source/github"
@@ -9,10 +11,17 @@ import (
 // NewIssueCommand creates the `andon issue` command tree.
 func NewIssueCommand() *cobra.Command {
 	cmd := &cobra.Command{
-		Use:   "issue",
-		Short: "Manage GitHub Issue contracts and templates",
+		Use:          "issue",
+		Short:        "Manage GitHub Issue contracts and templates",
+		SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) > 0 {
+				return fmt.Errorf("unknown command %q for %q", args[0], cmd.CommandPath())
+			}
+			return cmd.Help()
+		},
 	}
-	cmd.AddCommand(newIssueCreateCmd(), newIssueUpdateCmd(), newIssueRecoverCmd(), newIssueTemplateCmd())
+	cmd.AddCommand(newIssueCreateCmd(), newIssueUpdateCmd(), newIssueUnblockCmd(), newIssueTemplateCmd())
 	return cmd
 }
 
@@ -20,7 +29,7 @@ func newIssueCreateCmd() *cobra.Command {
 	var opts github.CreateIssueOptions
 	cmd := &cobra.Command{
 		Use:   "create",
-		Short: "Validate Issue YAML contract and create a GitHub Issue with Data status::* labels",
+		Short: "Validate Issue YAML contract and create a GitHub Issue with orthogonal task::* and status::* labels",
 		Example: `  andon issue create -t "feat: add widget" -F issue.md
   andon issue create --design -t "feat: explore widget" -F raw-idea.md
   andon issue template | andon issue create -t "feat: add widget" -F -
@@ -35,7 +44,7 @@ func newIssueCreateCmd() *cobra.Command {
 	cmd.Flags().StringVarP(&opts.Title, "title", "t", "", "Issue title")
 	cmd.Flags().StringVarP(&opts.BodyFile, "body-file", "F", "", "Path to Issue body markdown file (or - for stdin)")
 	cmd.Flags().StringArrayVarP(&opts.Labels, "label", "l", nil, "Issue labels (repeatable or comma-separated)")
-	cmd.Flags().BoolVar(&opts.Design, "design", false, "Initialize Issue at status::design (allows creating raw design issues without a YAML contract or keeping unmet prerequisites in design)")
+	cmd.Flags().BoolVar(&opts.Design, "design", false, "Initialize Issue at task::design + status::todo (allows raw design issues without a YAML contract or holding issues in design)")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Preview commands without executing")
 	cmd.Flags().BoolVar(&opts.JSONOut, "json", false, "Output structured JSON")
 	return cmd
@@ -45,8 +54,9 @@ func newIssueUpdateCmd() *cobra.Command {
 	var opts github.UpdateIssueOptions
 	cmd := &cobra.Command{
 		Use:   "update <issue#>",
-		Short: "Validate Issue YAML contract, update Issue body, and advance status::design to status::implement",
+		Short: "Validate Issue YAML contract, update Issue body, and promote task::design to task::implement + status::todo",
 		Example: `  andon issue update 42 -F updated-issue.md
+  andon issue update 42 -F updated-issue.md --keep-design
   cat updated-issue.md | andon issue update 42 -F - --json`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
@@ -58,34 +68,30 @@ func newIssueUpdateCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVarP(&opts.BodyFile, "body-file", "F", "", "Path to updated Issue body markdown file (or - for stdin)")
-	cmd.Flags().BoolVar(&opts.KeepDesign, "keep-design", false, "Keep Issue in status::design (e.g. while waiting for upstream prerequisite Issues to merge)")
+	cmd.Flags().BoolVar(&opts.KeepDesign, "keep-design", false, "Hold a task::design Issue at task::design + status::done (e.g. while waiting for upstream prerequisites)")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Preview commands without executing")
 	cmd.Flags().BoolVar(&opts.JSONOut, "json", false, "Output structured JSON")
 	return cmd
 }
 
-func newIssueRecoverCmd() *cobra.Command {
-	var opts github.RecoverIssueOptions
+func newIssueUnblockCmd() *cobra.Command {
+	var opts github.UnblockIssueOptions
 	cmd := &cobra.Command{
-		Use:   "recover <issue#>",
-		Short: "Recover an Issue from status::human to status::design or status::implement (writes recovery anchor & clears claim::*)",
-		Example: `  andon issue recover 42 --to status::implement
-  andon issue recover 42 --to status::design --dry-run
-  andon issue recover 42 --to implement --json`,
+		Use:   "unblock <issue#>",
+		Short: "Unblock an Issue from status::block to status::todo (writes andon:unblock anchor and preserves task::*)",
+		Example: `  andon issue unblock 42
+  andon issue unblock 42 --dry-run
+  andon issue unblock 42 --json`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			opts.IssueRef = args[0]
 			opts.Stdout = cmd.OutOrStdout()
 			opts.Stderr = cmd.ErrOrStderr()
-			return github.RecoverIssue(cmd.Context(), opts)
+			return github.RunUnblockIssue(cmd.Context(), opts)
 		},
 	}
-	cmd.Flags().StringVar(&opts.To, "to", "", "Target status: status::design (or design) | status::implement (or implement)")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Preview commands without executing")
 	cmd.Flags().BoolVar(&opts.JSONOut, "json", false, "Output structured JSON")
-	_ = cmd.RegisterFlagCompletionFunc("to", func(_ *cobra.Command, _ []string, _ string) ([]string, cobra.ShellCompDirective) {
-		return []string{github.LabelStatusDesign, github.LabelStatusImplement}, cobra.ShellCompDirectiveNoFileComp
-	})
 	return cmd
 }
 

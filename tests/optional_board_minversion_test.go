@@ -519,8 +519,8 @@ func TestBoardlessMode_PRCloseAndDataStatus(t *testing.T) {
 		t.Fatalf("unexpected pr close exempt stdout: %q", stdout)
 	}
 
-	// 4. pr close with status::verify + claim::verify transitions to status::done without board sync
-	issueLabelsJSON = `[{"name":"status::verify"},{"name":"claim::verify"}]`
+	// 4. pr close with task::verify + status::in-progress transitions to task::verify + status::done without board sync
+	issueLabelsJSON = `[{"name":"task::verify"},{"name":"status::in-progress"}]`
 	stdout, stderr, err = captureOutputs(t, func() error {
 		c := cli.NewPRCommand()
 		c.SetArgs([]string{"close", "77", "88", "--json"})
@@ -537,8 +537,8 @@ func TestBoardlessMode_PRCloseAndDataStatus(t *testing.T) {
 	if err := json.Unmarshal([]byte(stdout), &closeRes); err != nil {
 		t.Fatalf("invalid pr close --json output %q: %v", stdout, err)
 	}
-	if closeRes["issue"] != float64(77) || closeRes["status"] != "status::done" {
-		t.Fatalf("expected issue=77 status=status::done, got: %+v", closeRes)
+	if closeRes["issue"] != float64(77) || closeRes["task"] != "task::verify" || closeRes["status"] != "status::done" {
+		t.Fatalf("expected issue=77 task=task::verify status=status::done, got: %+v", closeRes)
 	}
 	if _, hasSync := closeRes["boardSynced"]; hasSync {
 		t.Fatalf("pr close --json must not emit boardSynced, got: %+v", closeRes)

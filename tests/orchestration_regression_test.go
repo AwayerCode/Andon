@@ -469,7 +469,6 @@ func TestOrchestration_DataStatusFullLifecycleAndHookInvariants(t *testing.T) {
   dev: dev
   prod: main
 reworkLimit: 3
-claimTimeout: 30m
 loops:
   default:
     agent: agy
@@ -631,24 +630,24 @@ loops:
 	})
 	defer restore()
 
-	assertDataLabels := func(wantStatus, wantClaim string) {
+	assertTaskStatusLabels := func(wantTask, wantStatus string) {
 		t.Helper()
 		mu.Lock()
 		cur := append([]string(nil), issueLabels...)
 		mu.Unlock()
-		parsed := github.ParseDataLabels(cur)
-		if !parsed.Valid() {
-			t.Fatalf("invalid data labels %v: %s", cur, parsed.ValidationError())
+		parsed := github.ParseTaskStatusLabels(cur)
+		if !parsed.Valid {
+			t.Fatalf("invalid task/status labels %v: %s", cur, parsed.Error)
 		}
-		if parsed.Status != wantStatus || parsed.Claim != wantClaim {
-			t.Fatalf("labels=%v -> parsed=(%s, %s), want (%s, %s)", cur, parsed.Status, parsed.Claim, wantStatus, wantClaim)
+		if parsed.Task != wantTask || parsed.Status != wantStatus {
+			t.Fatalf("labels=%v -> parsed=(%s, %s), want (%s, %s)", cur, parsed.Task, parsed.Status, wantTask, wantStatus)
 		}
 	}
 
-	// Stage 1: Raw Design intake via `andon issue create --design` -> status::design
+	// Stage 1: Raw Design intake via `andon issue create --design` -> task::design + status::todo
 	tmpFiles := t.TempDir()
 	rawIdeaPath := filepath.Join(tmpFiles, "raw-idea.md")
-	if err := os.WriteFile(rawIdeaPath, []byte("Rough requirement: single-dimension Data lifecycle.\n"), 0o644); err != nil {
+	if err := os.WriteFile(rawIdeaPath, []byte("Rough requirement: orthogonal task/status lifecycle.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var createOut bytes.Buffer
@@ -658,7 +657,7 @@ loops:
 	if err := createCmd.Execute(); err != nil {
 		t.Fatalf("andon issue create --design failed: %v", err)
 	}
-	assertDataLabels(github.LabelStatusDesign, "")
+	assertTaskStatusLabels(github.LabelTaskDesign, github.LabelStatusTodo)
 
 	// Verify explicit ANDON_ROLE hook anti-bypass & role-isolation invariants across stages.
 	t.Run("hook_explicit_role_invariants", func(t *testing.T) {
@@ -668,8 +667,8 @@ loops:
 		if d := hook.Evaluate(makeCwdRunCmd("gh issue create --title bypass --body x", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
 			t.Fatalf("operator must block raw gh issue create, got %+v", d)
 		}
-		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 72 --add-label status::implement", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
-			t.Fatalf("operator must block raw gh issue edit status::* mutation, got %+v", d)
+		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 72 --add-label task::implement", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("operator must block raw gh issue edit task::* mutation, got %+v", d)
 		}
 		if d := hook.Evaluate(makeCwdRunCmd("gh pr merge 101", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
 			t.Fatalf("operator must block raw gh pr merge, got %+v", d)
@@ -678,17 +677,17 @@ loops:
 			t.Fatalf("operator andon pr close --force must return force_ask, got %+v", d)
 		}
 
-		// Design role stays read-only on repo files and may only escalate its bound issue to status::human.
+		// Design role stays read-only on repo files and may only escalate its bound issue to status::block.
 		t.Setenv(hook.EnvAndonRole, "design")
 		t.Setenv(hook.EnvAndonIssue, "72")
 		if d := hook.Evaluate(makeToolPayload("edit_file", map[string]any{"Path": filepath.Join(repoRoot, "andon.yaml")}, repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
 			t.Fatalf("design role must block repo edits, got %+v", d)
 		}
-		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 72 --add-label status::human --remove-label status::design", repoRoot), hook.DefaultExemptLabels); d.Decision != "allow" {
-			t.Fatalf("design role must allow escalating bound issue to status::human, got %+v", d)
+		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 72 --add-label status::block --remove-label status::in-progress", repoRoot), hook.DefaultExemptLabels); d.Decision != "allow" {
+			t.Fatalf("design role must allow escalating bound issue to status::block, got %+v", d)
 		}
-		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 72 --add-label status::implement", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
-			t.Fatalf("design role must block unauthorized status::implement edit, got %+v", d)
+		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 72 --add-label task::implement", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("design role must block unauthorized task::implement edit, got %+v", d)
 		}
 
 		// Implement role cannot self-review or close/merge PRs.
@@ -716,15 +715,25 @@ loops:
 		}
 	})
 
-	// Stage 1b: Converge Issue contract via `andon issue update` -> status::implement (clearing claim::design)
+	// Stage 1b: Converge Issue contract via `andon issue update --keep-design` -> task::design + status::done,
+	// then promote via `andon issue update` -> task::implement + status::todo.
 	mu.Lock()
-	issueLabels = append(issueLabels, github.LabelClaimDesign)
+	issueLabels = []string{github.LabelTaskDesign, github.LabelStatusInProgress}
 	mu.Unlock()
 	convergedPath := filepath.Join(tmpFiles, "converged-issue.md")
-	convergedBody := "```yaml\nscope:\n  - source/loop/\n  - tests/\ninvariants:\n  - \"single-dimension status labels stay mutually exclusive\"\nnon_goals:\n  - \"no board\"\nacceptance:\n  - \"full lifecycle passes\"\n```\n\n## 1. Goal\nAlign lifecycle.\n"
+	convergedBody := "```yaml\nscope:\n  - source/loop/\n  - tests/\ninvariants:\n  - \"orthogonal task/status labels stay mutually exclusive\"\nnon_goals:\n  - \"no board\"\nacceptance:\n  - \"full lifecycle passes\"\n```\n\n## 1. Goal\nAlign lifecycle.\n"
 	if err := os.WriteFile(convergedPath, []byte(convergedBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	var holdOut bytes.Buffer
+	holdCmd := cli.NewIssueCommand()
+	holdCmd.SetOut(&holdOut)
+	holdCmd.SetArgs([]string{"update", "72", "--body-file", convergedPath, "--keep-design", "--json"})
+	if err := holdCmd.Execute(); err != nil {
+		t.Fatalf("andon issue update 72 --keep-design failed: %v", err)
+	}
+	assertTaskStatusLabels(github.LabelTaskDesign, github.LabelStatusDone)
+
 	var updateOut bytes.Buffer
 	updateCmd := cli.NewIssueCommand()
 	updateCmd.SetOut(&updateOut)
@@ -732,11 +741,11 @@ loops:
 	if err := updateCmd.Execute(); err != nil {
 		t.Fatalf("andon issue update 72 failed: %v", err)
 	}
-	assertDataLabels(github.LabelStatusImplement, "")
+	assertTaskStatusLabels(github.LabelTaskImplement, github.LabelStatusTodo)
 
-	// Stage 2: Open non-Draft PR via `andon pr create` -> status::verify (clearing claim::implement)
+	// Stage 2: Open non-Draft PR via `andon pr create` -> task::verify + status::todo
 	mu.Lock()
-	issueLabels = append(issueLabels, github.LabelClaimImplement)
+	issueLabels = []string{github.LabelTaskImplement, github.LabelStatusInProgress}
 	mu.Unlock()
 	prBodyPath := filepath.Join(tmpFiles, "pr.md")
 	if err := os.WriteFile(prBodyPath, []byte("```yaml\nissue: \"#72\"\ndeviations: none\nevidence:\n  - \"make test passed\"\n```\n\nImplemented.\n"), 0o644); err != nil {
@@ -749,11 +758,11 @@ loops:
 	if err := prCreateCmd.Execute(); err != nil {
 		t.Fatalf("andon pr create failed: %v", err)
 	}
-	assertDataLabels(github.LabelStatusVerify, "")
+	assertTaskStatusLabels(github.LabelTaskVerify, github.LabelStatusTodo)
 
-	// Stage 3: Verify APPROVE on latest HEAD + green CI -> `andon pr close` -> status::done (clearing claim::verify)
+	// Stage 3: Verify APPROVE on latest HEAD + green CI -> `andon pr close` -> task::verify + status::done
 	mu.Lock()
-	issueLabels = append(issueLabels, github.LabelClaimVerify)
+	issueLabels = []string{github.LabelTaskVerify, github.LabelStatusInProgress}
 	prHeadOID = "bbbb2222"
 	prReviews = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: ` + "`REQUEST_CHANGES`" + `\n- Blocker: add edge-case test","submittedAt":"2026-12-05T10:00:00Z","commit":{"oid":"aaaa1111"}},{"state":"COMMENTED","body":"## Verdict: ` + "`APPROVE`" + `\nAll blockers resolved.","submittedAt":"2026-12-05T10:05:00Z","commit":{"oid":"bbbb2222"}}]`
 	mu.Unlock()
@@ -765,18 +774,18 @@ loops:
 	if err := closeCmd.Execute(); err != nil {
 		t.Fatalf("andon pr close 72 101 failed: %v", err)
 	}
-	assertDataLabels(github.LabelStatusDone, "")
+	assertTaskStatusLabels(github.LabelTaskVerify, github.LabelStatusDone)
 
 	mu.Lock()
 	if issueState != "CLOSED" || prState != "MERGED" {
 		mu.Unlock()
 		t.Fatalf("expected CLOSED issue and MERGED PR after closeout, got issue=%s pr=%s", issueState, prState)
 	}
-	if !ensuredLbls[github.LabelStatusDesign] {
+	if !ensuredLbls[github.LabelTaskDesign] || !ensuredLbls[github.LabelStatusTodo] {
 		mu.Unlock()
-		t.Fatalf("expected initial create label %q to be ensured via gh label create --force", github.LabelStatusDesign)
+		t.Fatalf("expected initial create labels (%s, %s) to be ensured via gh label create --force, got %+v", github.LabelTaskDesign, github.LabelStatusTodo, ensuredLbls)
 	}
-	for _, lbl := range []string{github.LabelStatusImplement, github.LabelStatusVerify, github.LabelStatusDone} {
+	for _, lbl := range []string{github.LabelTaskImplement, github.LabelTaskVerify, github.LabelStatusDone} {
 		if ensuredLbls[lbl] {
 			mu.Unlock()
 			t.Fatalf("expected optimistic transition to skip gh label create --force for %q when edit succeeds", lbl)
@@ -784,27 +793,27 @@ loops:
 	}
 	mu.Unlock()
 
-	// Stage 4: Escalate to status::human & recover via `andon issue recover 72 --to status::implement`
+	// Stage 4: Block & unblock via `andon issue unblock 72` preserving task::implement
 	mu.Lock()
 	issueState = "OPEN"
-	issueLabels = []string{github.LabelStatusHuman}
+	issueLabels = []string{github.LabelTaskImplement, github.LabelStatusBlock}
 	mu.Unlock()
-	var recoverOut bytes.Buffer
-	recoverCmd := cli.NewIssueCommand()
-	recoverCmd.SetOut(&recoverOut)
-	recoverCmd.SetArgs([]string{"recover", "72", "--to", "status::implement", "--json"})
-	if err := recoverCmd.Execute(); err != nil {
-		t.Fatalf("andon issue recover 72 failed: %v", err)
+	var unblockOut bytes.Buffer
+	unblockCmd := cli.NewIssueCommand()
+	unblockCmd.SetOut(&unblockOut)
+	unblockCmd.SetArgs([]string{"unblock", "72", "--json"})
+	if err := unblockCmd.Execute(); err != nil {
+		t.Fatalf("andon issue unblock 72 failed: %v", err)
 	}
-	assertDataLabels(github.LabelStatusImplement, "")
+	assertTaskStatusLabels(github.LabelTaskImplement, github.LabelStatusTodo)
 	mu.Lock()
 	gotComments := append([]string(nil), comments...)
 	mu.Unlock()
 	if len(gotComments) != 1 {
-		t.Fatalf("expected 1 recovery anchor comment, got %d", len(gotComments))
+		t.Fatalf("expected 1 unblock anchor comment, got %d", len(gotComments))
 	}
-	if m, ok := github.ParseRecoveryMarker(gotComments[0]); !ok || m.TargetStatus != github.LabelStatusImplement {
-		t.Fatalf("expected recovery marker targeting status::implement, got (%+v, %v)", m, ok)
+	if m, ok := github.ParseUnblockMarker(gotComments[0]); !ok || m.Task != github.LabelTaskImplement {
+		t.Fatalf("expected unblock marker targeting task::implement, got (%+v, %v)", m, ok)
 	}
 }
 

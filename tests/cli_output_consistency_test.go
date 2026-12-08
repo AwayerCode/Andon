@@ -33,7 +33,7 @@ func TestCLI_LoopWriterIsolationAndDryRunJSON(t *testing.T) {
 			"body":   "```yaml\nscope: [source/cli/loop.go]\ninvariants: [stateless]\nnon_goals: [none]\nacceptance: [passes]\n```\n",
 			"url":    "https://github.com/TestOwner/Repo/issues/42",
 			"state":  "OPEN",
-			"labels": []map[string]string{{"name": github.LabelStatusImplement}},
+			"labels": []map[string]string{{"name": github.LabelTaskImplement}, {"name": github.LabelStatusTodo}},
 		},
 	})
 
@@ -67,7 +67,7 @@ func TestCLI_LoopWriterIsolationAndDryRunJSON(t *testing.T) {
 	if err := json.Unmarshal(cliOut.Bytes(), &payload); err != nil {
 		t.Fatalf("expected valid JSON on cmd.OutOrStdout(), got %q: %v", cliOut.String(), err)
 	}
-	if payload["dryRun"] != true || payload["role"] != "implement" || payload["targetStatus"] != github.LabelStatusImplement {
+	if payload["dryRun"] != true || payload["role"] != "implement" || payload["targetTask"] != github.LabelTaskImplement {
 		t.Fatalf("unexpected loop dry-run payload: %+v", payload)
 	}
 	cands, _ := payload["candidates"].([]any)

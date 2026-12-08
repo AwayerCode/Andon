@@ -212,7 +212,7 @@ func TestPRGate_CloseLabelSyncRespectsGatesAndForce(t *testing.T) {
 			mu.Unlock()
 			switch args[0] + " " + args[1] {
 			case "issue view":
-				return `{"number":55,"url":"https://github.com/o/r/issues/55","state":"OPEN","labels":[{"name":"status::verify"},{"name":"claim::verify"}]}`, "", nil
+				return `{"number":55,"url":"https://github.com/o/r/issues/55","state":"OPEN","labels":[{"name":"task::verify"},{"name":"status::in-progress"}]}`, "", nil
 			case "pr view":
 				return `{"number":99,"url":"https://github.com/o/r/pull/99","body":"` + prBody + `","state":"OPEN","isDraft":false,"isCrossRepository":false,"baseRefName":"dev","headRefName":"feat/issue-55","headRefOid":"abc1234","reviewDecision":"","reviews":` + revSnap + `,"comments":[],"statusCheckRollup":` + chkSnap + `}`, "", nil
 			case "pr merge", "label create", "issue edit":
@@ -280,7 +280,7 @@ func TestPRGate_CloseLabelSyncRespectsGatesAndForce(t *testing.T) {
 	}
 	assertNoLabelMutations(t, ghCalls)
 
-	// 4. --force bypasses gates and transitions status::verify + claim::verify -> status::done (clearing claim::*)
+	// 4. --force bypasses gates and transitions task::verify + status::in-progress -> task::verify + status::done
 	ghCalls = nil
 	reviewsJSON = `[]`
 	checksJSON = `[{"name":"CI","status":"COMPLETED","conclusion":"FAILURE"}]`
@@ -295,7 +295,7 @@ func TestPRGate_CloseLabelSyncRespectsGatesAndForce(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("force ClosePR failed: %v", err)
 	}
-	wantEdit := "gh issue edit 55 --remove-label status::verify --remove-label claim::verify --add-label status::done"
+	wantEdit := "gh issue edit 55 --remove-label status::in-progress --add-label status::done"
 	if !slices.Contains(ghCalls, wantEdit) {
 		t.Fatalf("expected force close to apply %q, got calls: %v", wantEdit, ghCalls)
 	}
