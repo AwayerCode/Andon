@@ -192,7 +192,10 @@ type mockIssueRec struct {
 }
 
 func (m *mockLoopGitHub) executor(repoRoot string) shared.CommandExecutor {
-	return func(_ context.Context, _, stdin, name string, args ...string) (string, string, error) {
+	return func(ctx context.Context, _, stdin, name string, args ...string) (string, string, error) {
+		if ctx != nil && ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
 		if name == "git" && len(args) >= 2 && args[0] == "rev-parse" {
 			return repoRoot, "", nil
 		}
@@ -656,5 +659,376 @@ func TestLoop_RealSubprocessInjectsAndonRoleEnv(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Fatalf("real subprocess missing %q; got:\n%s", want, got)
 		}
+	}
+}
+
+func TestLoop_ContextCancellationReleasesClaimWithoutEscalating(t *testing.T) {
+	repoRoot, cfg := setupTestRepo(t)
+	validBody := "```yaml\nscope: [source/loop]\ninvariants: [thin]\nnon_goals: [none]\nacceptance: [pass]\n```\n"
+
+	mock := &mockLoopGitHub{
+		issues: map[int]*mockIssueRec{
+			42: {Number: 42, Title: "Interruptible task", Body: validBody, State: "OPEN", Labels: []string{github.LabelStatusImplement}},
+		},
+	}
+	restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+	defer restore()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runner, err := loop.NewRunner(loop.Options{
+		Config:   cfg,
+		Role:     github.RoleImplement,
+		WorkerID: "impl-cancel-1",
+		Once:     true,
+		Invoker: func(_ context.Context, _ loop.RuntimeRequest) error {
+			cancel()
+			return context.Canceled
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, runErr := runner.RunOnce(ctx)
+	if !errors.Is(runErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled from RunOnce, got: %v", runErr)
+	}
+
+	mock.mu.Lock()
+	labels := append([]string(nil), mock.issues[42].Labels...)
+	comments := append([]github.ReviewRecord(nil), mock.issues[42].Comments...)
+	mock.mu.Unlock()
+
+	if !slices.Contains(labels, github.LabelStatusImplement) || slices.Contains(labels, github.LabelStatusHuman) {
+		t.Fatalf("context cancellation must preserve status::implement and never escalate to status::human, got labels=%v", labels)
+	}
+	if slices.Contains(labels, github.LabelClaimImplement) {
+		t.Fatalf("context cancellation must release claim::implement via WithoutCancel cleanup context, got labels=%v", labels)
+	}
+	if len(comments) != 2 {
+		t.Fatalf("expected claim + canceled release markers, got %d comments: %+v", len(comments), comments)
+	}
+	rel, ok := github.ParseReleaseMarker(comments[1].Body)
+	if !ok || rel.WorkerID != "impl-cancel-1" || rel.Reason != "canceled" {
+		t.Fatalf("expected canceled release marker for impl-cancel-1, got (%+v, %v) from %q", rel, ok, comments[1].Body)
+	}
+}
+
+func TestLoop_LateWakingExpiredWorkerDoesNotClobberNewerWinner(t *testing.T) {
+	repoRoot, cfg := setupTestRepo(t)
+	validBody := "```yaml\nscope: [source/loop]\ninvariants: [thin]\nnon_goals: [none]\nacceptance: [pass]\n```\n"
+
+	for _, tc := range []struct {
+		name       string
+		runtimeErr error
+	}{
+		{"late_worker_runtime_error", errors.New("stale worker crashed")},
+		{"late_worker_noop_exit", nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &mockLoopGitHub{
+				issues: map[int]*mockIssueRec{
+					42: {Number: 42, Title: "Takeover task", Body: validBody, State: "OPEN", Labels: []string{github.LabelStatusImplement}},
+				},
+			}
+			restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+			defer restore()
+
+			var clockMu sync.Mutex
+			nowVal := time.Now().UTC()
+			nowFn := func() time.Time {
+				clockMu.Lock()
+				defer clockMu.Unlock()
+				return nowVal
+			}
+
+			runnerA, err := loop.NewRunner(loop.Options{
+				Config:       cfg,
+				Role:         github.RoleImplement,
+				WorkerID:     "worker-A",
+				ClaimTimeout: 30 * time.Minute,
+				Once:         true,
+				Now:          nowFn,
+				Invoker: func(_ context.Context, _ loop.RuntimeRequest) error {
+					// Simulate worker-A's claim aging past claimTimeout and worker-B reclaiming Issue #42.
+					expiredTS := time.Now().UTC().Add(-2 * time.Hour)
+					mock.mu.Lock()
+					mock.issues[42].Comments[0] = github.ReviewRecord{
+						Body:      github.FormatClaimMarker(github.RoleImplement, "worker-A", github.LabelStatusImplement, expiredTS),
+						CreatedAt: expiredTS.Format(time.RFC3339),
+					}
+					mock.mu.Unlock()
+
+					if err := github.ClaimIssue(context.Background(), cfg, 42, github.RoleImplement, "worker-B", github.LabelStatusImplement, 30*time.Minute); err != nil {
+						return fmt.Errorf("worker-B stale reclaim unexpectedly failed: %w", err)
+					}
+					return tc.runtimeErr
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			res, err := runnerA.RunOnce(context.Background())
+			if err != nil {
+				t.Fatalf("late-waking worker-A RunOnce returned unexpected error: %v", err)
+			}
+			if res.Action != "idle" || !strings.Contains(res.Reason, "worker-B") {
+				t.Fatalf("expected worker-A to yield cleanly to worker-B, got %+v", res)
+			}
+
+			mock.mu.Lock()
+			labels := append([]string(nil), mock.issues[42].Labels...)
+			comments := append([]github.ReviewRecord(nil), mock.issues[42].Comments...)
+			mock.mu.Unlock()
+
+			if !slices.Contains(labels, github.LabelStatusImplement) || slices.Contains(labels, github.LabelStatusHuman) {
+				t.Fatalf("late worker-A must NOT escalate worker-B's active task, got labels=%v", labels)
+			}
+			if !slices.Contains(labels, github.LabelClaimImplement) {
+				t.Fatalf("late worker-A must NOT strip worker-B's claim::implement, got labels=%v", labels)
+			}
+			winner, ok := github.ArbitrateClaimWinner(comments, github.RoleImplement, time.Now().UTC(), 30*time.Minute)
+			if !ok || winner.WorkerID != "worker-B" {
+				t.Fatalf("expected worker-B to remain sole active claim winner, got (%+v, %v)", winner, ok)
+			}
+		})
+	}
+}
+
+func TestLoop_ImplementReworkAdvancesExistingPRToVerify(t *testing.T) {
+	repoRoot, cfg := setupTestRepo(t)
+	validBody := "```yaml\nscope: [source/loop]\ninvariants: [thin]\nnon_goals: [none]\nacceptance: [pass]\n```\n"
+	validPRBody := "```yaml\nissue: \"#42\"\ndeviations: none\nevidence: [make test]\n```\n"
+
+	// 1. Existing open PR receives a new rework commit (HeadRefOID aaa111 -> bbb222) -> advances to status::verify.
+	t.Run("rework_commit_advances_to_verify", func(t *testing.T) {
+		mock := &mockLoopGitHub{
+			issues: map[int]*mockIssueRec{
+				42: {Number: 42, Title: "Rework task", Body: validBody, State: "OPEN", Labels: []string{github.LabelStatusImplement}},
+			},
+			prs: []github.PRSummary{{
+				Number: 100, State: "OPEN", IsDraft: false, BaseRefName: "dev", HeadRefOID: "aaa111", Body: validPRBody,
+				Reviews: []github.ReviewRecord{{
+					State: "CHANGES_REQUESTED", Body: "## Verdict: REQUEST_CHANGES", SubmittedAt: "2026-12-08T10:00:00Z", Commit: &github.ReviewCommit{OID: "aaa111"},
+				}},
+			}},
+		}
+		restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+		defer restore()
+
+		runner, err := loop.NewRunner(loop.Options{
+			Config: cfg,
+			Role:   github.RoleImplement,
+			Once:   true,
+			Invoker: func(_ context.Context, _ loop.RuntimeRequest) error {
+				// Simulate git push updating existing PR HEAD without mutating Issue labels directly.
+				mock.mu.Lock()
+				mock.prs[0].HeadRefOID = "bbb222"
+				mock.mu.Unlock()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := runner.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("implement rework RunOnce failed: %v", err)
+		}
+		if res.Action != "completed" || res.FinalStatus != github.LabelStatusVerify || res.LinkedPRNumber != 100 {
+			t.Fatalf("expected rework push to advance Issue to status::verify, got %+v", res)
+		}
+		mock.mu.Lock()
+		labels := append([]string(nil), mock.issues[42].Labels...)
+		mock.mu.Unlock()
+		if !slices.Contains(labels, github.LabelStatusVerify) || slices.Contains(labels, github.LabelClaimImplement) {
+			t.Fatalf("expected status::verify without claim::implement, got %v", labels)
+		}
+	})
+
+	// 2. Existing Draft PR promoted to Ready for Review -> advances to status::verify.
+	t.Run("draft_pr_promoted_to_ready_advances_to_verify", func(t *testing.T) {
+		mock := &mockLoopGitHub{
+			issues: map[int]*mockIssueRec{
+				42: {Number: 42, Title: "Draft ready task", Body: validBody, State: "OPEN", Labels: []string{github.LabelStatusImplement}},
+			},
+			prs: []github.PRSummary{{
+				Number: 100, State: "OPEN", IsDraft: true, BaseRefName: "dev", HeadRefOID: "aaa111", Body: validPRBody,
+			}},
+		}
+		restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+		defer restore()
+
+		runner, err := loop.NewRunner(loop.Options{
+			Config: cfg,
+			Role:   github.RoleImplement,
+			Once:   true,
+			Invoker: func(_ context.Context, _ loop.RuntimeRequest) error {
+				mock.mu.Lock()
+				mock.prs[0].IsDraft = false
+				mock.mu.Unlock()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := runner.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("draft ready RunOnce failed: %v", err)
+		}
+		if res.Action != "completed" || res.FinalStatus != github.LabelStatusVerify {
+			t.Fatalf("expected Draft->Ready PR to advance to status::verify, got %+v", res)
+		}
+	})
+
+	// 3. No-op implement run on existing non-Draft PR (HEAD unchanged) still escalates to status::human.
+	t.Run("unchanged_head_still_escalates", func(t *testing.T) {
+		mock := &mockLoopGitHub{
+			issues: map[int]*mockIssueRec{
+				42: {Number: 42, Title: "Stuck rework", Body: validBody, State: "OPEN", Labels: []string{github.LabelStatusImplement}},
+			},
+			prs: []github.PRSummary{{
+				Number: 100, State: "OPEN", IsDraft: false, BaseRefName: "dev", HeadRefOID: "aaa111", Body: validPRBody,
+			}},
+		}
+		restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+		defer restore()
+
+		runner, err := loop.NewRunner(loop.Options{
+			Config:  cfg,
+			Role:    github.RoleImplement,
+			Once:    true,
+			Invoker: func(_ context.Context, _ loop.RuntimeRequest) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := runner.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("no-op implement RunOnce failed: %v", err)
+		}
+		if res.Action != "escalated" || res.FinalStatus != github.LabelStatusHuman {
+			t.Fatalf("expected unchanged HEAD on rework to escalate to status::human, got %+v", res)
+		}
+	})
+}
+
+func TestLoop_VerifyPendingCIWaitsAndStaleRequestChangesDoesNotLoop(t *testing.T) {
+	repoRoot, cfg := setupTestRepo(t)
+	validBody := "```yaml\nscope: [source/loop]\ninvariants: [thin]\nnon_goals: [none]\nacceptance: [pass]\n```\n"
+	validPRBody := "```yaml\nissue: \"#42\"\ndeviations: none\nevidence: [make test]\n```\n"
+
+	// 1. Approved on current HEAD with CI still PENDING -> release claim::verify and wait at status::verify (NO escalation).
+	t.Run("approved_with_pending_ci_waits_without_escalating", func(t *testing.T) {
+		mock := &mockLoopGitHub{
+			issues: map[int]*mockIssueRec{
+				42: {Number: 42, Title: "Pending CI PR", Body: validBody, State: "OPEN", Labels: []string{github.LabelStatusVerify}},
+			},
+			prs: []github.PRSummary{{
+				Number: 100, State: "OPEN", IsDraft: false, BaseRefName: "dev", HeadRefOID: "bbb222", Body: validPRBody,
+				StatusCheckRollup: []github.StatusCheckRecord{{Name: "Vet & Test", Status: "IN_PROGRESS"}},
+			}},
+		}
+		restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+		defer restore()
+
+		runner, err := loop.NewRunner(loop.Options{
+			Config: cfg,
+			Role:   github.RoleVerify,
+			Once:   true,
+			Invoker: func(_ context.Context, _ loop.RuntimeRequest) error {
+				mock.mu.Lock()
+				mock.prs[0].Reviews = append(mock.prs[0].Reviews, github.ReviewRecord{
+					State: "APPROVED", Body: "## Verdict: APPROVE", SubmittedAt: "2026-12-08T10:05:00Z", Commit: &github.ReviewCommit{OID: "bbb222"},
+				})
+				mock.mu.Unlock()
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := runner.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("verify pending CI RunOnce failed: %v", err)
+		}
+		if res.Action != "waiting" || res.FinalStatus != github.LabelStatusVerify {
+			t.Fatalf("expected waiting at status::verify while CI pending, got %+v", res)
+		}
+		mock.mu.Lock()
+		labels := append([]string(nil), mock.issues[42].Labels...)
+		mock.mu.Unlock()
+		if !slices.Contains(labels, github.LabelStatusVerify) || slices.Contains(labels, github.LabelStatusHuman) || slices.Contains(labels, github.LabelClaimVerify) {
+			t.Fatalf("expected status::verify with claim::verify released (no human escalation), got labels=%v", labels)
+		}
+	})
+
+	// 2. Stale REQUEST_CHANGES on older commit aaa111 while HEAD is bbb222 -> no-op Verify must NOT bounce back to status::implement.
+	t.Run("stale_request_changes_on_old_commit_does_not_ping_pong", func(t *testing.T) {
+		mock := &mockLoopGitHub{
+			issues: map[int]*mockIssueRec{
+				42: {Number: 42, Title: "Round 2 verify", Body: validBody, State: "OPEN", Labels: []string{github.LabelStatusVerify}},
+			},
+			prs: []github.PRSummary{{
+				Number: 100, State: "OPEN", IsDraft: false, BaseRefName: "dev", HeadRefOID: "bbb222", ReviewDecision: "CHANGES_REQUESTED", Body: validPRBody,
+				Reviews: []github.ReviewRecord{{
+					State: "CHANGES_REQUESTED", Body: "## Verdict: REQUEST_CHANGES", SubmittedAt: "2026-12-08T10:00:00Z", Commit: &github.ReviewCommit{OID: "aaa111"},
+				}},
+				StatusCheckRollup: []github.StatusCheckRecord{{Name: "Vet & Test", Status: "COMPLETED", Conclusion: "SUCCESS"}},
+			}},
+		}
+		restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+		defer restore()
+
+		runner, err := loop.NewRunner(loop.Options{
+			Config:  cfg,
+			Role:    github.RoleVerify,
+			Once:    true,
+			Invoker: func(_ context.Context, _ loop.RuntimeRequest) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := runner.RunOnce(context.Background())
+		if err != nil {
+			t.Fatalf("verify stale review RunOnce failed: %v", err)
+		}
+		if res.Action != "escalated" || res.FinalStatus != github.LabelStatusHuman {
+			t.Fatalf("stale REQUEST_CHANGES on old commit must escalate missing outcome (not bounce to status::implement), got %+v", res)
+		}
+	})
+}
+
+func TestLoop_MissingAgentFailsFastBeforeClaiming(t *testing.T) {
+	repoRoot, cfg := setupTestRepo(t)
+	validBody := "```yaml\nscope: [source/loop]\ninvariants: [thin]\nnon_goals: [none]\nacceptance: [pass]\n```\n"
+
+	mock := &mockLoopGitHub{
+		issues: map[int]*mockIssueRec{
+			42: {Number: 42, Title: "No agent on PATH", Body: validBody, State: "OPEN", Labels: []string{github.LabelStatusImplement}},
+		},
+	}
+	restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+	defer restore()
+
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("ANDON_AGENT", "")
+
+	runner, err := loop.NewRunner(loop.Options{
+		Config: cfg,
+		Role:   github.RoleImplement,
+		Once:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = runner.RunOnce(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "no supported agent CLI found") {
+		t.Fatalf("expected missing agent CLI error, got: %v", err)
+	}
+	if mock.ghWrites != 0 {
+		t.Fatalf("missing agent CLI must fail fast before claiming (0 GitHub writes), got %d writes", mock.ghWrites)
 	}
 }

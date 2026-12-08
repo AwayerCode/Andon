@@ -68,7 +68,7 @@ type CycleResult struct {
 	WorkerID       string `json:"workerId"`
 	TargetStatus   string `json:"targetStatus"`
 	DryRun         bool   `json:"dryRun,omitempty"`
-	Action         string `json:"action"` // idle | dry-run | completed | reworked | escalated
+	Action         string `json:"action"` // idle | dry-run | completed | reworked | waiting | escalated
 	IssueNumber    int    `json:"issueNumber,omitempty"`
 	LinkedPRNumber int    `json:"linkedPrNumber,omitempty"`
 	Candidates     []int  `json:"candidates,omitempty"`
@@ -287,6 +287,14 @@ func (r *Runner) emitResult(res CycleResult) error {
 	return err
 }
 
+const releaseCleanupTimeout = 10 * time.Second
+
+func releaseWithCleanup(ctx context.Context, cfg *shared.Config, issueNum int, role, workerID, reason string) error {
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), releaseCleanupTimeout)
+	defer cancel()
+	return github.ReleaseClaim(cleanCtx, cfg, issueNum, role, workerID, reason)
+}
+
 // RunOnce executes a single stateless poll -> claim -> invoke -> verify & release cycle.
 func (r *Runner) RunOnce(ctx context.Context) (CycleResult, error) {
 	o := r.opts
@@ -315,6 +323,15 @@ func (r *Runner) RunOnce(ctx context.Context) (CycleResult, error) {
 		return res, nil
 	}
 
+	// Resolve external runtime before claiming so a missing CLI fails fast without GitHub comment churn.
+	spec, specErr := ResolveRuntime(o.Config, o.ExplicitAgent, o.Role, nil, nil)
+	if specErr != nil && o.Invoker == nil {
+		return res, specErr
+	}
+	if specErr == nil {
+		res.Runtime = spec.Display()
+	}
+
 	var claimed *github.IssueSummary
 	for i := range candidates {
 		cand := candidates[i]
@@ -339,15 +356,6 @@ func (r *Runner) RunOnce(ctx context.Context) (CycleResult, error) {
 		res.LinkedPRNumber = linkedPR.Number
 	}
 
-	spec, specErr := ResolveRuntime(o.Config, o.ExplicitAgent, o.Role, nil, nil)
-	if specErr != nil && o.Invoker == nil {
-		_ = github.ReleaseClaim(ctx, o.Config, claimed.Number, o.Role, o.WorkerID, github.ReleaseReasonError)
-		return res, specErr
-	}
-	if specErr == nil {
-		res.Runtime = spec.Display()
-	}
-
 	req := RuntimeRequest{
 		Role: o.Role, WorkerID: o.WorkerID, TargetStatus: r.targetStatus,
 		Prompt: buildRoleInstruction(o.Role, *claimed, linkedPR), Issue: *claimed, LinkedPR: linkedPR,
@@ -362,21 +370,34 @@ func (r *Runner) RunOnce(ctx context.Context) (CycleResult, error) {
 	runtimeErr := invoker(runCtx, req)
 	cancel()
 
-	return r.verifyAndFinalize(ctx, res, *claimed, runtimeErr)
+	if ctx.Err() != nil {
+		_ = releaseWithCleanup(ctx, o.Config, claimed.Number, o.Role, o.WorkerID, "canceled")
+		return res, ctx.Err()
+	}
+
+	return r.verifyAndFinalize(ctx, res, *claimed, linkedPR, runtimeErr)
 }
 
-func (r *Runner) verifyAndFinalize(ctx context.Context, res CycleResult, claimed github.IssueSummary, runtimeErr error) (CycleResult, error) {
+func (r *Runner) verifyAndFinalize(ctx context.Context, res CycleResult, claimed github.IssueSummary, prePR *github.PRSummary, runtimeErr error) (CycleResult, error) {
 	o := r.opts
 	release := func(reason string) error {
-		return github.ReleaseClaim(ctx, o.Config, claimed.Number, o.Role, o.WorkerID, reason)
+		return releaseWithCleanup(ctx, o.Config, claimed.Number, o.Role, o.WorkerID, reason)
 	}
 	freshIssue, err := github.FetchIssue(ctx, o.Config, claimed.Number)
 	if err != nil {
+		if ctx.Err() != nil {
+			_ = release("canceled")
+			return res, ctx.Err()
+		}
 		_ = release(github.ReleaseReasonError)
 		return res, fmt.Errorf("failed to re-read Issue #%d after %s run: %w", claimed.Number, o.Role, err)
 	}
 	freshPRs, err := github.ListOpenPRs(ctx, o.Config)
 	if err != nil {
+		if ctx.Err() != nil {
+			_ = release("canceled")
+			return res, ctx.Err()
+		}
 		_ = release(github.ReleaseReasonError)
 		return res, fmt.Errorf("failed to re-read open PRs after %s run: %w", o.Role, err)
 	}
@@ -384,15 +405,6 @@ func (r *Runner) verifyAndFinalize(ctx context.Context, res CycleResult, claimed
 	facts := github.CheckFactConsistency(freshIssue, freshPRs, o.Config.Issue.RequiredKeys, o.ReworkLimit)
 	curStatus := freshIssue.DataLabels().Status
 	res.FinalStatus = curStatus
-
-	escalate := func(reason string) (CycleResult, error) {
-		res.Action, res.FinalStatus, res.Reason = "escalated", github.LabelStatusHuman, reason
-		if err := github.EscalateToHuman(ctx, o.Config, claimed.Number, reason); err != nil {
-			_ = release(github.ReleaseReasonError)
-			return res, err
-		}
-		return res, nil
-	}
 
 	if curStatus == github.LabelStatusHuman {
 		res.Action, res.Reason = "escalated", "issue already escalated to status::human"
@@ -408,6 +420,29 @@ func (r *Runner) verifyAndFinalize(ctx context.Context, res CycleResult, claimed
 		res.Action = "completed"
 		return res, nil
 	}
+
+	// Verify this worker still owns the active claim before mutating status or escalating.
+	winner, hasWinner := github.ArbitrateClaimWinner(freshIssue.Comments, o.Role, o.Now(), o.ClaimTimeout)
+	if !hasWinner || winner.WorkerID != o.WorkerID {
+		_ = release(github.ReleaseReasonClaimLost)
+		res.Action = "idle"
+		if hasWinner {
+			res.Reason = fmt.Sprintf("claim superseded by %s", winner.WorkerID)
+		} else {
+			res.Reason = "claim expired or lost before finalization"
+		}
+		return res, nil
+	}
+
+	escalate := func(reason string) (CycleResult, error) {
+		res.Action, res.FinalStatus, res.Reason = "escalated", github.LabelStatusHuman, reason
+		if err := github.EscalateToHuman(ctx, o.Config, claimed.Number, reason); err != nil {
+			_ = release(github.ReleaseReasonError)
+			return res, err
+		}
+		return res, nil
+	}
+
 	if runtimeErr != nil {
 		return escalate(fmt.Sprintf("%s loop runtime failed: %v", o.Role, runtimeErr))
 	}
@@ -416,18 +451,42 @@ func (r *Runner) verifyAndFinalize(ctx context.Context, res CycleResult, claimed
 	}
 
 	if curStatus == r.targetStatus {
-		if o.Role == github.RoleVerify {
-			if pr := findLinkedOpenPR(claimed.Number, freshPRs); pr != nil && shouldReworkPR(*pr) {
-				if _, err := github.TransitionStatus(ctx, o.Config, claimed.Number, github.LabelStatusImplement, true); err != nil {
+		switch o.Role {
+		case github.RoleImplement:
+			if pr := findLinkedOpenPR(claimed.Number, freshPRs); pr != nil && implementDeliverableProduced(prePR, *pr) {
+				if _, err := github.TransitionStatus(ctx, o.Config, claimed.Number, github.LabelStatusVerify, true); err != nil {
 					_ = release(github.ReleaseReasonError)
 					return res, err
 				}
 				if err := release(github.ReleaseReasonDone); err != nil {
 					return res, err
 				}
-				res.Action, res.FinalStatus = "reworked", github.LabelStatusImplement
-				res.Reason = fmt.Sprintf("PR #%d requires rework (round %d/%d)", pr.Number, facts.ReworkRounds, o.ReworkLimit)
+				res.Action, res.FinalStatus, res.LinkedPRNumber = "completed", github.LabelStatusVerify, pr.Number
+				res.Reason = fmt.Sprintf("PR #%d updated and advanced to %s", pr.Number, github.LabelStatusVerify)
 				return res, nil
+			}
+		case github.RoleVerify:
+			if pr := findLinkedOpenPR(claimed.Number, freshPRs); pr != nil {
+				if shouldReworkPR(*pr) {
+					if _, err := github.TransitionStatus(ctx, o.Config, claimed.Number, github.LabelStatusImplement, true); err != nil {
+						_ = release(github.ReleaseReasonError)
+						return res, err
+					}
+					if err := release(github.ReleaseReasonDone); err != nil {
+						return res, err
+					}
+					res.Action, res.FinalStatus = "reworked", github.LabelStatusImplement
+					res.Reason = fmt.Sprintf("PR #%d requires rework (round %d/%d)", pr.Number, facts.ReworkRounds, o.ReworkLimit)
+					return res, nil
+				}
+				if isApprovedAwaitingCI(*pr) {
+					if err := release(github.ReleaseReasonDone); err != nil {
+						return res, err
+					}
+					res.Action, res.FinalStatus = "waiting", github.LabelStatusVerify
+					res.Reason = fmt.Sprintf("PR #%d approved on HEAD; waiting for pending CI", pr.Number)
+					return res, nil
+				}
 			}
 		}
 		return escalate(fmt.Sprintf("%s loop completed without advancing %s", o.Role, r.targetStatus))
@@ -472,14 +531,41 @@ func findLinkedOpenPR(issueNum int, prs []github.PRSummary) *github.PRSummary {
 	return nil
 }
 
+func implementDeliverableProduced(prePR *github.PRSummary, freshPR github.PRSummary) bool {
+	if freshPR.IsDraft {
+		return false
+	}
+	if prePR == nil || prePR.IsDraft || freshPR.Number != prePR.Number {
+		return true
+	}
+	freshHead := strings.TrimSpace(freshPR.HeadRefOID)
+	return freshHead != "" && freshHead != strings.TrimSpace(prePR.HeadRefOID)
+}
+
 func shouldReworkPR(pr github.PRSummary) bool {
-	if strings.EqualFold(strings.TrimSpace(pr.Mergeable), "CONFLICTING") || strings.EqualFold(strings.TrimSpace(pr.ReviewDecision), "CHANGES_REQUESTED") {
+	if strings.EqualFold(strings.TrimSpace(pr.Mergeable), "CONFLICTING") || len(github.EvaluateCIChecks(pr.StatusCheckRollup).Failed) > 0 {
 		return true
 	}
-	if timeline := github.BuildReviewTimeline(pr.Reviews, pr.Comments); len(timeline) > 0 && timeline[len(timeline)-1].Verdict == "REQUEST_CHANGES" {
-		return true
+	headOID := strings.TrimSpace(pr.HeadRefOID)
+	if timeline := github.BuildReviewTimeline(pr.Reviews, pr.Comments); len(timeline) > 0 {
+		latest := timeline[len(timeline)-1]
+		if latest.Verdict != "REQUEST_CHANGES" {
+			return false
+		}
+		return headOID == "" || latest.CommitOID == "" || latest.CommitOID == headOID
 	}
-	return len(github.EvaluateCIChecks(pr.StatusCheckRollup).Failed) > 0
+	return strings.EqualFold(strings.TrimSpace(pr.ReviewDecision), "CHANGES_REQUESTED")
+}
+
+func isApprovedAwaitingCI(pr github.PRSummary) bool {
+	if strings.EqualFold(strings.TrimSpace(pr.Mergeable), "CONFLICTING") {
+		return false
+	}
+	if ok, _ := github.EvaluateReviewApproval(pr.HeadRefOID, pr.ReviewDecision, pr.Reviews, pr.Comments); !ok {
+		return false
+	}
+	ci := github.EvaluateCIChecks(pr.StatusCheckRollup)
+	return len(ci.Failed) == 0 && len(ci.Pending) > 0
 }
 
 func buildRoleInstruction(role string, issue github.IssueSummary, pr *github.PRSummary) string {
