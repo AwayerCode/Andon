@@ -279,15 +279,16 @@ func EvaluateReviewApproval(headRefOID, reviewDecision string, reviews, comments
 	return true, ""
 }
 
-// LatestRecoveryTime scans Issue comments for structured human recovery anchor markers
-// (`<!-- andon:recovery ... -->`) and returns the latest recovery timestamp.
+// LatestRecoveryTime scans Issue comments for structured recovery/unblock anchor markers
+// (`<!-- andon:unblock ... -->` or legacy `<!-- andon:recovery ... -->`) and returns the
+// latest anchor timestamp.
 func LatestRecoveryTime(issueComments []ReviewRecord) (time.Time, bool) {
 	var (
 		latest time.Time
 		found  bool
 	)
 	for _, ev := range extractTimelineMarkers(issueComments) {
-		if ev.kind != "recovery" {
+		if ev.kind != "recovery" && ev.kind != "unblock" {
 			continue
 		}
 		if !found || ev.effectiveTime.After(latest) {
@@ -619,6 +620,149 @@ func CheckFactConsistency(issue IssueSummary, prs []PRSummary, requiredKeys []st
 	}
 
 	res.OK = len(res.Issues) == 0 && !res.EscalateToHuman
+	if !res.OK {
+		res.Reason = strings.Join(res.Issues, "; ")
+	}
+	return res
+}
+
+// TaskFactCheckResult summarizes online Issue/PR contract, orthogonal task::* x status::*
+// alignment, and online rework-limit checks.
+type TaskFactCheckResult struct {
+	OK                  bool     `json:"ok"`
+	Managed             bool     `json:"managed"`
+	Task                string   `json:"task,omitempty"`
+	Status              string   `json:"status,omitempty"`
+	OpenPRCount         int      `json:"openPrCount"`
+	LinkedPRNumbers     []int    `json:"linkedPrNumbers,omitempty"`
+	ReworkRounds        int      `json:"reworkRounds"`
+	ReworkLimitExceeded bool     `json:"reworkLimitExceeded,omitempty"`
+	ShouldBlock         bool     `json:"shouldBlock,omitempty"`
+	Issues              []string `json:"issues,omitempty"`
+	Reason              string   `json:"reason,omitempty"`
+}
+
+// CheckTaskFactConsistency validates orthogonal task::* x status::* labels, Issue/PR YAML
+// contract integrity, stage-specific PR/Issue state alignment, and online rework limits
+// (reset by `<!-- andon:unblock ... -->` or legacy `<!-- andon:recovery ... -->` anchors).
+// Unmanaged issues (neither task::* nor status::*) return Managed=false, OK=true, ShouldBlock=false.
+// Any mismatch or rework breach sets ShouldBlock=true with explicit reasons.
+func CheckTaskFactConsistency(issue IssueSummary, prs []PRSummary, requiredKeys []string, reworkLimit int) TaskFactCheckResult {
+	parsed := issue.TaskStatusLabels()
+	if !parsed.Managed {
+		return TaskFactCheckResult{
+			OK:      true,
+			Managed: false,
+		}
+	}
+
+	res := TaskFactCheckResult{
+		Managed: true,
+		Task:    parsed.Task,
+		Status:  parsed.Status,
+	}
+
+	issueRequired := requiredKeys
+	if len(issueRequired) == 0 {
+		issueRequired = shared.DefaultIssueRequiredKeys
+	}
+
+	// 1. Validate orthogonal task::* and status::* label integrity.
+	if !parsed.Valid {
+		res.Issues = append(res.Issues, parsed.Errors...)
+		res.ShouldBlock = true
+	}
+
+	// 2. Validate Issue YAML contract integrity for implement and non-done verify tasks.
+	if res.Task == LabelTaskImplement || (res.Task == LabelTaskVerify && res.Status != LabelStatusDone) {
+		if _, err := shared.ValidateYAMLContract(issue.Body, issueRequired, "Issue"); err != nil {
+			res.Issues = append(res.Issues, fmt.Sprintf("Issue #%d contract invalid: %v", issue.Number, err))
+		}
+	}
+
+	// 3. Identify linked PRs, validate open PR contracts, and accumulate online rework rounds.
+	var (
+		openLinkedPRs []PRSummary
+		totalRework   int
+	)
+	for _, pr := range prs {
+		fields, err := shared.ValidateYAMLContract(pr.Body, []string{"issue"}, "PR")
+		if err != nil {
+			continue
+		}
+		linkedNum, ok := shared.ExtractLinkedIssueNumber(fields)
+		if !ok || linkedNum != issue.Number {
+			continue
+		}
+
+		totalRework += CountReworkRoundsSinceRecovery(pr.Reviews, pr.Comments, issue.Comments)
+
+		if isOpenPRState(pr.State) {
+			openLinkedPRs = append(openLinkedPRs, pr)
+			res.LinkedPRNumbers = append(res.LinkedPRNumbers, pr.Number)
+			if _, prErr := shared.ValidateYAMLContract(pr.Body, shared.DefaultPRRequiredKeys, "PR"); prErr != nil {
+				res.Issues = append(res.Issues, fmt.Sprintf("PR #%d contract invalid: %v", pr.Number, prErr))
+			}
+		}
+	}
+	sort.Ints(res.LinkedPRNumbers)
+	res.OpenPRCount = len(openLinkedPRs)
+	res.ReworkRounds = totalRework
+
+	// 4. Enforce task- and status-specific alignment facts.
+	issueClosed := strings.EqualFold(strings.TrimSpace(issue.State), "CLOSED")
+	switch res.Task {
+	case LabelTaskDesign:
+		if issueClosed {
+			res.Issues = append(res.Issues, fmt.Sprintf("Issue #%d is CLOSED while labeled %s + %s", issue.Number, res.Task, res.Status))
+		}
+		if res.OpenPRCount > 0 {
+			res.Issues = append(res.Issues, fmt.Sprintf("task::design on Issue #%d requires 0 open PRs (got %d: %v)", issue.Number, res.OpenPRCount, res.LinkedPRNumbers))
+		}
+	case LabelTaskImplement:
+		if issueClosed {
+			res.Issues = append(res.Issues, fmt.Sprintf("Issue #%d is CLOSED while labeled %s + %s", issue.Number, res.Task, res.Status))
+		}
+		if res.OpenPRCount > 1 {
+			res.Issues = append(res.Issues, fmt.Sprintf("Issue #%d has %d open linked PRs (expected <= 1): %v", issue.Number, res.OpenPRCount, res.LinkedPRNumbers))
+		}
+	case LabelTaskVerify:
+		if res.Status == LabelStatusDone {
+			if !issueClosed {
+				res.Issues = append(res.Issues, fmt.Sprintf("task::verify + status::done on Issue #%d requires a CLOSED Issue (got state %q)", issue.Number, issue.State))
+			}
+			if res.OpenPRCount > 0 {
+				res.Issues = append(res.Issues, fmt.Sprintf("task::verify + status::done on Issue #%d requires 0 open PRs (got %d: %v)", issue.Number, res.OpenPRCount, res.LinkedPRNumbers))
+			}
+		} else {
+			if issueClosed {
+				res.Issues = append(res.Issues, fmt.Sprintf("Issue #%d is CLOSED while labeled %s + %s", issue.Number, res.Task, res.Status))
+			}
+			if res.OpenPRCount > 1 {
+				res.Issues = append(res.Issues, fmt.Sprintf("Issue #%d has %d open linked PRs (expected 1): %v", issue.Number, res.OpenPRCount, res.LinkedPRNumbers))
+			} else if res.OpenPRCount == 0 {
+				res.Issues = append(res.Issues, fmt.Sprintf("task::verify on Issue #%d requires an open non-Draft PR, found 0", issue.Number))
+			} else if openLinkedPRs[0].IsDraft {
+				res.Issues = append(res.Issues, fmt.Sprintf("task::verify on Issue #%d requires a non-Draft PR, but PR #%d is Draft", issue.Number, openLinkedPRs[0].Number))
+			}
+		}
+	default:
+		if res.OpenPRCount > 1 {
+			res.Issues = append(res.Issues, fmt.Sprintf("Issue #%d has %d open linked PRs (expected <= 1): %v", issue.Number, res.OpenPRCount, res.LinkedPRNumbers))
+		}
+	}
+
+	// 5. Enforce online rework limit (>= reworkLimit -> shouldBlock) on non-terminal tasks.
+	if reworkLimit > 0 && !(res.Task == LabelTaskVerify && res.Status == LabelStatusDone) && res.ReworkRounds >= reworkLimit {
+		res.ReworkLimitExceeded = true
+		res.ShouldBlock = true
+		res.Issues = append(res.Issues, fmt.Sprintf("Issue #%d reached rework limit (%d/%d); block on %s", issue.Number, res.ReworkRounds, reworkLimit, LabelStatusBlock))
+	}
+
+	if len(res.Issues) > 0 || res.ReworkLimitExceeded {
+		res.ShouldBlock = true
+	}
+	res.OK = len(res.Issues) == 0 && !res.ShouldBlock
 	if !res.OK {
 		res.Reason = strings.Join(res.Issues, "; ")
 	}
