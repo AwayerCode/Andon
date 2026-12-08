@@ -66,7 +66,6 @@ func NewRootCommand() *cobra.Command {
 		NewPRCommand(),
 		NewTaskCommand(),
 		NewWorktreeCommand(),
-		NewDesignCommand(),
 	)
 	addGrouped(groupSetup,
 		NewInitCommand(),
