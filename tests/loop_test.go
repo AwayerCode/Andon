@@ -88,8 +88,8 @@ loops:
 		t.Fatalf("unexpected verify role config: %+v", verRole)
 	}
 
-	// Legacy auto fallback compatibility (until #136)
-	legacyCfg, err := writeCfg("legacy.yaml", `branches:
+	// Legacy auto: section is rejected by strict KnownFields(true) validation
+	if _, err := writeCfg("legacy-auto.yaml", `branches:
   dev: dev
   prod: main
 auto:
@@ -98,15 +98,8 @@ auto:
   default:
     agent: claude
     model: sonnet
-`)
-	if err != nil {
-		t.Fatalf("legacy auto config failed: %v", err)
-	}
-	if legacyCfg.EffectiveReworkLimit() != 5 || legacyCfg.EffectiveClaimTimeout() != shared.DefaultClaimTimeout {
-		t.Fatalf("unexpected legacy defaults: rework=%d claimTimeout=%v", legacyCfg.EffectiveReworkLimit(), legacyCfg.EffectiveClaimTimeout())
-	}
-	if r := legacyCfg.EffectiveLoopRole("implement"); r.Agent != "claude" || r.Model != "sonnet" || r.Interval != "45s" {
-		t.Fatalf("expected EffectiveLoopRole to inherit legacy auto fields, got %+v", r)
+`); err == nil || !strings.Contains(err.Error(), "field auto not found") {
+		t.Fatalf("expected legacy auto config to be rejected, got: %v", err)
 	}
 
 	// Invalid configs rejected

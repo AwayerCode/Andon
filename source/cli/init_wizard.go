@@ -26,7 +26,8 @@ const (
 	viewLanguage wizardView = iota
 	viewHub
 	viewPickBranch
-	viewPickParallel
+	viewPickReworkLimit
+	viewPickClaimTimeout
 	viewPickIgnore
 	viewPickModel
 	viewPickEffort
@@ -35,7 +36,8 @@ const (
 const (
 	hubProd = iota
 	hubDev
-	hubParallel
+	hubReworkLimit
+	hubClaimTimeout
 	hubIgnore
 	hubDefault
 	hubDesign
@@ -46,7 +48,10 @@ const (
 	hubItemCount
 )
 
-const inheritSentinel = "__inherit__"
+const (
+	inheritSentinel         = "__inherit__"
+	defaultWizardClaimTime  = "30m"
+)
 
 type wizardChoice struct {
 	Label string
@@ -73,17 +78,19 @@ type wizardModelsLoadedMsg struct {
 	models []workspace.ModelOption
 }
 
-// InitWizardResult captures the user's selections from the interactive `andon init` wizard.
+// InitWizardResult captures the user's selections from the interactive `andon init` / `andon setup` wizard.
 type InitWizardResult struct {
-	Confirmed  bool
-	Cancelled  bool
-	ProdBranch string
-	DevBranch  string
-	Auto       shared.AutoConfig
-	Ignore     workspace.IgnoreMode
+	Confirmed    bool
+	Cancelled    bool
+	ProdBranch   string
+	DevBranch    string
+	ReworkLimit  int
+	ClaimTimeout string
+	Loops        shared.LoopsConfig
+	Ignore       workspace.IgnoreMode
 }
 
-// InitWizardModel implements a bilingual, pure-selection hub wizard for `andon init`.
+// InitWizardModel implements a bilingual, pure-selection hub wizard for `andon init` and `andon setup`.
 type InitWizardModel struct {
 	input InitWizardInput
 	lang  wizardLang
@@ -101,10 +108,12 @@ type InitWizardModel struct {
 	pendingModel *workspace.ModelOption
 
 	// Current configuration values
-	prodBranch string
-	devBranch  string
-	auto       shared.AutoConfig
-	ignoreMode workspace.IgnoreMode
+	prodBranch   string
+	devBranch    string
+	reworkLimit  int
+	claimTimeout string
+	loops        shared.LoopsConfig
+	ignoreMode   workspace.IgnoreMode
 
 	// Async model loading state
 	loadingAgents       map[string]bool
@@ -145,7 +154,9 @@ func NewInitWizardModel(input InitWizardInput) InitWizardModel {
 		hubCursor:     hubConfirm,
 		prodBranch:    input.Branches.DefaultProd,
 		devBranch:     input.Branches.DefaultDev,
-		auto:          workspace.DefaultInitAutoConfig(),
+		reworkLimit:   shared.DefaultReworkLimit,
+		claimTimeout:  defaultWizardClaimTime,
+		loops:         workspace.DefaultInitLoopsConfig(),
 		ignoreMode:    ignoreMode,
 		loadingAgents: loading,
 		failedAgents:  make(map[string]bool),
@@ -158,31 +169,32 @@ func NewInitWizardModel(input InitWizardInput) InitWizardModel {
 		if s := strings.TrimSpace(cfg.Branches.Dev); s != "" {
 			m.devBranch = s
 		}
-		m.auto = workspace.NormalizeSetupAutoConfig(cfg.Auto)
-		if m.auto.Parallel <= 0 {
-			m.auto.Parallel = 2
+		m.reworkLimit = cfg.EffectiveReworkLimit()
+		if s := strings.TrimSpace(cfg.ClaimTimeout); s != "" {
+			m.claimTimeout = s
 		}
-		if m.auto.Default.Agent == "" {
+		m.loops = cfg.Loops
+		if m.loops.Default.Agent == "" {
 			for _, a := range input.Agents {
 				if a.Installed {
-					m.auto.Default.Agent = a.Name
+					m.loops.Default.Agent = a.Name
 					break
 				}
 			}
 		}
-		if m.auto.Default.Agent == "" {
-			m.auto.Default.Agent = "agy"
+		if m.loops.Default.Agent == "" {
+			m.loops.Default.Agent = "agy"
 		}
 		m.defaultModelTouched = true
 	} else {
 		for _, a := range input.Agents {
 			if a.Installed {
-				m.auto.Default.Agent = a.Name
+				m.loops.Default.Agent = a.Name
 				break
 			}
 		}
-		if len(input.Models[m.auto.Default.Agent]) > 0 {
-			applyRecommendedDefaultModel(&m.auto.Default, input.Models[m.auto.Default.Agent])
+		if len(input.Models[m.loops.Default.Agent]) > 0 {
+			applyRecommendedDefaultModel(&m.loops.Default, input.Models[m.loops.Default.Agent])
 		}
 	}
 
@@ -209,7 +221,7 @@ func appendUniqueString(items []string, val string) []string {
 	return append(items, val)
 }
 
-func applyRecommendedDefaultModel(role *shared.AgentRoleConfig, models []workspace.ModelOption) {
+func applyRecommendedDefaultModel(role *shared.LoopRoleConfig, models []workspace.ModelOption) {
 	if role == nil || len(models) == 0 {
 		return
 	}
@@ -243,12 +255,14 @@ func (m InitWizardModel) isSetupMode() bool {
 // Result returns the current selection snapshot from the wizard.
 func (m InitWizardModel) Result() InitWizardResult {
 	return InitWizardResult{
-		Confirmed:  m.confirmed,
-		Cancelled:  m.cancelled,
-		ProdBranch: m.prodBranch,
-		DevBranch:  m.devBranch,
-		Auto:       m.auto,
-		Ignore:     m.ignoreMode,
+		Confirmed:    m.confirmed,
+		Cancelled:    m.cancelled,
+		ProdBranch:   m.prodBranch,
+		DevBranch:    m.devBranch,
+		ReworkLimit:  m.reworkLimit,
+		ClaimTimeout: m.claimTimeout,
+		Loops:        m.loops,
+		Ignore:       m.ignoreMode,
 	}
 }
 
@@ -264,8 +278,10 @@ func (m InitWizardModel) StepName() string {
 			return "pick_prod_branch"
 		}
 		return "pick_dev_branch"
-	case viewPickParallel:
-		return "pick_parallel"
+	case viewPickReworkLimit:
+		return "pick_rework_limit"
+	case viewPickClaimTimeout:
+		return "pick_claim_timeout"
 	case viewPickIgnore:
 		return "pick_ignore"
 	case viewPickModel:
@@ -319,29 +335,29 @@ func (m InitWizardModel) agentIndex(name string) int {
 	return 0
 }
 
-func (m *InitWizardModel) slotRolePtr(slot int) *shared.AgentRoleConfig {
+func (m *InitWizardModel) slotRolePtr(slot int) *shared.LoopRoleConfig {
 	switch slot {
 	case -1:
-		return &m.auto.Default
+		return &m.loops.Default
 	case 0:
-		return &m.auto.Stages.Design
+		return &m.loops.Design
 	case 1:
-		return &m.auto.Stages.Implement
+		return &m.loops.Implement
 	default:
-		return &m.auto.Stages.Verify
+		return &m.loops.Verify
 	}
 }
 
-func (m InitWizardModel) slotRole(slot int) shared.AgentRoleConfig {
+func (m InitWizardModel) slotRole(slot int) shared.LoopRoleConfig {
 	switch slot {
 	case -1:
-		return m.auto.Default
+		return m.loops.Default
 	case 0:
-		return m.auto.Stages.Design
+		return m.loops.Design
 	case 1:
-		return m.auto.Stages.Implement
+		return m.loops.Implement
 	default:
-		return m.auto.Stages.Verify
+		return m.loops.Verify
 	}
 }
 
@@ -380,8 +396,8 @@ func (m InitWizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if len(v.models) > 0 {
 			m.input.Models[v.agent] = v.models
 			delete(m.failedAgents, v.agent)
-			if !m.defaultModelTouched && m.auto.Default.Model == "" && v.agent == m.auto.Default.Agent {
-				applyRecommendedDefaultModel(&m.auto.Default, v.models)
+			if !m.defaultModelTouched && m.loops.Default.Model == "" && v.agent == m.loops.Default.Agent {
+				applyRecommendedDefaultModel(&m.loops.Default, v.models)
 			}
 		} else {
 			m.failedAgents[v.agent] = true
@@ -406,8 +422,10 @@ func (m InitWizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updateHub(key)
 		case viewPickBranch:
 			return m.updatePickBranch(key)
-		case viewPickParallel:
-			return m.updatePickParallel(key)
+		case viewPickReworkLimit:
+			return m.updatePickReworkLimit(key)
+		case viewPickClaimTimeout:
+			return m.updatePickClaimTimeout(key)
 		case viewPickIgnore:
 			return m.updatePickIgnore(key)
 		case viewPickModel:
@@ -463,9 +481,12 @@ func (m InitWizardModel) updateHub(key string) (tea.Model, tea.Cmd) {
 			m.editingProd = false
 			m.view = viewPickBranch
 			m.subCursor = findChoiceIndex(m.branchChoices(), m.devBranch)
-		case hubParallel:
-			m.view = viewPickParallel
-			m.subCursor = findChoiceIndex(m.parallelChoices(), fmt.Sprintf("%d", m.auto.Parallel))
+		case hubReworkLimit:
+			m.view = viewPickReworkLimit
+			m.subCursor = findChoiceIndex(m.reworkLimitChoices(), fmt.Sprintf("%d", m.reworkLimit))
+		case hubClaimTimeout:
+			m.view = viewPickClaimTimeout
+			m.subCursor = findChoiceIndex(m.claimTimeoutChoices(), m.claimTimeout)
 		case hubIgnore:
 			m.view = viewPickIgnore
 			m.subCursor = findChoiceIndex(m.ignoreChoices(), string(m.ignoreMode))
@@ -493,7 +514,7 @@ func (m *InitWizardModel) openModelPicker(slot int) {
 	role := m.slotRole(slot)
 	agentName := role.Agent
 	if agentName == "" {
-		agentName = m.auto.Default.Agent
+		agentName = m.loops.Default.Agent
 	}
 	m.agentTab = m.agentIndex(agentName)
 	m.view = viewPickModel
@@ -531,8 +552,8 @@ func (m InitWizardModel) updatePickBranch(key string) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m InitWizardModel) updatePickParallel(key string) (tea.Model, tea.Cmd) {
-	choices := m.parallelChoices()
+func (m InitWizardModel) updatePickReworkLimit(key string) (tea.Model, tea.Cmd) {
+	choices := m.reworkLimitChoices()
 	switch key {
 	case "esc", "backspace", "q":
 		m.view = viewHub
@@ -543,9 +564,31 @@ func (m InitWizardModel) updatePickParallel(key string) (tea.Model, tea.Cmd) {
 	case "enter", " ":
 		if m.subCursor >= 0 && m.subCursor < len(choices) {
 			if n, err := strconv.Atoi(choices[m.subCursor].Value); err == nil && n > 0 {
-				m.auto.Parallel = n
+				m.reworkLimit = n
 			} else {
-				m.auto.Parallel = 2
+				m.reworkLimit = shared.DefaultReworkLimit
+			}
+		}
+		m.view = viewHub
+	}
+	return m, nil
+}
+
+func (m InitWizardModel) updatePickClaimTimeout(key string) (tea.Model, tea.Cmd) {
+	choices := m.claimTimeoutChoices()
+	switch key {
+	case "esc", "backspace", "q":
+		m.view = viewHub
+	case "up", "k":
+		m.subCursor = (m.subCursor - 1 + len(choices)) % len(choices)
+	case "down", "j":
+		m.subCursor = (m.subCursor + 1) % len(choices)
+	case "enter", " ":
+		if m.subCursor >= 0 && m.subCursor < len(choices) {
+			if val := strings.TrimSpace(choices[m.subCursor].Value); val != "" {
+				m.claimTimeout = val
+			} else {
+				m.claimTimeout = defaultWizardClaimTime
 			}
 		}
 		m.view = viewHub
@@ -616,20 +659,20 @@ func (m InitWizardModel) updatePickModel(key string) (tea.Model, tea.Cmd) {
 		activeAgent := m.ActiveAgentTab()
 		role := m.slotRolePtr(m.editingSlot)
 
-		// Stage slot chose "Inherit default" -> clear override and return immediately to Hub.
+		// Role slot chose "Inherit default" -> clear agent/model/effort override and return immediately to Hub.
 		if picked.Value == inheritSentinel {
-			*role = shared.AgentRoleConfig{}
+			role.Agent = ""
+			role.Model = ""
+			role.Effort = ""
 			m.view = viewHub
 			return m, nil
 		}
 
 		// agy model with built-in effort suffix -> auto-fill effort and skip effort picker.
 		if picked.Model != nil && picked.Model.InferredEffort != "" {
-			*role = shared.AgentRoleConfig{
-				Agent:  activeAgent,
-				Model:  picked.Value,
-				Effort: picked.Model.InferredEffort,
-			}
+			role.Agent = activeAgent
+			role.Model = picked.Value
+			role.Effort = picked.Model.InferredEffort
 			if m.editingSlot == -1 {
 				m.defaultModelTouched = true
 			}
@@ -676,11 +719,9 @@ func (m InitWizardModel) updatePickEffort(key string) (tea.Model, tea.Cmd) {
 			if m.pendingModel != nil {
 				modelID = m.pendingModel.ID
 			}
-			*role = shared.AgentRoleConfig{
-				Agent:  m.pendingAgent,
-				Model:  modelID,
-				Effort: choices[m.subCursor].Value,
-			}
+			role.Agent = m.pendingAgent
+			role.Model = modelID
+			role.Effort = choices[m.subCursor].Value
 			if m.editingSlot == -1 {
 				m.defaultModelTouched = true
 			}
@@ -710,16 +751,44 @@ func (m InitWizardModel) branchChoices() []wizardChoice {
 	return out
 }
 
-func (m InitWizardModel) parallelChoices() []wizardChoice {
+func (m InitWizardModel) reworkLimitChoices() []wizardChoice {
 	choices := []wizardChoice{
-		{Label: "1", Value: "1", Hint: m.tr("串行执行", "serial")},
-		{Label: "2", Value: "2", Hint: m.tr("推荐", "recommended")},
-		{Label: "3", Value: "3"},
-		{Label: "4", Value: "4"},
+		{Label: "1", Value: "1"},
+		{Label: "2", Value: "2"},
+		{Label: "3", Value: "3", Hint: m.tr("推荐", "recommended")},
+		{Label: "5", Value: "5"},
 	}
-	if m.auto.Parallel > 4 {
-		val := fmt.Sprintf("%d", m.auto.Parallel)
-		choices = append(choices, wizardChoice{Label: val, Value: val, Hint: m.tr("当前值", "current")})
+	cur := fmt.Sprintf("%d", m.reworkLimit)
+	found := false
+	for _, c := range choices {
+		if c.Value == cur {
+			found = true
+			break
+		}
+	}
+	if !found && m.reworkLimit > 0 {
+		choices = append(choices, wizardChoice{Label: cur, Value: cur, Hint: m.tr("当前值", "current")})
+	}
+	return choices
+}
+
+func (m InitWizardModel) claimTimeoutChoices() []wizardChoice {
+	choices := []wizardChoice{
+		{Label: "15m", Value: "15m"},
+		{Label: "30m", Value: "30m", Hint: m.tr("推荐", "recommended")},
+		{Label: "45m", Value: "45m"},
+		{Label: "1h", Value: "1h"},
+	}
+	cur := strings.TrimSpace(m.claimTimeout)
+	found := false
+	for _, c := range choices {
+		if c.Value == cur {
+			found = true
+			break
+		}
+	}
+	if !found && cur != "" {
+		choices = append(choices, wizardChoice{Label: cur, Value: cur, Hint: m.tr("当前值", "current")})
 	}
 	return choices
 }
@@ -764,7 +833,7 @@ func (m InitWizardModel) modelChoices() []wizardChoice {
 		out = append(out, wizardChoice{
 			Label: m.tr("沿用默认", "Inherit default"),
 			Value: inheritSentinel,
-			Hint:  m.formatRoleValue(m.auto.Default, false),
+			Hint:  m.formatRoleValue(m.loops.Default, false),
 		})
 	} else {
 		out = append(out, wizardChoice{
@@ -827,13 +896,13 @@ func (m InitWizardModel) tr(zh, en string) string {
 	return en
 }
 
-func (m InitWizardModel) formatRoleValue(role shared.AgentRoleConfig, isStage bool) string {
-	if isStage && role.Agent == "" && role.Model == "" && role.Effort == "" {
+func (m InitWizardModel) formatRoleValue(role shared.LoopRoleConfig, isRoleOverride bool) string {
+	if isRoleOverride && role.Agent == "" && role.Model == "" && role.Effort == "" {
 		return m.tr("沿用默认", "Inherit default")
 	}
 	agent := role.Agent
 	if agent == "" {
-		agent = m.auto.Default.Agent
+		agent = m.loops.Default.Agent
 	}
 	if agent == "" {
 		agent = m.tr("自动", "auto")
@@ -851,13 +920,13 @@ func (m InitWizardModel) formatRoleValue(role shared.AgentRoleConfig, isStage bo
 func (m InitWizardModel) slotTitle(slot int) string {
 	switch slot {
 	case -1:
-		return m.tr("默认模型 (default)", "Default model (default)")
+		return m.tr("默认 Loop (default)", "Default loop (default)")
 	case 0:
-		return m.tr("设计阶段 (design)", "Design stage (design)")
+		return m.tr("Design Loop (design)", "Design loop (design)")
 	case 1:
-		return m.tr("实现阶段 (implement)", "Implement stage (implement)")
+		return m.tr("Implement Loop (implement)", "Implement loop (implement)")
 	default:
-		return m.tr("验证阶段 (verify)", "Verify stage (verify)")
+		return m.tr("Verify Loop (verify)", "Verify loop (verify)")
 	}
 }
 
@@ -911,17 +980,18 @@ func (m InitWizardModel) View() string {
 		rows := []hubRow{
 			{idx: hubProd, label: m.tr("主分支 (prod)", "Prod branch"), val: m.prodBranch},
 			{idx: hubDev, label: m.tr("开发分支 (dev)", "Dev branch"), val: m.devBranch},
-			{idx: hubParallel, label: m.tr("并发任务数 (parallel)", "Parallel tasks"), val: fmt.Sprintf("%d", m.auto.Parallel)},
+			{idx: hubReworkLimit, label: m.tr("返工上限 (reworkLimit)", "Rework limit"), val: fmt.Sprintf("%d", m.reworkLimit)},
+			{idx: hubClaimTimeout, label: m.tr("认领超时 (claimTimeout)", "Claim timeout"), val: m.claimTimeout},
 			{idx: hubIgnore, label: m.tr("Git 忽略 (ignore)", "Git ignore"), val: m.formatIgnoreValue(), dimVal: m.ignoreMode == workspace.IgnoreModeNone},
-			{idx: hubDefault, label: m.tr("默认模型 (default)", "Default model"), val: m.formatRoleValue(m.auto.Default, false), divider: true},
-			{idx: hubDesign, label: m.tr("设计阶段 (design)", "Design stage"), val: m.formatRoleValue(m.auto.Stages.Design, true), dimVal: isEmptyRole(m.auto.Stages.Design)},
-			{idx: hubImplement, label: m.tr("实现阶段 (implement)", "Implement stage"), val: m.formatRoleValue(m.auto.Stages.Implement, true), dimVal: isEmptyRole(m.auto.Stages.Implement)},
-			{idx: hubVerify, label: m.tr("验证阶段 (verify)", "Verify stage"), val: m.formatRoleValue(m.auto.Stages.Verify, true), dimVal: isEmptyRole(m.auto.Stages.Verify)},
+			{idx: hubDefault, label: m.tr("默认 Loop (default)", "Default loop"), val: m.formatRoleValue(m.loops.Default, false), divider: true},
+			{idx: hubDesign, label: m.tr("Design Loop", "Design loop"), val: m.formatRoleValue(m.loops.Design, true), dimVal: isEmptyRole(m.loops.Design)},
+			{idx: hubImplement, label: m.tr("Implement Loop", "Implement loop"), val: m.formatRoleValue(m.loops.Implement, true), dimVal: isEmptyRole(m.loops.Implement)},
+			{idx: hubVerify, label: m.tr("Verify Loop", "Verify loop"), val: m.formatRoleValue(m.loops.Verify, true), dimVal: isEmptyRole(m.loops.Verify)},
 			{idx: hubConfirm, label: m.tr("确认并写入配置", "Confirm & write files"), divider: true, action: true},
 			{idx: hubCancel, label: m.tr("取消", "Cancel"), action: true},
 		}
 
-		labelWidth := 22
+		labelWidth := 24
 		for _, r := range rows {
 			if r.divider {
 				b.WriteString("\n")
@@ -954,7 +1024,7 @@ func (m InitWizardModel) View() string {
 		if m.isSetupMode() {
 			filesNote = m.tr("将更新：andon.yaml 与忽略规则（保留 .agents/hooks.json 与项目 skills）", "Will update: andon.yaml and ignore rules (preserves .agents/hooks.json and project skills)")
 		} else {
-			filesNote = m.tr("将生成：andon.yaml、.agents/hooks.json、5 个项目 skills", "Will write: andon.yaml, .agents/hooks.json, 5 project skills")
+			filesNote = m.tr("将生成：andon.yaml、.agents/hooks.json、3 个角色 skills", "Will write: andon.yaml, .agents/hooks.json, 3 role skills")
 			if m.input.NoSkills {
 				filesNote = m.tr("将生成：andon.yaml、.agents/hooks.json（跳过 skills）", "Will write: andon.yaml, .agents/hooks.json (--no-skills)")
 			}
@@ -973,9 +1043,15 @@ func (m InitWizardModel) View() string {
 		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 选择 · Enter 确认 · Esc 返回总览", "↑/↓ move · Enter select · Esc back")) + "\n")
 		return b.String()
 
-	case viewPickParallel:
-		b.WriteString(titleStyle.Render(m.tr("选择最大并发任务数 (auto.parallel)", "Select max parallel tasks (auto.parallel)")) + "\n\n")
-		renderScrollableChoices(&b, m.parallelChoices(), m.subCursor, m.terminalHeight, selectedStyle, dimStyle, m.lang)
+	case viewPickReworkLimit:
+		b.WriteString(titleStyle.Render(m.tr("选择线上返工上限 (reworkLimit)", "Select online rework limit (reworkLimit)")) + "\n\n")
+		renderScrollableChoices(&b, m.reworkLimitChoices(), m.subCursor, m.terminalHeight, selectedStyle, dimStyle, m.lang)
+		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 选择 · Enter 确认 · Esc 返回总览", "↑/↓ move · Enter select · Esc back")) + "\n")
+		return b.String()
+
+	case viewPickClaimTimeout:
+		b.WriteString(titleStyle.Render(m.tr("选择认领超时回收阈值 (claimTimeout)", "Select stale claim timeout (claimTimeout)")) + "\n\n")
+		renderScrollableChoices(&b, m.claimTimeoutChoices(), m.subCursor, m.terminalHeight, selectedStyle, dimStyle, m.lang)
 		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 选择 · Enter 确认 · Esc 返回总览", "↑/↓ move · Enter select · Esc back")) + "\n")
 		return b.String()
 
@@ -1091,7 +1167,7 @@ func renderScrollableChoices(b *strings.Builder, choices []wizardChoice, cursor,
 	}
 }
 
-func isEmptyRole(r shared.AgentRoleConfig) bool {
+func isEmptyRole(r shared.LoopRoleConfig) bool {
 	return r.Agent == "" && r.Model == "" && r.Effort == ""
 }
 

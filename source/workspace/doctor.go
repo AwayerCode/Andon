@@ -275,11 +275,15 @@ func checkConfig(repoRoot string) CheckItem {
 	if minVer == "" {
 		minVer = "unset"
 	}
+	claimTimeout := strings.TrimSpace(cfg.ClaimTimeout)
+	if claimTimeout == "" {
+		claimTimeout = defaultClaimTimeoutStr
+	}
 
 	return CheckItem{
 		Name:    "config",
 		Status:  CheckOK,
-		Message: fmt.Sprintf("andon.yaml is valid (targetBranch=%s, minVersion=%s)", cfg.PR.TargetBranch, minVer),
+		Message: fmt.Sprintf("andon.yaml is valid (targetBranch=%s, reworkLimit=%d, claimTimeout=%s, minVersion=%s)", cfg.PR.TargetBranch, cfg.EffectiveReworkLimit(), claimTimeout, minVer),
 	}
 }
 

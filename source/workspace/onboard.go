@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	hooksGateKey        = "andon-workflow-gate"
-	defaultHooksMatcher = "run_command|edit_file|write_file"
-	defaultHooksTimeout = 10
-	defaultTargetBranch = "main"
+	hooksGateKey           = "andon-workflow-gate"
+	defaultHooksMatcher    = "run_command|edit_file|write_file"
+	defaultHooksTimeout    = 10
+	defaultTargetBranch    = "main"
+	defaultClaimTimeoutStr = "30m"
 )
 
 // OnboardOptions configures an `andon init` run.
@@ -31,7 +32,9 @@ type OnboardOptions struct {
 	RepoRoot       string
 	TargetBranch   string
 	ProdBranch     string
-	Auto           *shared.AutoConfig
+	ReworkLimit    int
+	ClaimTimeout   string
+	Loops          *shared.LoopsConfig
 	Ignore         IgnoreMode
 	NoSkills       bool
 	Force          bool
@@ -42,20 +45,21 @@ type OnboardOptions struct {
 
 // ConfigRenderSpec specifies all configurable fields rendered into a generated andon.yaml.
 type ConfigRenderSpec struct {
-	MinVersion string
-	DevBranch  string
-	ProdBranch string
-	Auto       shared.AutoConfig
-	Issue      *shared.IssueConfig
-	PR         *shared.PRConfig
-	Worktree   *shared.WorktreeConfig
+	MinVersion   string
+	DevBranch    string
+	ProdBranch   string
+	ReworkLimit  int
+	ClaimTimeout string
+	Loops        shared.LoopsConfig
+	Issue        *shared.IssueConfig
+	PR           *shared.PRConfig
+	Worktree     *shared.WorktreeConfig
 }
 
-// DefaultInitAutoConfig returns the default auto pipeline configuration used by non-interactive `andon init`.
-func DefaultInitAutoConfig() shared.AutoConfig {
-	return shared.AutoConfig{
-		Parallel: 2,
-		Default: shared.AgentRoleConfig{
+// DefaultInitLoopsConfig returns the default per-role Loop configuration used by non-interactive `andon init`.
+func DefaultInitLoopsConfig() shared.LoopsConfig {
+	return shared.LoopsConfig{
+		Default: shared.LoopRoleConfig{
 			Agent: "agy",
 		},
 	}
@@ -106,12 +110,17 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 	if prodBranch == "" {
 		prodBranch = defaultTargetBranch
 	}
-	autoCfg := DefaultInitAutoConfig()
-	if opts.Auto != nil {
-		autoCfg = *opts.Auto
-		if autoCfg.Parallel <= 0 {
-			autoCfg.Parallel = 2
-		}
+	reworkLimit := opts.ReworkLimit
+	if reworkLimit <= 0 {
+		reworkLimit = shared.DefaultReworkLimit
+	}
+	claimTimeout := strings.TrimSpace(opts.ClaimTimeout)
+	if claimTimeout == "" {
+		claimTimeout = defaultClaimTimeoutStr
+	}
+	loopsCfg := DefaultInitLoopsConfig()
+	if opts.Loops != nil {
+		loopsCfg = *opts.Loops
 	}
 	res := &OnboardResult{
 		DryRun:       opts.DryRun,
@@ -126,12 +135,14 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 		return nil, err
 	}
 
-	// 1. Plan andon.yaml (project-local pipeline configuration)
+	// 1. Plan andon.yaml (project-local configuration)
 	configPath := filepath.Join(repoRoot, "andon.yaml")
 	configContent := RenderConfigYAMLWithSpec(ConfigRenderSpec{
-		DevBranch:  targetBranch,
-		ProdBranch: prodBranch,
-		Auto:       autoCfg,
+		DevBranch:    targetBranch,
+		ProdBranch:   prodBranch,
+		ReworkLimit:  reworkLimit,
+		ClaimTimeout: claimTimeout,
+		Loops:        loopsCfg,
 	})
 	configAction, err := planConfigFile(configPath, opts.Force)
 	if err != nil {
@@ -165,7 +176,7 @@ func Onboard(ctx context.Context, opts OnboardOptions) (*OnboardResult, error) {
 		res.Conflicts = append(res.Conflicts, hooksPath)
 	}
 
-	// 3. Pre-check 5 project-level skills via dry-run so conflicts abort before any write
+	// 3. Pre-check 3 project-level role skills via dry-run so conflicts abort before any write
 	if !opts.NoSkills {
 		skillPlan, err := InstallSkills(repoRoot, opts.Force, true)
 		if err != nil {
@@ -452,13 +463,15 @@ func marshalPrettyJSON(v any) ([]byte, error) {
 // RenderConfigYAML renders a minimal valid andon.yaml that passes shared.LoadConfigFromFile.
 func RenderConfigYAML(targetBranch string) string {
 	return RenderConfigYAMLWithSpec(ConfigRenderSpec{
-		DevBranch:  targetBranch,
-		ProdBranch: defaultTargetBranch,
-		Auto:       DefaultInitAutoConfig(),
+		DevBranch:    targetBranch,
+		ProdBranch:   defaultTargetBranch,
+		ReworkLimit:  shared.DefaultReworkLimit,
+		ClaimTimeout: defaultClaimTimeoutStr,
+		Loops:        DefaultInitLoopsConfig(),
 	})
 }
 
-// RenderConfigYAMLWithSpec renders a valid andon.yaml from explicit branch and auto settings.
+// RenderConfigYAMLWithSpec renders a valid andon.yaml from explicit branch, Data rule, and per-role Loop settings.
 func RenderConfigYAMLWithSpec(spec ConfigRenderSpec) string {
 	devBranch := strings.TrimSpace(spec.DevBranch)
 	if devBranch == "" {
@@ -468,13 +481,17 @@ func RenderConfigYAMLWithSpec(spec ConfigRenderSpec) string {
 	if prodBranch == "" {
 		prodBranch = defaultTargetBranch
 	}
-	parallel := spec.Auto.Parallel
-	if parallel <= 0 {
-		parallel = 2
+	reworkLimit := spec.ReworkLimit
+	if reworkLimit <= 0 {
+		reworkLimit = shared.DefaultReworkLimit
+	}
+	claimTimeout := strings.TrimSpace(spec.ClaimTimeout)
+	if claimTimeout == "" {
+		claimTimeout = defaultClaimTimeoutStr
 	}
 
 	var b strings.Builder
-	b.WriteString("# Andon project pipeline configuration\n\n")
+	b.WriteString("# Andon project configuration\n\n")
 	if minVer := strings.TrimSpace(spec.MinVersion); minVer != "" {
 		fmt.Fprintf(&b, "minVersion: %s\n\n", formatYAMLScalar(minVer))
 	}
@@ -482,42 +499,23 @@ func RenderConfigYAMLWithSpec(spec ConfigRenderSpec) string {
 	fmt.Fprintf(&b, "  dev: %s\n", formatYAMLScalar(devBranch))
 	fmt.Fprintf(&b, "  prod: %s\n\n", formatYAMLScalar(prodBranch))
 
-	b.WriteString("auto:\n")
-	fmt.Fprintf(&b, "  parallel: %d\n", parallel)
-	if interval := strings.TrimSpace(spec.Auto.Interval); interval != "" {
-		fmt.Fprintf(&b, "  interval: %s\n", formatYAMLScalar(interval))
-	}
-	if spec.Auto.MaxRounds > 0 {
-		fmt.Fprintf(&b, "  maxRounds: %d\n", spec.Auto.MaxRounds)
-	}
-	if stageTimeout := strings.TrimSpace(spec.Auto.StageTimeout); stageTimeout != "" {
-		fmt.Fprintf(&b, "  stageTimeout: %s\n", formatYAMLScalar(stageTimeout))
-	}
-	if idleTimeout := strings.TrimSpace(spec.Auto.IdleTimeout); idleTimeout != "" {
-		fmt.Fprintf(&b, "  idleTimeout: %s\n", formatYAMLScalar(idleTimeout))
-	}
-	if spec.Auto.Close != nil {
-		fmt.Fprintf(&b, "  close: %t\n", *spec.Auto.Close)
-	}
+	fmt.Fprintf(&b, "reworkLimit: %d\n", reworkLimit)
+	fmt.Fprintf(&b, "claimTimeout: %s\n\n", formatYAMLScalar(claimTimeout))
+
+	b.WriteString("loops:\n")
 	b.WriteString("  default:\n")
-	writeRoleFieldsYAML(&b, "    ", spec.Auto.Default, spec.Auto.Default.Timeout)
-	b.WriteString("  stages:\n")
+	writeLoopRoleFieldsYAML(&b, "    ", spec.Loops.Default)
 
-	designRole := spec.Auto.EffectiveStageAgent("design")
-	designRole.Timeout = spec.Auto.Stages.Design.Timeout
-	writeStageRoleYAML(&b, "design", designRole)
-
-	implRole := spec.Auto.EffectiveStageAgent("implement")
-	implRole.Timeout = spec.Auto.Stages.Implement.Timeout
-	writeStageRoleYAML(&b, "implement", implRole)
-
-	verifyRole := spec.Auto.EffectiveStageAgent("verify")
-	verifyTimeout := strings.TrimSpace(spec.Auto.Stages.Verify.Timeout)
-	if verifyTimeout == "" {
-		verifyTimeout = strings.TrimSpace(spec.Auto.Stages.Review.Timeout)
+	writeResolvedLoopRole := func(name string, raw shared.LoopRoleConfig) {
+		eff := spec.Loops.EffectiveRole(name)
+		eff.Timeout = strings.TrimSpace(raw.Timeout)
+		eff.Interval = strings.TrimSpace(raw.Interval)
+		fmt.Fprintf(&b, "  %s:\n", name)
+		writeLoopRoleFieldsYAML(&b, "    ", eff)
 	}
-	verifyRole.Timeout = verifyTimeout
-	writeStageRoleYAML(&b, "verify", verifyRole)
+	writeResolvedLoopRole("design", spec.Loops.Design)
+	writeResolvedLoopRole("implement", spec.Loops.Implement)
+	writeResolvedLoopRole("verify", spec.Loops.Verify)
 
 	writeOptionalIssueAndPRYAML(&b, spec.Issue, spec.PR)
 
@@ -535,18 +533,16 @@ func RenderConfigYAMLWithSpec(spec ConfigRenderSpec) string {
 	return b.String()
 }
 
-func writeRoleFieldsYAML(b *strings.Builder, indent string, role shared.AgentRoleConfig, timeout string) {
+func writeLoopRoleFieldsYAML(b *strings.Builder, indent string, role shared.LoopRoleConfig) {
 	fmt.Fprintf(b, "%sagent: %s\n", indent, formatYAMLScalar(strings.TrimSpace(role.Agent)))
 	fmt.Fprintf(b, "%smodel: %s\n", indent, formatYAMLScalar(strings.TrimSpace(role.Model)))
 	fmt.Fprintf(b, "%seffort: %s\n", indent, formatYAMLScalar(strings.TrimSpace(role.Effort)))
-	if t := strings.TrimSpace(timeout); t != "" {
+	if t := strings.TrimSpace(role.Timeout); t != "" {
 		fmt.Fprintf(b, "%stimeout: %s\n", indent, formatYAMLScalar(t))
 	}
-}
-
-func writeStageRoleYAML(b *strings.Builder, name string, role shared.AgentRoleConfig) {
-	fmt.Fprintf(b, "    %s:\n", name)
-	writeRoleFieldsYAML(b, "      ", role, role.Timeout)
+	if iv := strings.TrimSpace(role.Interval); iv != "" {
+		fmt.Fprintf(b, "%sinterval: %s\n", indent, formatYAMLScalar(iv))
+	}
 }
 
 func writeOptionalIssueAndPRYAML(b *strings.Builder, issue *shared.IssueConfig, pr *shared.PRConfig) {

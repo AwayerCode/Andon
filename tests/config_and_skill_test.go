@@ -122,170 +122,79 @@ pr:
 		})
 	}
 
-	// Valid auto.stageTimeout cases
-	validStageTimeouts := []struct {
-		name string
-		yaml string
-		want string
-	}{
-		{"15m", "auto:\n  stageTimeout: 15m\n", "15m"},
-		{"1m_trimmed", "auto:\n  stageTimeout: \" 1m \"\n", "1m"},
-	}
-	for _, tc := range validStageTimeouts {
-		t.Run("accept_stageTimeout_"+tc.name, func(t *testing.T) {
-			c, err := writeAndLoad("good-timeout-"+tc.name+".yaml", baseValid+tc.yaml)
-			if err != nil {
-				t.Fatalf("expected stageTimeout case %q to succeed, got: %v", tc.name, err)
-			}
-			if c.Auto.StageTimeout != tc.want {
-				t.Fatalf("expected StageTimeout %q, got %q", tc.want, c.Auto.StageTimeout)
-			}
-		})
+	// Legacy auto section must fail fast (KnownFields(true))
+	if _, err := writeAndLoad("legacy-auto.yaml", baseValid+`auto:
+  parallel: 2
+  stageTimeout: 15m
+  default:
+    agent: agy
+`); err == nil || !strings.Contains(err.Error(), "field auto not found") {
+		t.Fatalf("expected legacy auto section to fail strict YAML parsing, got: %v", err)
 	}
 
-	// Invalid auto.stageTimeout cases
-	invalidStageTimeouts := []struct {
-		name string
-		yaml string
-	}{
-		{"unparseable", "auto:\n  stageTimeout: not-a-duration\n"},
-		{"whitespace_only", "auto:\n  stageTimeout: \"   \"\n"},
-		{"below_1m", "auto:\n  stageTimeout: 59s\n"},
-		{"zero", "auto:\n  stageTimeout: 0s\n"},
-		{"negative", "auto:\n  stageTimeout: -5m\n"},
-	}
-	for _, tc := range invalidStageTimeouts {
-		t.Run("reject_stageTimeout_"+tc.name, func(t *testing.T) {
-			if _, err := writeAndLoad("bad-timeout-"+tc.name+".yaml", baseValid+tc.yaml); err == nil {
-				t.Fatalf("expected stageTimeout case %q to fail validation", tc.name)
-			}
-		})
-	}
-
-	// Valid auto.idleTimeout cases
-	validIdleTimeouts := []struct {
-		name string
-		yaml string
-		want string
-	}{
-		{"30s", "auto:\n  idleTimeout: 30s\n", "30s"},
-		{"5m", "auto:\n  idleTimeout: 5m\n", "5m"},
-		{"trimmed", "auto:\n  idleTimeout: \" 45s \"\n", "45s"},
-	}
-	for _, tc := range validIdleTimeouts {
-		t.Run("accept_idleTimeout_"+tc.name, func(t *testing.T) {
-			c, err := writeAndLoad("good-idle-"+tc.name+".yaml", baseValid+tc.yaml)
-			if err != nil {
-				t.Fatalf("expected idleTimeout case %q to succeed, got: %v", tc.name, err)
-			}
-			if c.Auto.IdleTimeout != tc.want {
-				t.Fatalf("expected IdleTimeout %q, got %q", tc.want, c.Auto.IdleTimeout)
-			}
-		})
-	}
-
-	// Invalid auto.idleTimeout cases
-	invalidIdleTimeouts := []struct {
-		name string
-		yaml string
-	}{
-		{"unparseable", "auto:\n  idleTimeout: not-a-duration\n"},
-		{"whitespace_only", "auto:\n  idleTimeout: \"   \"\n"},
-		{"below_30s", "auto:\n  idleTimeout: 29s\n"},
-		{"zero", "auto:\n  idleTimeout: 0s\n"},
-		{"negative", "auto:\n  idleTimeout: -1m\n"},
-	}
-	for _, tc := range invalidIdleTimeouts {
-		t.Run("reject_idleTimeout_"+tc.name, func(t *testing.T) {
-			if _, err := writeAndLoad("bad-idle-"+tc.name+".yaml", baseValid+tc.yaml); err == nil {
-				t.Fatalf("expected idleTimeout case %q to fail validation", tc.name)
-			}
-		})
-	}
-
-	// Valid per-stage timeout cases + EffectiveStageTimeout precedence (design / implement / fix / verify / review)
-	cStage, err := writeAndLoad("good-per-stage-timeout.yaml", baseValid+`auto:
-  stageTimeout: 18m
-  stages:
-    design:
-      timeout: " 12m "
-    implement:
-      timeout: " 25m "
-    review:
-      timeout: 1m
+	// Valid reworkLimit, claimTimeout, and per-role loops.<default|design|implement|verify> config
+	cLoop, err := writeAndLoad("good-loops.yaml", baseValid+`reworkLimit: 4
+claimTimeout: " 45m "
+loops:
+  default:
+    agent: agy
+    model: gemini-2.5-pro
+    effort: medium
+    timeout: " 18m "
+    interval: " 20s "
+  design:
+    timeout: " 12m "
+  implement:
+    agent: codex
+    effort: high
+    timeout: " 25m "
+  verify:
+    agent: claude
+    timeout: 1m
+    interval: 10s
 `)
 	if err != nil {
-		t.Fatalf("expected valid per-stage timeouts to pass, got: %v", err)
+		t.Fatalf("expected valid loops/reworkLimit/claimTimeout config to pass, got: %v", err)
 	}
-	if cStage.Auto.Stages.Design.Timeout != "12m" {
-		t.Fatalf("expected trimmed design timeout 12m, got %q", cStage.Auto.Stages.Design.Timeout)
+	if cLoop.EffectiveReworkLimit() != 4 || cLoop.ClaimTimeout != "45m" || cLoop.EffectiveClaimTimeout() != 45*time.Minute {
+		t.Fatalf("unexpected reworkLimit/claimTimeout: limit=%d raw=%q dur=%v", cLoop.EffectiveReworkLimit(), cLoop.ClaimTimeout, cLoop.EffectiveClaimTimeout())
 	}
-	if cStage.Auto.Stages.Implement.Timeout != "25m" {
-		t.Fatalf("expected trimmed implement timeout 25m, got %q", cStage.Auto.Stages.Implement.Timeout)
+	if des := cLoop.EffectiveLoopRole("design"); des != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-2.5-pro", Effort: "medium", Timeout: "12m", Interval: "20s"}) {
+		t.Fatalf("unexpected effective design loop role: %+v", des)
 	}
-	if cStage.Auto.Stages.Review.Timeout != "1m" {
-		t.Fatalf("expected review timeout 1m, got %q", cStage.Auto.Stages.Review.Timeout)
+	if impl := cLoop.EffectiveLoopRole("implement"); impl != (shared.LoopRoleConfig{Agent: "codex", Model: "gemini-2.5-pro", Effort: "high", Timeout: "25m", Interval: "20s"}) {
+		t.Fatalf("unexpected effective implement loop role: %+v", impl)
 	}
-	if got := cStage.Auto.EffectiveStageTimeout("design"); got != "12m" {
-		t.Fatalf("expected EffectiveStageTimeout(design)=12m, got %q", got)
-	}
-	if got := cStage.Auto.EffectiveStageTimeout("implement"); got != "25m" {
-		t.Fatalf("expected EffectiveStageTimeout(implement)=25m, got %q", got)
-	}
-	if got := cStage.Auto.EffectiveStageTimeout("fix"); got != "25m" {
-		t.Fatalf("expected EffectiveStageTimeout(fix)=25m (shared with implement), got %q", got)
-	}
-	if got := cStage.Auto.EffectiveStageTimeout("review"); got != "1m" {
-		t.Fatalf("expected EffectiveStageTimeout(review)=1m, got %q", got)
-	}
-	if got := cStage.Auto.EffectiveStageTimeout("verify"); got != "1m" {
-		t.Fatalf("expected EffectiveStageTimeout(verify) fallback to legacy review=1m, got %q", got)
-	}
-	if got := cStage.Auto.EffectiveStageTimeout("close"); got != "18m" {
-		t.Fatalf("expected EffectiveStageTimeout(close) fallback to stageTimeout=18m, got %q", got)
+	if ver := cLoop.EffectiveLoopRole("verify"); ver != (shared.LoopRoleConfig{Agent: "claude", Model: "gemini-2.5-pro", Effort: "medium", Timeout: "1m", Interval: "10s"}) {
+		t.Fatalf("unexpected effective verify loop role: %+v", ver)
 	}
 
-	// Verify precedence: stages.verify.timeout > stages.review.timeout > auto.stageTimeout
-	cVerifyPrec, err := writeAndLoad("verify-precedence-timeout.yaml", baseValid+`auto:
-  stageTimeout: 18m
-  stages:
-    verify:
-      timeout: " 9m "
-    review:
-      timeout: 5m
-`)
-	if err != nil {
-		t.Fatalf("expected verify+review timeouts to pass, got: %v", err)
-	}
-	if got := cVerifyPrec.Auto.EffectiveStageTimeout("verify"); got != "9m" {
-		t.Fatalf("expected EffectiveStageTimeout(verify)=9m (verify > review), got %q", got)
-	}
-	if got := cVerifyPrec.Auto.EffectiveStageTimeout("review"); got != "9m" {
-		t.Fatalf("expected EffectiveStageTimeout(review)=9m (verify > review), got %q", got)
-	}
-
-	// Invalid per-stage timeout and unknown key cases
-	invalidPerStage := []struct {
+	// Invalid reworkLimit, claimTimeout, per-role loop fields, and unknown keys
+	invalidLoopCases := []struct {
 		name string
 		yaml string
 	}{
-		{"design_below_1m", "auto:\n  stages:\n    design:\n      timeout: 59s\n"},
-		{"design_unparseable", "auto:\n  stages:\n    design:\n      timeout: bad\n"},
-		{"implement_below_1m", "auto:\n  stages:\n    implement:\n      timeout: 59s\n"},
-		{"implement_zero", "auto:\n  stages:\n    implement:\n      timeout: 0s\n"},
-		{"implement_negative", "auto:\n  stages:\n    implement:\n      timeout: -2m\n"},
-		{"implement_unparseable", "auto:\n  stages:\n    implement:\n      timeout: bad\n"},
-		{"implement_whitespace", "auto:\n  stages:\n    implement:\n      timeout: \"   \"\n"},
-		{"verify_below_1m", "auto:\n  stages:\n    verify:\n      timeout: 30s\n"},
-		{"verify_unparseable", "auto:\n  stages:\n    verify:\n      timeout: nope\n"},
-		{"review_below_1m", "auto:\n  stages:\n    review:\n      timeout: 30s\n"},
-		{"review_unparseable", "auto:\n  stages:\n    review:\n      timeout: nope\n"},
-		{"unknown_stage_key", "auto:\n  stages:\n    fix:\n      timeout: 15m\n"},
-		{"unknown_auto_key", "auto:\n  unknownTimeout: 5m\n"},
+		{"negative_reworkLimit", "reworkLimit: -1\n"},
+		{"claimTimeout_unparseable", "claimTimeout: not-a-duration\n"},
+		{"claimTimeout_whitespace", "claimTimeout: \"   \"\n"},
+		{"claimTimeout_zero", "claimTimeout: 0s\n"},
+		{"claimTimeout_negative", "claimTimeout: -5m\n"},
+		{"default_timeout_below_1m", "loops:\n  default:\n    timeout: 59s\n"},
+		{"default_timeout_unparseable", "loops:\n  default:\n    timeout: bad\n"},
+		{"default_timeout_whitespace", "loops:\n  default:\n    timeout: \"   \"\n"},
+		{"default_interval_below_5s", "loops:\n  default:\n    interval: 4s\n"},
+		{"design_timeout_below_1m", "loops:\n  design:\n    timeout: 59s\n"},
+		{"implement_timeout_zero", "loops:\n  implement:\n    timeout: 0s\n"},
+		{"implement_timeout_negative", "loops:\n  implement:\n    timeout: -2m\n"},
+		{"verify_timeout_below_1m", "loops:\n  verify:\n    timeout: 30s\n"},
+		{"verify_interval_below_5s", "loops:\n  verify:\n    interval: 2s\n"},
+		{"unknown_loop_role_review", "loops:\n  review:\n    timeout: 15m\n"},
+		{"unknown_loop_role_fix", "loops:\n  fix:\n    timeout: 15m\n"},
+		{"unknown_loop_field", "loops:\n  default:\n    stageTimeout: 5m\n"},
 	}
-	for _, tc := range invalidPerStage {
+	for _, tc := range invalidLoopCases {
 		t.Run("reject_"+tc.name, func(t *testing.T) {
-			if _, err := writeAndLoad("bad-stage-"+tc.name+".yaml", baseValid+tc.yaml); err == nil {
+			if _, err := writeAndLoad("bad-loop-"+tc.name+".yaml", baseValid+tc.yaml); err == nil {
 				t.Fatalf("expected case %q to fail validation", tc.name)
 			}
 		})
@@ -517,27 +426,25 @@ func TestRunWithConcurrency(t *testing.T) {
 }
 
 func TestMinimalConfigWorktreeFallbackAndGHTransientRetry(t *testing.T) {
-	// 1. Minimal andon.yaml with only branches + auto works with built-in contract/exempt defaults.
+	// 1. Minimal andon.yaml with only branches + loops works with built-in contract/exempt/reworkLimit/claimTimeout defaults.
 	mainDir := t.TempDir()
 	minYAML := `branches:
   dev: develop
   prod: release
 
-auto:
-  parallel: 3
+loops:
   default:
     agent: agy
     model: gemini-2.5-pro
     effort: medium
-  stages:
-    implement:
-      agent: ""
-      model: ""
-      effort: high
-    review:
-      agent: codex
-      model: o3
-      effort: high
+  implement:
+    agent: ""
+    model: ""
+    effort: high
+  verify:
+    agent: codex
+    model: o3
+    effort: high
 `
 	cfgPath := filepath.Join(mainDir, "andon.yaml")
 	if err := os.WriteFile(cfgPath, []byte(minYAML), 0o644); err != nil {
@@ -556,18 +463,18 @@ auto:
 	if len(cfg.Issue.RequiredKeys) != 4 || len(cfg.PR.RequiredKeys) != 3 {
 		t.Fatalf("expected built-in default contract keys, got issue=%v pr=%v", cfg.Issue.RequiredKeys, cfg.PR.RequiredKeys)
 	}
-	if !cfg.Auto.AutoCloseEnabled() {
-		t.Fatalf("expected AutoCloseEnabled() to default to true when omitted")
+	if cfg.EffectiveReworkLimit() != shared.DefaultReworkLimit || cfg.EffectiveClaimTimeout() != shared.DefaultClaimTimeout {
+		t.Fatalf("expected built-in reworkLimit/claimTimeout defaults, got %d / %v", cfg.EffectiveReworkLimit(), cfg.EffectiveClaimTimeout())
 	}
 
 	// branches.dev and branches.prod must both be non-empty when branches section is used, and may be equal.
 	sameBranchPath := filepath.Join(mainDir, "same-branch.yaml")
-	if err := os.WriteFile(sameBranchPath, []byte("branches:\n  dev: main\n  prod: main\nauto:\n  close: false\n"), 0o644); err != nil {
+	if err := os.WriteFile(sameBranchPath, []byte("branches:\n  dev: main\n  prod: main\nreworkLimit: 5\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	sameCfg, err := shared.LoadConfigFromFile(mainDir, sameBranchPath)
-	if err != nil || sameCfg.Branches.Dev != "main" || sameCfg.Branches.Prod != "main" || sameCfg.Auto.AutoCloseEnabled() {
-		t.Fatalf("expected equal dev/prod branches and explicit close:false, cfg=%+v err=%v", sameCfg, err)
+	if err != nil || sameCfg.Branches.Dev != "main" || sameCfg.Branches.Prod != "main" || sameCfg.EffectiveReworkLimit() != 5 {
+		t.Fatalf("expected equal dev/prod branches and explicit reworkLimit=5, cfg=%+v err=%v", sameCfg, err)
 	}
 	missingProdPath := filepath.Join(mainDir, "missing-prod.yaml")
 	if err := os.WriteFile(missingProdPath, []byte("branches:\n  dev: dev\n"), 0o644); err != nil {
@@ -576,64 +483,17 @@ auto:
 	if _, err := shared.LoadConfigFromFile(mainDir, missingProdPath); err == nil {
 		t.Fatalf("expected error when branches.prod is empty")
 	}
-	implEff := cfg.Auto.EffectiveStageAgent("implement")
+	implEff := cfg.EffectiveLoopRole("implement")
 	if implEff.Agent != "agy" || implEff.Model != "gemini-2.5-pro" || implEff.Effort != "high" {
-		t.Fatalf("expected implement stage to inherit default agent/model and override effort, got %+v", implEff)
+		t.Fatalf("expected implement loop to inherit default agent/model and override effort, got %+v", implEff)
 	}
-	fixEff := cfg.Auto.EffectiveStageAgent("fix")
-	if fixEff != implEff {
-		t.Fatalf("expected fix rework to use implement stage config %+v, got %+v", implEff, fixEff)
+	verEff := cfg.EffectiveLoopRole("verify")
+	if verEff.Agent != "codex" || verEff.Model != "o3" || verEff.Effort != "high" {
+		t.Fatalf("expected verify loop override, got %+v", verEff)
 	}
-	revEff := cfg.Auto.EffectiveStageAgent("review")
-	if revEff.Agent != "codex" || revEff.Model != "o3" || revEff.Effort != "high" {
-		t.Fatalf("expected review stage override, got %+v", revEff)
-	}
-	verFallbackEff := cfg.Auto.EffectiveStageAgent("verify")
-	if verFallbackEff != revEff {
-		t.Fatalf("expected verify to fall back to legacy review stage %+v, got %+v", revEff, verFallbackEff)
-	}
-
-	// Verify design + verify > review precedence in EffectiveStageAgent
-	stagePrecedencePath := filepath.Join(mainDir, "stage-precedence.yaml")
-	stagePrecedenceYAML := `branches:
-  dev: dev
-  prod: main
-auto:
-  default:
-    agent: agy
-    model: gemini-2.5-pro
-    effort: medium
-  stages:
-    design:
-      agent: claude
-      model: opus
-      effort: max
-    implement:
-      effort: high
-    review:
-      agent: codex
-      model: o3
-      effort: low
-    verify:
-      model: o4-mini
-      effort: high
-`
-	if err := os.WriteFile(stagePrecedencePath, []byte(stagePrecedenceYAML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	stagePrecCfg, err := shared.LoadConfigFromFile(mainDir, stagePrecedencePath)
-	if err != nil {
-		t.Fatalf("stage precedence config failed to load: %v", err)
-	}
-	if desEff := stagePrecCfg.Auto.EffectiveStageAgent("design"); desEff.Agent != "claude" || desEff.Model != "opus" || desEff.Effort != "max" {
-		t.Fatalf("expected design stage override, got %+v", desEff)
-	}
-	// verify overrides model/effort over review while inheriting agent from review (> default)
-	if verEff := stagePrecCfg.Auto.EffectiveStageAgent("verify"); verEff.Agent != "codex" || verEff.Model != "o4-mini" || verEff.Effort != "high" {
-		t.Fatalf("expected verify > review > default precedence, got %+v", verEff)
-	}
-	if revAliasEff := stagePrecCfg.Auto.EffectiveStageAgent("review"); revAliasEff.Agent != "codex" || revAliasEff.Model != "o4-mini" || revAliasEff.Effort != "high" {
-		t.Fatalf("expected review query to honor verify > review precedence, got %+v", revAliasEff)
+	desEff := cfg.EffectiveLoopRole("design")
+	if desEff.Agent != "agy" || desEff.Model != "gemini-2.5-pro" || desEff.Effort != "medium" {
+		t.Fatalf("expected design loop to inherit default, got %+v", desEff)
 	}
 
 	// 2. Child worktree without local andon.yaml falls back to main repo andon.yaml in both shared.LoadConfig and hook.

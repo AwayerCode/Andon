@@ -203,7 +203,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 		}
 	}
 
-	// 2. Idempotent second run skips all 5 as unchanged
+	// 2. Idempotent second run skips all 3 as unchanged
 	res2, err := workspace.InstallSkills(repo, false, false)
 	if err != nil {
 		t.Fatalf("idempotent reinstall failed: %v", err)
@@ -337,7 +337,7 @@ func TestSkillInstall_LifecycleCRLFConflictAndForce(t *testing.T) {
 func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 	repo := t.TempDir()
 
-	// Install all 5 managed skills
+	// Install all 3 managed role skills
 	if _, err := workspace.InstallSkills(repo, false, false); err != nil {
 		t.Fatalf("setup install failed: %v", err)
 	}
@@ -388,7 +388,7 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 		}
 	}
 
-	// 2. CLI `andon skill uninstall` removes ONLY the 5 whitelisted andon-* directories
+	// 2. CLI `andon skill uninstall` removes ONLY the 3 whitelisted andon-* directories
 	var realOut bytes.Buffer
 	cmdUninstall := cli.NewSkillCommand()
 	cmdUninstall.SetOut(&realOut)
@@ -585,7 +585,7 @@ func TestSkillEmbedded_LoopDataAlignmentAndZeroLegacyDrift(t *testing.T) {
 		}
 	}
 
-	// Verify examples/andon.yaml (disk & embedded ExamplesFS) matches auto.stages.{design, implement, verify} with zero board config.
+	// Verify examples/andon.yaml (disk & embedded ExamplesFS) matches loops.{default, design, implement, verify} + reworkLimit + claimTimeout with zero legacy auto/board config.
 	exampleDiskPath := filepath.Join(repoRoot, "examples", "andon.yaml")
 	exampleDiskRaw, err := os.ReadFile(exampleDiskPath)
 	if err != nil {
@@ -600,14 +600,25 @@ func TestSkillEmbedded_LoopDataAlignmentAndZeroLegacyDrift(t *testing.T) {
 	}
 
 	exampleLower := strings.ToLower(string(exampleDiskRaw))
-	for _, forbidden := range []string{"\nboard:", "projectnumber", "--with-" + "board", "andon" + ":blocked"} {
+	for _, forbidden := range []string{
+		"\nboard:",
+		"\nauto:",
+		"stages:",
+		"stagetimeout",
+		"parallel",
+		"pipe" + "line",
+		"sta" + "ge",
+		"projectnumber",
+		"--with-" + "board",
+		"andon" + ":blocked",
+	} {
 		if strings.Contains(exampleLower, forbidden) {
 			t.Errorf("examples/andon.yaml contains obsolete legacy token %q", forbidden)
 		}
 	}
-	for _, want := range []string{"design:", "implement:", "verify:"} {
+	for _, want := range []string{"reworklimit:", "claimtimeout:", "loops:", "default:", "design:", "implement:", "verify:"} {
 		if !strings.Contains(exampleLower, want) {
-			t.Errorf("examples/andon.yaml missing stage key %q", want)
+			t.Errorf("examples/andon.yaml missing required key %q", want)
 		}
 	}
 
@@ -618,10 +629,48 @@ func TestSkillEmbedded_LoopDataAlignmentAndZeroLegacyDrift(t *testing.T) {
 	if cfg.Branches.Dev != "dev" || cfg.Branches.Prod != "main" {
 		t.Fatalf("unexpected branches in examples/andon.yaml: %+v", cfg.Branches)
 	}
-	for _, stage := range []string{"design", "implement", "verify"} {
-		eff := cfg.Auto.EffectiveStageAgent(stage)
+	if cfg.ReworkLimit != 3 || cfg.ClaimTimeout != "30m" {
+		t.Fatalf("unexpected Data rules in examples/andon.yaml: reworkLimit=%d claimTimeout=%q", cfg.ReworkLimit, cfg.ClaimTimeout)
+	}
+	for _, role := range []string{"design", "implement", "verify"} {
+		eff := cfg.EffectiveLoopRole(role)
 		if eff.Agent != "agy" {
-			t.Fatalf("expected EffectiveStageAgent(%q) to inherit default agy, got %+v", stage, eff)
+			t.Fatalf("expected EffectiveLoopRole(%q) to resolve agent=agy, got %+v", role, eff)
+		}
+	}
+
+	// Verify README.md and AGENTS.md stay aligned with Loop -> Task(Skill) -> Data with zero legacy drift.
+	docForbidden := []string{
+		"auto." + "stages",
+		"stage" + "timeout",
+		"pipe" + "line",
+		"sta" + "ge",
+		"andon " + "auto",
+		"andon " + "task",
+		"task" + "::",
+		"stage" + "::",
+		"github projects",
+		"5 skills",
+		"5 project skills",
+		"5 stage skills",
+	}
+	for _, docName := range []string{"README.md", "AGENTS.md"} {
+		docPath := filepath.Join(repoRoot, docName)
+		docRaw, err := os.ReadFile(docPath)
+		if err != nil {
+			t.Fatalf("failed reading %s: %v", docPath, err)
+		}
+		docStr := string(shared.NormalizeLF(docRaw))
+		docLower := strings.ToLower(docStr)
+		for _, forbidden := range docForbidden {
+			if strings.Contains(docLower, forbidden) {
+				t.Errorf("%s contains obsolete legacy token %q", docName, forbidden)
+			}
+		}
+		for _, want := range []string{"andon loop", "andon board", "ANDON_ROLE", "status::human", "claim::", "reworkLimit", "claimTimeout"} {
+			if !strings.Contains(docStr, want) {
+				t.Errorf("%s missing expected Loop/Data token %q", docName, want)
+			}
 		}
 	}
 }

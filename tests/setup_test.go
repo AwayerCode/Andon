@@ -72,9 +72,17 @@ func TestSetup_RootRegistrationDryRunJSONAndFlags(t *testing.T) {
 	beforeYAML := string(mustReadFile(t, cfgPath))
 
 	// Invalid flag values fail fast
-	_, _, err = runRootCLI([]string{"setup", "--parallel", "0"}, "")
-	if err == nil || !strings.Contains(err.Error(), "[andon-setup] --parallel must be >= 1") {
-		t.Fatalf("expected --parallel validation error, got: %v", err)
+	_, _, err = runRootCLI([]string{"setup", "--rework-limit", "0"}, "")
+	if err == nil || !strings.Contains(err.Error(), "[andon-setup] --rework-limit must be >= 1") {
+		t.Fatalf("expected --rework-limit validation error, got: %v", err)
+	}
+	_, _, err = runRootCLI([]string{"setup", "--claim-timeout", "0s"}, "")
+	if err == nil || !strings.Contains(err.Error(), "[andon-setup] --claim-timeout must be a valid positive duration") {
+		t.Fatalf("expected --claim-timeout validation error, got: %v", err)
+	}
+	_, _, err = runRootCLI([]string{"setup", "--parallel", "2"}, "")
+	if err == nil || !strings.Contains(err.Error(), "unknown flag: --parallel") {
+		t.Fatalf("expected removed --parallel flag to be rejected, got: %v", err)
 	}
 	_, _, err = runRootCLI([]string{"setup", "--ignore", "bogus"}, "")
 	if err == nil || !strings.Contains(err.Error(), "[andon-setup]") {
@@ -82,7 +90,7 @@ func TestSetup_RootRegistrationDryRunJSONAndFlags(t *testing.T) {
 	}
 
 	// --dry-run previews updates as JSON with zero disk writes
-	outDry, _, err := runRootCLI([]string{"setup", "--dry-run", "--target-branch", "staging", "--prod-branch", "release", "--parallel", "4", "--ignore", "exclude"}, "")
+	outDry, _, err := runRootCLI([]string{"setup", "--dry-run", "--target-branch", "staging", "--prod-branch", "release", "--rework-limit", "5", "--claim-timeout", "45m", "--ignore", "exclude"}, "")
 	if err != nil {
 		t.Fatalf("andon setup --dry-run failed: %v", err)
 	}
@@ -104,7 +112,7 @@ func TestSetup_RootRegistrationDryRunJSONAndFlags(t *testing.T) {
 	}
 
 	// Non-dry-run --json executes reconfiguration
-	outJSON, _, err := runRootCLI([]string{"setup", "--json", "--target-branch", "staging", "--prod-branch", "release", "--parallel", "4"}, "")
+	outJSON, _, err := runRootCLI([]string{"setup", "--json", "--target-branch", "staging", "--prod-branch", "release", "--rework-limit", "5", "--claim-timeout", "45m"}, "")
 	if err != nil {
 		t.Fatalf("andon setup --json failed: %v", err)
 	}
@@ -119,7 +127,7 @@ func TestSetup_RootRegistrationDryRunJSONAndFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfigFromFile after setup failed: %v", err)
 	}
-	if loaded.Branches.Dev != "staging" || loaded.Branches.Prod != "release" || loaded.Auto.Parallel != 4 {
+	if loaded.Branches.Dev != "staging" || loaded.Branches.Prod != "release" || loaded.ReworkLimit != 5 || loaded.ClaimTimeout != "45m" {
 		t.Fatalf("unexpected updated config: %+v", loaded)
 	}
 }
@@ -149,34 +157,32 @@ branches:
   dev: dev
   prod: main
 
-auto:
-  parallel: 2
-  interval: 45s
-  maxRounds: 5
-  stageTimeout: 20m
-  idleTimeout: 3m
-  close: false
+reworkLimit: 5
+claimTimeout: 45m
+
+loops:
   default:
     agent: agy
     model: gemini-4-neon-high
     effort: high
     timeout: 9m
-  stages:
-    design:
-      agent: agy
-      model: gemini-4-neon-high
-      effort: high
-      timeout: 12m
-    implement:
-      agent: agy
-      model: gemini-4-neon-high
-      effort: high
-      timeout: 30m
-    verify:
-      agent: agy
-      model: gemini-4-neon-high
-      effort: high
-      timeout: 15m
+    interval: 45s
+  design:
+    agent: agy
+    model: gemini-4-neon-high
+    effort: high
+    timeout: 12m
+  implement:
+    agent: agy
+    model: gemini-4-neon-high
+    effort: high
+    timeout: 30m
+    interval: 20s
+  verify:
+    agent: agy
+    model: gemini-4-neon-high
+    effort: high
+    timeout: 15m
 
 issue:
   exemptLabels: []
@@ -205,28 +211,27 @@ worktree:
 		t.Fatal(err)
 	}
 
-	updatedAuto := shared.AutoConfig{
-		Parallel: 4,
-		Default: shared.AgentRoleConfig{
+	updatedLoops := shared.LoopsConfig{
+		Default: shared.LoopRoleConfig{
 			Agent:  "codex",
 			Model:  "gpt-6.1-sol",
 			Effort: "medium",
 		},
-		Stages: shared.AutoStagesConfig{
-			Implement: shared.AgentRoleConfig{
-				Agent:  "agy",
-				Model:  "gemini-pro-orchestrator-neon",
-				Effort: "xhigh",
-			},
-			// Design and Verify intentionally empty -> resolved from Default in rendered YAML!
+		Implement: shared.LoopRoleConfig{
+			Agent:  "agy",
+			Model:  "gemini-pro-orchestrator-neon",
+			Effort: "xhigh",
 		},
+		// Design and Verify intentionally empty -> resolved from Default in rendered YAML!
 	}
 
 	res, err := workspace.Setup(context.Background(), workspace.SetupOptions{
 		RepoRoot:     repo,
 		TargetBranch: "develop",
 		ProdBranch:   "production",
-		Auto:         &updatedAuto,
+		ReworkLimit:  4,
+		ClaimTimeout: "1h",
+		Loops:        &updatedLoops,
 	})
 	if err != nil {
 		t.Fatalf("Setup failed: %v", err)
@@ -264,20 +269,20 @@ worktree:
 	if cfg.Branches.Dev != "develop" || cfg.Branches.Prod != "production" {
 		t.Fatalf("unexpected branches: %+v", cfg.Branches)
 	}
-	if cfg.Auto.Parallel != 4 || cfg.Auto.Interval != "45s" || cfg.Auto.MaxRounds != 5 || cfg.Auto.StageTimeout != "20m" || cfg.Auto.IdleTimeout != "3m" || cfg.Auto.Close == nil || *cfg.Auto.Close {
-		t.Fatalf("lost non-wizard auto fields: %+v", cfg.Auto)
+	if cfg.ReworkLimit != 4 || cfg.ClaimTimeout != "1h" {
+		t.Fatalf("unexpected reworkLimit/claimTimeout: reworkLimit=%d claimTimeout=%q", cfg.ReworkLimit, cfg.ClaimTimeout)
 	}
-	if cfg.Auto.Default != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Timeout: "9m"}) {
-		t.Fatalf("unexpected default role: %+v", cfg.Auto.Default)
+	if cfg.Loops.Default != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Timeout: "9m", Interval: "45s"}) {
+		t.Fatalf("unexpected default loop: %+v", cfg.Loops.Default)
 	}
-	if cfg.Auto.Stages.Design != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Timeout: "12m"}) {
-		t.Fatalf("expected design resolved from default with timeout preserved, got %+v", cfg.Auto.Stages.Design)
+	if cfg.Loops.Design != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Timeout: "12m"}) {
+		t.Fatalf("expected design resolved from default with timeout preserved, got %+v", cfg.Loops.Design)
 	}
-	if cfg.Auto.Stages.Implement != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-pro-orchestrator-neon", Effort: "xhigh", Timeout: "30m"}) {
-		t.Fatalf("unexpected implement role: %+v", cfg.Auto.Stages.Implement)
+	if cfg.Loops.Implement != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-pro-orchestrator-neon", Effort: "xhigh", Timeout: "30m", Interval: "20s"}) {
+		t.Fatalf("unexpected implement loop: %+v", cfg.Loops.Implement)
 	}
-	if cfg.Auto.Stages.Verify != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Timeout: "15m"}) {
-		t.Fatalf("expected verify resolved from default with timeout preserved, got %+v", cfg.Auto.Stages.Verify)
+	if cfg.Loops.Verify != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Timeout: "15m"}) {
+		t.Fatalf("expected verify resolved from default with timeout preserved, got %+v", cfg.Loops.Verify)
 	}
 	if !strings.Contains(renderedRaw, "exemptLabels: []") || len(cfg.Issue.ExemptLabels) != 0 {
 		t.Fatalf("expected empty explicit issue.exemptLabels preserved, got %#v\n%s", cfg.Issue.ExemptLabels, renderedRaw)
@@ -376,65 +381,56 @@ func TestSetup_IgnoreDetectionRefreshAndMigration(t *testing.T) {
 	}
 }
 
-func TestSetup_LegacyReviewAndCoupledPRTargetCompatibility(t *testing.T) {
+func TestSetup_CoupledPRTargetAndStrictLegacyAutoRejection(t *testing.T) {
 	repo := t.TempDir()
 	restore := mockGitAndGH(t, repo, "refs/remotes/origin/main", "main", "")
 	defer restore()
 
-	legacyYAML := `auto:
-  parallel: 2
+	// Legacy auto: config is strictly rejected under KnownFields(true)
+	legacyPath := filepath.Join(repo, "legacy-auto.yaml")
+	legacyYAML := "branches:\n  dev: dev\n  prod: main\nauto:\n  parallel: 2\n"
+	if err := os.WriteFile(legacyPath, []byte(legacyYAML), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shared.LoadConfigFromFile(repo, legacyPath); err == nil || !strings.Contains(err.Error(), "field auto not found") {
+		t.Fatalf("expected legacy auto: config to fail strict YAML validation, got: %v", err)
+	}
+
+	// Coupled pr.targetBranch updates cleanly when --target-branch changes
+	coupledYAML := `loops:
   default:
     agent: agy
     model: ""
     effort: ""
-  stages:
-    design:
-      agent: ""
-      model: ""
-      effort: ""
-    implement:
-      agent: ""
-      model: ""
-      effort: ""
-    review:
-      agent: codex
-      model: o4-mini
-      effort: high
-      timeout: 12m
+  verify:
+    agent: codex
+    model: o4-mini
+    effort: high
+    timeout: 12m
 pr:
   targetBranch: dev
 `
 	cfgPath := filepath.Join(repo, "andon.yaml")
-	if err := os.WriteFile(cfgPath, []byte(legacyYAML), 0o644); err != nil {
+	if err := os.WriteFile(cfgPath, []byte(coupledYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Legacy config still loads directly via shared.LoadConfigFromFile
-	if _, err := shared.LoadConfigFromFile(repo, cfgPath); err != nil {
-		t.Fatalf("legacy config should remain loadable: %v", err)
-	}
-
-	// Setup upgrades stages.review -> stages.verify and updates coupled pr.targetBranch when --target-branch changes
 	if _, err := workspace.Setup(context.Background(), workspace.SetupOptions{
 		RepoRoot:     repo,
 		TargetBranch: "develop",
 	}); err != nil {
-		t.Fatalf("Setup on legacy config failed: %v", err)
+		t.Fatalf("Setup on coupled pr.targetBranch config failed: %v", err)
 	}
 
-	upgradedRaw := string(mustReadFile(t, cfgPath))
-	if strings.Contains(upgradedRaw, "review:") {
-		t.Fatalf("expected legacy stages.review migrated to stages.verify:\n%s", upgradedRaw)
-	}
 	cfg, err := shared.LoadConfigFromFile(repo, cfgPath)
 	if err != nil {
-		t.Fatalf("upgraded config failed LoadConfigFromFile: %v", err)
+		t.Fatalf("updated config failed LoadConfigFromFile: %v", err)
 	}
 	if cfg.Branches.Dev != "develop" || cfg.PR.TargetBranch != "develop" {
 		t.Fatalf("expected coupled branches.dev and pr.targetBranch updated to develop, got dev=%q pr=%q", cfg.Branches.Dev, cfg.PR.TargetBranch)
 	}
-	if cfg.Auto.Stages.Verify != (shared.AgentRoleConfig{Agent: "codex", Model: "o4-mini", Effort: "high", Timeout: "12m"}) {
-		t.Fatalf("expected review migrated into verify with timeout preserved, got %+v", cfg.Auto.Stages.Verify)
+	if cfg.Loops.Verify != (shared.LoopRoleConfig{Agent: "codex", Model: "o4-mini", Effort: "high", Timeout: "12m"}) {
+		t.Fatalf("expected verify loop preserved with timeout, got %+v", cfg.Loops.Verify)
 	}
 }
 
@@ -449,26 +445,27 @@ branches:
   dev: dev
   prod: main
 
-auto:
-  parallel: 2
-  close: false
+reworkLimit: 3
+claimTimeout: 30m
+
+loops:
   default:
     agent: agy
     model: gemini-4-neon-high
     effort: high
-  stages:
-    design:
-      agent: agy
-      model: gemini-4-neon-high
-      effort: high
-    implement:
-      agent: agy
-      model: gemini-4-neon-high
-      effort: high
-    verify:
-      agent: agy
-      model: gemini-4-neon-high
-      effort: high
+    interval: 25s
+  design:
+    agent: agy
+    model: gemini-4-neon-high
+    effort: high
+  implement:
+    agent: agy
+    model: gemini-4-neon-high
+    effort: high
+  verify:
+    agent: agy
+    model: gemini-4-neon-high
+    effort: high
 
 worktree:
   cloneDirs:
@@ -500,25 +497,28 @@ worktree:
 		Mode:          "setup",
 	})
 
-	// Enter English hub -> change parallel (2 -> 3) -> change implement stage to codex/gpt-6.1-sol/low -> confirm
+	// Enter English hub -> change reworkLimit (3 -> 5) -> change claimTimeout (30m -> 45m) -> change implement loop to codex/gpt-6.1-sol/low -> confirm
 	m = sendWizardKeys(m,
-		"down", "enter", // English -> Hub (cursor on hubConfirm=8)
-		"up", "up", "up", "up", "up", "up", "enter", "down", "enter", // hubParallel=2 -> pick 3
-		"down", "down", "down", "down", "enter", // hubImplement=6 -> openModelPicker
+		"down", "enter", // English -> Hub (cursor on hubConfirm=9)
+		"up", "up", "up", "up", "up", "up", "up", "enter", "down", "enter", // hubReworkLimit=2 -> pick 5
+		"down", "enter", "down", "enter", // hubClaimTimeout=3 -> pick 45m
+		"down", "down", "down", "down", "enter", // hubImplement=7 -> openModelPicker
 		"tab", "down", "enter", "enter", // switch to codex -> pick gpt-6.1-sol -> default effort low -> Hub
-		"down", "down", "enter", // hubConfirm=8 -> confirm
+		"down", "down", "enter", // hubConfirm=9 -> confirm
 	)
 	wizRes := m.Result()
 	if !wizRes.Confirmed || wizRes.Cancelled {
 		t.Fatalf("expected confirmed wizard result, got %+v", wizRes)
 	}
 
-	autoCopy := wizRes.Auto
+	loopsCopy := wizRes.Loops
 	if _, err := workspace.Setup(context.Background(), workspace.SetupOptions{
 		RepoRoot:     repo,
 		TargetBranch: wizRes.DevBranch,
 		ProdBranch:   wizRes.ProdBranch,
-		Auto:         &autoCopy,
+		ReworkLimit:  wizRes.ReworkLimit,
+		ClaimTimeout: wizRes.ClaimTimeout,
+		Loops:        &loopsCopy,
 		Ignore:       wizRes.Ignore,
 	}); err != nil {
 		t.Fatalf("Setup with wizard result failed: %v", err)
@@ -528,13 +528,13 @@ worktree:
 	if err != nil {
 		t.Fatalf("reloaded andon.yaml failed validation: %v", err)
 	}
-	if reloaded.MinVersion != "0.7.0" || reloaded.Auto.Parallel != 3 || reloaded.Auto.Close == nil || *reloaded.Auto.Close {
+	if reloaded.MinVersion != "0.7.0" || reloaded.ReworkLimit != 5 || reloaded.ClaimTimeout != "45m" || reloaded.Loops.Default.Interval != "25s" {
 		t.Fatalf("unexpected reloaded config metadata: %+v", reloaded)
 	}
 	if !reflect.DeepEqual(reloaded.Worktree.CloneDirs, []string{"web/node_modules"}) {
 		t.Fatalf("lost worktree.cloneDirs: %+v", reloaded.Worktree.CloneDirs)
 	}
-	if reloaded.Auto.Stages.Implement != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "low"}) {
-		t.Fatalf("expected updated implement stage, got %+v", reloaded.Auto.Stages.Implement)
+	if reloaded.Loops.Implement != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "low"}) {
+		t.Fatalf("expected updated implement loop, got %+v", reloaded.Loops.Implement)
 	}
 }
