@@ -3,6 +3,7 @@ package tests
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -198,6 +199,186 @@ loops:
 				t.Fatalf("expected case %q to fail validation", tc.name)
 			}
 		})
+	}
+}
+
+func TestLoopRoleCountConfigAndValidation(t *testing.T) {
+	tmpDir := t.TempDir()
+	writeAndLoad := func(name, content string) (*shared.Config, error) {
+		p := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return shared.LoadConfigFromFile(tmpDir, p)
+	}
+
+	const baseValid = `branches:
+  dev: dev
+  prod: main
+`
+
+	// 1. Default count=1 when loops.<role>.count is unset, including nil receiver and unknown role.
+	var nilCfg *shared.Config
+	if got := nilCfg.EffectiveLoopCount("implement"); got != 1 {
+		t.Fatalf("nil Config.EffectiveLoopCount = %d, want 1", got)
+	}
+
+	defaultCfg, err := writeAndLoad("default-count.yaml", baseValid+`loops:
+  default:
+    agent: agy
+`)
+	if err != nil {
+		t.Fatalf("unexpected error loading default-count.yaml: %v", err)
+	}
+	for _, role := range []string{"design", "implement", "verify", " DESIGN ", "unknown", ""} {
+		if got := defaultCfg.EffectiveLoopCount(role); got != 1 {
+			t.Fatalf("EffectiveLoopCount(%q) when unset = %d, want 1", role, got)
+		}
+	}
+	if defaultCfg.EffectiveLoopRole("implement").Count != nil {
+		t.Fatalf("expected nil Count on unset EffectiveLoopRole, got %v", *defaultCfg.EffectiveLoopRole("implement").Count)
+	}
+
+	// 2. Explicit count=0 (disabled on auto startup), positive count=2, and unset role defaulting to 1.
+	customCfg, err := writeAndLoad("custom-count.yaml", baseValid+`loops:
+  default:
+    agent: agy
+  design:
+    count: 0
+  implement:
+    agent: codex
+    count: 2
+  verify:
+    agent: claude
+`)
+	if err != nil {
+		t.Fatalf("expected valid per-role counts to load, got: %v", err)
+	}
+	if got := customCfg.EffectiveLoopCount("design"); got != 0 {
+		t.Fatalf("EffectiveLoopCount(design) = %d, want 0", got)
+	}
+	if got := customCfg.EffectiveLoopCount("DESIGN"); got != 0 {
+		t.Fatalf("EffectiveLoopCount(DESIGN) = %d, want 0", got)
+	}
+	if got := customCfg.EffectiveLoopCount("implement"); got != 2 {
+		t.Fatalf("EffectiveLoopCount(implement) = %d, want 2", got)
+	}
+	if got := customCfg.EffectiveLoopCount("verify"); got != 1 {
+		t.Fatalf("EffectiveLoopCount(verify) = %d, want 1 (unset default)", got)
+	}
+	if customCfg.Loops.Design.Count == nil || *customCfg.Loops.Design.Count != 0 {
+		t.Fatalf("expected Loops.Design.Count == 0, got %v", customCfg.Loops.Design.Count)
+	}
+	if customCfg.Loops.Implement.Count == nil || *customCfg.Loops.Implement.Count != 2 {
+		t.Fatalf("expected Loops.Implement.Count == 2, got %v", customCfg.Loops.Implement.Count)
+	}
+	if customCfg.Loops.Verify.Count != nil {
+		t.Fatalf("expected Loops.Verify.Count == nil, got %v", *customCfg.Loops.Verify.Count)
+	}
+
+	// EffectiveLoopRole returns an independent defensive copy of Count.
+	effImpl := customCfg.EffectiveLoopRole("implement")
+	if effImpl.Count == nil || *effImpl.Count != 2 {
+		t.Fatalf("expected EffectiveLoopRole(implement).Count == 2, got %v", effImpl.Count)
+	}
+	*effImpl.Count = 99
+	if customCfg.EffectiveLoopCount("implement") != 2 {
+		t.Fatalf("mutating EffectiveLoopRole().Count must not mutate underlying Config")
+	}
+
+	// 3. Reject negative count on any role and reject count under loops.default.
+	invalidCountCases := []struct {
+		name       string
+		yaml       string
+		wantSubstr string
+	}{
+		{
+			name:       "design_negative_count",
+			yaml:       "loops:\n  design:\n    count: -1\n",
+			wantSubstr: "loops.design.count must be >= 0",
+		},
+		{
+			name:       "implement_negative_count",
+			yaml:       "loops:\n  implement:\n    count: -2\n",
+			wantSubstr: "loops.implement.count must be >= 0",
+		},
+		{
+			name:       "verify_negative_count",
+			yaml:       "loops:\n  verify:\n    count: -1\n",
+			wantSubstr: "loops.verify.count must be >= 0",
+		},
+		{
+			name:       "default_positive_count",
+			yaml:       "loops:\n  default:\n    count: 2\n",
+			wantSubstr: "loops.default.count",
+		},
+		{
+			name:       "default_zero_count",
+			yaml:       "loops:\n  default:\n    count: 0\n",
+			wantSubstr: "loops.default.count",
+		},
+		{
+			name:       "default_negative_count",
+			yaml:       "loops:\n  default:\n    count: -1\n",
+			wantSubstr: "loops.default.count",
+		},
+		{
+			name:       "non_integer_count",
+			yaml:       "loops:\n  implement:\n    count: two\n",
+			wantSubstr: "failed to parse",
+		},
+	}
+	for _, tc := range invalidCountCases {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			_, err := writeAndLoad("bad-count-"+tc.name+".yaml", baseValid+tc.yaml)
+			if err == nil {
+				t.Fatalf("expected %s to fail validation", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("error %q does not contain expected substring %q", err.Error(), tc.wantSubstr)
+			}
+		})
+	}
+
+	// 4. Defensive behavior on unvalidated in-memory Config structs.
+	neg := -3
+	defCount := 4
+	unvalidated := &shared.Config{
+		Loops: shared.LoopsConfig{
+			Default:   shared.LoopRoleConfig{Count: &defCount},
+			Implement: shared.LoopRoleConfig{Count: &neg},
+		},
+	}
+	if got := unvalidated.EffectiveLoopCount("design"); got != 1 {
+		t.Fatalf("unvalidated Default.Count must not be inherited, got %d want 1", got)
+	}
+	if got := unvalidated.EffectiveLoopCount("implement"); got != 1 {
+		t.Fatalf("unvalidated negative Count must fall back to 1, got %d", got)
+	}
+
+	// 5. JSON and YAML omitempty behavior distinguishes nil vs explicit 0 vs positive count.
+	zero := 0
+	two := 2
+	unsetJSON, err := json.Marshal(shared.LoopRoleConfig{Agent: "agy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(unsetJSON), `"count"`) {
+		t.Fatalf("expected nil Count to be omitted in JSON, got %s", unsetJSON)
+	}
+	zeroJSON, err := json.Marshal(shared.LoopRoleConfig{Agent: "agy", Count: &zero})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(zeroJSON), `"count":0`) {
+		t.Fatalf("expected explicit 0 Count in JSON, got %s", zeroJSON)
+	}
+	twoYAML, err := yaml.Marshal(shared.LoopRoleConfig{Agent: "codex", Count: &two})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(twoYAML), "count: 2") {
+		t.Fatalf("expected count: 2 in YAML, got %s", twoYAML)
 	}
 }
 
