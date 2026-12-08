@@ -53,6 +53,7 @@ func NewStatusCommand() *cobra.Command {
 		reworkLimit  int
 		claimTimeout time.Duration
 		jsonOut      bool
+		tuiMode      bool
 	)
 
 	cmd := &cobra.Command{
@@ -62,9 +63,13 @@ func NewStatusCommand() *cobra.Command {
 		Example: strings.Trim(`
   andon status
   andon status --json
+  andon status --tui
   andon status --rework-limit 5 --claim-timeout 30m`, "\n"),
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if tuiMode && jsonOut {
+				return fmt.Errorf("[andon-status] --tui and --json cannot be used together")
+			}
 			if cmd.Flags().Changed("rework-limit") && reworkLimit <= 0 {
 				return fmt.Errorf("[andon-status] --rework-limit must be >= 1, got %d", reworkLimit)
 			}
@@ -81,6 +86,10 @@ func NewStatusCommand() *cobra.Command {
 			}
 			if !cmd.Flags().Changed("claim-timeout") {
 				claimTimeout = cfg.EffectiveClaimTimeout()
+			}
+
+			if tuiMode {
+				return launchDataBoard(cmd.Context(), "andon-status", cfg, reworkLimit, claimTimeout, 0, cmd.InOrStdin(), cmd.OutOrStdout())
 			}
 
 			issues, prs, err := github.ListOpenIssuesAndPRs(cmd.Context(), cfg)
@@ -104,6 +113,7 @@ func NewStatusCommand() *cobra.Command {
 	cmd.Flags().IntVar(&reworkLimit, "rework-limit", shared.DefaultReworkLimit, "Maximum online REQUEST_CHANGES rounds before escalating to status::human")
 	cmd.Flags().DurationVar(&claimTimeout, "claim-timeout", shared.DefaultClaimTimeout, "Threshold after which an active claim::<role> is flagged stale")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output status snapshot as structured JSON")
+	cmd.Flags().BoolVar(&tuiMode, "tui", false, "Launch the interactive read-only Data Kanban board (alias for `andon board`)")
 
 	return cmd
 }
