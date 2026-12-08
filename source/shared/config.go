@@ -22,6 +22,13 @@ var (
 	DefaultPRExemptLabels    = []string{"exempt:trivial"}
 )
 
+const (
+	DefaultReworkLimit  = 3
+	DefaultClaimTimeout = 30 * time.Minute
+	DefaultLoopInterval = 30 * time.Second
+	DefaultLoopTimeout  = 15 * time.Minute
+)
+
 type BranchesConfig struct {
 	Dev  string `yaml:"dev"`
 	Prod string `yaml:"prod"`
@@ -116,6 +123,53 @@ func (a AutoConfig) EffectiveStageAgent(stage string) AgentRoleConfig {
 	return out
 }
 
+type LoopRoleConfig struct {
+	Agent    string `yaml:"agent,omitempty"`
+	Model    string `yaml:"model,omitempty"`
+	Effort   string `yaml:"effort,omitempty"`
+	Timeout  string `yaml:"timeout,omitempty"`
+	Interval string `yaml:"interval,omitempty"`
+}
+
+type LoopsConfig struct {
+	Default   LoopRoleConfig `yaml:"default,omitempty"`
+	Design    LoopRoleConfig `yaml:"design,omitempty"`
+	Implement LoopRoleConfig `yaml:"implement,omitempty"`
+	Verify    LoopRoleConfig `yaml:"verify,omitempty"`
+}
+
+func applyLoopRoleOverride(dst *LoopRoleConfig, over LoopRoleConfig) {
+	if s := strings.TrimSpace(over.Agent); s != "" {
+		dst.Agent = s
+	}
+	if s := strings.TrimSpace(over.Model); s != "" {
+		dst.Model = s
+	}
+	if s := strings.TrimSpace(over.Effort); s != "" {
+		dst.Effort = s
+	}
+	if s := strings.TrimSpace(over.Timeout); s != "" {
+		dst.Timeout = s
+	}
+	if s := strings.TrimSpace(over.Interval); s != "" {
+		dst.Interval = s
+	}
+}
+
+// EffectiveRole merges role-specific overrides over loops.default.
+func (l LoopsConfig) EffectiveRole(role string) LoopRoleConfig {
+	out := l.Default
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "design":
+		applyLoopRoleOverride(&out, l.Design)
+	case "implement":
+		applyLoopRoleOverride(&out, l.Implement)
+	case "verify":
+		applyLoopRoleOverride(&out, l.Verify)
+	}
+	return out
+}
+
 type IssueConfig struct {
 	ExemptLabels []string  `yaml:"exemptLabels"`
 	Contract     yaml.Node `yaml:"contract"`
@@ -134,14 +188,66 @@ type WorktreeConfig struct {
 }
 
 type Config struct {
-	RepoRoot   string         `yaml:"-"`
-	ConfigPath string         `yaml:"-"`
-	MinVersion string         `yaml:"minVersion,omitempty"`
-	Branches   BranchesConfig `yaml:"branches,omitempty"`
-	Auto       AutoConfig     `yaml:"auto,omitempty"`
-	Issue      IssueConfig    `yaml:"issue,omitempty"`
-	PR         PRConfig       `yaml:"pr,omitempty"`
-	Worktree   WorktreeConfig `yaml:"worktree,omitempty"`
+	RepoRoot     string         `yaml:"-"`
+	ConfigPath   string         `yaml:"-"`
+	MinVersion   string         `yaml:"minVersion,omitempty"`
+	Branches     BranchesConfig `yaml:"branches,omitempty"`
+	ReworkLimit  int            `yaml:"reworkLimit,omitempty"`
+	ClaimTimeout string         `yaml:"claimTimeout,omitempty"`
+	Loops        LoopsConfig    `yaml:"loops,omitempty"`
+	Auto         AutoConfig     `yaml:"auto,omitempty"` // Temporary compat until #136
+	Issue        IssueConfig    `yaml:"issue,omitempty"`
+	PR           PRConfig       `yaml:"pr,omitempty"`
+	Worktree     WorktreeConfig `yaml:"worktree,omitempty"`
+}
+
+// EffectiveReworkLimit returns the configured online rework limit (defaulting to DefaultReworkLimit).
+func (c *Config) EffectiveReworkLimit() int {
+	if c != nil {
+		if c.ReworkLimit > 0 {
+			return c.ReworkLimit
+		}
+		if c.Auto.MaxRounds > 0 {
+			return c.Auto.MaxRounds
+		}
+	}
+	return DefaultReworkLimit
+}
+
+// EffectiveClaimTimeout returns the configured stale claim timeout (defaulting to DefaultClaimTimeout).
+func (c *Config) EffectiveClaimTimeout() time.Duration {
+	if c != nil && strings.TrimSpace(c.ClaimTimeout) != "" {
+		if d, err := time.ParseDuration(strings.TrimSpace(c.ClaimTimeout)); err == nil && d > 0 {
+			return d
+		}
+	}
+	return DefaultClaimTimeout
+}
+
+// EffectiveLoopRole resolves role settings from loops.<role>/loops.default, falling back to
+// legacy auto.* fields when loops.* leaves a field unset (until #136 removes auto compat).
+func (c *Config) EffectiveLoopRole(role string) LoopRoleConfig {
+	if c == nil {
+		return LoopRoleConfig{}
+	}
+	out := c.Loops.EffectiveRole(role)
+	legacy := c.Auto.EffectiveStageAgent(role)
+	if out.Agent == "" {
+		out.Agent = strings.TrimSpace(legacy.Agent)
+	}
+	if out.Model == "" {
+		out.Model = strings.TrimSpace(legacy.Model)
+	}
+	if out.Effort == "" {
+		out.Effort = strings.TrimSpace(legacy.Effort)
+	}
+	if out.Timeout == "" {
+		out.Timeout = strings.TrimSpace(c.Auto.EffectiveStageTimeout(role))
+	}
+	if out.Interval == "" {
+		out.Interval = strings.TrimSpace(c.Auto.Interval)
+	}
+	return out
 }
 
 // IsProtectedBranch reports whether branch is protected (dev, prod, main, or master).
@@ -282,7 +388,54 @@ func validateConfig(cfg *Config) error {
 		cfg.PR.RequiredKeys = prKeys
 	}
 
-	// Auto config validation (all fields optional).
+	// ReworkLimit, ClaimTimeout, and Loops validation (all optional).
+	if cfg.ReworkLimit < 0 {
+		return fmt.Errorf("[andon-config] andon.yaml reworkLimit must be >= 0")
+	}
+	if cfg.ClaimTimeout != "" {
+		trimmed := strings.TrimSpace(cfg.ClaimTimeout)
+		d, err := time.ParseDuration(trimmed)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("[andon-config] andon.yaml claimTimeout must be a valid positive duration, got %q", cfg.ClaimTimeout)
+		}
+		cfg.ClaimTimeout = trimmed
+	}
+	validateLoopRole := func(scope string, r *LoopRoleConfig) error {
+		r.Agent = strings.TrimSpace(r.Agent)
+		r.Model = strings.TrimSpace(r.Model)
+		r.Effort = strings.TrimSpace(r.Effort)
+		if r.Timeout != "" {
+			trimmed := strings.TrimSpace(r.Timeout)
+			d, err := time.ParseDuration(trimmed)
+			if err != nil || d < time.Minute {
+				return fmt.Errorf("[andon-config] andon.yaml %s.timeout must be a valid duration >= 1m, got %q", scope, r.Timeout)
+			}
+			r.Timeout = trimmed
+		}
+		if r.Interval != "" {
+			trimmed := strings.TrimSpace(r.Interval)
+			d, err := time.ParseDuration(trimmed)
+			if err != nil || d < 5*time.Second {
+				return fmt.Errorf("[andon-config] andon.yaml %s.interval must be a valid duration >= 5s, got %q", scope, r.Interval)
+			}
+			r.Interval = trimmed
+		}
+		return nil
+	}
+	if err := validateLoopRole("loops.default", &cfg.Loops.Default); err != nil {
+		return err
+	}
+	if err := validateLoopRole("loops.design", &cfg.Loops.Design); err != nil {
+		return err
+	}
+	if err := validateLoopRole("loops.implement", &cfg.Loops.Implement); err != nil {
+		return err
+	}
+	if err := validateLoopRole("loops.verify", &cfg.Loops.Verify); err != nil {
+		return err
+	}
+
+	// Auto config validation (all fields optional; temporary compat until #136).
 	if cfg.Auto.Parallel < 0 {
 		return fmt.Errorf("[andon-config] andon.yaml auto.parallel must be >= 0")
 	}

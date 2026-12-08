@@ -94,9 +94,9 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 		}
 		issueLabels := extractLabelNames(issInfo.Labels)
 		if !cfg.IsIssueExempt(issueLabels) {
-			parsed := ParsePipelineLabels(issueLabels)
-			if stageName, _, ok := ParseStageLabelParts(parsed.Stage); ok && stageName == "implement" {
-				labelPlan, err = PlanIssueLabelTransition(linkedIssueNum, issueLabels, LabelTaskInProgress, LabelStageVerifyPending)
+			parsed := ParseDataLabels(issueLabels)
+			if parsed.Status == LabelStatusImplement {
+				labelPlan, err = PlanStatusTransition(linkedIssueNum, issueLabels, LabelStatusVerify, true)
 				if err != nil {
 					return fmt.Errorf("[andon-pr] %w", err)
 				}
@@ -163,7 +163,7 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 	}
 	_, _ = fmt.Fprintln(outW, out)
 	if !labelPlan.IsNoop() {
-		_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s, %s)\n", linkedIssueNum, labelPlan.State, labelPlan.Stage)
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s)\n", linkedIssueNum, labelPlan.Status)
 	}
 	return nil
 }
@@ -277,8 +277,8 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 	}
 
 	var labelPlan LabelTransitionPlan
-	if !issueExempt && ParsePipelineLabels(issueLabels).HasAny() {
-		labelPlan, err = PlanIssueLabelTransition(issInfo.Number, issueLabels, LabelTaskDone, "")
+	if !issueExempt && ParseDataLabels(issueLabels).HasAny() {
+		labelPlan, err = PlanStatusTransition(issInfo.Number, issueLabels, LabelStatusDone, true)
 		if err != nil {
 			return fmt.Errorf("[andon-pr] %w", err)
 		}
@@ -354,7 +354,7 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		return fmt.Errorf("[andon-pr] %w", closeErr)
 	}
 
-	// 3. Synchronize pipeline Issue labels to task::done (removing all stage::* labels).
+	// 3. Synchronize Data Issue labels to status::done (clearing any claim::* labels).
 	if !labelPlan.IsNoop() {
 		if err := applyLabelTransitionPlan(ctx, cfg.RepoRoot, labelPlan); err != nil {
 			return fmt.Errorf("[andon-pr] %w", err)
@@ -401,11 +401,7 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 			prData.Number, cfg.PR.TargetBranch, issInfo.Number)
 	}
 	if !labelPlan.IsNoop() {
-		if labelPlan.Stage != "" {
-			_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s, %s)\n", issInfo.Number, labelPlan.State, labelPlan.Stage)
-		} else {
-			_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s)\n", issInfo.Number, labelPlan.State)
-		}
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s)\n", issInfo.Number, labelPlan.Status)
 	}
 	if removedLocal {
 		_, _ = fmt.Fprintf(outW, "[andon-pr] Deleted local branch: %s\n", prData.HeadRefName)

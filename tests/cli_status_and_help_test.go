@@ -8,11 +8,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/AwayerCode/Andon/source/cli"
-	"github.com/AwayerCode/Andon/source/pipeline"
+	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -45,12 +46,17 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 		return out
 	}
 
+	recentClaim := time.Now().UTC().Add(-5 * time.Minute)
+	staleClaim := time.Now().UTC().Add(-2 * time.Hour)
+
 	issuesJSON, _ := json.Marshal([]map[string]any{
-		{"number": 9, "title": "Unlabeled non-pipeline issue", "body": "ignored", "url": "https://gh/i/9", "state": "OPEN", "labels": labelObjs("bug")},
-		{"number": 10, "title": "Close ready issue", "body": validIssueBody("source/close"), "url": "https://gh/i/10", "state": "OPEN", "labels": labelObjs("task::in-progress", "stage::verify::pending")},
-		{"number": 20, "title": "Implement feature A", "body": validIssueBody("source/featA"), "url": "https://gh/i/20", "state": "OPEN", "labels": labelObjs("task::ready", "stage::implement::pending")},
-		{"number": 21, "title": "Conflicting feature", "body": validIssueBody("source/featA/sub.go"), "url": "https://gh/i/21", "state": "OPEN", "labels": labelObjs("task::ready", "stage::implement::pending")},
-		{"number": 30, "title": "Drifted design task", "body": validIssueBody("source/drift"), "url": "https://gh/i/30", "state": "OPEN", "labels": labelObjs("task::ready", "stage::design::pending")},
+		{"number": 9, "title": "Unlabeled non-managed issue", "body": "ignored", "url": "https://gh/i/9", "state": "OPEN", "labels": labelObjs("bug")},
+		{"number": 10, "title": "Close ready issue", "body": validIssueBody("source/close"), "url": "https://gh/i/10", "state": "OPEN", "labels": labelObjs("status::verify", "claim::verify"),
+			"comments": []map[string]string{{"body": github.FormatClaimMarker("verify", "verify-w1", "status::verify", recentClaim), "createdAt": recentClaim.Format(time.RFC3339)}}},
+		{"number": 20, "title": "Implement feature A", "body": validIssueBody("source/featA"), "url": "https://gh/i/20", "state": "OPEN", "labels": labelObjs("status::implement", "claim::implement"),
+			"comments": []map[string]string{{"body": github.FormatClaimMarker("implement", "impl-stale", "status::implement", staleClaim), "createdAt": staleClaim.Format(time.RFC3339)}}},
+		{"number": 30, "title": "Needs human recovery", "body": validIssueBody("source/human"), "url": "https://gh/i/30", "state": "OPEN", "labels": labelObjs("status::human")},
+		{"number": 40, "title": "Inconsistent verify task", "body": validIssueBody("source/broken"), "url": "https://gh/i/40", "state": "OPEN", "labels": labelObjs("status::verify")},
 	})
 	prsJSON, _ := json.Marshal([]map[string]any{
 		{
@@ -62,7 +68,7 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 		},
 	})
 
-	t.Run("text_table_and_conflicts", func(t *testing.T) {
+	t.Run("text_table_and_data_columns", func(t *testing.T) {
 		restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
 			if name == "git" && len(args) >= 2 && args[0] == "rev-parse" {
 				return repoRoot, "", nil
@@ -84,18 +90,15 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 		wantHeader := "Andon Status · " + filepath.Base(repoRoot) + " (dev)"
 		for _, want := range []string{
 			wantHeader,
-			"ISSUE", "STATE", "STAGE", "PR", "SCOPE", "DETAIL",
-			"#10 Close ready issue", "in-progress", "verify", "#100", "APPROVE + CI green", "passed(1): ci(SUCCESS)",
-			"#20 Implement feature A", "ready", "implement", "source/featA",
-			"#21 Conflicting feature", "source/featA/sub.go", "ready to implement",
-			"#30 Drifted design task", "design", "[-> stage::design::error]",
+			"ISSUE", "STATUS", "CLAIM", "PR", "REWORK", "DETAIL",
+			"#30 Needs human recovery", "status::human", "andon issue recover",
+			"#10 Close ready issue", "status::verify", "claim::verify", "#100", "APPROVE + CI green", "passed(1): ci(SUCCESS)",
+			"#20 Implement feature A", "status::implement", "claim::implement (stale)",
+			"#40 Inconsistent verify task", "requires an open non-Draft PR",
 		} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("status output missing %q:\n%s", want, out)
 			}
-		}
-		if strings.Contains(out, "conflict:#20") {
-			t.Fatalf("overlapping scopes must no longer trigger pessimistic conflict locks:\n%s", out)
 		}
 		if strings.Contains(out, "#9 Unlabeled") {
 			t.Fatalf("unlabeled issue #9 must not appear in status output:\n%s", out)
@@ -124,27 +127,38 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 		if err != nil {
 			t.Fatalf("andon status --json failed: %v", err)
 		}
-		var snap pipeline.Snapshot
+		var snap cli.StatusSnapshot
 		if err := json.Unmarshal([]byte(out), &snap); err != nil {
-			t.Fatalf("failed decoding status JSON into pipeline.Snapshot: %v\n%s", err, out)
+			t.Fatalf("failed decoding status JSON into cli.StatusSnapshot: %v\n%s", err, out)
 		}
-		if snap.TargetBranch != "dev" || len(snap.Tasks) != 4 {
+		if snap.TargetBranch != "dev" || snap.ReworkLimit != shared.DefaultReworkLimit || len(snap.Tasks) != 4 {
 			t.Fatalf("unexpected status snapshot: %+v", snap)
 		}
-		if snap.Tasks[0].IssueNumber != 10 || snap.Tasks[0].State != pipeline.StateInProgress || snap.Tasks[0].Stage != pipeline.StageVerify || snap.Tasks[0].WorkKind != pipeline.WorkVerifyCloseout {
-			t.Fatalf("unexpected top-priority task: %+v", snap.Tasks[0])
+		if snap.Tasks[0].IssueNumber != 30 || snap.Tasks[0].Status != github.LabelStatusHuman {
+			t.Fatalf("expected status::human issue #30 sorted first, got %+v", snap.Tasks[0])
 		}
-		var foundDrift bool
+		var foundStale, foundVerify, foundInconsistent bool
 		for _, task := range snap.Tasks {
-			if task.IssueNumber == 30 {
-				foundDrift = true
-				if task.PendingAction != pipeline.PendingActionError || task.Stage != pipeline.StageDesign {
-					t.Fatalf("expected #30 flagged PendingActionError without rewriting stage, got %+v", task)
+			switch task.IssueNumber {
+			case 10:
+				foundVerify = true
+				if task.Status != github.LabelStatusVerify || task.Claim != github.LabelClaimVerify || task.ClaimWorker != "verify-w1" || task.ClaimStale || !task.Consistent || task.PRNumber != 100 {
+					t.Fatalf("unexpected verify task #10: %+v", task)
+				}
+			case 20:
+				foundStale = true
+				if !task.ClaimStale || task.Claim != github.LabelClaimImplement {
+					t.Fatalf("expected stale claim on #20, got %+v", task)
+				}
+			case 40:
+				foundInconsistent = true
+				if task.Consistent {
+					t.Fatalf("expected inconsistent verify task #40, got %+v", task)
 				}
 			}
 		}
-		if !foundDrift {
-			t.Fatalf("missing drifted task #30 in JSON snapshot: %+v", snap.Tasks)
+		if !foundStale || !foundVerify || !foundInconsistent {
+			t.Fatalf("missing expected tasks in JSON snapshot: %+v", snap.Tasks)
 		}
 	})
 
@@ -169,10 +183,12 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 		}
 	})
 
-	t.Run("invalid_max_rounds", func(t *testing.T) {
-		_, _, err := runRootCLI([]string{"status", "--max-rounds", "0"}, "")
-		if err == nil || !strings.Contains(err.Error(), "[andon-status] --max-rounds must be >= 1") {
-			t.Fatalf("expected max-rounds validation error, got: %v", err)
+	t.Run("invalid_flags", func(t *testing.T) {
+		if _, _, err := runRootCLI([]string{"status", "--rework-limit", "0"}, ""); err == nil || !strings.Contains(err.Error(), "[andon-status] --rework-limit must be >= 1") {
+			t.Fatalf("expected rework-limit validation error, got: %v", err)
+		}
+		if _, _, err := runRootCLI([]string{"status", "--claim-timeout", "0s"}, ""); err == nil || !strings.Contains(err.Error(), "[andon-status] --claim-timeout must be > 0") {
+			t.Fatalf("expected claim-timeout validation error, got: %v", err)
 		}
 	})
 }
@@ -213,8 +229,8 @@ func TestCLI_VersionFlagsAndGroupedHelp(t *testing.T) {
 
 	root := cli.NewRootCommand()
 	expectedGroups := map[string][]string{
-		"pipeline": {"status", "auto", "issue", "pr", "task", "worktree"},
-		"setup":    {"init", "doctor", "update", "skill", "version"},
+		"pipeline": {"status", "loop", "issue", "pr", "worktree"},
+		"setup":    {"init", "setup", "clear", "doctor", "update", "skill", "version"},
 		"internal": {"guide", "hook"},
 	}
 	for groupID, names := range expectedGroups {
@@ -226,6 +242,13 @@ func TestCLI_VersionFlagsAndGroupedHelp(t *testing.T) {
 			if sub.GroupID != groupID {
 				t.Fatalf("command %q GroupID = %q, want %q", name, sub.GroupID, groupID)
 			}
+		}
+	}
+
+	// Removed commands `auto` and `task` must not be registered.
+	for _, removed := range []string{"auto", "task"} {
+		if _, _, err := runRootCLI([]string{removed}, ""); err == nil || !strings.Contains(err.Error(), "unknown command") {
+			t.Fatalf("expected removed command %q to fail as unknown command, got: %v", removed, err)
 		}
 	}
 
@@ -250,14 +273,9 @@ func TestCLI_VersionFlagsAndGroupedHelp(t *testing.T) {
 	}
 }
 
-func TestCLI_AutoNonTTYGuardAndDryRunRegression(t *testing.T) {
-	_, _, err := runRootCLI([]string{"auto"}, "")
-	if err == nil {
-		t.Fatal("expected non-TTY error from `andon auto`, got nil")
-	}
-	wantErr := "[andon-auto] interactive TUI requires a TTY; use 'andon status' for a read-only summary or 'andon auto --dry-run' for JSON"
-	if err.Error() != wantErr {
-		t.Fatalf("unexpected non-TTY error:\ngot:  %q\nwant: %q", err.Error(), wantErr)
+func TestCLI_LoopValidationAndDryRun(t *testing.T) {
+	if _, _, err := runRootCLI([]string{"loop", "bogus"}, ""); err == nil || !strings.Contains(err.Error(), "invalid role") {
+		t.Fatalf("expected invalid role error from `andon loop bogus`, got: %v", err)
 	}
 
 	repoRoot, _ := setupTestRepo(t)
@@ -273,15 +291,15 @@ func TestCLI_AutoNonTTYGuardAndDryRunRegression(t *testing.T) {
 	})
 	defer restore()
 
-	out, _, err := runRootCLI([]string{"auto", "--dry-run"}, "")
+	out, _, err := runRootCLI([]string{"loop", "implement", "--dry-run"}, "")
 	if err != nil {
-		t.Fatalf("andon auto --dry-run failed in non-TTY: %v", err)
+		t.Fatalf("andon loop implement --dry-run failed: %v", err)
 	}
 	var payload map[string]any
 	if err := json.Unmarshal([]byte(out), &payload); err != nil {
-		t.Fatalf("failed decoding auto --dry-run JSON: %v\n%s", err, out)
+		t.Fatalf("failed decoding loop --dry-run JSON: %v\n%s", err, out)
 	}
-	if dryRun, ok := payload["dryRun"].(bool); !ok || !dryRun {
-		t.Fatalf("expected dryRun=true in payload, got %+v", payload)
+	if payload["dryRun"] != true || payload["role"] != "implement" || payload["targetStatus"] != github.LabelStatusImplement {
+		t.Fatalf("unexpected loop --dry-run payload: %+v", payload)
 	}
 }

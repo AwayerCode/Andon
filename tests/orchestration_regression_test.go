@@ -163,318 +163,6 @@ func TestPRMerge_BlocksUnexemptTargetBranchAndAllowsExempt(t *testing.T) {
 	}
 }
 
-func TestTaskImplement_ContractStdoutIsolationAndFlags(t *testing.T) {
-	repoRoot, _ := setupTestRepo(t)
-	validIssueBody := "```yaml\\nscope: [a]\\ninvariants: [b]\\nnon_goals: [c]\\nacceptance: [d]\\n```\\n\\n## Goal"
-
-	issueStateMock := "CLOSED"
-
-	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
-		cmdStr := name + " " + strings.Join(args, " ")
-		if strings.HasPrefix(cmdStr, "gh project ") {
-			t.Fatalf("task implement must never invoke gh project: %s", cmdStr)
-		}
-		switch {
-		case cmdStr == "git rev-parse --show-toplevel":
-			return repoRoot, "", nil
-		case strings.HasPrefix(cmdStr, "gh issue view"):
-			return `{"number":55,"title":"Fix bug","body":"` + validIssueBody + `","url":"https://github.com/TestOwner/Repo/issues/55","state":"` + issueStateMock + `","labels":[]}`, "", nil
-		default:
-			return "", "", nil
-		}
-	})
-	defer restore()
-
-	// 1. Rejects CLOSED issue
-	cmd := cli.NewTaskCommand()
-	cmd.SetArgs([]string{"implement", "55"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "CLOSED") {
-		t.Fatalf("expected CLOSED issue to be rejected, got: %v", err)
-	}
-
-	// 2. Default mode: stdout is strictly pure prompt, stderr is clean
-	issueStateMock = "OPEN"
-	stdout, stderr, err := captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"implement", "55"})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("task implement failed: %v", err)
-	}
-	if !strings.HasPrefix(stdout, "# Task: Implement Issue #55\n") {
-		t.Fatalf("stdout must start cleanly with task header, got: %q", stdout)
-	}
-	if strings.Contains(stdout, "[andon-issue]") || strings.Contains(stdout, "[andon-task]") {
-		t.Fatalf("stdout must not contain log lines, got: %q", stdout)
-	}
-	if !strings.Contains(stdout, "andon worktree setup") || !strings.Contains(stdout, "# Role implement") {
-		t.Fatalf("stdout missing worktree setup hint or implement skill: %q", stdout)
-	}
-	if stderr != "" {
-		t.Fatalf("expected empty stderr on default task implement, got: %q", stderr)
-	}
-
-	// 3. --out writes file and keeps stdout completely empty
-	outFile := filepath.Join(t.TempDir(), "nested", "impl-55.md")
-	stdout, stderr, err = captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"implement", "55", "--out", outFile})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("task implement --out failed: %v", err)
-	}
-	if stdout != "" {
-		t.Fatalf("expected empty stdout when --out used without --json, got: %q", stdout)
-	}
-	if !strings.Contains(stderr, outFile) {
-		t.Fatalf("expected write confirmation on stderr, got: %q", stderr)
-	}
-	written, err := os.ReadFile(outFile)
-	if err != nil || !strings.HasPrefix(string(written), "# Task: Implement Issue #55\n") {
-		t.Fatalf("unexpected written prompt file: err=%v content=%q", err, string(written))
-	}
-
-	// 4. --json with --out returns metadata JSON on stdout without duplicating prompt
-	outFile2 := filepath.Join(t.TempDir(), "impl-55-json.md")
-	stdout, _, err = captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"implement", "55", "--json", "--out", outFile2})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("task implement --json --out failed: %v", err)
-	}
-	var jsonRes struct {
-		Issue       int    `json:"issue"`
-		Title       string `json:"title"`
-		Exempt      bool   `json:"exempt"`
-		PromptBytes int    `json:"promptBytes"`
-		Prompt      string `json:"prompt"`
-		OutPath     string `json:"outPath"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &jsonRes); err != nil {
-		t.Fatalf("invalid JSON output %q: %v", stdout, err)
-	}
-	written2, err := os.ReadFile(outFile2)
-	if err != nil {
-		t.Fatalf("expected --out file written: %v", err)
-	}
-	if jsonRes.Issue != 55 || jsonRes.OutPath != outFile2 || jsonRes.PromptBytes != len(written2) || jsonRes.Prompt != "" {
-		t.Fatalf("expected --json --out to omit duplicate prompt and report metadata, got: %+v", jsonRes)
-	}
-
-	// 4b. Pure --json (without --out) still inlines prompt on stdout
-	stdout, _, err = captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"implement", "55", "--json"})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("task implement --json failed: %v", err)
-	}
-	var pureJSONRes struct {
-		Issue       int    `json:"issue"`
-		PromptBytes int    `json:"promptBytes"`
-		Prompt      string `json:"prompt"`
-		OutPath     string `json:"outPath"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &pureJSONRes); err != nil {
-		t.Fatalf("invalid pure --json output %q: %v", stdout, err)
-	}
-	if pureJSONRes.Issue != 55 || pureJSONRes.OutPath != "" || pureJSONRes.PromptBytes != len(pureJSONRes.Prompt) || !strings.HasPrefix(pureJSONRes.Prompt, "# Task: Implement Issue #55\n") {
-		t.Fatalf("expected pure --json to inline prompt, got: %+v", pureJSONRes)
-	}
-
-	// 5. --dry-run does NOT write --out file
-	dryOutFile := filepath.Join(t.TempDir(), "should-not-exist.md")
-	stdout, _, err = captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"implement", "55", "--dry-run", "--out", dryOutFile})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("task implement --dry-run failed: %v", err)
-	}
-	if _, err := os.Stat(dryOutFile); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("dry-run must not write --out file, stat err=%v", err)
-	}
-	var dryRes struct {
-		DryRun      bool `json:"dryRun"`
-		PromptBytes int  `json:"promptBytes"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &dryRes); err != nil {
-		t.Fatalf("invalid dry-run JSON %q: %v", stdout, err)
-	}
-	if !dryRes.DryRun || dryRes.PromptBytes <= 0 {
-		t.Fatalf("unexpected dry-run JSON: %+v", dryRes)
-	}
-}
-
-func TestTaskReview_GuardsIncrementalWorkspaceModesAndFlags(t *testing.T) {
-	repoRoot, _ := setupTestRepo(t)
-	validIssueBody := "```yaml\\nscope: [a]\\ninvariants: [b]\\nnon_goals: [c]\\nacceptance: [d]\\n```\\n\\n## Goal"
-	validPRBody := "```yaml\\nissue: \\\"#55\\\"\\ndeviations: none\\nevidence: [ok]\\n```\\n"
-
-	var (
-		prState     = "OPEN"
-		prDraft     = "false"
-		prBase      = "dev"
-		prHeadOID   = "bbbbbbb2"
-		reviewsJSON = "[]"
-	)
-
-	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
-		cmdStr := name + " " + strings.Join(args, " ")
-		switch {
-		case cmdStr == "git rev-parse --show-toplevel":
-			return repoRoot, "", nil
-		case strings.HasPrefix(cmdStr, "gh issue view"):
-			return `{"number":55,"title":"Review target","body":"` + validIssueBody + `","url":"https://github.com/TestOwner/Repo/issues/55","state":"OPEN"}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh pr view"):
-			return `{"number":88,"title":"Fix","body":"` + validPRBody + `","url":"https://github.com/TestOwner/Repo/pull/88","state":"` + prState + `","isDraft":` + prDraft + `,"baseRefName":"` + prBase + `","headRefName":"feat/55","headRefOid":"` + prHeadOID + `","reviews":` + reviewsJSON + `,"comments":[],"statusCheckRollup":[{"__typename":"CheckRun","name":"CI","status":"COMPLETED","conclusion":"SUCCESS"}]}`, "", nil
-		default:
-			return "", "", nil
-		}
-	})
-	defer restore()
-
-	// 1. Guards: invalid --workspace, Draft, MERGED, wrong baseBranch
-	cmd := cli.NewTaskCommand()
-	cmd.SetArgs([]string{"verify", "55", "88", "--workspace", "reuse-impl"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "readonly | isolated") {
-		t.Fatalf("expected invalid --workspace error, got: %v", err)
-	}
-
-	prDraft = "true"
-	cmd = cli.NewTaskCommand()
-	cmd.SetArgs([]string{"verify", "55", "88"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "Draft") {
-		t.Fatalf("expected Draft PR rejection, got: %v", err)
-	}
-	prDraft = "false"
-
-	prState = "MERGED"
-	cmd = cli.NewTaskCommand()
-	cmd.SetArgs([]string{"verify", "55", "88"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "MERGED") {
-		t.Fatalf("expected MERGED PR rejection, got: %v", err)
-	}
-	prState = "OPEN"
-
-	prBase = "main"
-	cmd = cli.NewTaskCommand()
-	cmd.SetArgs([]string{"verify", "55", "88"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "targetBranch") {
-		t.Fatalf("expected wrong baseRefName rejection, got: %v", err)
-	}
-	prBase = "dev"
-
-	// 2. Anti-spin guard: REQUEST_CHANGES on current headRefOid without --since
-	reviewsJSON = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\n- Blocker A","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"bbbbbbb2"}}]`
-	cmd = cli.NewTaskCommand()
-	cmd.SetArgs([]string{"verify", "55", "88"})
-	if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "no new commits") {
-		t.Fatalf("expected anti-spin guard error, got: %v", err)
-	}
-
-	// 3. Default full verify uses --workspace readonly with strong read_file warning and inlines andon-verify
-	reviewsJSON = "[]"
-	stdout, _, err := captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"verify", "55", "88"})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("full verify failed: %v", err)
-	}
-	if !strings.HasPrefix(stdout, "# Task: Verify PR #88 for Issue #55\n") {
-		t.Fatalf("unexpected verify header: %q", stdout)
-	}
-	if !strings.Contains(stdout, "name: andon-verify") {
-		t.Fatalf("expected inlined andon-verify skill in prompt: %q", stdout)
-	}
-	if !strings.Contains(stdout, "- Workspace Mode: readonly") || !strings.Contains(stdout, "never rely on reading working-tree files directly to judge PR code") {
-		t.Fatalf("expected readonly mode and read_file warning in prompt: %q", stdout)
-	}
-	if !strings.Contains(stdout, "CI(SUCCESS)") {
-		t.Fatalf("expected inlined CI snapshot in prompt: %q", stdout)
-	}
-
-	// 4. Auto incremental verify after REQUEST_CHANGES on older commit inlines prior verbatim body (also exercises legacy `review` alias)
-	reviewsJSON = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: REQUEST_CHANGES\n- Blocker 1: fix nil check","submittedAt":"2026-11-29T10:00:00Z","commit":{"oid":"aaaaaaa1"}}]`
-	stdout, _, err = captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"review", "55", "88", "--json"})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("incremental review failed: %v", err)
-	}
-	var incRes struct {
-		ReviewRound                int    `json:"reviewRound"`
-		ReviewMode                 string `json:"reviewMode"`
-		WorkspaceMode              string `json:"workspaceMode"`
-		SinceSHA                   string `json:"sinceSha"`
-		HeadRefOID                 string `json:"headRefOid"`
-		InlinedPriorRequestChanges bool   `json:"inlinedPriorRequestChanges"`
-		Prompt                     string `json:"prompt"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &incRes); err != nil {
-		t.Fatalf("invalid JSON %q: %v", stdout, err)
-	}
-	if incRes.ReviewRound != 2 || incRes.ReviewMode != "incremental" || incRes.WorkspaceMode != "readonly" || incRes.SinceSHA != "aaaaaaa1" || !incRes.InlinedPriorRequestChanges {
-		t.Fatalf("unexpected incremental review payload: %+v", incRes)
-	}
-	if !strings.Contains(incRes.Prompt, "## Prior REQUEST_CHANGES Review (Verbatim)") || !strings.Contains(incRes.Prompt, "Blocker 1: fix nil check") {
-		t.Fatalf("expected prior REQUEST_CHANGES body inlined: %q", incRes.Prompt)
-	}
-
-	// 5. --json with --out omits duplicate prompt from stdout JSON and writes full prompt to file
-	revOut := filepath.Join(t.TempDir(), "verify-88.md")
-	stdout, _, err = captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"verify", "55", "88", "--json", "--out", revOut})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("verify --json --out failed: %v", err)
-	}
-	var revOutRes struct {
-		OutPath     string `json:"outPath"`
-		PromptBytes int    `json:"promptBytes"`
-		Prompt      string `json:"prompt"`
-	}
-	if err := json.Unmarshal([]byte(stdout), &revOutRes); err != nil {
-		t.Fatalf("invalid JSON %q: %v", stdout, err)
-	}
-	revFileBytes, err := os.ReadFile(revOut)
-	if err != nil {
-		t.Fatalf("expected verify --out file written: %v", err)
-	}
-	if revOutRes.OutPath != revOut || revOutRes.PromptBytes != len(revFileBytes) || revOutRes.Prompt != "" {
-		t.Fatalf("expected verify --json --out to omit duplicate prompt, got: %+v", revOutRes)
-	}
-
-	// 6. Explicit --since + --workspace isolated + --dry-run + --out (must not write file)
-	dryOut := filepath.Join(t.TempDir(), "verify-dry.md")
-	stdout, _, err = captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"verify", "55", "88", "--since", "1234567", "--workspace", "isolated", "--dry-run", "--out", dryOut})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("review --workspace isolated --dry-run failed: %v", err)
-	}
-	if _, err := os.Stat(dryOut); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("dry-run must not write --out file, stat err=%v", err)
-	}
-	if !strings.Contains(stdout, `"workspaceMode": "isolated"`) || !strings.Contains(stdout, "- Workspace Mode: isolated") {
-		t.Fatalf("expected isolated mode in dry-run output: %q", stdout)
-	}
-}
-
 func TestWorktreeSetup_MainNoopSubWorktreeAndFailureCleanup(t *testing.T) {
 	baseTmp := t.TempDir()
 	realMain := filepath.Join(baseTmp, "main-real")
@@ -770,45 +458,9 @@ func TestPRCreate_ContractExemptDryRunAndWriterIsolation(t *testing.T) {
 	}
 }
 
-func TestTaskReview_AllowsExemptIssueWithoutContract(t *testing.T) {
-	repoRoot, _ := setupTestRepo(t)
-	origWD, _ := os.Getwd()
-	if err := os.Chdir(repoRoot); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = os.Chdir(origWD) }()
-
-	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
-		cmdStr := name + " " + strings.Join(args, " ")
-		switch {
-		case cmdStr == "git rev-parse --show-toplevel":
-			return repoRoot, "", nil
-		case strings.HasPrefix(cmdStr, "gh issue view 60 "):
-			return `{"number":60,"title":"Exempt chore","body":"No YAML contract block at all","url":"https://github.com/o/r/issues/60","state":"OPEN","labels":[{"name":"exempt:trivial"}]}`, "", nil
-		case strings.HasPrefix(cmdStr, "gh pr view 61 "):
-			return `{"number":61,"title":"Fix chore","body":"` + "```yaml\\nissue: \\\"#60\\\"\\ndeviations: none\\nevidence:\\n  - \\\"tested\\\"\\n```" + `","url":"https://github.com/o/r/pull/61","state":"OPEN","isDraft":false,"headRefName":"chore/60","headRefOid":"aaaa1111","baseRefName":"dev","reviews":[],"comments":[],"statusCheckRollup":[]}`, "", nil
-		default:
-			return "", "", errors.New("unexpected command: " + cmdStr)
-		}
-	})
-	defer restore()
-
-	stdout, _, err := captureOutputs(t, func() error {
-		cmd := cli.NewTaskCommand()
-		cmd.SetArgs([]string{"verify", "60", "61", "--dry-run"})
-		return cmd.Execute()
-	})
-	if err != nil {
-		t.Fatalf("expected task verify to allow exempt Issue without YAML contract, got: %v", err)
-	}
-	if !strings.Contains(stdout, `"issue": 60`) || !strings.Contains(stdout, `"pr": 61`) {
-		t.Fatalf("unexpected task verify output:\n%s", stdout)
-	}
-}
-
-func TestOrchestration_DualLabelFullLifecycleAndHookInvariants(t *testing.T) {
+func TestOrchestration_DataStatusFullLifecycleAndHookInvariants(t *testing.T) {
 	// Set up an isolated repo using the real embedded skills installed via `workspace.InstallSkills`
-	// and an andon.yaml matching the finalized design/implement/verify config (zero board block).
+	// and an andon.yaml using single-dimension status::* / loops config.
 	repoRoot := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(repoRoot, ".git"), 0o755); err != nil {
 		t.Fatal(err)
@@ -816,17 +468,11 @@ func TestOrchestration_DualLabelFullLifecycleAndHookInvariants(t *testing.T) {
 	cfgYAML := `branches:
   dev: dev
   prod: main
-auto:
-  parallel: 2
+reworkLimit: 3
+claimTimeout: 30m
+loops:
   default:
     agent: agy
-  stages:
-    design:
-      agent: ""
-    implement:
-      agent: ""
-    verify:
-      agent: ""
 `
 	if err := os.WriteFile(filepath.Join(repoRoot, "andon.yaml"), []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
@@ -842,13 +488,14 @@ auto:
 	defer func() { _ = os.Chdir(origWD) }()
 
 	// Stateful in-memory GitHub Issue + PR store exercising the full
-	// Design -> Implement ⇄ Verify -> Done dual-label pipeline.
+	// status::design -> status::implement ⇄ status::verify -> status::done + status::human recovery lifecycle.
 	var (
 		mu          sync.Mutex
-		issueTitle  = "feat: dual-label pipeline"
+		issueTitle  = "feat: single-dimension data lifecycle"
 		issueBody   string
 		issueState  = "OPEN"
 		issueLabels []string
+		comments    []string
 
 		prCreated   bool
 		prTitle     string
@@ -934,6 +581,9 @@ auto:
 			bodyJSON, _ := json.Marshal(issueBody)
 			titleJSON, _ := json.Marshal(issueTitle)
 			return `{"number":72,"title":` + string(titleJSON) + `,"body":` + string(bodyJSON) + `,"url":"https://github.com/TestOwner/Repo/issues/72","state":"` + issueState + `","labels":` + encodeLabelsJSON(issueLabels) + `}`, "", nil
+		case name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "comment":
+			comments = append(comments, stdin)
+			return "", "", nil
 		case name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "edit":
 			for i := 0; i < len(args); i++ {
 				if args[i] == "--body-file" && i+1 < len(args) {
@@ -981,61 +631,49 @@ auto:
 	})
 	defer restore()
 
-	assertDualLabels := func(wantState, wantStage string) {
+	assertDataLabels := func(wantStatus, wantClaim string) {
 		t.Helper()
 		mu.Lock()
 		cur := append([]string(nil), issueLabels...)
 		mu.Unlock()
-		parsed := github.ParsePipelineLabels(cur)
+		parsed := github.ParseDataLabels(cur)
 		if !parsed.Valid() {
-			t.Fatalf("invalid dual labels %v: %s", cur, parsed.ValidationError())
+			t.Fatalf("invalid data labels %v: %s", cur, parsed.ValidationError())
 		}
-		if parsed.State != wantState || parsed.Stage != wantStage {
-			t.Fatalf("labels=%v -> parsed=(%s, %s), want (%s, %s)", cur, parsed.State, parsed.Stage, wantState, wantStage)
+		if parsed.Status != wantStatus || parsed.Claim != wantClaim {
+			t.Fatalf("labels=%v -> parsed=(%s, %s), want (%s, %s)", cur, parsed.Status, parsed.Claim, wantStatus, wantClaim)
 		}
 	}
 
-	// Stage 1: Raw Design intake via `andon issue create --design` -> (task::ready, stage::design::pending)
+	// Stage 1: Raw Design intake via `andon issue create --design` -> status::design
 	tmpFiles := t.TempDir()
 	rawIdeaPath := filepath.Join(tmpFiles, "raw-idea.md")
-	if err := os.WriteFile(rawIdeaPath, []byte("Rough requirement: align dual-label pipeline.\n"), 0o644); err != nil {
+	if err := os.WriteFile(rawIdeaPath, []byte("Rough requirement: single-dimension Data lifecycle.\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	var createOut bytes.Buffer
 	createCmd := cli.NewIssueCommand()
 	createCmd.SetOut(&createOut)
-	createCmd.SetArgs([]string{"create", "--design", "--title", "feat: dual-label pipeline", "--body-file", rawIdeaPath, "--json"})
+	createCmd.SetArgs([]string{"create", "--design", "--title", "feat: data lifecycle", "--body-file", rawIdeaPath, "--json"})
 	if err := createCmd.Execute(); err != nil {
 		t.Fatalf("andon issue create --design failed: %v", err)
 	}
-	assertDualLabels(github.LabelTaskReady, github.LabelStageDesignPending)
+	assertDataLabels(github.LabelStatusDesign, "")
 
-	// Stage 1b: Generate Design task packet and verify embedded andon-design skill + RoleDesign hook guards
-	var designPkt bytes.Buffer
-	designCmd := cli.NewTaskCommand()
-	designCmd.SetOut(&designPkt)
-	designCmd.SetArgs([]string{"design", "72"})
-	if err := designCmd.Execute(); err != nil {
-		t.Fatalf("andon task design 72 failed: %v", err)
+	// Verify existing hook anti-bypass invariant (hook migration to ANDON_ROLE is handled in #132)
+	if d := hook.Evaluate(makeRoleRunCmd("gh issue create --title bypass --body x", repoRoot, ""), hook.DefaultExemptLabels); d.Decision != "deny" {
+		t.Fatalf("hook must continue blocking raw gh issue create, got %+v", d)
 	}
-	designPrompt := designPkt.String()
-	if !strings.HasPrefix(designPrompt, "# Task: Design Issue #72\n") || !strings.Contains(designPrompt, "stage::design::pending") || !strings.Contains(designPrompt, "stage::design::error") {
-		t.Fatalf("unexpected design task packet:\n%s", designPrompt)
-	}
-	designTranscript := writeTranscriptJSONL(t, tmpFiles, "design.jsonl", []string{userInputLine(t, designPrompt)})
-	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label stage::design::error --remove-label stage::design::running", repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "allow" {
-		t.Fatalf("RoleDesign must be allowed to set stage::design::error on bound issue, got %+v", d)
-	}
-	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label stage::implement::pending", repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("RoleDesign must be denied non-design stage::* edits, got %+v", d)
-	}
-	if d := hook.Evaluate(makeToolPayload("write_file", map[string]any{"Path": filepath.Join(repoRoot, "README.md")}, repoRoot, designTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("RoleDesign must be denied repo writes, got %+v", d)
+	if d := hook.Evaluate(makeRoleRunCmd("gh pr merge 101", repoRoot, ""), hook.DefaultExemptLabels); d.Decision != "deny" {
+		t.Fatalf("hook must continue blocking raw gh pr merge, got %+v", d)
 	}
 
-	// Stage 1c: Converge Issue contract via `andon issue update` -> (task::in-progress, stage::implement::pending)
+	// Stage 1b: Converge Issue contract via `andon issue update` -> status::implement (clearing claim::design)
+	mu.Lock()
+	issueLabels = append(issueLabels, github.LabelClaimDesign)
+	mu.Unlock()
 	convergedPath := filepath.Join(tmpFiles, "converged-issue.md")
-	convergedBody := "```yaml\nscope:\n  - skills/\n  - tests/\ninvariants:\n  - \"dual labels stay mutually exclusive\"\nnon_goals:\n  - \"no board\"\nacceptance:\n  - \"full lifecycle passes\"\n```\n\n## 1. Goal\nAlign pipeline.\n"
+	convergedBody := "```yaml\nscope:\n  - source/loop/\n  - tests/\ninvariants:\n  - \"single-dimension status labels stay mutually exclusive\"\nnon_goals:\n  - \"no board\"\nacceptance:\n  - \"full lifecycle passes\"\n```\n\n## 1. Goal\nAlign lifecycle.\n"
 	if err := os.WriteFile(convergedPath, []byte(convergedBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -1046,29 +684,12 @@ auto:
 	if err := updateCmd.Execute(); err != nil {
 		t.Fatalf("andon issue update 72 failed: %v", err)
 	}
-	assertDualLabels(github.LabelTaskInProgress, github.LabelStageImplementPending)
+	assertDataLabels(github.LabelStatusImplement, "")
 
-	// Stage 2: Implement dispatch via `andon task implement` + RoleImplement hook guards
-	var implPkt bytes.Buffer
-	implCmd := cli.NewTaskCommand()
-	implCmd.SetOut(&implPkt)
-	implCmd.SetArgs([]string{"implement", "72"})
-	if err := implCmd.Execute(); err != nil {
-		t.Fatalf("andon task implement 72 failed: %v", err)
-	}
-	implPrompt := implPkt.String()
-	if !strings.HasPrefix(implPrompt, "# Task: Implement Issue #72\n") || !strings.Contains(implPrompt, "stage::verify::pending") {
-		t.Fatalf("unexpected implement task packet:\n%s", implPrompt)
-	}
-	implTranscript := writeTranscriptJSONL(t, tmpFiles, "impl.jsonl", []string{userInputLine(t, implPrompt)})
-	if d := hook.Evaluate(makeRoleRunCmd("gh issue edit 72 --add-label stage::implement::error", repoRoot, implTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("RoleImplement must be denied raw pipeline label mutation, got %+v", d)
-	}
-	if d := hook.Evaluate(makeRoleRunCmd("andon pr close 72 101", repoRoot, implTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("RoleImplement must be denied andon pr close, got %+v", d)
-	}
-
-	// Stage 2b: Open PR via `andon pr create` -> (task::in-progress, stage::verify::pending)
+	// Stage 2: Open non-Draft PR via `andon pr create` -> status::verify (clearing claim::implement)
+	mu.Lock()
+	issueLabels = append(issueLabels, github.LabelClaimImplement)
+	mu.Unlock()
 	prBodyPath := filepath.Join(tmpFiles, "pr.md")
 	if err := os.WriteFile(prBodyPath, []byte("```yaml\nissue: \"#72\"\ndeviations: none\nevidence:\n  - \"make test passed\"\n```\n\nImplemented.\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -1080,56 +701,12 @@ auto:
 	if err := prCreateCmd.Execute(); err != nil {
 		t.Fatalf("andon pr create failed: %v", err)
 	}
-	assertDualLabels(github.LabelTaskInProgress, github.LabelStageVerifyPending)
+	assertDataLabels(github.LabelStatusVerify, "")
 
-	// Stage 3: Verify loop — Round 1 full verify, REQUEST_CHANGES -> rework push -> Round 2 incremental verify
-	var rev1Pkt bytes.Buffer
-	rev1Cmd := cli.NewTaskCommand()
-	rev1Cmd.SetOut(&rev1Pkt)
-	rev1Cmd.SetArgs([]string{"verify", "72", "101"})
-	if err := rev1Cmd.Execute(); err != nil {
-		t.Fatalf("andon task verify round 1 failed: %v", err)
-	}
-	revPrompt := rev1Pkt.String()
-	if !strings.HasPrefix(revPrompt, "# Task: Verify PR #101 for Issue #72\n") || !strings.Contains(revPrompt, "name: andon-verify") || !strings.Contains(revPrompt, "task::done") {
-		t.Fatalf("unexpected verify task packet:\n%s", revPrompt)
-	}
-	revTranscript := writeTranscriptJSONL(t, tmpFiles, "verify.jsonl", []string{userInputLine(t, revPrompt)})
-	if d := hook.Evaluate(makeToolPayload("edit_file", map[string]any{"Path": filepath.Join(repoRoot, "README.md")}, repoRoot, revTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("RoleVerifyReadonly must be denied repo edits, got %+v", d)
-	}
-	if d := hook.Evaluate(makeRoleRunCmd("andon pr close 72 101", repoRoot, revTranscript), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("RoleVerifyReadonly must be denied andon pr close, got %+v", d)
-	}
-
-	// Simulate Verify REQUEST_CHANGES on aaaa1111, followed by rework commit bbbb2222
+	// Stage 3: Verify APPROVE on latest HEAD + green CI -> `andon pr close` -> status::done (clearing claim::verify)
 	mu.Lock()
-	prReviews = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: ` + "`REQUEST_CHANGES`" + `\n- Blocker: add edge-case test","submittedAt":"2026-12-05T10:00:00Z","commit":{"oid":"aaaa1111"}}]`
+	issueLabels = append(issueLabels, github.LabelClaimVerify)
 	prHeadOID = "bbbb2222"
-	mu.Unlock()
-
-	var rev2Out bytes.Buffer
-	rev2Cmd := cli.NewTaskCommand()
-	rev2Cmd.SetOut(&rev2Out)
-	rev2Cmd.SetArgs([]string{"verify", "72", "101", "--json"})
-	if err := rev2Cmd.Execute(); err != nil {
-		t.Fatalf("andon task verify round 2 failed: %v", err)
-	}
-	var rev2JSON struct {
-		ReviewRound                int    `json:"reviewRound"`
-		ReviewMode                 string `json:"reviewMode"`
-		SinceSHA                   string `json:"sinceSha"`
-		InlinedPriorRequestChanges bool   `json:"inlinedPriorRequestChanges"`
-	}
-	if err := json.Unmarshal(rev2Out.Bytes(), &rev2JSON); err != nil {
-		t.Fatalf("invalid round 2 JSON: %v\nraw=%s", err, rev2Out.String())
-	}
-	if rev2JSON.ReviewRound != 2 || rev2JSON.ReviewMode != "incremental" || rev2JSON.SinceSHA != "aaaa1111" || !rev2JSON.InlinedPriorRequestChanges {
-		t.Fatalf("unexpected round 2 incremental review payload: %+v", rev2JSON)
-	}
-
-	// Stage 4: Verify APPROVE on bbbb2222 + green CI -> `andon pr close` -> (task::done, no stage::*)
-	mu.Lock()
 	prReviews = `[{"state":"CHANGES_REQUESTED","body":"## Verdict: ` + "`REQUEST_CHANGES`" + `\n- Blocker: add edge-case test","submittedAt":"2026-12-05T10:00:00Z","commit":{"oid":"aaaa1111"}},{"state":"COMMENTED","body":"## Verdict: ` + "`APPROVE`" + `\nAll blockers resolved.","submittedAt":"2026-12-05T10:05:00Z","commit":{"oid":"bbbb2222"}}]`
 	mu.Unlock()
 
@@ -1140,20 +717,18 @@ auto:
 	if err := closeCmd.Execute(); err != nil {
 		t.Fatalf("andon pr close 72 101 failed: %v", err)
 	}
-	assertDualLabels(github.LabelTaskDone, "")
+	assertDataLabels(github.LabelStatusDone, "")
 
 	mu.Lock()
 	if issueState != "CLOSED" || prState != "MERGED" {
 		mu.Unlock()
 		t.Fatalf("expected CLOSED issue and MERGED PR after closeout, got issue=%s pr=%s", issueState, prState)
 	}
-	for _, lbl := range []string{github.LabelTaskReady, github.LabelStageDesignPending} {
-		if !ensuredLbls[lbl] {
-			mu.Unlock()
-			t.Fatalf("expected initial create label %q to be ensured via gh label create --force", lbl)
-		}
+	if !ensuredLbls[github.LabelStatusDesign] {
+		mu.Unlock()
+		t.Fatalf("expected initial create label %q to be ensured via gh label create --force", github.LabelStatusDesign)
 	}
-	for _, lbl := range []string{github.LabelTaskInProgress, github.LabelStageImplementPending, github.LabelStageVerifyPending, github.LabelTaskDone} {
+	for _, lbl := range []string{github.LabelStatusImplement, github.LabelStatusVerify, github.LabelStatusDone} {
 		if ensuredLbls[lbl] {
 			mu.Unlock()
 			t.Fatalf("expected optimistic transition to skip gh label create --force for %q when edit succeeds", lbl)
@@ -1161,19 +736,28 @@ auto:
 	}
 	mu.Unlock()
 
-	// Design error convergence: `andon issue update` with valid contract advances stage::design::error -> (task::in-progress, stage::implement::pending).
+	// Stage 4: Escalate to status::human & recover via `andon issue recover 72 --to status::implement`
 	mu.Lock()
 	issueState = "OPEN"
-	issueLabels = []string{github.LabelTaskInProgress, github.LabelStageDesignError}
+	issueLabels = []string{github.LabelStatusHuman}
 	mu.Unlock()
-	var blockedUpdateOut bytes.Buffer
-	blockedUpdateCmd := cli.NewIssueCommand()
-	blockedUpdateCmd.SetOut(&blockedUpdateOut)
-	blockedUpdateCmd.SetArgs([]string{"update", "72", "--body-file", convergedPath, "--json"})
-	if err := blockedUpdateCmd.Execute(); err != nil {
-		t.Fatalf("andon issue update on error design issue failed: %v", err)
+	var recoverOut bytes.Buffer
+	recoverCmd := cli.NewIssueCommand()
+	recoverCmd.SetOut(&recoverOut)
+	recoverCmd.SetArgs([]string{"recover", "72", "--to", "status::implement", "--json"})
+	if err := recoverCmd.Execute(); err != nil {
+		t.Fatalf("andon issue recover 72 failed: %v", err)
 	}
-	assertDualLabels(github.LabelTaskInProgress, github.LabelStageImplementPending)
+	assertDataLabels(github.LabelStatusImplement, "")
+	mu.Lock()
+	gotComments := append([]string(nil), comments...)
+	mu.Unlock()
+	if len(gotComments) != 1 {
+		t.Fatalf("expected 1 recovery anchor comment, got %d", len(gotComments))
+	}
+	if m, ok := github.ParseRecoveryMarker(gotComments[0]); !ok || m.TargetStatus != github.LabelStatusImplement {
+		t.Fatalf("expected recovery marker targeting status::implement, got (%+v, %v)", m, ok)
+	}
 }
 
 func TestCaptureOutputs_LargeWritesDoNotDeadlock(t *testing.T) {

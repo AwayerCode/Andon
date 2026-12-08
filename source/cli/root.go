@@ -30,9 +30,9 @@ func NewRootCommand() *cobra.Command {
 		Short: "Andon — stateless GitHub foundation CLI and automated verification gate for AI-native engineering pipelines",
 		Example: strings.Trim(`
   andon status
-  andon auto
-  andon issue check 34
-  andon pr create --title "feat: ..." --body-file pr.md`, "\n"),
+  andon loop implement --once
+  andon issue create -t "feat: ..." -F issue.md
+  andon pr create -t "feat: ..." -F pr.md`, "\n"),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -61,10 +61,9 @@ func NewRootCommand() *cobra.Command {
 
 	addGrouped(groupPipeline,
 		NewStatusCommand(),
-		NewAutoCommand(),
+		NewLoopCommand(),
 		NewIssueCommand(),
 		NewPRCommand(),
-		NewTaskCommand(),
 		NewWorktreeCommand(),
 	)
 	addGrouped(groupSetup,
@@ -172,4 +171,20 @@ func newVersionCmd() *cobra.Command {
 	}
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output version metadata as JSON")
 	return cmd
+}
+
+func isCharDevice(v any) bool {
+	f, ok := v.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}
+
+func isInteractiveTerminal(in io.Reader, out io.Writer) bool {
+	return isCharDevice(in) && isCharDevice(out)
 }

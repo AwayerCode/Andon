@@ -426,7 +426,7 @@ func TestBoardlessMode_IssueCommands(t *testing.T) {
 	}
 }
 
-func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
+func TestBoardlessMode_PRCloseAndDataStatus(t *testing.T) {
 	repoRoot, _ := setupBoardlessTestRepo(t)
 	validIssueBody := "```yaml\\nscope: [a]\\ninvariants: [b]\\nnon_goals: [c]\\nacceptance: [d]\\n```\\n\\n## Goal"
 	validPRBody := "```yaml\\nissue: \\\"#77\\\"\\ndeviations: none\\nevidence: [ok]\\n```\\n"
@@ -519,50 +519,29 @@ func TestBoardlessMode_PRCloseAndTaskImplement(t *testing.T) {
 		t.Fatalf("unexpected pr close exempt stdout: %q", stdout)
 	}
 
-	// 4. task implement --dry-run succeeds cleanly without board sync fields
+	// 4. pr close with status::verify + claim::verify transitions to status::done without board sync
+	issueLabelsJSON = `[{"name":"status::verify"},{"name":"claim::verify"}]`
 	stdout, stderr, err = captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"implement", "77", "--dry-run"})
+		c := cli.NewPRCommand()
+		c.SetArgs([]string{"close", "77", "88", "--json"})
 		return c.Execute()
 	})
+	issueLabelsJSON = "[]"
 	if err != nil {
-		t.Fatalf("task implement --dry-run failed: %v", err)
+		t.Fatalf("pr close --json failed: %v", err)
 	}
 	if stderr != "" {
-		t.Fatalf("unexpected task implement --dry-run stderr: %q", stderr)
+		t.Fatalf("pr close must not print board warnings to stderr, got: %q", stderr)
 	}
-	var taskDry map[string]any
-	if err := json.Unmarshal([]byte(stdout), &taskDry); err != nil {
-		t.Fatalf("invalid task dry-run JSON %q: %v", stdout, err)
+	var closeRes map[string]any
+	if err := json.Unmarshal([]byte(stdout), &closeRes); err != nil {
+		t.Fatalf("invalid pr close --json output %q: %v", stdout, err)
 	}
-	if taskDry["dryRun"] != true {
-		t.Fatalf("expected dryRun=true, got: %+v", taskDry)
+	if closeRes["issue"] != float64(77) || closeRes["status"] != "status::done" {
+		t.Fatalf("expected issue=77 status=status::done, got: %+v", closeRes)
 	}
-	if _, hasSync := taskDry["statusSyncPlanned"]; hasSync {
-		t.Fatalf("task implement --dry-run must not emit statusSyncPlanned, got: %+v", taskDry)
-	}
-
-	// 5. task implement --json succeeds cleanly with zero stderr output
-	stdout, stderr, err = captureOutputs(t, func() error {
-		c := cli.NewTaskCommand()
-		c.SetArgs([]string{"implement", "77", "--json"})
-		return c.Execute()
-	})
-	if err != nil {
-		t.Fatalf("task implement --json failed: %v", err)
-	}
-	if stderr != "" {
-		t.Fatalf("task implement must not print board warnings to stderr, got: %q", stderr)
-	}
-	var taskRes map[string]any
-	if err := json.Unmarshal([]byte(stdout), &taskRes); err != nil {
-		t.Fatalf("invalid task --json output %q: %v", stdout, err)
-	}
-	if taskRes["issue"] != float64(77) {
-		t.Fatalf("expected issue=77, got: %+v", taskRes)
-	}
-	if _, hasSync := taskRes["statusSynced"]; hasSync {
-		t.Fatalf("task implement --json must not emit statusSynced, got: %+v", taskRes)
+	if _, hasSync := closeRes["boardSynced"]; hasSync {
+		t.Fatalf("pr close --json must not emit boardSynced, got: %+v", closeRes)
 	}
 }
 

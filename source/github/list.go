@@ -25,11 +25,6 @@ func (i IssueSummary) LabelNames() []string {
 	return extractLabelNames(i.Labels)
 }
 
-// PipelineLabels parses canonical task::* and stage::* labels attached to the issue.
-func (i IssueSummary) PipelineLabels() PipelineLabelState {
-	return ParsePipelineLabels(i.LabelNames())
-}
-
 // DataLabels parses canonical status::* and claim::* labels attached to the issue.
 func (i IssueSummary) DataLabels() DataLabelState {
 	return ParseDataLabels(i.LabelNames())
