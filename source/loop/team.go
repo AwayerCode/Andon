@@ -583,6 +583,9 @@ func (t *Team) ResumeAgent(workerID string) error {
 		ag.state = AgentStateIdle
 		ag.lastError = ""
 	}
+	// Clear global pause latch so this resumed member can be dispatched while other
+	// members retain their individual paused / pausePending states.
+	t.paused = false
 	ag.lastUpdatedAt = t.now()
 	snap := ag.snapshot()
 	t.mu.Unlock()
@@ -807,6 +810,11 @@ func (t *Team) PollOnce(ctx context.Context) (PollReport, error) {
 	}
 	t.mu.Unlock()
 
+	// Snapshot active local issues BEFORE querying GitHub so issues owned by a worker
+	// that finishes, blocks, or closes concurrently while ListOpenIssuesAndPRs is in flight
+	// are never mistaken for orphans or re-dispatched from a stale list snapshot.
+	preActive := t.snapshotActiveIssueSet()
+
 	issues, prs, err := github.ListOpenIssuesAndPRs(ctx, t.cfg)
 	if err != nil {
 		t.mu.Lock()
@@ -827,6 +835,9 @@ func (t *Team) PollOnce(ctx context.Context) (PollReport, error) {
 		if !ts.Managed || !ts.Valid || ts.Status != github.LabelStatusInProgress {
 			continue
 		}
+		if preActive[iss.Number] {
+			continue
+		}
 		t.mu.Lock()
 		_, ownedLocally := t.activeIssues[iss.Number]
 		shuttingDown := t.shuttingDown
@@ -834,7 +845,17 @@ func (t *Team) PollOnce(ctx context.Context) (PollReport, error) {
 		if ownedLocally || shuttingDown {
 			continue
 		}
-		if _, healErr := github.TransitionTaskWithCurrent(ctx, t.cfg, iss.Number, iss.LabelNames(), ts.Task, github.LabelStatusTodo); healErr == nil {
+		// Re-fetch live issue labels before healing so concurrent transitions (e.g. to
+		// status::block or task::verify) are never overwritten by a stale list snapshot.
+		fresh, fetchErr := github.FetchIssue(ctx, t.cfg, iss.Number)
+		if fetchErr != nil || strings.EqualFold(strings.TrimSpace(fresh.State), "CLOSED") {
+			continue
+		}
+		freshTS := fresh.TaskStatusLabels()
+		if !freshTS.Managed || !freshTS.Valid || freshTS.Task != ts.Task || freshTS.Status != github.LabelStatusInProgress {
+			continue
+		}
+		if _, healErr := github.TransitionTaskWithCurrent(ctx, t.cfg, iss.Number, fresh.LabelNames(), freshTS.Task, github.LabelStatusTodo); healErr == nil {
 			report.HealedIssues = append(report.HealedIssues, iss.Number)
 			replaceIssueStatusLabel(&issues[i], github.LabelStatusTodo)
 		}
@@ -842,6 +863,9 @@ func (t *Team) PollOnce(ctx context.Context) (PollReport, error) {
 
 	// 2. Prune worktrees belonging to closed / status::done Issues (excluding active local issues).
 	activeCopy := t.snapshotActiveIssueSet()
+	for num := range preActive {
+		activeCopy[num] = true
+	}
 	if pruned, pruneErr := t.pruneWorktrees(ctx, t.repoRoot, issues, activeCopy); pruneErr == nil && len(pruned) > 0 {
 		report.PrunedWorktrees = pruned
 	}
@@ -903,6 +927,10 @@ func (t *Team) PollOnce(ctx context.Context) (PollReport, error) {
 			if t.shuttingDown || t.paused {
 				t.mu.Unlock()
 				break
+			}
+			if preActive[cand.Number] {
+				t.mu.Unlock()
+				continue
 			}
 			if _, busy := t.activeIssues[cand.Number]; busy {
 				t.mu.Unlock()

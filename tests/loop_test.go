@@ -477,10 +477,12 @@ func makeTestIssueSummary(t *testing.T, num int, state string, labels ...string)
 }
 
 type mockLoopGitHub struct {
-	mu       sync.Mutex
-	issues   map[int]*mockIssueRec
-	prs      []github.PRSummary
-	ghWrites int
+	mu          sync.Mutex
+	issues      map[int]*mockIssueRec
+	prs         []github.PRSummary
+	ghWrites    int
+	listCalls   int
+	onIssueList func(callNum int)
 }
 
 type mockIssueRec struct {
@@ -507,6 +509,9 @@ func (m *mockLoopGitHub) executor(repoRoot string) shared.CommandExecutor {
 		switch args[0] + " " + args[1] {
 		case "issue list":
 			m.mu.Lock()
+			m.listCalls++
+			callNum := m.listCalls
+			hook := m.onIssueList
 			list := make([]map[string]any, 0, len(m.issues))
 			for _, iss := range m.issues {
 				if !strings.EqualFold(iss.State, "OPEN") {
@@ -516,6 +521,9 @@ func (m *mockLoopGitHub) executor(repoRoot string) shared.CommandExecutor {
 			}
 			m.mu.Unlock()
 			raw, _ := json.Marshal(list)
+			if hook != nil {
+				hook(callNum)
+			}
 			return string(raw), "", nil
 		case "pr list":
 			m.mu.Lock()
@@ -1586,4 +1594,308 @@ func TestCLI_LoopRemovesClaimTimeoutAndEmitsTargetTask(t *testing.T) {
 	if len(cands) != 1 || int(cands[0].(float64)) != 99 {
 		t.Fatalf("expected candidate [99], got %+v", payload["candidates"])
 	}
+}
+
+func TestTeam_PollOnceOrphanSelfHealRaceWithConcurrentlyCompletingWorker(t *testing.T) {
+	validBody := "```yaml\nscope: [source/loop]\ninvariants: [ok]\nnon_goals: [none]\nacceptance: [ok]\n```\n"
+
+	// Subtest 1: worker finishes & blocks #60 WHILE Poll 2's ListOpenIssuesAndPRs is in flight
+	// (having already read the stale status::in-progress snapshot). Poll 2 must NOT heal #60
+	// back to status::todo and must NOT double-dispatch it.
+	t.Run("worker_blocks_issue_while_list_in_flight", func(t *testing.T) {
+		repoRoot, cfg := setupTestRepo(t)
+		c0, c1 := 0, 1
+		cfg.Loops.Design.Count = &c0
+		cfg.Loops.Verify.Count = &c0
+		cfg.Loops.Implement.Count = &c1
+
+		workerStarted := make(chan struct{})
+		releaseWorker := make(chan struct{})
+		poll2SnapTaken := make(chan struct{})
+		releasePoll2 := make(chan struct{})
+		var invokeCount atomic.Int32
+
+		mock := &mockLoopGitHub{
+			issues: map[int]*mockIssueRec{
+				60: {Number: 60, Title: "Completing during poll", Body: validBody, State: "OPEN", Labels: []string{github.LabelTaskImplement, github.LabelStatusTodo}},
+			},
+			onIssueList: func(callNum int) {
+				if callNum == 2 {
+					// Stale status::in-progress snapshot has just been serialized above;
+					// pause Poll 2 until the active worker finishes and blocks #60.
+					close(poll2SnapTaken)
+					<-releasePoll2
+				}
+			},
+		}
+		restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+		defer restore()
+
+		team, err := loop.NewTeam(loop.TeamOptions{
+			RepoRoot:        repoRoot,
+			Config:          cfg,
+			PrepareWorktree: stubWorktreePreparer(repoRoot),
+			PruneWorktrees:  noopWorktreePruner,
+			Invoker: func(_ context.Context, _ loop.RuntimeRequest) error {
+				invokeCount.Add(1)
+				close(workerStarted)
+				<-releaseWorker
+				return errors.New("intentional runtime failure -> status::block")
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Poll 1 dispatches #60 to implement-1.
+		rep1, err := team.PollOnce(context.Background())
+		if err != nil || !reflect.DeepEqual(rep1.DispatchedIssues, []int{60}) {
+			t.Fatalf("expected Poll 1 to dispatch [60], got (%+v, %v)", rep1, err)
+		}
+		<-workerStarted
+
+		// Start Poll 2 while implement-1 is actively running #60 (so preActive captures #60).
+		type pollRes struct {
+			rep loop.PollReport
+			err error
+		}
+		poll2Done := make(chan pollRes, 1)
+		go func() {
+			r, e := team.PollOnce(context.Background())
+			poll2Done <- pollRes{rep: r, err: e}
+		}()
+
+		// Wait until Poll 2 has already read the stale status::in-progress list snapshot.
+		<-poll2SnapTaken
+
+		// Now let worker #60 fail, transition #60 -> status::block, and exit t.activeIssues.
+		close(releaseWorker)
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) && team.Snapshot().WorkingCount > 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if team.Snapshot().WorkingCount != 0 {
+			t.Fatalf("timed out waiting for worker #60 to finish")
+		}
+
+		// Resume Poll 2 with its stale status::in-progress snapshot.
+		close(releasePoll2)
+		p2 := <-poll2Done
+		if p2.err != nil {
+			t.Fatalf("Poll 2 failed: %v", p2.err)
+		}
+		if len(p2.rep.HealedIssues) != 0 {
+			t.Fatalf("Poll 2 must NOT heal #60 back to status::todo, got HealedIssues=%v", p2.rep.HealedIssues)
+		}
+		if len(p2.rep.DispatchedIssues) != 0 {
+			t.Fatalf("Poll 2 must NOT double-dispatch #60, got DispatchedIssues=%v", p2.rep.DispatchedIssues)
+		}
+		labels := mock.labelsFor(60)
+		if !slices.Contains(labels, github.LabelTaskImplement) || !slices.Contains(labels, github.LabelStatusBlock) || slices.Contains(labels, github.LabelStatusTodo) || slices.Contains(labels, github.LabelStatusInProgress) {
+			t.Fatalf("expected #60 to remain cleanly blocked at [task::implement, status::block], got labels=%v", labels)
+		}
+		if got := invokeCount.Load(); got != 1 {
+			t.Fatalf("expected Invoker called exactly once, got %d", got)
+		}
+
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := team.Shutdown(shutCtx); err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+	})
+
+	// Subtest 2: genuine orphan in list snapshot gets externally transitioned to status::block
+	// before orphan healing runs. Live re-fetch must prevent overwriting status::block with status::todo.
+	t.Run("external_concurrent_block_prevented_by_live_refetch", func(t *testing.T) {
+		repoRoot, cfg := setupTestRepo(t)
+		c0, c1 := 0, 1
+		cfg.Loops.Design.Count = &c0
+		cfg.Loops.Verify.Count = &c0
+		cfg.Loops.Implement.Count = &c1
+
+		mock := &mockLoopGitHub{
+			issues: map[int]*mockIssueRec{
+				61: {Number: 61, Title: "Externally blocked mid-poll", Body: validBody, State: "OPEN", Labels: []string{github.LabelTaskImplement, github.LabelStatusInProgress}},
+			},
+		}
+		mock.onIssueList = func(callNum int) {
+			if callNum == 1 {
+				// Simulate an external actor moving #61 to status::block after list snapshot was read.
+				mock.mu.Lock()
+				mock.issues[61].Labels = []string{github.LabelTaskImplement, github.LabelStatusBlock}
+				mock.mu.Unlock()
+			}
+		}
+		restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+		defer restore()
+
+		team, err := loop.NewTeam(loop.TeamOptions{
+			RepoRoot:        repoRoot,
+			Config:          cfg,
+			PrepareWorktree: stubWorktreePreparer(repoRoot),
+			PruneWorktrees:  noopWorktreePruner,
+			Invoker:         func(_ context.Context, _ loop.RuntimeRequest) error { return nil },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rep, err := team.PollOnce(context.Background())
+		if err != nil {
+			t.Fatalf("PollOnce failed: %v", err)
+		}
+		if len(rep.HealedIssues) != 0 || len(rep.DispatchedIssues) != 0 {
+			t.Fatalf("expected live re-fetch to skip externally blocked #61, got %+v", rep)
+		}
+		labels := mock.labelsFor(61)
+		if !slices.Contains(labels, github.LabelTaskImplement) || !slices.Contains(labels, github.LabelStatusBlock) || slices.Contains(labels, github.LabelStatusTodo) {
+			t.Fatalf("expected #61 to keep clean [task::implement, status::block], got %v", labels)
+		}
+	})
+}
+
+func TestTeam_ResumeAgentAfterStartPausedAndPauseAll(t *testing.T) {
+	makeBody := func(scope string) string {
+		return fmt.Sprintf("```yaml\nscope: [%s]\ninvariants: [ok]\nnon_goals: [none]\nacceptance: [ok]\n```\n", scope)
+	}
+
+	runCase := func(t *testing.T, startPaused bool) {
+		repoRoot, cfg := setupTestRepo(t)
+		c0, c1, c2 := 0, 1, 2
+		cfg.Loops.Design.Count = &c1
+		cfg.Loops.Implement.Count = &c2
+		cfg.Loops.Verify.Count = &c0
+
+		mock := &mockLoopGitHub{
+			issues: map[int]*mockIssueRec{
+				80: {Number: 80, Title: "Design task", Body: "raw", State: "OPEN", Labels: []string{github.LabelTaskDesign, github.LabelStatusTodo}},
+				81: {Number: 81, Title: "Impl task 1", Body: makeBody("source/a"), State: "OPEN", Labels: []string{github.LabelTaskImplement, github.LabelStatusTodo}},
+				82: {Number: 82, Title: "Impl task 2", Body: makeBody("source/b"), State: "OPEN", Labels: []string{github.LabelTaskImplement, github.LabelStatusTodo}},
+			},
+		}
+		restore := shared.SetCommandExecutor(mock.executor(repoRoot))
+		defer restore()
+
+		var (
+			runMu   sync.Mutex
+			workers []string
+			done81  = make(chan struct{})
+			done82  = make(chan struct{})
+		)
+		team, err := loop.NewTeam(loop.TeamOptions{
+			RepoRoot:        repoRoot,
+			Config:          cfg,
+			StartPaused:     startPaused,
+			PrepareWorktree: stubWorktreePreparer(repoRoot),
+			PruneWorktrees:  noopWorktreePruner,
+			Invoker: func(_ context.Context, req loop.RuntimeRequest) error {
+				runMu.Lock()
+				workers = append(workers, fmt.Sprintf("%s:#%d", req.WorkerID, req.Issue.Number))
+				runMu.Unlock()
+				mock.mu.Lock()
+				mock.issues[req.Issue.Number].Labels = []string{github.LabelTaskVerify, github.LabelStatusTodo}
+				mock.prs = append(mock.prs, github.PRSummary{
+					Number: 800 + req.Issue.Number, State: "OPEN", BaseRefName: "dev", HeadRefOID: "aaa800",
+					Body: fmt.Sprintf("```yaml\nissue: \"#%d\"\ndeviations: none\nevidence: [ok]\n```\n", req.Issue.Number),
+				})
+				mock.mu.Unlock()
+				if req.Issue.Number == 81 {
+					close(done81)
+				}
+				if req.Issue.Number == 82 {
+					close(done82)
+				}
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		if !startPaused {
+			team.PauseAll()
+		}
+
+		// While globally paused, PollOnce dispatches nothing.
+		rep0, err := team.PollOnce(context.Background())
+		if err != nil || len(rep0.DispatchedIssues) != 0 || !team.Snapshot().Paused {
+			t.Fatalf("expected 0 dispatches while paused, got rep=%+v snap=%+v err=%v", rep0, team.Snapshot(), err)
+		}
+
+		// Resume ONLY implement-1: global paused latch clears while design-1 & implement-2 stay paused.
+		if err := team.ResumeAgent("implement-1"); err != nil {
+			t.Fatalf("ResumeAgent(implement-1) failed: %v", err)
+		}
+		snap := team.Snapshot()
+		if snap.Paused {
+			t.Fatalf("expected Team.Paused == false after ResumeAgent, got %+v", snap)
+		}
+		states := map[string]loop.AgentState{}
+		for _, a := range snap.Agents {
+			states[a.WorkerID] = a.State
+		}
+		if states["implement-1"] != loop.AgentStateIdle || states["design-1"] != loop.AgentStatePaused || states["implement-2"] != loop.AgentStatePaused {
+			t.Fatalf("unexpected member states after ResumeAgent(implement-1): %+v", states)
+		}
+
+		// Poll 1: ONLY #81 dispatched to implement-1 (design-1 and implement-2 remain paused).
+		rep1, err := team.PollOnce(context.Background())
+		if err != nil || !reflect.DeepEqual(rep1.DispatchedIssues, []int{81}) {
+			t.Fatalf("expected only [81] dispatched to implement-1, got (%+v, %v)", rep1, err)
+		}
+		select {
+		case <-done81:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for implement-1 to complete #81")
+		}
+
+		// Wait for implement-1 to return to idle (NOT back to paused!).
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			s := team.Snapshot()
+			if s.WorkingCount == 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		snapAfter := team.Snapshot()
+		for _, a := range snapAfter.Agents {
+			states[a.WorkerID] = a.State
+		}
+		if states["implement-1"] != loop.AgentStateIdle || states["design-1"] != loop.AgentStatePaused || states["implement-2"] != loop.AgentStatePaused {
+			t.Fatalf("implement-1 must stay idle after finishing while others remain paused, got %+v", states)
+		}
+
+		// Poll 2: implement-1 picks up #82 while design-1 (#80) and implement-2 remain paused.
+		rep2, err := team.PollOnce(context.Background())
+		if err != nil || !reflect.DeepEqual(rep2.DispatchedIssues, []int{82}) {
+			t.Fatalf("expected [82] dispatched to implement-1 on second poll, got (%+v, %v)", rep2, err)
+		}
+		select {
+		case <-done82:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for implement-1 to complete #82")
+		}
+
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := team.Shutdown(shutCtx); err != nil {
+			t.Fatalf("Shutdown failed: %v", err)
+		}
+
+		runMu.Lock()
+		gotWorkers := append([]string(nil), workers...)
+		runMu.Unlock()
+		if !reflect.DeepEqual(gotWorkers, []string{"implement-1:#81", "implement-1:#82"}) {
+			t.Fatalf("expected only implement-1 to execute #81 and #82, got %v", gotWorkers)
+		}
+	}
+
+	t.Run("start_paused_then_resume_single_agent", func(t *testing.T) {
+		runCase(t, true)
+	})
+	t.Run("pause_all_then_resume_single_agent", func(t *testing.T) {
+		runCase(t, false)
+	})
 }
