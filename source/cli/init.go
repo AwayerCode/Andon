@@ -57,8 +57,10 @@ func NewInitCommand() *cobra.Command {
 					}
 					opts.TargetBranch = wizRes.DevBranch
 					opts.ProdBranch = wizRes.ProdBranch
-					autoCfg := wizRes.Auto
-					opts.Auto = &autoCfg
+					opts.ReworkLimit = wizRes.ReworkLimit
+					opts.ClaimTimeout = wizRes.ClaimTimeout
+					loopsCfg := wizRes.Loops
+					opts.Loops = &loopsCfg
 					opts.Ignore = wizRes.Ignore
 				}
 			}

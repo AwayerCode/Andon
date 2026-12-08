@@ -18,7 +18,7 @@ func NewClearCommand() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:          "clear",
-		Short:        "Remove project-local Andon assets (andon.yaml, andon-workflow-gate hook, and 5 andon-* skills)",
+		Short:        "Remove project-local Andon assets (andon.yaml, andon-workflow-gate hook, and 3 andon-* role skills)",
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
 		Example:      "  andon clear\n  andon clear --dry-run\n  andon clear --json",

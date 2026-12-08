@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -18,8 +19,9 @@ type SetupOptions struct {
 	RepoRoot     string
 	TargetBranch string
 	ProdBranch   string
-	Parallel     int
-	Auto         *shared.AutoConfig
+	ReworkLimit  int
+	ClaimTimeout string
+	Loops        *shared.LoopsConfig
 	Ignore       IgnoreMode // Empty auto-detects existing ignore placement (gitignore | exclude | none).
 	DryRun       bool
 }
@@ -34,28 +36,6 @@ type SetupResult struct {
 	Config        FileAction   `json:"config"`
 	Ignore        *FileAction  `json:"ignore,omitempty"`
 	RemovedIgnore []FileAction `json:"removedIgnore,omitempty"`
-}
-
-// NormalizeSetupAutoConfig normalizes a loaded AutoConfig for setup reconfiguration,
-// migrating legacy `stages.review` into `stages.verify` when `verify` is unset.
-func NormalizeSetupAutoConfig(auto shared.AutoConfig) shared.AutoConfig {
-	out := auto
-	verifyEmpty := strings.TrimSpace(out.Stages.Verify.Agent) == "" &&
-		strings.TrimSpace(out.Stages.Verify.Model) == "" &&
-		strings.TrimSpace(out.Stages.Verify.Effort) == ""
-	reviewSet := strings.TrimSpace(out.Stages.Review.Agent) != "" ||
-		strings.TrimSpace(out.Stages.Review.Model) != "" ||
-		strings.TrimSpace(out.Stages.Review.Effort) != ""
-	if verifyEmpty && reviewSet {
-		out.Stages.Verify.Agent = out.Stages.Review.Agent
-		out.Stages.Verify.Model = out.Stages.Review.Model
-		out.Stages.Verify.Effort = out.Stages.Review.Effort
-	}
-	if strings.TrimSpace(out.Stages.Verify.Timeout) == "" && strings.TrimSpace(out.Stages.Review.Timeout) != "" {
-		out.Stages.Verify.Timeout = out.Stages.Review.Timeout
-	}
-	out.Stages.Review = shared.AgentRoleConfig{}
-	return out
 }
 
 // Setup reconfigures an initialized repository's `andon.yaml` and managed ignore block
@@ -75,8 +55,13 @@ func Setup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 	}
 	repoRoot = filepath.Clean(repoRoot)
 
-	if opts.Parallel < 0 {
-		return nil, fmt.Errorf("parallel must be >= 1, got %d", opts.Parallel)
+	if opts.ReworkLimit < 0 {
+		return nil, fmt.Errorf("rework-limit must be >= 1, got %d", opts.ReworkLimit)
+	}
+	if s := strings.TrimSpace(opts.ClaimTimeout); s != "" {
+		if d, err := time.ParseDuration(s); err != nil || d <= 0 {
+			return nil, fmt.Errorf("claim-timeout must be a valid positive duration, got %q", opts.ClaimTimeout)
+		}
 	}
 
 	configPath := filepath.Join(repoRoot, "andon.yaml")
@@ -123,36 +108,35 @@ func Setup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 		prodBranch = s
 	}
 
-	autoCfg := NormalizeSetupAutoConfig(loadedCfg.Auto)
-	if opts.Auto != nil {
-		if opts.Auto.Parallel > 0 {
-			autoCfg.Parallel = opts.Auto.Parallel
-		}
-		autoCfg.Default.Agent = strings.TrimSpace(opts.Auto.Default.Agent)
-		autoCfg.Default.Model = strings.TrimSpace(opts.Auto.Default.Model)
-		autoCfg.Default.Effort = strings.TrimSpace(opts.Auto.Default.Effort)
-
-		autoCfg.Stages.Design.Agent = strings.TrimSpace(opts.Auto.Stages.Design.Agent)
-		autoCfg.Stages.Design.Model = strings.TrimSpace(opts.Auto.Stages.Design.Model)
-		autoCfg.Stages.Design.Effort = strings.TrimSpace(opts.Auto.Stages.Design.Effort)
-
-		autoCfg.Stages.Implement.Agent = strings.TrimSpace(opts.Auto.Stages.Implement.Agent)
-		autoCfg.Stages.Implement.Model = strings.TrimSpace(opts.Auto.Stages.Implement.Model)
-		autoCfg.Stages.Implement.Effort = strings.TrimSpace(opts.Auto.Stages.Implement.Effort)
-
-		verifySrc := opts.Auto.Stages.Verify
-		if strings.TrimSpace(verifySrc.Agent) == "" && strings.TrimSpace(verifySrc.Model) == "" && strings.TrimSpace(verifySrc.Effort) == "" {
-			verifySrc = opts.Auto.Stages.Review
-		}
-		autoCfg.Stages.Verify.Agent = strings.TrimSpace(verifySrc.Agent)
-		autoCfg.Stages.Verify.Model = strings.TrimSpace(verifySrc.Model)
-		autoCfg.Stages.Verify.Effort = strings.TrimSpace(verifySrc.Effort)
+	reworkLimit := loadedCfg.EffectiveReworkLimit()
+	if opts.ReworkLimit > 0 {
+		reworkLimit = opts.ReworkLimit
 	}
-	if opts.Parallel > 0 {
-		autoCfg.Parallel = opts.Parallel
+	claimTimeout := strings.TrimSpace(loadedCfg.ClaimTimeout)
+	if s := strings.TrimSpace(opts.ClaimTimeout); s != "" {
+		claimTimeout = s
 	}
-	if autoCfg.Parallel <= 0 {
-		autoCfg.Parallel = 2
+	if claimTimeout == "" {
+		claimTimeout = defaultClaimTimeoutStr
+	}
+
+	loopsCfg := loadedCfg.Loops
+	if opts.Loops != nil {
+		mergeLoopRole := func(dst *shared.LoopRoleConfig, src shared.LoopRoleConfig) {
+			dst.Agent = strings.TrimSpace(src.Agent)
+			dst.Model = strings.TrimSpace(src.Model)
+			dst.Effort = strings.TrimSpace(src.Effort)
+			if s := strings.TrimSpace(src.Timeout); s != "" {
+				dst.Timeout = s
+			}
+			if s := strings.TrimSpace(src.Interval); s != "" {
+				dst.Interval = s
+			}
+		}
+		mergeLoopRole(&loopsCfg.Default, opts.Loops.Default)
+		mergeLoopRole(&loopsCfg.Design, opts.Loops.Design)
+		mergeLoopRole(&loopsCfg.Implement, opts.Loops.Implement)
+		mergeLoopRole(&loopsCfg.Verify, opts.Loops.Verify)
 	}
 
 	if trimmedPRTarget := strings.TrimSpace(rawCfg.PR.TargetBranch); trimmedPRTarget != "" && trimmedPRTarget == oldDev && devBranch != oldDev {
@@ -160,10 +144,12 @@ func Setup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 	}
 
 	spec := ConfigRenderSpec{
-		MinVersion: rawCfg.MinVersion,
-		DevBranch:  devBranch,
-		ProdBranch: prodBranch,
-		Auto:       autoCfg,
+		MinVersion:   rawCfg.MinVersion,
+		DevBranch:    devBranch,
+		ProdBranch:   prodBranch,
+		ReworkLimit:  reworkLimit,
+		ClaimTimeout: claimTimeout,
+		Loops:        loopsCfg,
 	}
 	if rawCfg.Issue.ExemptLabels != nil || rawCfg.Issue.Contract.Kind != 0 {
 		issueCopy := rawCfg.Issue

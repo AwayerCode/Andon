@@ -1,7 +1,7 @@
 package workspace
 
 // ActionStatus describes the planned or executed outcome for workspace asset operations
-// (onboarding files and managed stage skills).
+// (onboarding files and managed role skills).
 type ActionStatus string
 
 const (

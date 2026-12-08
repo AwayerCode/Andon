@@ -1,38 +1,39 @@
-# Andon project pipeline configuration example (place at repository root as andon.yaml)
+# Andon project configuration example (place at repository root as andon.yaml)
 
 # Optional: minimum required andon CLI version (SemVer 2.0.0, e.g. "0.7.0"); local dev builds are not blocked
 # minVersion: "0.7.0"
 
 branches:
   dev: dev           # Development branch (default PR target branch)
-  prod: main         # Optional: production/release branch (protected from branch deletion)
+  prod: main         # Production/release branch (protected from branch deletion)
 
-auto:
-  parallel: 2
-  # idleTimeout: 5m    # Optional: worker idle-stall watchdog threshold (min 30s; default 5m)
-  # stageTimeout: 25m  # Optional: global fallback wall-clock ceiling (min 1m)
+reworkLimit: 3       # Online REQUEST_CHANGES limit before escalating to status::human
+claimTimeout: 30m    # Stale claim::<role> reclaim threshold
+
+loops:
   default:
     agent: agy       # agy | claude | codex (leave empty to auto-detect: agy -> claude -> codex)
     model: gemini-4-neon-high
     effort: high     # Thinking level (low | medium | high | xhigh | max)
-  stages:            # Per-stage settings (explicitly configured; omitted fields inherit auto.default)
-    design:
-      agent: agy
-      model: gemini-4-neon-high
-      effort: high
-      # timeout: 10m # Optional: per-stage ceiling override (min 1m; default: design=10m)
-    implement:       # Used for both initial implementation and rework fixes
-      agent: agy
-      model: gemini-4-neon-high
-      effort: high
-      # timeout: 25m # Optional: per-stage ceiling override (min 1m; defaults: implement=25m, rework=15m)
-    verify:          # Legacy alias `review` is also accepted for backwards compatibility
-      agent: agy
-      model: gemini-4-neon-high
-      effort: high
-      # timeout: 10m # Optional: per-stage ceiling override (min 1m; defaults: review=10m, close=5m)
+    # timeout: 15m   # Optional: per-cycle runtime timeout (min 1m)
+    # interval: 30s  # Optional: poll interval between cycles (min 5s)
+  design:
+    agent: agy
+    model: gemini-4-neon-high
+    effort: high
+    # timeout: 10m
+  implement:
+    agent: agy
+    model: gemini-4-neon-high
+    effort: high
+    # timeout: 25m
+  verify:
+    agent: agy
+    model: gemini-4-neon-high
+    effort: high
+    # timeout: 10m
 
-# Optional: relative dependency directories to CoW-clone in parallel via `andon worktree setup`
+# Optional: relative dependency directories to CoW-clone via `andon worktree setup`
 worktree:
   cloneDirs:
     - backend/node_modules

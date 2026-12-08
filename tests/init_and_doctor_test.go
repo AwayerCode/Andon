@@ -78,15 +78,17 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 		}
 	}
 
-	// Generated andon.yaml MUST pass strict shared.LoadConfigFromFile, include design/implement/verify stages, and omit board
+	// Generated andon.yaml MUST pass strict shared.LoadConfigFromFile, include loops.{default,design,implement,verify}, reworkLimit, claimTimeout, and omit board/auto
 	cfgPath := filepath.Join(repo, "andon.yaml")
 	cfgRaw := string(mustReadFile(t, cfgPath))
-	if strings.Contains(cfgRaw, "board:") {
-		t.Fatalf("generated andon.yaml must not contain board config:\n%s", cfgRaw)
+	for _, forbidden := range []string{"board:", "\nauto:", "stages:", "parallel:"} {
+		if strings.Contains(cfgRaw, forbidden) {
+			t.Fatalf("generated andon.yaml must not contain %q:\n%s", forbidden, cfgRaw)
+		}
 	}
-	for _, stageKey := range []string{"design:", "implement:", "verify:"} {
-		if !strings.Contains(cfgRaw, stageKey) {
-			t.Fatalf("generated andon.yaml missing stage %q:\n%s", stageKey, cfgRaw)
+	for _, wantKey := range []string{"reworkLimit:", "claimTimeout:", "loops:", "default:", "design:", "implement:", "verify:"} {
+		if !strings.Contains(cfgRaw, wantKey) {
+			t.Fatalf("generated andon.yaml missing key %q:\n%s", wantKey, cfgRaw)
 		}
 	}
 	cfg, err := shared.LoadConfigFromFile(repo, cfgPath)
@@ -95,6 +97,9 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	}
 	if cfg.PR.TargetBranch != "develop" {
 		t.Fatalf("expected parsed pr.targetBranch=develop, got %q", cfg.PR.TargetBranch)
+	}
+	if cfg.EffectiveReworkLimit() != shared.DefaultReworkLimit || cfg.EffectiveClaimTimeout() != shared.DefaultClaimTimeout {
+		t.Fatalf("unexpected default Data rule settings: reworkLimit=%d claimTimeout=%v", cfg.EffectiveReworkLimit(), cfg.EffectiveClaimTimeout())
 	}
 
 	// Generated .agents/hooks.json must be valid JSON containing andon-workflow-gate
@@ -167,26 +172,25 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	}
 
 	// 4. Concrete default agent/model/effort resolves explicitly into design/implement/verify (no empty "" shells)
-	concreteAuto := shared.AutoConfig{
-		Parallel: 3,
-		Default: shared.AgentRoleConfig{
+	concreteLoops := shared.LoopsConfig{
+		Default: shared.LoopRoleConfig{
 			Agent:  "agy",
 			Model:  "gemini-4-neon-high",
 			Effort: "high",
 		},
-		Stages: shared.AutoStagesConfig{
-			Implement: shared.AgentRoleConfig{
-				Agent:  "codex",
-				Model:  "gpt-6.1-sol",
-				Effort: "medium",
-			},
+		Implement: shared.LoopRoleConfig{
+			Agent:  "codex",
+			Model:  "gpt-6.1-sol",
+			Effort: "medium",
 		},
 	}
 	if _, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
 		RepoRoot:     repo,
 		TargetBranch: "dev",
 		ProdBranch:   "main",
-		Auto:         &concreteAuto,
+		ReworkLimit:  5,
+		ClaimTimeout: "45m",
+		Loops:        &concreteLoops,
 		Force:        true,
 		NoSkills:     true,
 	}); err != nil {
@@ -200,14 +204,17 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("concrete andon.yaml failed LoadConfigFromFile: %v", err)
 	}
-	if concreteCfg.Auto.Stages.Design != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
-		t.Fatalf("expected design stage resolved explicitly from default, got %+v", concreteCfg.Auto.Stages.Design)
+	if concreteCfg.ReworkLimit != 5 || concreteCfg.ClaimTimeout != "45m" {
+		t.Fatalf("expected reworkLimit=5 claimTimeout=45m, got %+v", concreteCfg)
 	}
-	if concreteCfg.Auto.Stages.Implement != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium"}) {
-		t.Fatalf("expected implement override preserved explicitly, got %+v", concreteCfg.Auto.Stages.Implement)
+	if concreteCfg.Loops.Design != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("expected design loop resolved explicitly from default, got %+v", concreteCfg.Loops.Design)
 	}
-	if concreteCfg.Auto.Stages.Verify != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
-		t.Fatalf("expected verify stage resolved explicitly from default, got %+v", concreteCfg.Auto.Stages.Verify)
+	if concreteCfg.Loops.Implement != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium"}) {
+		t.Fatalf("expected implement override preserved explicitly, got %+v", concreteCfg.Loops.Implement)
+	}
+	if concreteCfg.Loops.Verify != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("expected verify loop resolved explicitly from default, got %+v", concreteCfg.Loops.Verify)
 	}
 }
 
@@ -531,8 +538,8 @@ func TestDoctor_HealthyRepoNoBoardCheck(t *testing.T) {
 			t.Fatalf("andon doctor must not emit a board check, got: %+v", c)
 		}
 	}
-	if c := findCheck(t, rep1, "config"); strings.Contains(c.Message, "board=") {
-		t.Fatalf("config check must not mention board=, got: %+v", c)
+	if c := findCheck(t, rep1, "config"); strings.Contains(c.Message, "board=") || !strings.Contains(c.Message, "reworkLimit=3") || !strings.Contains(c.Message, "claimTimeout=30m") {
+		t.Fatalf("config check must report clean reworkLimit/claimTimeout without board=, got: %+v", c)
 	}
 }
 
@@ -645,6 +652,21 @@ func TestDoctor_BlockingFailures(t *testing.T) {
 	})
 	if c := findCheck(t, repLegacyBoard, "config"); c.Status != workspace.CheckFail || !strings.Contains(c.Message, "field board not found") {
 		t.Fatalf("expected config fail for legacy board field, got %+v", c)
+	}
+
+	// 5. Legacy auto: block in andon.yaml -> config fail (strict unknown-field error)
+	repoLegacyAuto := makeHealthyRepo(t)
+	if err := os.WriteFile(filepath.Join(repoLegacyAuto, "andon.yaml"), []byte("branches:\n  dev: dev\n  prod: main\nauto:\n  parallel: 2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repLegacyAuto := workspace.Diagnose(context.Background(), workspace.DoctorDeps{
+		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
+		HomeDir:  func() (string, error) { return home, nil },
+		RepoRoot: func() (string, error) { return repoLegacyAuto, nil },
+		Getenv:   func(string) string { return "" },
+	})
+	if c := findCheck(t, repLegacyAuto, "config"); c.Status != workspace.CheckFail || !strings.Contains(c.Message, "field auto not found") {
+		t.Fatalf("expected config fail for legacy auto field, got %+v", c)
 	}
 }
 

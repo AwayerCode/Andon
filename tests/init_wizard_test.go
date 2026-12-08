@@ -207,51 +207,60 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 	if m.StepName() != "language" {
 		t.Fatalf("expected initial step=language, got %q", m.StepName())
 	}
-	if m.Result().Auto.Default != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
-		t.Fatalf("expected auto-selected concrete default role, got %+v", m.Result().Auto.Default)
+	if m.Result().Loops.Default != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("expected auto-selected concrete default role, got %+v", m.Result().Loops.Default)
 	}
-	m = sendWizardKeys(m, "enter") // Chinese -> Hub (cursor starts at hubConfirm = 8)
+	m = sendWizardKeys(m, "enter") // Chinese -> Hub (cursor starts at hubConfirm = 9)
 	if m.StepName() != "hub" || !strings.Contains(m.View(), "项目配置") {
 		t.Fatalf("expected Chinese hub view, step=%q view=%q", m.StepName(), m.View())
+	}
+	if strings.Contains(m.View(), "5 个") || strings.Contains(m.View(), "parallel") {
+		t.Fatalf("hub view must not mention legacy 5 skills or parallel:\n%s", m.View())
 	}
 
 	// Switch to English via Backspace -> down -> enter
 	m = sendWizardKeys(m, "backspace", "down", "enter")
-	if m.StepName() != "hub" || !strings.Contains(m.View(), "Project Setup") {
+	if m.StepName() != "hub" || !strings.Contains(m.View(), "Project Setup") || !strings.Contains(m.View(), "3 role skills") {
 		t.Fatalf("expected English hub view after switching language, step=%q view=%q", m.StepName(), m.View())
 	}
 
-	// 2. Edit parallel (hubConfirm=8 -> up 6 to hubParallel=2) -> pick 3 (down from 2) -> back to hub
-	m = sendWizardKeys(m, "up", "up", "up", "up", "up", "up", "enter", "down", "enter")
-	if m.StepName() != "hub" || m.Result().Auto.Parallel != 3 {
-		t.Fatalf("expected hub with parallel=3, step=%q auto=%+v", m.StepName(), m.Result().Auto)
+	// 2. Edit reworkLimit (hubConfirm=9 -> up 7 to hubReworkLimit=2) -> pick 5 (down from 3) -> back to hub
+	m = sendWizardKeys(m, "up", "up", "up", "up", "up", "up", "up", "enter", "down", "enter")
+	if m.StepName() != "hub" || m.Result().ReworkLimit != 5 {
+		t.Fatalf("expected hub with reworkLimit=5, step=%q res=%+v", m.StepName(), m.Result())
 	}
 
-	// 2b. Edit ignore mode (down 1 to hubIgnore=3) -> pick exclude (down 1 from gitignore) -> back to hub
+	// 2b. Edit claimTimeout (down 1 to hubClaimTimeout=3) -> pick 45m (down from 30m) -> back to hub
+	m = sendWizardKeys(m, "down", "enter", "down", "enter")
+	if m.StepName() != "hub" || m.Result().ClaimTimeout != "45m" {
+		t.Fatalf("expected hub with claimTimeout=45m, step=%q res=%+v", m.StepName(), m.Result())
+	}
+
+	// 2c. Edit ignore mode (down 1 to hubIgnore=4) -> pick exclude (down 1 from gitignore) -> back to hub
 	m = sendWizardKeys(m, "down", "enter", "down", "enter")
 	if m.StepName() != "hub" || m.Result().Ignore != workspace.IgnoreModeExclude {
 		t.Fatalf("expected hub with ignore=exclude, step=%q ignore=%q", m.StepName(), m.Result().Ignore)
 	}
 
-	// 3. Edit default model (down 1 to hubDefault=4) -> cursor starts on pre-selected gemini-4-neon-high; press enter -> auto-fills high and returns straight to Hub (skips effort!)
+	// 3. Edit default model (down 1 to hubDefault=5) -> cursor starts on pre-selected gemini-4-neon-high; press enter -> auto-fills high and returns straight to Hub (skips effort!)
 	m = sendWizardKeys(m, "down", "enter", "enter")
 	if m.StepName() != "hub" {
 		t.Fatalf("suffixed agy model must skip effort and return directly to hub, got %q", m.StepName())
 	}
-	if m.Result().Auto.Default != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
-		t.Fatalf("unexpected default role: %+v", m.Result().Auto.Default)
+	if m.Result().Loops.Default != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("unexpected default role: %+v", m.Result().Loops.Default)
 	}
 
-	// 3b. Edit design (down 1 to hubDesign=5): pick gemini-4-neon-high (down 1 from Inherit) -> auto-fills high and returns to Hub
+	// 3b. Edit design (down 1 to hubDesign=6): pick gemini-4-neon-high (down 1 from Inherit) -> auto-fills high and returns to Hub
 	m = sendWizardKeys(m, "down", "enter", "down", "enter")
 	if m.StepName() != "hub" {
 		t.Fatalf("suffixed agy model for design must skip effort and return to hub, got %q", m.StepName())
 	}
-	if m.Result().Auto.Stages.Design != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
-		t.Fatalf("unexpected design stage: %+v", m.Result().Auto.Stages.Design)
+	if m.Result().Loops.Design != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("unexpected design loop: %+v", m.Result().Loops.Design)
 	}
 
-	// 4. Edit implement (down 1 to hubImplement=6): Tab switches to codex -> pick gpt-6.1-sol -> enter on default effort "low" -> back to Hub
+	// 4. Edit implement (down 1 to hubImplement=7): Tab switches to codex -> pick gpt-6.1-sol -> enter on default effort "low" -> back to Hub
 	m = sendWizardKeys(m, "down", "enter", "tab")
 	if m.ActiveAgentTab() != "codex" {
 		t.Fatalf("expected Tab to switch to codex tab, got %q", m.ActiveAgentTab())
@@ -265,27 +274,27 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 		t.Fatalf("expected return to hub after picking effort, got %q", m.StepName())
 	}
 
-	// 5. Move directly to verify (down 1 to hubVerify=7): pick non-suffixed agy model -> pick xhigh -> back to Hub
+	// 5. Move directly to verify (down 1 to hubVerify=8): pick non-suffixed agy model -> pick xhigh -> back to Hub
 	m = sendWizardKeys(m, "down", "enter", "down", "down", "enter")
 	if m.StepName() != "pick_effort:verify" {
 		t.Fatalf("non-suffixed agy model should open effort picker, got %q", m.StepName())
 	}
 	m = sendWizardKeys(m, "down", "down", "down", "down", "enter") // Default, low, medium, high, xhigh -> back to hub
 
-	// 6. Confirm from Hub (down 1 to hubConfirm=8 -> enter)
+	// 6. Confirm from Hub (down 1 to hubConfirm=9 -> enter)
 	m = sendWizardKeys(m, "down", "enter")
 	res := m.Result()
 	if !res.Confirmed || res.Cancelled {
 		t.Fatalf("expected confirmed wizard result, got %+v", res)
 	}
-	if res.Auto.Stages.Design != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
-		t.Fatalf("unexpected design stage: %+v", res.Auto.Stages.Design)
+	if res.Loops.Design != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("unexpected design loop: %+v", res.Loops.Design)
 	}
-	if res.Auto.Stages.Implement != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "low"}) {
-		t.Fatalf("unexpected implement stage: %+v", res.Auto.Stages.Implement)
+	if res.Loops.Implement != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "low"}) {
+		t.Fatalf("unexpected implement loop: %+v", res.Loops.Implement)
 	}
-	if res.Auto.Stages.Verify != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-pro-orchestrator-neon", Effort: "xhigh"}) {
-		t.Fatalf("unexpected verify stage: %+v", res.Auto.Stages.Verify)
+	if res.Loops.Verify != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-pro-orchestrator-neon", Effort: "xhigh"}) {
+		t.Fatalf("unexpected verify loop: %+v", res.Loops.Verify)
 	}
 
 	// Verify rendered YAML passes strict shared.LoadConfigFromFile
@@ -293,12 +302,14 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 	restore := mockGitAndGH(t, repo, "refs/remotes/origin/main", "main", "")
 	defer restore()
 
-	autoCopy := res.Auto
+	loopsCopy := res.Loops
 	_, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
 		RepoRoot:     repo,
 		TargetBranch: res.DevBranch,
 		ProdBranch:   res.ProdBranch,
-		Auto:         &autoCopy,
+		ReworkLimit:  res.ReworkLimit,
+		ClaimTimeout: res.ClaimTimeout,
+		Loops:        &loopsCopy,
 		NoSkills:     true,
 	})
 	if err != nil {
@@ -308,20 +319,17 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generated andon.yaml failed strict validation: %v", err)
 	}
-	if effDesign := cfg.Auto.EffectiveStageAgent("design"); effDesign.Agent != "agy" || effDesign.Model != "gemini-4-neon-high" || effDesign.Effort != "high" {
+	if cfg.ReworkLimit != 5 || cfg.ClaimTimeout != "45m" {
+		t.Fatalf("unexpected reworkLimit/claimTimeout: %+v", cfg)
+	}
+	if effDesign := cfg.EffectiveLoopRole("design"); effDesign.Agent != "agy" || effDesign.Model != "gemini-4-neon-high" || effDesign.Effort != "high" {
 		t.Fatalf("unexpected effective design config: %+v", effDesign)
 	}
-	if effImpl := cfg.Auto.EffectiveStageAgent("implement"); effImpl.Agent != "codex" || effImpl.Model != "gpt-6.1-sol" || effImpl.Effort != "low" {
+	if effImpl := cfg.EffectiveLoopRole("implement"); effImpl.Agent != "codex" || effImpl.Model != "gpt-6.1-sol" || effImpl.Effort != "low" {
 		t.Fatalf("unexpected effective implement config: %+v", effImpl)
 	}
-	if effFix := cfg.Auto.EffectiveStageAgent("fix"); effFix.Agent != "codex" || effFix.Model != "gpt-6.1-sol" || effFix.Effort != "low" {
-		t.Fatalf("fix rework should use implement config, got %+v", effFix)
-	}
-	if effVer := cfg.Auto.EffectiveStageAgent("verify"); effVer.Agent != "agy" || effVer.Model != "gemini-pro-orchestrator-neon" || effVer.Effort != "xhigh" {
+	if effVer := cfg.EffectiveLoopRole("verify"); effVer.Agent != "agy" || effVer.Model != "gemini-pro-orchestrator-neon" || effVer.Effort != "xhigh" {
 		t.Fatalf("unexpected effective verify config: %+v", effVer)
-	}
-	if effRev := cfg.Auto.EffectiveStageAgent("review"); effRev.Agent != "agy" || effRev.Model != "gemini-pro-orchestrator-neon" || effRev.Effort != "xhigh" {
-		t.Fatalf("unexpected effective review alias config: %+v", effRev)
 	}
 }
 
@@ -338,7 +346,7 @@ func TestInitWizard_FastConfirmAndSubViewEscBehavior(t *testing.T) {
 	}
 
 	// Esc inside a sub-picker returns to Hub without cancelling the wizard; Esc on Hub cancels
-	m := sendWizardKeys(cli.NewInitWizardModel(input), "enter", "up", "enter", "esc") // hubConfirm -> hubReview -> pick_model -> esc -> hub
+	m := sendWizardKeys(cli.NewInitWizardModel(input), "enter", "up", "enter", "esc") // hubConfirm -> hubVerify -> pick_model -> esc -> hub
 	if m.StepName() != "hub" || m.Result().Cancelled {
 		t.Fatalf("Esc inside sub-picker should return to hub without cancelling, step=%q res=%+v", m.StepName(), m.Result())
 	}
@@ -417,8 +425,8 @@ func TestInitWizard_AsyncModelLoadAndAgyRetry(t *testing.T) {
 	if !strings.Contains(m.View(), "Gemini 4 Neon (High)") {
 		t.Fatalf("expected live-populated agy model after retry, view:\n%s", m.View())
 	}
-	if m.Result().Auto.Default != (shared.AgentRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
-		t.Fatalf("expected async model discovery to auto-select concrete default, got %+v", m.Result().Auto.Default)
+	if m.Result().Loops.Default != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
+		t.Fatalf("expected async model discovery to auto-select concrete default, got %+v", m.Result().Loops.Default)
 	}
 }
 
@@ -428,25 +436,25 @@ func TestInitWizard_SetupPrePopulationAndPreservation(t *testing.T) {
 			Dev:  "staging",
 			Prod: "release",
 		},
-		Auto: shared.AutoConfig{
-			Parallel: 6,
-			Interval: "45s",
-			Default: shared.AgentRoleConfig{
+		ReworkLimit:  6,
+		ClaimTimeout: "45m",
+		Loops: shared.LoopsConfig{
+			Default: shared.LoopRoleConfig{
+				Agent:    "codex",
+				Model:    "gpt-6.1-sol",
+				Effort:   "medium",
+				Interval: "20s",
+			},
+			Design: shared.LoopRoleConfig{
+				Agent:   "agy",
+				Model:   "gemini-4-neon-high",
+				Effort:  "high",
+				Timeout: "12m",
+			},
+			Verify: shared.LoopRoleConfig{
 				Agent:  "codex",
 				Model:  "gpt-6.1-sol",
-				Effort: "medium",
-			},
-			Stages: shared.AutoStagesConfig{
-				Design: shared.AgentRoleConfig{
-					Agent:  "agy",
-					Model:  "gemini-4-neon-high",
-					Effort: "high",
-				},
-				Review: shared.AgentRoleConfig{
-					Agent:  "codex",
-					Model:  "gpt-6.1-sol",
-					Effort: "high",
-				},
+				Effort: "high",
 			},
 		},
 	}
@@ -491,6 +499,7 @@ func TestInitWizard_SetupPrePopulationAndPreservation(t *testing.T) {
 		"release",
 		"staging",
 		"6",
+		"45m",
 		".git/info/exclude",
 		"codex · gpt-6.1-sol (medium)",
 		"agy · gemini-4-neon-high (high)",
@@ -502,7 +511,7 @@ func TestInitWizard_SetupPrePopulationAndPreservation(t *testing.T) {
 		}
 	}
 
-	// Confirm immediately -> verify pre-populated values and legacy review -> verify normalization
+	// Confirm immediately -> verify pre-populated values and non-wizard Loop fields preserved
 	m = sendWizardKeys(m, "enter")
 	res := m.Result()
 	if !res.Confirmed || res.Cancelled {
@@ -511,13 +520,16 @@ func TestInitWizard_SetupPrePopulationAndPreservation(t *testing.T) {
 	if res.ProdBranch != "release" || res.DevBranch != "staging" || res.Ignore != workspace.IgnoreModeExclude {
 		t.Fatalf("unexpected branch/ignore result: %+v", res)
 	}
-	if res.Auto.Parallel != 6 || res.Auto.Interval != "45s" {
-		t.Fatalf("unexpected auto scalar preservation: %+v", res.Auto)
+	if res.ReworkLimit != 6 || res.ClaimTimeout != "45m" {
+		t.Fatalf("unexpected reworkLimit/claimTimeout preservation: %+v", res)
 	}
-	if res.Auto.Default != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium"}) {
-		t.Fatalf("async fetch must not overwrite InitialConfig default, got %+v", res.Auto.Default)
+	if res.Loops.Default != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Interval: "20s"}) {
+		t.Fatalf("async fetch must not overwrite InitialConfig default, got %+v", res.Loops.Default)
 	}
-	if res.Auto.Stages.Verify != (shared.AgentRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "high"}) {
-		t.Fatalf("expected legacy review normalized into verify, got %+v", res.Auto.Stages.Verify)
+	if res.Loops.Design != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high", Timeout: "12m"}) {
+		t.Fatalf("expected design loop preserved with timeout, got %+v", res.Loops.Design)
+	}
+	if res.Loops.Verify != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "high"}) {
+		t.Fatalf("expected verify loop preserved, got %+v", res.Loops.Verify)
 	}
 }

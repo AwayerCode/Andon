@@ -275,7 +275,7 @@ pr:
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for _, role := range []string{"design", "implement", "ci", "review", "manage"} {
+	for _, role := range shared.ManagedSkillRoles {
 		roleDir := filepath.Join(repoRoot, ".agents", "skills", "andon-"+role)
 		if err := os.MkdirAll(roleDir, 0o755); err != nil {
 			t.Fatal(err)

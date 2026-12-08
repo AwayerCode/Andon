@@ -36,7 +36,7 @@ type SkillUninstallResult struct {
 	Items     []SkillItem `json:"items"`
 }
 
-// InstallSkills extracts the 3 whitelisted embedded andon-* stage skills into <repoRoot>/.agents/skills/.
+// InstallSkills extracts the 3 whitelisted embedded andon-* role skills into <repoRoot>/.agents/skills/.
 // Existing SKILL.md files are compared after CRLF normalization:
 //   - Equivalent content is skipped idempotently (StatusUnchanged).
 //   - Modified content refuses overwrite unless force is true; all 3 skills are scanned
@@ -105,7 +105,7 @@ func InstallSkills(repoRoot string, force, dryRun bool) (*SkillInstallResult, er
 
 	if len(result.Conflicts) > 0 {
 		return result, fmt.Errorf(
-			"detected %d locally modified stage skill(s); refusing overwrite (pass --force to overwrite):\n  - %s",
+			"detected %d locally modified role skill(s); refusing overwrite (pass --force to overwrite):\n  - %s",
 			len(result.Conflicts),
 			strings.Join(result.Conflicts, "\n  - "),
 		)
@@ -137,7 +137,7 @@ func InstallSkills(repoRoot string, force, dryRun bool) (*SkillInstallResult, er
 	return result, nil
 }
 
-// UninstallSkills removes only the 3 whitelisted andon-* stage skill directories
+// UninstallSkills removes only the 3 whitelisted andon-* role skill directories
 // (plus any retired legacy andon-* directories if present) under <repoRoot>/.agents/skills/,
 // leaving sibling unrelated skills and the parent .agents/skills/ directory untouched.
 func UninstallSkills(repoRoot string, dryRun bool) (*SkillUninstallResult, error) {

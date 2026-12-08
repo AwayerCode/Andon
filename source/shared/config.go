@@ -34,95 +34,6 @@ type BranchesConfig struct {
 	Prod string `yaml:"prod"`
 }
 
-type AgentRoleConfig struct {
-	Agent   string `yaml:"agent"`
-	Model   string `yaml:"model"`
-	Effort  string `yaml:"effort"`
-	Timeout string `yaml:"timeout,omitempty"`
-}
-
-type AutoStagesConfig struct {
-	Design    AgentRoleConfig `yaml:"design"`
-	Implement AgentRoleConfig `yaml:"implement"`
-	Verify    AgentRoleConfig `yaml:"verify"`
-	Review    AgentRoleConfig `yaml:"review"` // Legacy backwards-compatible alias for verify
-}
-
-type AutoConfig struct {
-	Parallel     int              `yaml:"parallel"`
-	Interval     string           `yaml:"interval"`
-	MaxRounds    int              `yaml:"maxRounds"`
-	StageTimeout string           `yaml:"stageTimeout,omitempty"`
-	IdleTimeout  string           `yaml:"idleTimeout,omitempty"`
-	Close        *bool            `yaml:"close,omitempty"`
-	Default      AgentRoleConfig  `yaml:"default"`
-	Stages       AutoStagesConfig `yaml:"stages"`
-}
-
-// EffectiveStageTimeout resolves the configured wall-clock ceiling string for a stage.
-// Precedence: auto.stages.<design|implement|verify|review>.timeout > auto.stageTimeout > auto.default.timeout.
-// Rework fixes ("fix") share stages.implement, and "verify"/"review" resolve stages.verify > stages.review.
-func (a AutoConfig) EffectiveStageTimeout(stage string) string {
-	switch strings.ToLower(strings.TrimSpace(stage)) {
-	case "design":
-		if s := strings.TrimSpace(a.Stages.Design.Timeout); s != "" {
-			return s
-		}
-	case "implement", "fix":
-		if s := strings.TrimSpace(a.Stages.Implement.Timeout); s != "" {
-			return s
-		}
-	case "verify", "review":
-		if s := strings.TrimSpace(a.Stages.Verify.Timeout); s != "" {
-			return s
-		}
-		if s := strings.TrimSpace(a.Stages.Review.Timeout); s != "" {
-			return s
-		}
-	}
-	if s := strings.TrimSpace(a.StageTimeout); s != "" {
-		return s
-	}
-	return strings.TrimSpace(a.Default.Timeout)
-}
-
-// AutoCloseEnabled returns whether automatic PR merge/closeout is enabled (defaults to true).
-func (a AutoConfig) AutoCloseEnabled() bool {
-	if a.Close == nil {
-		return true
-	}
-	return *a.Close
-}
-
-func applyAgentRoleOverride(dst *AgentRoleConfig, over AgentRoleConfig) {
-	if s := strings.TrimSpace(over.Agent); s != "" {
-		dst.Agent = s
-	}
-	if s := strings.TrimSpace(over.Model); s != "" {
-		dst.Model = s
-	}
-	if s := strings.TrimSpace(over.Effort); s != "" {
-		dst.Effort = s
-	}
-}
-
-// EffectiveStageAgent merges stage-specific overrides over auto.default.
-// Rework fixes ("fix") are part of the implementation stage and use stages.implement.
-// Verification stages ("verify" / legacy "review") resolve stages.verify > stages.review > auto.default.
-func (a AutoConfig) EffectiveStageAgent(stage string) AgentRoleConfig {
-	out := a.Default
-	switch strings.ToLower(strings.TrimSpace(stage)) {
-	case "design":
-		applyAgentRoleOverride(&out, a.Stages.Design)
-	case "implement", "fix":
-		applyAgentRoleOverride(&out, a.Stages.Implement)
-	case "verify", "review":
-		applyAgentRoleOverride(&out, a.Stages.Review)
-		applyAgentRoleOverride(&out, a.Stages.Verify)
-	}
-	return out
-}
-
 type LoopRoleConfig struct {
 	Agent    string `yaml:"agent,omitempty"`
 	Model    string `yaml:"model,omitempty"`
@@ -158,7 +69,13 @@ func applyLoopRoleOverride(dst *LoopRoleConfig, over LoopRoleConfig) {
 
 // EffectiveRole merges role-specific overrides over loops.default.
 func (l LoopsConfig) EffectiveRole(role string) LoopRoleConfig {
-	out := l.Default
+	out := LoopRoleConfig{
+		Agent:    strings.TrimSpace(l.Default.Agent),
+		Model:    strings.TrimSpace(l.Default.Model),
+		Effort:   strings.TrimSpace(l.Default.Effort),
+		Timeout:  strings.TrimSpace(l.Default.Timeout),
+		Interval: strings.TrimSpace(l.Default.Interval),
+	}
 	switch strings.ToLower(strings.TrimSpace(role)) {
 	case "design":
 		applyLoopRoleOverride(&out, l.Design)
@@ -195,7 +112,6 @@ type Config struct {
 	ReworkLimit  int            `yaml:"reworkLimit,omitempty"`
 	ClaimTimeout string         `yaml:"claimTimeout,omitempty"`
 	Loops        LoopsConfig    `yaml:"loops,omitempty"`
-	Auto         AutoConfig     `yaml:"auto,omitempty"` // Temporary compat until #136
 	Issue        IssueConfig    `yaml:"issue,omitempty"`
 	PR           PRConfig       `yaml:"pr,omitempty"`
 	Worktree     WorktreeConfig `yaml:"worktree,omitempty"`
@@ -203,13 +119,8 @@ type Config struct {
 
 // EffectiveReworkLimit returns the configured online rework limit (defaulting to DefaultReworkLimit).
 func (c *Config) EffectiveReworkLimit() int {
-	if c != nil {
-		if c.ReworkLimit > 0 {
-			return c.ReworkLimit
-		}
-		if c.Auto.MaxRounds > 0 {
-			return c.Auto.MaxRounds
-		}
+	if c != nil && c.ReworkLimit > 0 {
+		return c.ReworkLimit
 	}
 	return DefaultReworkLimit
 }
@@ -224,30 +135,12 @@ func (c *Config) EffectiveClaimTimeout() time.Duration {
 	return DefaultClaimTimeout
 }
 
-// EffectiveLoopRole resolves role settings from loops.<role>/loops.default, falling back to
-// legacy auto.* fields when loops.* leaves a field unset (until #136 removes auto compat).
+// EffectiveLoopRole resolves role settings from loops.<role> merged over loops.default.
 func (c *Config) EffectiveLoopRole(role string) LoopRoleConfig {
 	if c == nil {
 		return LoopRoleConfig{}
 	}
-	out := c.Loops.EffectiveRole(role)
-	legacy := c.Auto.EffectiveStageAgent(role)
-	if out.Agent == "" {
-		out.Agent = strings.TrimSpace(legacy.Agent)
-	}
-	if out.Model == "" {
-		out.Model = strings.TrimSpace(legacy.Model)
-	}
-	if out.Effort == "" {
-		out.Effort = strings.TrimSpace(legacy.Effort)
-	}
-	if out.Timeout == "" {
-		out.Timeout = strings.TrimSpace(c.Auto.EffectiveStageTimeout(role))
-	}
-	if out.Interval == "" {
-		out.Interval = strings.TrimSpace(c.Auto.Interval)
-	}
-	return out
+	return c.Loops.EffectiveRole(role)
 }
 
 // IsProtectedBranch reports whether branch is protected (dev, prod, main, or master).
@@ -432,66 +325,6 @@ func validateConfig(cfg *Config) error {
 		return err
 	}
 	if err := validateLoopRole("loops.verify", &cfg.Loops.Verify); err != nil {
-		return err
-	}
-
-	// Auto config validation (all fields optional; temporary compat until #136).
-	if cfg.Auto.Parallel < 0 {
-		return fmt.Errorf("[andon-config] andon.yaml auto.parallel must be >= 0")
-	}
-	if cfg.Auto.MaxRounds < 0 {
-		return fmt.Errorf("[andon-config] andon.yaml auto.maxRounds must be >= 0")
-	}
-	cfg.Auto.Interval = strings.TrimSpace(cfg.Auto.Interval)
-	if cfg.Auto.Interval != "" {
-		d, err := time.ParseDuration(cfg.Auto.Interval)
-		if err != nil || d < 5*time.Second {
-			return fmt.Errorf("[andon-config] andon.yaml auto.interval must be a valid duration >= 5s, got %q", cfg.Auto.Interval)
-		}
-	}
-	if cfg.Auto.StageTimeout != "" {
-		trimmed := strings.TrimSpace(cfg.Auto.StageTimeout)
-		d, err := time.ParseDuration(trimmed)
-		if err != nil || d < time.Minute {
-			return fmt.Errorf("[andon-config] andon.yaml auto.stageTimeout must be a valid duration >= 1m, got %q", cfg.Auto.StageTimeout)
-		}
-		cfg.Auto.StageTimeout = trimmed
-	}
-	if cfg.Auto.IdleTimeout != "" {
-		trimmed := strings.TrimSpace(cfg.Auto.IdleTimeout)
-		d, err := time.ParseDuration(trimmed)
-		if err != nil || d < 30*time.Second {
-			return fmt.Errorf("[andon-config] andon.yaml auto.idleTimeout must be a valid duration >= 30s, got %q", cfg.Auto.IdleTimeout)
-		}
-		cfg.Auto.IdleTimeout = trimmed
-	}
-	validateAgentRole := func(scope string, r *AgentRoleConfig) error {
-		r.Agent = strings.TrimSpace(r.Agent)
-		r.Model = strings.TrimSpace(r.Model)
-		r.Effort = strings.TrimSpace(r.Effort)
-		if r.Timeout != "" {
-			trimmed := strings.TrimSpace(r.Timeout)
-			d, err := time.ParseDuration(trimmed)
-			if err != nil || d < time.Minute {
-				return fmt.Errorf("[andon-config] andon.yaml %s.timeout must be a valid duration >= 1m, got %q", scope, r.Timeout)
-			}
-			r.Timeout = trimmed
-		}
-		return nil
-	}
-	if err := validateAgentRole("auto.default", &cfg.Auto.Default); err != nil {
-		return err
-	}
-	if err := validateAgentRole("auto.stages.design", &cfg.Auto.Stages.Design); err != nil {
-		return err
-	}
-	if err := validateAgentRole("auto.stages.implement", &cfg.Auto.Stages.Implement); err != nil {
-		return err
-	}
-	if err := validateAgentRole("auto.stages.verify", &cfg.Auto.Stages.Verify); err != nil {
-		return err
-	}
-	if err := validateAgentRole("auto.stages.review", &cfg.Auto.Stages.Review); err != nil {
 		return err
 	}
 

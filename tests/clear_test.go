@@ -46,7 +46,7 @@ func TestClear_FullCleanupIdempotencyAndDryRun(t *testing.T) {
 		t.Fatalf("dry-run must not delete hooks.json, err=%v", err)
 	}
 
-	// 2. Real `andon clear` removes andon.yaml, hooks.json, all 3 stage skills, and empty .agents/ directory
+	// 2. Real `andon clear` removes andon.yaml, hooks.json, all 3 role skills, and empty .agents/ directory
 	var runOut bytes.Buffer
 	runCmd := cli.NewClearCommand()
 	runCmd.SetOut(&runOut)
