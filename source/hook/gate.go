@@ -19,33 +19,26 @@ type ToolCall struct {
 // Payload represents the JSON object passed on stdin by PreToolUse hooks
 // (supports both Antigravity and Claude Code wire formats).
 type Payload struct {
-	Cwd            string    `json:"cwd,omitempty"`
-	TranscriptPath string    `json:"transcriptPath,omitempty"`
-	ToolCall       *ToolCall `json:"toolCall"`
-	ClaudeFormat   bool      `json:"-"`
+	Cwd          string    `json:"cwd,omitempty"`
+	ToolCall     *ToolCall `json:"toolCall"`
+	ClaudeFormat bool      `json:"-"`
 }
 
-// UnmarshalJSON supports both Antigravity (`toolCall` + `transcriptPath`)
-// and Claude Code (`tool_name` + `tool_input` + `transcript_path`) PreToolUse payloads.
+// UnmarshalJSON supports both Antigravity (`toolCall`) and Claude Code
+// (`tool_name` + `tool_input`) PreToolUse payloads.
 func (p *Payload) UnmarshalJSON(data []byte) error {
 	type alias struct {
-		Cwd                 string         `json:"cwd"`
-		TranscriptPath      string         `json:"transcriptPath"`
-		TranscriptPathSnake string         `json:"transcript_path"`
-		HookEventName       string         `json:"hook_event_name"`
-		ToolCall            *ToolCall      `json:"toolCall"`
-		ToolName            string         `json:"tool_name"`
-		ToolInput           map[string]any `json:"tool_input"`
+		Cwd           string         `json:"cwd"`
+		HookEventName string         `json:"hook_event_name"`
+		ToolCall      *ToolCall      `json:"toolCall"`
+		ToolName      string         `json:"tool_name"`
+		ToolInput     map[string]any `json:"tool_input"`
 	}
 	var aux alias
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
 	}
 	p.Cwd = aux.Cwd
-	p.TranscriptPath = aux.TranscriptPath
-	if p.TranscriptPath == "" {
-		p.TranscriptPath = aux.TranscriptPathSnake
-	}
 	p.ToolCall = aux.ToolCall
 	p.ClaudeFormat = aux.ToolCall == nil && (strings.TrimSpace(aux.ToolName) != "" || strings.TrimSpace(aux.HookEventName) != "" || aux.ToolInput != nil)
 	if p.ToolCall == nil && strings.TrimSpace(aux.ToolName) != "" {
@@ -143,9 +136,11 @@ var (
 		"--agent":           true,
 		"--parallel":        true,
 		"--interval":        true,
+		"--claim-timeout":   true,
 		"--max-rounds":      true,
 		"--stage-timeout":   true,
 		"--idle-timeout":    true,
+		"--to":              true,
 		"-m":                true,
 		"--message":         true,
 	}
@@ -170,10 +165,11 @@ var (
 		"--remove-project":  true,
 	}
 
-	autoValueFlags = map[string]bool{
+	loopValueFlags = map[string]bool{
 		"--agent":         true,
 		"--parallel":      true,
 		"--interval":      true,
+		"--claim-timeout": true,
 		"--max-rounds":    true,
 		"--stage-timeout": true,
 		"--idle-timeout":  true,
@@ -213,13 +209,13 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 		return Allow()
 	}
 	if isWriteToolName(payload.ToolCall.Name) {
-		role := detectSession(payload).role
+		role := DetectRole(payload)
 		if role == RoleDesign || role == RoleVerifyReadonly {
 			if !isAllowedReadonlyWriteTarget(payload.Cwd, payload.ToolCall.Args) {
 				if role == RoleDesign {
-					return Deny("Design worker (design mode) is forbidden from calling " + payload.ToolCall.Name + " to modify or create files inside the repository; only temporary files outside the repository (e.g., under /tmp) are permitted.")
+					return Deny("Design role is forbidden from calling " + payload.ToolCall.Name + " to modify or create files inside the repository; only temporary files outside the repository (e.g., under /tmp) are permitted.")
 				}
-				return Deny("Read-only verify worker (readonly mode) is forbidden from calling " + payload.ToolCall.Name + " to modify or create workspace files.")
+				return Deny("Read-only verify role (" + string(role) + ") is forbidden from calling " + payload.ToolCall.Name + " to modify or create workspace files; only temporary files outside the repository (e.g., under /tmp) are permitted.")
 			}
 		}
 		return Allow()
@@ -233,7 +229,7 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 		return Allow()
 	}
 
-	// Fast Path: skip splitting, tokenizing, transcript I/O, and config I/O for ordinary commands.
+	// Fast Path: skip splitting, tokenizing, and config I/O for ordinary commands.
 	lowerCmd := strings.ToLower(commandLine)
 	if !strings.Contains(lowerCmd, "gh") &&
 		!strings.Contains(lowerCmd, "andon") &&
@@ -244,8 +240,7 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 	var (
 		exemptLoaded    bool
 		exempt          ExemptLabels
-		sessionLoaded   bool
-		session         sessionInfo
+		role            = DetectRole(payload)
 		pendingForceAsk *Decision
 	)
 	getExempt := func() ExemptLabels {
@@ -259,16 +254,6 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 		}
 		return exempt
 	}
-	getSession := func() sessionInfo {
-		if !sessionLoaded {
-			sessionLoaded = true
-			session = detectSession(payload)
-		}
-		return session
-	}
-	getRole := func() Role {
-		return getSession().role
-	}
 
 	segments := splitCommandSegments(commandLine)
 	for _, seg := range segments {
@@ -279,14 +264,17 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 
 		cmd := commandBaseName(tokens[0])
 
-		// 1. Role-based checks for andon commands and coordinator force-close confirmation (deny takes precedence over force_ask)
+		// 1. Role-based checks for andon commands and operator force-close confirmation (deny takes precedence over force_ask)
 		if cmd == "andon" {
 			sub1, sub2 := extractTwoSubcommands(tokens, nil)
 			if sub1 == "pr" && sub2 == "close" {
-				if r := getRole(); r != RoleCoordinator {
-					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon pr close`; hand off merge/closeout to the coordinator.")
+				if role == RoleDesign || role == RoleImplement {
+					return Deny("Role (" + string(role) + ") is forbidden from calling `andon pr close`; PR closeout is reserved for verify (when gates pass) or operator.")
 				}
 				if hasForceCloseFlag(tokens) {
+					if role != RoleOperator {
+						return Deny("Role (" + string(role) + ") is forbidden from calling `andon pr close --force`; overriding review and CI gates is reserved for operator.")
+					}
 					if pendingForceAsk == nil {
 						d := ForceAsk("Detected --force overriding review and CI gates; explicit human confirmation is required.")
 						pendingForceAsk = &d
@@ -295,56 +283,60 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 				continue
 			}
 			if sub1 == "pr" && sub2 == "merge" {
-				if r := getRole(); r != RoleCoordinator {
-					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon pr merge`; hand off PR merge to the coordinator.")
+				if role != RoleOperator {
+					return Deny("Role (" + string(role) + ") is forbidden from calling `andon pr merge`; non-issue PR merges are reserved for operator.")
 				}
 				continue
 			}
 			if sub1 == "pr" && sub2 == "create" {
-				if r := getRole(); r == RoleDesign || r == RoleVerifyIsolated || r == RoleVerifyReadonly {
-					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon pr create`.")
+				if role == RoleDesign || role == RoleVerifyIsolated || role == RoleVerifyReadonly {
+					return Deny("Role (" + string(role) + ") is forbidden from calling `andon pr create`.")
+				}
+				continue
+			}
+			if sub1 == "issue" && sub2 == "recover" {
+				if role != RoleOperator {
+					return Deny("Role (" + string(role) + ") is forbidden from calling `andon issue recover`; recovery from `status::human` is reserved for operator.")
+				}
+				continue
+			}
+			if sub1 == "loop" || sub1 == "auto" {
+				if !hasDryRunFlag(tokens) && role != RoleOperator {
+					return Deny("Role (" + string(role) + ") is forbidden from calling `andon " + sub1 + "`; only operator may run loops.")
 				}
 				continue
 			}
 			if sub1 == "task" && sub2 != "" {
-				if r := getRole(); r != RoleCoordinator {
-					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon task " + sub2 + "` to recursively spawn task packets; hand off to the coordinator.")
+				if role != RoleOperator {
+					return Deny("Role (" + string(role) + ") is forbidden from calling `andon task " + sub2 + "`; reserved for operator.")
 				}
 				continue
 			}
-			if sub1 == "auto" {
-				if !hasDryRunFlag(tokens) {
-					if r := getRole(); r != RoleCoordinator {
-						return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon auto`; only the coordinator may run the automation pipeline.")
-					}
-				}
-				continue
-			}
-			if sub1 == "init" || sub1 == "clear" || sub1 == "update" || (sub1 == "skill" && sub2 != "") {
-				if r := getRole(); r != RoleCoordinator {
+			if sub1 == "init" || sub1 == "setup" || sub1 == "clear" || sub1 == "update" || (sub1 == "skill" && sub2 != "") {
+				if role != RoleOperator {
 					adminCmd := sub1
 					if sub1 == "skill" {
 						adminCmd = sub1 + " " + sub2
 					}
-					return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `andon " + adminCmd + "`; administrative commands are reserved for the coordinator.")
+					return Deny("Role (" + string(role) + ") is forbidden from calling `andon " + adminCmd + "`; administrative commands are reserved for operator.")
 				}
 				continue
 			}
 			if sub1 == "worktree" && sub2 == "setup" {
-				if r := getRole(); r == RoleDesign || r == RoleVerifyReadonly {
-					return Deny("Read-only worker (" + string(r) + ") is forbidden from calling `andon worktree setup` to mutate workspace directories.")
+				if role == RoleDesign || role == RoleVerifyReadonly {
+					return Deny("Read-only role (" + string(role) + ") is forbidden from calling `andon worktree setup` to mutate workspace directories.")
 				}
 				continue
 			}
 			continue
 		}
 
-		// 2. Read-only workers (design / verify-readonly) cannot run mutating git subcommands
+		// 2. Read-only roles (design / verify-readonly) cannot run mutating git subcommands
 		if cmd == "git" {
 			gitSub1, _ := extractTwoSubcommands(tokens, gitValueFlags)
 			if readonlyDeniedGitSubcmds[gitSub1] {
-				if r := getRole(); r == RoleDesign || r == RoleVerifyReadonly {
-					return Deny("Read-only worker (" + string(r) + ") is forbidden from running `git " + gitSub1 + "` to mutate or switch the workspace; use read-only commands (`git fetch` / `git diff` / `git show`).")
+				if role == RoleDesign || role == RoleVerifyReadonly {
+					return Deny("Read-only role (" + string(role) + ") is forbidden from running `git " + gitSub1 + "` to mutate or switch the workspace; use read-only commands (`git fetch` / `git diff` / `git show`).")
 				}
 			}
 			continue
@@ -363,25 +355,24 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			return Deny("Direct `gh issue create` is forbidden; use `andon issue create --title <title> --body-file <path>` (validates contract and initializes pipeline labels).")
 		}
 
-		// 4. Block body-mutating and unauthorized task::*/stage::* label mutations via raw `gh issue edit`
+		// 4. Block body-mutating and unauthorized status::*/claim::* (and legacy task::*/stage::*) label mutations via raw `gh issue edit`
 		if ghSub1 == "issue" && ghSub2 == "edit" {
 			editInfo := parseGhIssueEdit(tokens)
 			if editInfo.hasBodyEdit {
 				return Deny("Direct body editing via `gh issue edit` is forbidden; use `andon issue update <issue#> --body-file <path>` (validates contract).")
 			}
 			if editInfo.touchesPipelineLabels() {
-				sess := getSession()
-				if reason := checkPipelineLabelEdit(editInfo, sess); reason != "" {
+				if reason := checkPipelineLabelEdit(editInfo, role, detectBoundIssue()); reason != "" {
 					return Deny(reason)
 				}
 			}
 			continue
 		}
 
-		// 5. Block raw `gh pr create` (except exempt labels for coordinator/implement); enforce `andon pr create`
+		// 5. Block raw `gh pr create` (except exempt labels for operator/implement); enforce `andon pr create`
 		if ghSub1 == "pr" && ghSub2 == "create" {
-			if r := getRole(); r == RoleDesign || r == RoleVerifyIsolated || r == RoleVerifyReadonly {
-				return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `gh pr create`.")
+			if role == RoleDesign || role == RoleVerifyIsolated || role == RoleVerifyReadonly {
+				return Deny("Role (" + string(role) + ") is forbidden from calling `gh pr create`.")
 			}
 			if hasExemptLabel(tokens, getExempt().PR) {
 				continue
@@ -394,17 +385,17 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			return Deny("Direct `gh pr merge` is forbidden; use `andon pr close <issue#> <pr#>` for task PRs, or `andon pr merge <pr#>` for non-issue PRs.")
 		}
 
-		// 7. Block `gh pr checkout` for read-only workers (design / verify-readonly)
+		// 7. Block `gh pr checkout` for read-only roles (design / verify-readonly)
 		if ghSub1 == "pr" && ghSub2 == "checkout" {
-			if r := getRole(); r == RoleDesign || r == RoleVerifyReadonly {
-				return Deny("Read-only worker (" + string(r) + ") is forbidden from calling `gh pr checkout`; use `gh pr diff` / `git diff` / `git show` for read-only inspection.")
+			if role == RoleDesign || role == RoleVerifyReadonly {
+				return Deny("Read-only role (" + string(role) + ") is forbidden from calling `gh pr checkout`; use `gh pr diff` / `git diff` / `git show` for read-only inspection.")
 			}
 		}
 
-		// 8. Block `gh pr review` for design and implement workers
+		// 8. Block `gh pr review` for design and implement roles
 		if ghSub1 == "pr" && ghSub2 == "review" {
-			if r := getRole(); r == RoleDesign || r == RoleImplement {
-				return Deny("Sub-worker (" + string(r) + ") is forbidden from calling `gh pr review`; hand off to the coordinator for independent review.")
+			if role == RoleDesign || role == RoleImplement {
+				return Deny("Role (" + string(role) + ") is forbidden from calling `gh pr review`; PR review is reserved for independent verify or operator.")
 			}
 		}
 	}
@@ -742,7 +733,7 @@ func hasDryRunFlag(tokens []string) bool {
 			if b, err := strconv.ParseBool(strings.TrimPrefix(tok, "--dry-run=")); err == nil {
 				dryRun = b
 			}
-		} else if !strings.Contains(tok, "=") && autoValueFlags[tok] {
+		} else if !strings.Contains(tok, "=") && loopValueFlags[tok] {
 			i++
 		}
 	}
@@ -770,16 +761,21 @@ func (info ghIssueEditInfo) touchesPipelineLabels() bool {
 	return false
 }
 
-func isTaskLabel(label string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "task::")
+func isStatusLabel(label string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "status::")
 }
 
-func isStageLabel(label string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "stage::")
+func isClaimLabel(label string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "claim::")
+}
+
+func isLegacyPipelineLabel(label string) bool {
+	norm := strings.ToLower(strings.TrimSpace(label))
+	return strings.HasPrefix(norm, "task::") || strings.HasPrefix(norm, "stage::")
 }
 
 func isPipelineLabel(label string) bool {
-	return isTaskLabel(label) || isStageLabel(label)
+	return isStatusLabel(label) || isClaimLabel(label) || isLegacyPipelineLabel(label)
 }
 
 func appendSplitLabels(dst []string, raw string) []string {
@@ -875,62 +871,67 @@ func parseIssueRefNumber(raw string) (int, bool) {
 	return 0, false
 }
 
-func checkPipelineLabelEdit(edit ghIssueEditInfo, sess sessionInfo) string {
-	switch sess.role {
-	case RoleCoordinator:
-		return ""
-	case RoleDesign:
-		for _, l := range edit.addedLabels {
-			if isTaskLabel(l) {
-				return "Design worker is forbidden from mutating `task::*` labels via raw `gh issue edit`; use `andon issue update <issue#>` to converge and advance the Issue contract."
-			}
+func checkPipelineLabelEdit(edit ghIssueEditInfo, role Role, boundIssue int) string {
+	if role != RoleDesign {
+		if role == RoleOperator {
+			return "Direct mutation of `status::*`, `claim::*`, or legacy `task::*`/`stage::*` labels via raw `gh issue edit` is forbidden; use `andon issue create`, `andon issue update`, `andon issue recover`, `andon pr create`, or `andon pr close`."
 		}
-		for _, l := range edit.removedLabels {
-			if isTaskLabel(l) {
-				return "Design worker is forbidden from mutating `task::*` labels via raw `gh issue edit`; use `andon issue update <issue#>` to converge and advance the Issue contract."
-			}
-		}
-
-		addsDesignError := false
-		for _, l := range edit.addedLabels {
-			if !isStageLabel(l) {
-				continue
-			}
-			if strings.EqualFold(strings.TrimSpace(l), "stage::design::error") {
-				addsDesignError = true
-			} else {
-				return "Design worker may only add `stage::design::error` via `gh issue edit`; unauthorized `stage::*` transition `" + strings.TrimSpace(l) + "` is forbidden."
-			}
-		}
-		for _, l := range edit.removedLabels {
-			if !isStageLabel(l) {
-				continue
-			}
-			norm := strings.ToLower(strings.TrimSpace(l))
-			if norm == "stage::design::error" {
-				return "Design worker is forbidden from removing `stage::design::error` via `gh issue edit`."
-			}
-			if !strings.HasPrefix(norm, "stage::design::") {
-				return "Design worker may only remove conflicting `stage::design::*` labels when simultaneously adding `stage::design::error`."
-			}
-		}
-		if !addsDesignError {
-			return "Design worker may only remove conflicting `stage::design::*` labels when simultaneously adding `stage::design::error`."
-		}
-
-		if sess.boundIssue > 0 {
-			if len(edit.targets) != 1 {
-				return "Design worker may only set `stage::design::error` on its single bound Issue #" + strconv.Itoa(sess.boundIssue) + "."
-			}
-			targetNum, ok := parseIssueRefNumber(edit.targets[0])
-			if !ok || targetNum != sess.boundIssue {
-				return "Design worker may only set `stage::design::error` on its bound Issue #" + strconv.Itoa(sess.boundIssue) + "."
-			}
-		}
-		return ""
-	default:
-		return "Sub-worker (" + string(sess.role) + ") is forbidden from mutating `task::*` or `stage::*` pipeline labels via raw `gh issue edit`."
+		return "Role (" + string(role) + ") is forbidden from mutating `status::*`, `claim::*`, or legacy `task::*`/`stage::*` pipeline labels via raw `gh issue edit`."
 	}
+
+	// RoleDesign may only escalate its issue to `status::human` (optionally removing
+	// `status::design` and/or `claim::design` in the same command).
+	for _, l := range edit.addedLabels {
+		if isLegacyPipelineLabel(l) {
+			return "Design role is forbidden from mutating legacy `task::*`/`stage::*` labels via raw `gh issue edit`; use `andon issue update <issue#>` or escalate to `status::human`."
+		}
+		if isClaimLabel(l) {
+			return "Design role is forbidden from adding `claim::*` labels via raw `gh issue edit`."
+		}
+	}
+	for _, l := range edit.removedLabels {
+		if isLegacyPipelineLabel(l) {
+			return "Design role is forbidden from mutating legacy `task::*`/`stage::*` labels via raw `gh issue edit`."
+		}
+	}
+
+	addsHuman := false
+	for _, l := range edit.addedLabels {
+		if !isStatusLabel(l) {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(l), "status::human") {
+			addsHuman = true
+		} else {
+			return "Design role may only add `status::human` via `gh issue edit`; unauthorized `status::*` transition `" + strings.TrimSpace(l) + "` is forbidden."
+		}
+	}
+	for _, l := range edit.removedLabels {
+		if !isStatusLabel(l) && !isClaimLabel(l) {
+			continue
+		}
+		norm := strings.ToLower(strings.TrimSpace(l))
+		if norm == "status::human" {
+			return "Design role is forbidden from removing `status::human` via `gh issue edit`."
+		}
+		if norm != "status::design" && norm != "claim::design" {
+			return "Design role may only remove `status::design` or `claim::design` when simultaneously escalating to `status::human`."
+		}
+	}
+	if !addsHuman {
+		return "Design role may only remove `status::design` or `claim::design` when simultaneously adding `status::human`."
+	}
+
+	if boundIssue > 0 {
+		if len(edit.targets) != 1 {
+			return "Design role may only escalate its single bound Issue #" + strconv.Itoa(boundIssue) + " to `status::human`."
+		}
+		targetNum, ok := parseIssueRefNumber(edit.targets[0])
+		if !ok || targetNum != boundIssue {
+			return "Design role may only escalate its bound Issue #" + strconv.Itoa(boundIssue) + " to `status::human`."
+		}
+	}
+	return ""
 }
 
 func extractWriteTargetPath(args map[string]any) string {

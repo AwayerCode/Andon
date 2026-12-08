@@ -84,38 +84,13 @@ func LoadExemptLabelsFromWorkdir(startDir string) ExemptLabels {
 }
 
 func findMainWorktreeConfig(dir string) string {
-	gitEntry := filepath.Join(dir, ".git")
-	info, err := os.Stat(gitEntry)
-	if err != nil || info.IsDir() {
+	mainRoot := findMainWorktreeRoot(dir)
+	if mainRoot == "" {
 		return ""
 	}
-	raw, err := os.ReadFile(gitEntry)
-	if err != nil {
-		return ""
-	}
-	line := strings.TrimSpace(string(raw))
-	if !strings.HasPrefix(line, "gitdir:") {
-		return ""
-	}
-	gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
-	if gitDir == "" {
-		return ""
-	}
-	gitDir = filepath.FromSlash(gitDir)
-	if !filepath.IsAbs(gitDir) {
-		gitDir = filepath.Join(dir, gitDir)
-	}
-	gitDir = filepath.Clean(gitDir)
-	// Expected layout: <mainRepo>/.git/worktrees/<name>
-	worktreesDir := filepath.Dir(gitDir)
-	if strings.EqualFold(filepath.Base(worktreesDir), "worktrees") {
-		dotGit := filepath.Dir(worktreesDir)
-		if strings.EqualFold(filepath.Base(dotGit), ".git") {
-			candidate := filepath.Join(filepath.Dir(dotGit), "andon.yaml")
-			if st, statErr := os.Stat(candidate); statErr == nil && !st.IsDir() {
-				return candidate
-			}
-		}
+	candidate := filepath.Join(mainRoot, "andon.yaml")
+	if st, err := os.Stat(candidate); err == nil && !st.IsDir() {
+		return candidate
 	}
 	return ""
 }

@@ -12,6 +12,8 @@ import (
 )
 
 func TestHookEvaluate_WindowsExtensionsAndCaseInsensitivity(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	cases := []struct {
 		name           string
 		cmd            string
@@ -195,112 +197,135 @@ func TestHookEvaluate_WindowsExtensionsAndCaseInsensitivity(t *testing.T) {
 
 func TestHookEvaluate_WindowsRoleGuardsForGitAndAndon(t *testing.T) {
 	tmpDir := t.TempDir()
-	implTranscript := writeTranscriptJSONL(t, tmpDir, "impl.jsonl", []string{
-		userInputLine(t, "# Task: Implement Issue #20\n\n- Target Issue: #20"),
-	})
-	readonlyTranscript := writeTranscriptJSONL(t, tmpDir, "verify-readonly.jsonl", []string{
-		userInputLine(t, "# Task: Verify PR #21 for Issue #20\n- Workspace Mode: readonly"),
-	})
 
 	cases := []struct {
-		name       string
-		transcript string
-		cmd        string
-		want       string
+		name string
+		role string
+		cmd  string
+		want string
 	}{
-		// Readonly review worker blocked on Windows git.exe / GIT.EXE / gh.exe / andon.exe
+		// Read-only verify role blocked on Windows git.exe / GIT.EXE / gh.exe / andon.exe
 		{
-			name:       "readonly denies git.exe checkout",
-			transcript: readonlyTranscript,
-			cmd:        "git.exe checkout main",
-			want:       "deny",
+			name: "readonly denies git.exe checkout",
+			role: "verify-readonly",
+			cmd:  "git.exe checkout main",
+			want: "deny",
 		},
 		{
-			name:       "readonly denies GIT.EXE reset --hard",
-			transcript: readonlyTranscript,
-			cmd:        "GIT.EXE reset --hard HEAD",
-			want:       "deny",
+			name: "readonly denies GIT.EXE reset --hard",
+			role: "verify",
+			cmd:  "GIT.EXE reset --hard HEAD",
+			want: "deny",
 		},
 		{
-			name:       "readonly denies quoted Windows git.exe commit",
-			transcript: readonlyTranscript,
-			cmd:        `"C:\Program Files\Git\cmd\git.exe" commit -m "wip"`,
-			want:       "deny",
+			name: "readonly denies quoted Windows git.exe commit",
+			role: "verify-readonly",
+			cmd:  `"C:\Program Files\Git\cmd\git.exe" commit -m "wip"`,
+			want: "deny",
 		},
 		{
-			name:       "readonly denies git.cmd switch",
-			transcript: readonlyTranscript,
-			cmd:        `C:\Tools\git.cmd switch dev`,
-			want:       "deny",
+			name: "readonly denies git.cmd switch",
+			role: "verify-readonly",
+			cmd:  `C:\Tools\git.cmd switch dev`,
+			want: "deny",
 		},
 		{
-			name:       "readonly allows GIT.EXE diff",
-			transcript: readonlyTranscript,
-			cmd:        "GIT.EXE diff HEAD~1",
-			want:       "allow",
+			name: "readonly allows GIT.EXE diff",
+			role: "verify-readonly",
+			cmd:  "GIT.EXE diff HEAD~1",
+			want: "allow",
 		},
 		{
-			name:       "readonly denies GH.EXE pr checkout",
-			transcript: readonlyTranscript,
-			cmd:        `"C:\Program Files\GitHub CLI\GH.EXE" pr checkout 21`,
-			want:       "deny",
+			name: "readonly denies GH.EXE pr checkout",
+			role: "verify-readonly",
+			cmd:  `"C:\Program Files\GitHub CLI\GH.EXE" pr checkout 21`,
+			want: "deny",
 		},
 		{
-			name:       "readonly denies ANDON.EXE worktree setup",
-			transcript: readonlyTranscript,
-			cmd:        "ANDON.EXE worktree setup",
-			want:       "deny",
+			name: "readonly denies ANDON.EXE worktree setup",
+			role: "verify-readonly",
+			cmd:  "ANDON.EXE worktree setup",
+			want: "deny",
 		},
 		{
-			name:       "readonly denies andon.exe pr create",
-			transcript: readonlyTranscript,
-			cmd:        `C:\Tools\andon.exe pr create --title x --body-file a.md`,
-			want:       "deny",
-		},
-		// Implementer worker blocked on Windows andon.exe close / merge / task
-		{
-			name:       "implementer denies andon.exe pr close",
-			transcript: implTranscript,
-			cmd:        "andon.exe pr close 20 21",
-			want:       "deny",
+			name: "readonly denies andon.exe pr create",
+			role: "verify-readonly",
+			cmd:  `C:\Tools\andon.exe pr create --title x --body-file a.md`,
+			want: "deny",
 		},
 		{
-			name:       "implementer denies ANDON.EXE pr close --force",
-			transcript: implTranscript,
-			cmd:        `"C:\Program Files\Andon\ANDON.EXE" pr close 20 21 --force`,
-			want:       "deny",
+			name: "readonly allows gated andon.exe pr close",
+			role: "verify",
+			cmd:  "andon.exe pr close 20 21",
+			want: "allow",
 		},
 		{
-			name:       "implementer denies andon.bat pr merge",
-			transcript: implTranscript,
-			cmd:        "andon.bat pr merge 21",
-			want:       "deny",
+			name: "readonly denies ANDON.EXE pr close --force",
+			role: "verify",
+			cmd:  `"C:\Program Files\Andon\ANDON.EXE" pr close 20 21 --force`,
+			want: "deny",
+		},
+		// Implement role blocked on Windows andon.exe close / merge / loop / gh.exe review
+		{
+			name: "implement denies andon.exe pr close",
+			role: "implement",
+			cmd:  "andon.exe pr close 20 21",
+			want: "deny",
 		},
 		{
-			name:       "implementer denies ANDON.CMD task implement",
-			transcript: implTranscript,
-			cmd:        "ANDON.CMD task implement 20",
-			want:       "deny",
+			name: "implement denies ANDON.EXE pr close --force",
+			role: "implement",
+			cmd:  `"C:\Program Files\Andon\ANDON.EXE" pr close 20 21 --force`,
+			want: "deny",
 		},
 		{
-			name:       "implementer allows git.exe commit",
-			transcript: implTranscript,
-			cmd:        "git.exe commit -m 'feat: issue 20'",
-			want:       "allow",
+			name: "implement denies andon.bat pr merge",
+			role: "implement",
+			cmd:  "andon.bat pr merge 21",
+			want: "deny",
+		},
+		{
+			name: "implement denies ANDON.CMD loop verify",
+			role: "implement",
+			cmd:  "ANDON.CMD loop verify --once",
+			want: "deny",
+		},
+		{
+			name: "implement denies GH.EXE pr review",
+			role: "implement",
+			cmd:  `"C:\Program Files\GitHub CLI\GH.EXE" pr review 21 --approve`,
+			want: "deny",
+		},
+		{
+			name: "implement allows git.exe commit",
+			role: "implement",
+			cmd:  "git.exe commit -m 'feat: issue 20'",
+			want: "allow",
+		},
+		// Unknown non-empty ANDON_ROLE fails closed to RoleVerifyReadonly on Windows binaries
+		{
+			name: "unknown role fails closed and denies git.exe checkout",
+			role: "invalid-role",
+			cmd:  "git.exe checkout main",
+			want: "deny",
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := hook.Evaluate(makeRoleRunCmd(tc.cmd, tmpDir, tc.transcript), hook.DefaultExemptLabels)
+			t.Setenv(hook.EnvAndonRole, tc.role)
+			t.Setenv(hook.EnvAndonIssue, "")
+			got := hook.Evaluate(makeCwdRunCmd(tc.cmd, tmpDir), hook.DefaultExemptLabels)
 			if got.Decision != tc.want {
-				t.Fatalf("cmd=%q: got %q (%q), want %q", tc.cmd, got.Decision, got.Reason, tc.want)
+				t.Fatalf("role=%q cmd=%q: got %q (%q), want %q", tc.role, tc.cmd, got.Decision, got.Reason, tc.want)
 			}
 		})
 	}
 }
 
 func TestHookEvaluate_FastPathUppercaseLazyLoad(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	loadCount := 0
 	loader := func() hook.ExemptLabels {
 		loadCount++
