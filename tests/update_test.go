@@ -480,3 +480,157 @@ func TestUpdate_PreventsAccidentalDowngradeAndAllowsForce(t *testing.T) {
 		t.Fatalf("expected up-to-date without download for v0.12.0+dev.3, downloads=%d report=%+v", archiveDownloads, aheadDev)
 	}
 }
+
+func TestUpdate_WebRedirectPrimaryAndAuthenticatedAPIFallback(t *testing.T) {
+	// 1. Primary path: web redirect resolves latest tag without touching REST API (avoids 60/h anonymous rate limits).
+	var apiHits, headHits, getHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/AwayerCode/Andon/releases/latest":
+			if r.Method == http.MethodHead {
+				headHits++
+				w.Header().Set("Location", "https://github.com/AwayerCode/Andon/releases/tag/v0.20.1")
+				w.WriteHeader(http.StatusFound)
+				return
+			}
+			getHits++
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		case "/repos/AwayerCode/Andon/releases/latest":
+			apiHits++
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	binPath := filepath.Join(t.TempDir(), "andon")
+	if err := os.WriteFile(binPath, []byte("cur"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	report, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		CurrentVersion: "v0.20.1",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     binPath,
+		CLIOnly:        true,
+		WebBaseURL:     srv.URL,
+		APIBaseURL:     srv.URL,
+		HTTPClient:     srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("expected web redirect resolution to succeed, got error: %v", err)
+	}
+	if report.TargetVersion != "v0.20.1" || report.CLIStatus != "up-to-date" {
+		t.Fatalf("unexpected report: %+v", report)
+	}
+	if headHits != 1 || getHits != 0 || apiHits != 0 {
+		t.Fatalf("expected 1 HEAD redirect hit and 0 API hits, got head=%d get=%d api=%d", headHits, getHits, apiHits)
+	}
+
+	// 2. HEAD returning 405 falls back to GET no-redirect and supports relative Location paths.
+	var relHead, relGet, relAPI int
+	srvRel := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/AwayerCode/Andon/releases/latest":
+			if r.Method == http.MethodHead {
+				relHead++
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			relGet++
+			w.Header().Set("Location", "/AwayerCode/Andon/releases/tag/v0.20.2?foo=1")
+			w.WriteHeader(http.StatusFound)
+		case "/repos/AwayerCode/Andon/releases/latest":
+			relAPI++
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvRel.Close()
+
+	repRel, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		CurrentVersion: "v0.20.2",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     binPath,
+		CLIOnly:        true,
+		WebBaseURL:     srvRel.URL,
+		APIBaseURL:     srvRel.URL,
+		HTTPClient:     srvRel.Client(),
+	})
+	if err != nil {
+		t.Fatalf("expected 405->GET relative redirect to succeed, got: %v", err)
+	}
+	if repRel.TargetVersion != "v0.20.2" || relHead != 1 || relGet != 1 || relAPI != 0 {
+		t.Fatalf("unexpected 405 fallback result: report=%+v head=%d get=%d api=%d", repRel, relHead, relGet, relAPI)
+	}
+
+	// 3. When web redirect fails (e.g. private repo -> login redirect), falls back to API with Bearer token.
+	var gotAuth string
+	srvFallback := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/AwayerCode/Andon/releases/latest":
+			w.Header().Set("Location", "https://github.com/login?return_to=%2FAwayerCode%2FAndon%2Freleases%2Flatest")
+			w.WriteHeader(http.StatusFound)
+		case "/repos/AwayerCode/Andon/releases/latest":
+			gotAuth = r.Header.Get("Authorization")
+			_, _ = w.Write([]byte(`{"tag_name":"v0.20.3"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvFallback.Close()
+
+	repFallback, err := workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		CurrentVersion: "v0.20.3",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     binPath,
+		CLIOnly:        true,
+		WebBaseURL:     srvFallback.URL,
+		APIBaseURL:     srvFallback.URL,
+		GitHubToken:    "ghp_test_token_123",
+		HTTPClient:     srvFallback.Client(),
+	})
+	if err != nil {
+		t.Fatalf("expected API fallback with token to succeed, got: %v", err)
+	}
+	if repFallback.TargetVersion != "v0.20.3" || gotAuth != "Bearer ghp_test_token_123" {
+		t.Fatalf("unexpected fallback report=%+v auth=%q", repFallback, gotAuth)
+	}
+
+	// 4. Ambient GH_TOKEN must NOT be leaked to arbitrary non-api.github.com hosts.
+	t.Setenv("GH_TOKEN", "ghp_should_not_leak")
+	var leakedAuth string
+	srvNoLeak := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/AwayerCode/Andon/releases/latest":
+			w.WriteHeader(http.StatusNotFound)
+		case "/repos/AwayerCode/Andon/releases/latest":
+			leakedAuth = r.Header.Get("Authorization")
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srvNoLeak.Close()
+
+	_, err = workspace.RunUpdate(context.Background(), workspace.UpdateOptions{
+		CurrentVersion: "v0.20.0",
+		OS:             "darwin",
+		Arch:           "arm64",
+		BinaryPath:     binPath,
+		CLIOnly:        true,
+		WebBaseURL:     srvNoLeak.URL,
+		APIBaseURL:     srvNoLeak.URL,
+		HTTPClient:     srvNoLeak.Client(),
+	})
+	if err == nil || !strings.Contains(err.Error(), "pass --version") {
+		t.Fatalf("expected actionable error when both web redirect and API fail, got: %v", err)
+	}
+	if leakedAuth != "" {
+		t.Fatalf("ambient GH_TOKEN must never be sent to non-api.github.com host, got Authorization=%q", leakedAuth)
+	}
+}

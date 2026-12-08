@@ -61,14 +61,49 @@ download_file() {
 }
 
 fetch_latest_version() {
+  latest_url="https://github.com/${REPO}/releases/latest"
   api_url="https://api.github.com/repos/${REPO}/releases/latest"
+  tag=""
+
+  # Primary: resolve redirect Location (zero GitHub API rate-limit quota).
+  if command -v curl >/dev/null 2>&1; then
+    loc="$(curl -fsSI -H "User-Agent: andon-installer" "$latest_url" 2>/dev/null \
+      | tr -d '\r' \
+      | awk 'tolower($1) == "location:" { print $2; exit }')" || true
+    case "$loc" in
+      */releases/tag/*)
+        tag="${loc##*/releases/tag/}"
+        tag="${tag%%\?*}"
+        tag="${tag%%#*}"
+        tag="${tag%%/}"
+        ;;
+    esac
+  fi
+
+  if [ -n "$tag" ]; then
+    printf '%s' "$tag"
+    return 0
+  fi
+
+  # Fallback: GitHub REST API (uses GH_TOKEN / GITHUB_TOKEN when set).
+  gh_tok="${GH_TOKEN:-${GITHUB_TOKEN:-}}"
   api_json=""
   if command -v curl >/dev/null 2>&1; then
-    api_json="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: andon-installer" "$api_url")" \
-      || fail "failed to query latest release from ${api_url}"
+    if [ -n "$gh_tok" ]; then
+      api_json="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: andon-installer" -H "Authorization: Bearer ${gh_tok}" "$api_url")" \
+        || fail "failed to query latest release from ${api_url}"
+    else
+      api_json="$(curl -fsSL -H "Accept: application/vnd.github+json" -H "User-Agent: andon-installer" "$api_url")" \
+        || fail "failed to query latest release from ${api_url}"
+    fi
   elif command -v wget >/dev/null 2>&1; then
-    api_json="$(wget -qO- --header="Accept: application/vnd.github+json" --header="User-Agent: andon-installer" "$api_url")" \
-      || fail "failed to query latest release from ${api_url}"
+    if [ -n "$gh_tok" ]; then
+      api_json="$(wget -qO- --header="Accept: application/vnd.github+json" --header="User-Agent: andon-installer" --header="Authorization: Bearer ${gh_tok}" "$api_url")" \
+        || fail "failed to query latest release from ${api_url}"
+    else
+      api_json="$(wget -qO- --header="Accept: application/vnd.github+json" --header="User-Agent: andon-installer" "$api_url")" \
+        || fail "failed to query latest release from ${api_url}"
+    fi
   else
     fail "neither curl nor wget is installed"
   fi

@@ -52,16 +52,48 @@
         if (-not [string]::IsNullOrWhiteSpace($VersionInput)) {
             $ver = $VersionInput.Trim()
         } else {
-            $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-            $headers = @{
-                'Accept'     = 'application/vnd.github+json'
-                'User-Agent' = 'andon-installer'
+            # Primary: resolve latest release via GitHub web redirect (no REST API rate-limit quota).
+            $latestUrl = "https://github.com/$Repo/releases/latest"
+            try {
+                $req = [System.Net.HttpWebRequest]::Create($latestUrl)
+                $req.Method = 'HEAD'
+                $req.UserAgent = 'andon-installer'
+                $req.AllowAutoRedirect = $false
+                $resp = $null
+                try {
+                    $resp = $req.GetResponse()
+                    $loc = $resp.Headers['Location']
+                } catch [System.Net.WebException] {
+                    if ($null -ne $_.Exception.Response) {
+                        $resp = $_.Exception.Response
+                        $loc = $resp.Headers['Location']
+                    }
+                } finally {
+                    if ($null -ne $resp) { $resp.Close() }
+                }
+                if (-not [string]::IsNullOrWhiteSpace($loc) -and $loc -match '/releases/tag/([^/?#]+)') {
+                    $ver = [System.Uri]::UnescapeDataString($Matches[1]).Trim()
+                }
+            } catch {
+                $ver = $null
             }
-            $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -UseBasicParsing
-            if ($null -eq $release -or [string]::IsNullOrWhiteSpace([string]$release.tag_name)) {
-                throw "Could not determine latest release tag from $apiUrl"
+
+            if ([string]::IsNullOrWhiteSpace($ver)) {
+                $apiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+                $headers = @{
+                    'Accept'     = 'application/vnd.github+json'
+                    'User-Agent' = 'andon-installer'
+                }
+                $token = if (-not [string]::IsNullOrWhiteSpace($env:GH_TOKEN)) { $env:GH_TOKEN.Trim() } elseif (-not [string]::IsNullOrWhiteSpace($env:GITHUB_TOKEN)) { $env:GITHUB_TOKEN.Trim() } else { '' }
+                if (-not [string]::IsNullOrWhiteSpace($token)) {
+                    $headers['Authorization'] = "Bearer $token"
+                }
+                $release = Invoke-RestMethod -Uri $apiUrl -Headers $headers -UseBasicParsing
+                if ($null -eq $release -or [string]::IsNullOrWhiteSpace([string]$release.tag_name)) {
+                    throw "Could not determine latest release tag from $apiUrl"
+                }
+                $ver = ([string]$release.tag_name).Trim()
             }
-            $ver = ([string]$release.tag_name).Trim()
         }
 
         if ($ver -match '[\s/\\]' -or $ver.Contains('..')) {

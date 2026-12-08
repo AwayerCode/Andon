@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,7 @@ import (
 const (
 	defaultReleaseRepo = "AwayerCode/Andon"
 	defaultAPIBaseURL  = "https://api.github.com"
+	defaultWebBaseURL  = "https://github.com"
 	maxDownloadBytes   = 128 << 20 // 128 MiB safety cap
 	maxChecksumsBytes  = 1 << 20   // 1 MiB safety cap
 )
@@ -47,7 +49,9 @@ type UpdateOptions struct {
 	RepoRoot       string
 	RepoRootSet    bool
 	APIBaseURL     string
+	WebBaseURL     string
 	DownloadBase   string
+	GitHubToken    string
 	HTTPClient     *http.Client
 	RunNewBinary   func(ctx context.Context, binaryPath, repoRoot string, args ...string) (string, error)
 }
@@ -341,26 +345,166 @@ func resolveTargetVersion(ctx context.Context, client *http.Client, opts UpdateO
 		return ver, true, err
 	}
 
-	apiBase := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/")
+	customAPIBase := strings.TrimRight(strings.TrimSpace(opts.APIBaseURL), "/")
+	customWebBase := strings.TrimRight(strings.TrimSpace(opts.WebBaseURL), "/")
+
+	// Preserve direct API querying when an explicit custom APIBaseURL is injected without WebBaseURL (e.g., unit tests).
+	if customAPIBase != "" && customWebBase == "" {
+		ver, err := queryLatestReleaseAPI(ctx, client, customAPIBase, repo, strings.TrimSpace(opts.GitHubToken))
+		return ver, false, err
+	}
+
+	// Primary path: resolve latest tag via GitHub web redirect (`https://github.com/<repo>/releases/latest` -> `.../releases/tag/<tag>`),
+	// which consumes zero GitHub REST API rate-limit quota and avoids HTTP 403 on shared/proxy IPs.
+	webBase := customWebBase
+	if webBase == "" {
+		webBase = defaultWebBaseURL
+	}
+	redirectVer, redirectErr := resolveLatestVersionFromRedirect(ctx, client, webBase, repo)
+	if redirectErr == nil {
+		return redirectVer, false, nil
+	}
+
+	// Fallback path: GitHub REST API with optional Bearer token (env or `gh auth token`) for private repos or non-redirecting endpoints.
+	apiBase := customAPIBase
 	if apiBase == "" {
 		apiBase = defaultAPIBaseURL
 	}
-	apiURL := fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, repo)
-	body, err := httpGetBytes(ctx, client, apiURL, "application/vnd.github+json", maxChecksumsBytes)
+	token := strings.TrimSpace(opts.GitHubToken)
+	if token == "" && shouldSendAmbientGitHubToken(apiBase) {
+		token = resolveAmbientGitHubToken(ctx)
+	}
+	apiVer, apiErr := queryLatestReleaseAPI(ctx, client, apiBase, repo, token)
+	if apiErr == nil {
+		return apiVer, false, nil
+	}
+	return "", false, fmt.Errorf("failed to resolve latest release (web redirect: %v; API fallback: %w); pass --version <vX.Y.Z> or set GH_TOKEN", redirectErr, apiErr)
+}
+
+func resolveLatestVersionFromRedirect(ctx context.Context, client *http.Client, webBase, repo string) (string, error) {
+	latestURL := fmt.Sprintf("%s/%s/releases/latest", strings.TrimRight(webBase, "/"), repo)
+	noRedirectClient := *client
+	noRedirectClient.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+
+	const maxAttempts = 3
+	var lastErr error
+	method := http.MethodHead
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			delay := time.Duration(attempt) * 300 * time.Millisecond
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(delay):
+			}
+		}
+
+		req, err := http.NewRequestWithContext(ctx, method, latestURL, nil)
+		if err != nil {
+			return "", err
+		}
+		req.Header.Set("User-Agent", "andon-updater")
+		if attempt > 0 {
+			req.Close = true
+		}
+
+		resp, err := noRedirectClient.Do(req)
+		if err != nil {
+			lastErr = err
+			if isTransientHTTPNetError(err) && attempt+1 < maxAttempts {
+				continue
+			}
+			return "", err
+		}
+		_ = resp.Body.Close()
+
+		if resp.StatusCode == http.StatusMethodNotAllowed && method == http.MethodHead {
+			method = http.MethodGet
+			continue
+		}
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			tag, ok := extractTagFromReleaseLocation(loc)
+			if !ok {
+				return "", fmt.Errorf("unexpected redirect location %q from %s", loc, latestURL)
+			}
+			return normalizeReleaseVersion(tag)
+		}
+
+		lastErr = fmt.Errorf("HTTP %d from %s", resp.StatusCode, latestURL)
+		if isTransientHTTPStatus(resp.StatusCode) && attempt+1 < maxAttempts {
+			continue
+		}
+		return "", lastErr
+	}
+	return "", lastErr
+}
+
+func extractTagFromReleaseLocation(loc string) (string, bool) {
+	if loc == "" {
+		return "", false
+	}
+	parsed, err := url.Parse(loc)
 	if err != nil {
-		return "", false, fmt.Errorf("failed to query latest release from %s: %w", apiURL, err)
+		return "", false
+	}
+	const marker = "/releases/tag/"
+	idx := strings.Index(parsed.Path, marker)
+	if idx < 0 {
+		return "", false
+	}
+	rawTag := strings.Trim(parsed.Path[idx+len(marker):], "/")
+	if rawTag == "" || strings.Contains(rawTag, "/") {
+		return "", false
+	}
+	tag, err := url.PathUnescape(rawTag)
+	if err != nil || strings.TrimSpace(tag) == "" {
+		return "", false
+	}
+	return tag, true
+}
+
+func queryLatestReleaseAPI(ctx context.Context, client *http.Client, apiBase, repo, bearerToken string) (string, error) {
+	apiURL := fmt.Sprintf("%s/repos/%s/releases/latest", strings.TrimRight(apiBase, "/"), repo)
+	body, err := httpGetBytesWithAuth(ctx, client, apiURL, "application/vnd.github+json", bearerToken, maxChecksumsBytes)
+	if err != nil {
+		return "", fmt.Errorf("failed to query latest release from %s: %w", apiURL, err)
 	}
 	var payload struct {
 		TagName string `json:"tag_name"`
 	}
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return "", false, fmt.Errorf("failed to decode release metadata from %s: %w", apiURL, err)
+		return "", fmt.Errorf("failed to decode release metadata from %s: %w", apiURL, err)
 	}
 	if strings.TrimSpace(payload.TagName) == "" {
-		return "", false, fmt.Errorf("latest release metadata from %s is missing tag_name", apiURL)
+		return "", fmt.Errorf("latest release metadata from %s is missing tag_name", apiURL)
 	}
-	ver, err := normalizeReleaseVersion(payload.TagName)
-	return ver, false, err
+	return normalizeReleaseVersion(payload.TagName)
+}
+
+func shouldSendAmbientGitHubToken(apiBase string) bool {
+	u, err := url.Parse(apiBase)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(u.Scheme, "https") && strings.EqualFold(u.Hostname(), "api.github.com")
+}
+
+func resolveAmbientGitHubToken(ctx context.Context) string {
+	for _, key := range []string{"GH_TOKEN", "GITHUB_TOKEN"} {
+		if tok := strings.TrimSpace(os.Getenv(key)); tok != "" {
+			return tok
+		}
+	}
+	ghCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ghCtx, "gh", "auth", "token").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
 }
 
 func releaseAssetNames(version, goos, goarch string) (archiveName, binaryName string, err error) {
@@ -440,6 +584,10 @@ func downloadVerifyAndReplaceBinary(
 }
 
 func httpGetBytes(ctx context.Context, client *http.Client, url, accept string, limit int64) ([]byte, error) {
+	return httpGetBytesWithAuth(ctx, client, url, accept, "", limit)
+}
+
+func httpGetBytesWithAuth(ctx context.Context, client *http.Client, url, accept, bearerToken string, limit int64) ([]byte, error) {
 	const maxAttempts = 3
 	var lastErr error
 
@@ -460,6 +608,9 @@ func httpGetBytes(ctx context.Context, client *http.Client, url, accept string, 
 		req.Header.Set("User-Agent", "andon-updater")
 		if accept != "" {
 			req.Header.Set("Accept", accept)
+		}
+		if bearerToken != "" {
+			req.Header.Set("Authorization", "Bearer "+bearerToken)
 		}
 		if attempt > 0 {
 			// Force a fresh TCP/TLS connection on retry to avoid reusing a half-closed pooled socket.
