@@ -27,6 +27,7 @@ const (
 	DefaultClaimTimeout = 30 * time.Minute
 	DefaultLoopInterval = 30 * time.Second
 	DefaultLoopTimeout  = 15 * time.Minute
+	DefaultLoopCount    = 1
 )
 
 type BranchesConfig struct {
@@ -40,6 +41,7 @@ type LoopRoleConfig struct {
 	Effort   string `yaml:"effort,omitempty"`
 	Timeout  string `yaml:"timeout,omitempty"`
 	Interval string `yaml:"interval,omitempty"`
+	Count    *int   `yaml:"count,omitempty" json:"count,omitempty"`
 }
 
 type LoopsConfig struct {
@@ -64,6 +66,10 @@ func applyLoopRoleOverride(dst *LoopRoleConfig, over LoopRoleConfig) {
 	}
 	if s := strings.TrimSpace(over.Interval); s != "" {
 		dst.Interval = s
+	}
+	if over.Count != nil {
+		v := *over.Count
+		dst.Count = &v
 	}
 }
 
@@ -141,6 +147,27 @@ func (c *Config) EffectiveLoopRole(role string) LoopRoleConfig {
 		return LoopRoleConfig{}
 	}
 	return c.Loops.EffectiveRole(role)
+}
+
+// EffectiveLoopCount returns the configured member count for a role (defaulting to DefaultLoopCount when unset).
+// An explicit 0 disables automatic startup for that role when `andon auto` starts.
+func (c *Config) EffectiveLoopCount(role string) int {
+	if c == nil {
+		return DefaultLoopCount
+	}
+	var count *int
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case "design":
+		count = c.Loops.Design.Count
+	case "implement":
+		count = c.Loops.Implement.Count
+	case "verify":
+		count = c.Loops.Verify.Count
+	}
+	if count == nil || *count < 0 {
+		return DefaultLoopCount
+	}
+	return *count
 }
 
 // IsProtectedBranch reports whether branch is protected (dev, prod, main, or master).
@@ -312,6 +339,14 @@ func validateConfig(cfg *Config) error {
 				return fmt.Errorf("[andon-config] andon.yaml %s.interval must be a valid duration >= 5s, got %q", scope, r.Interval)
 			}
 			r.Interval = trimmed
+		}
+		if r.Count != nil {
+			if scope == "loops.default" {
+				return fmt.Errorf("[andon-config] andon.yaml loops.default.count is not allowed; set count per role under loops.design, loops.implement, or loops.verify")
+			}
+			if *r.Count < 0 {
+				return fmt.Errorf("[andon-config] andon.yaml %s.count must be >= 0, got %d", scope, *r.Count)
+			}
 		}
 		return nil
 	}
