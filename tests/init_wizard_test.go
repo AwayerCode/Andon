@@ -230,10 +230,10 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 		t.Fatalf("expected hub with reworkLimit=5, step=%q res=%+v", m.StepName(), m.Result())
 	}
 
-	// 2b. Edit claimTimeout (down 1 to hubClaimTimeout=3) -> pick 45m (down from 30m) -> back to hub
-	m = sendWizardKeys(m, "down", "enter", "down", "enter")
-	if m.StepName() != "hub" || m.Result().ClaimTimeout != "45m" {
-		t.Fatalf("expected hub with claimTimeout=45m, step=%q res=%+v", m.StepName(), m.Result())
+	// 2b. Edit team counts (down 1 to hubTeamCounts=3) -> implement count=2 (down, right), verify count=0 (down, left) -> back to hub
+	m = sendWizardKeys(m, "down", "enter", "down", "right", "down", "left", "esc")
+	if m.StepName() != "hub" || m.Result().Loops.Implement.Count == nil || *m.Result().Loops.Implement.Count != 2 || m.Result().Loops.Verify.Count == nil || *m.Result().Loops.Verify.Count != 0 {
+		t.Fatalf("expected hub with implement.count=2 verify.count=0, step=%q res=%+v", m.StepName(), m.Result())
 	}
 
 	// 2c. Edit ignore mode (down 1 to hubIgnore=4) -> pick exclude (down 1 from gitignore) -> back to hub
@@ -290,10 +290,10 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 	if res.Loops.Design != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
 		t.Fatalf("unexpected design loop: %+v", res.Loops.Design)
 	}
-	if res.Loops.Implement != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "low"}) {
+	if res.Loops.Implement.Agent != "codex" || res.Loops.Implement.Model != "gpt-6.1-sol" || res.Loops.Implement.Effort != "low" || res.Loops.Implement.Count == nil || *res.Loops.Implement.Count != 2 {
 		t.Fatalf("unexpected implement loop: %+v", res.Loops.Implement)
 	}
-	if res.Loops.Verify != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-pro-orchestrator-neon", Effort: "xhigh"}) {
+	if res.Loops.Verify.Agent != "agy" || res.Loops.Verify.Model != "gemini-pro-orchestrator-neon" || res.Loops.Verify.Effort != "xhigh" || res.Loops.Verify.Count == nil || *res.Loops.Verify.Count != 0 {
 		t.Fatalf("unexpected verify loop: %+v", res.Loops.Verify)
 	}
 
@@ -308,7 +308,6 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 		TargetBranch: res.DevBranch,
 		ProdBranch:   res.ProdBranch,
 		ReworkLimit:  res.ReworkLimit,
-		ClaimTimeout: res.ClaimTimeout,
 		Loops:        &loopsCopy,
 		NoSkills:     true,
 	})
@@ -319,8 +318,12 @@ func TestInitWizard_BilingualHubTabSwitchAndYAMLValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("generated andon.yaml failed strict validation: %v", err)
 	}
-	if cfg.ReworkLimit != 5 || cfg.ClaimTimeout != "45m" {
-		t.Fatalf("unexpected reworkLimit/claimTimeout: %+v", cfg)
+	if cfg.ReworkLimit != 5 {
+		t.Fatalf("unexpected reworkLimit: %+v", cfg)
+	}
+	if cfg.EffectiveLoopCount("design") != 1 || cfg.EffectiveLoopCount("implement") != 2 || cfg.EffectiveLoopCount("verify") != 0 {
+		t.Fatalf("unexpected loop counts: design=%d implement=%d verify=%d",
+			cfg.EffectiveLoopCount("design"), cfg.EffectiveLoopCount("implement"), cfg.EffectiveLoopCount("verify"))
 	}
 	if effDesign := cfg.EffectiveLoopRole("design"); effDesign.Agent != "agy" || effDesign.Model != "gemini-4-neon-high" || effDesign.Effort != "high" {
 		t.Fatalf("unexpected effective design config: %+v", effDesign)
@@ -431,13 +434,14 @@ func TestInitWizard_AsyncModelLoadAndAgyRetry(t *testing.T) {
 }
 
 func TestInitWizard_SetupPrePopulationAndPreservation(t *testing.T) {
+	implCount := 2
+	verifyCount := 0
 	initialCfg := &shared.Config{
 		Branches: shared.BranchesConfig{
 			Dev:  "staging",
 			Prod: "release",
 		},
-		ReworkLimit:  6,
-		ClaimTimeout: "45m",
+		ReworkLimit: 6,
 		Loops: shared.LoopsConfig{
 			Default: shared.LoopRoleConfig{
 				Agent:    "codex",
@@ -451,10 +455,14 @@ func TestInitWizard_SetupPrePopulationAndPreservation(t *testing.T) {
 				Effort:  "high",
 				Timeout: "12m",
 			},
+			Implement: shared.LoopRoleConfig{
+				Count: &implCount,
+			},
 			Verify: shared.LoopRoleConfig{
 				Agent:  "codex",
 				Model:  "gpt-6.1-sol",
 				Effort: "high",
+				Count:  &verifyCount,
 			},
 		},
 	}
@@ -499,7 +507,7 @@ func TestInitWizard_SetupPrePopulationAndPreservation(t *testing.T) {
 		"release",
 		"staging",
 		"6",
-		"45m",
+		"design=1 · implement=2 · verify=0",
 		".git/info/exclude",
 		"codex · gpt-6.1-sol (medium)",
 		"agy · gemini-4-neon-high (high)",
@@ -520,8 +528,11 @@ func TestInitWizard_SetupPrePopulationAndPreservation(t *testing.T) {
 	if res.ProdBranch != "release" || res.DevBranch != "staging" || res.Ignore != workspace.IgnoreModeExclude {
 		t.Fatalf("unexpected branch/ignore result: %+v", res)
 	}
-	if res.ReworkLimit != 6 || res.ClaimTimeout != "45m" {
-		t.Fatalf("unexpected reworkLimit/claimTimeout preservation: %+v", res)
+	if res.ReworkLimit != 6 {
+		t.Fatalf("unexpected reworkLimit preservation: %+v", res)
+	}
+	if res.Loops.Implement.Count == nil || *res.Loops.Implement.Count != 2 || res.Loops.Verify.Count == nil || *res.Loops.Verify.Count != 0 {
+		t.Fatalf("expected loop counts preserved, got impl=%+v verify=%+v", res.Loops.Implement, res.Loops.Verify)
 	}
 	if res.Loops.Default != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Interval: "20s"}) {
 		t.Fatalf("async fetch must not overwrite InitialConfig default, got %+v", res.Loops.Default)
@@ -529,7 +540,7 @@ func TestInitWizard_SetupPrePopulationAndPreservation(t *testing.T) {
 	if res.Loops.Design != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high", Timeout: "12m"}) {
 		t.Fatalf("expected design loop preserved with timeout, got %+v", res.Loops.Design)
 	}
-	if res.Loops.Verify != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "high"}) {
+	if res.Loops.Verify.Agent != "codex" || res.Loops.Verify.Model != "gpt-6.1-sol" || res.Loops.Verify.Effort != "high" {
 		t.Fatalf("expected verify loop preserved, got %+v", res.Loops.Verify)
 	}
 }

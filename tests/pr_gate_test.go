@@ -353,25 +353,25 @@ func TestCountReworkRoundsSinceRecovery(t *testing.T) {
 		t.Fatalf("CountReworkRoundsSinceRecovery(no recovery) = %d, want 4", got)
 	}
 
-	// 2. Quoted or fenced recovery marker must be ignored.
+	// 2. Quoted or fenced unblock marker must be ignored.
 	fakeIssueComments := []github.ReviewRecord{
 		{
-			Body:      "```html\n" + github.FormatRecoveryMarker(github.LabelStatusImplement, time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)) + "\n```",
+			Body:      "```html\n" + github.FormatUnblockMarker(github.LabelTaskImplement, time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)) + "\n```",
 			CreatedAt: "2026-12-08T11:00:00Z",
 		},
 		{
-			Body:      "> " + github.FormatRecoveryMarker(github.LabelStatusImplement, time.Date(2026, 12, 8, 11, 5, 0, 0, time.UTC)),
+			Body:      "> " + github.FormatUnblockMarker(github.LabelTaskImplement, time.Date(2026, 12, 8, 11, 5, 0, 0, time.UTC)),
 			CreatedAt: "2026-12-08T11:05:00Z",
 		},
 	}
 	if got := github.CountReworkRoundsSinceRecovery(reviews, prComments, fakeIssueComments); got != 4 {
-		t.Fatalf("fenced/quoted recovery marker must be ignored: got %d, want 4", got)
+		t.Fatalf("fenced/quoted unblock marker must be ignored: got %d, want 4", got)
 	}
 
-	// 3. Real recovery anchor at 11:00:00Z resets earlier rounds -> only 11:30 and 12:00 count (2).
+	// 3. Real unblock anchor at 11:00:00Z resets earlier rounds -> only 11:30 and 12:00 count (2).
 	recoveryComments := []github.ReviewRecord{
 		{
-			Body:      github.FormatRecoveryMarker(github.LabelStatusImplement, time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)),
+			Body:      github.FormatUnblockMarker(github.LabelTaskImplement, time.Date(2026, 12, 8, 11, 0, 0, 0, time.UTC)),
 			CreatedAt: "2026-12-08T11:00:00Z",
 		},
 	}
@@ -379,9 +379,9 @@ func TestCountReworkRoundsSinceRecovery(t *testing.T) {
 		t.Fatalf("CountReworkRoundsSinceRecovery(after 11:00) = %d, want 2", got)
 	}
 
-	// 4. Multiple recovery anchors: strictly after the LATEST anchor (11:30:00Z -> 11:30 excluded, only 12:00 counts).
+	// 4. Multiple unblock anchors: strictly after the LATEST anchor (11:30:00Z -> 11:30 excluded, only 12:00 counts).
 	recoveryComments = append(recoveryComments, github.ReviewRecord{
-		Body:      github.FormatRecoveryMarker(github.LabelStatusDesign, time.Date(2026, 12, 8, 11, 30, 0, 0, time.UTC)),
+		Body:      github.FormatUnblockMarker(github.LabelTaskDesign, time.Date(2026, 12, 8, 11, 30, 0, 0, time.UTC)),
 		CreatedAt: "2026-12-08T11:30:00Z",
 	})
 	if got := github.CountReworkRoundsSinceRecovery(reviews, prComments, recoveryComments); got != 1 {
@@ -464,178 +464,6 @@ func TestCheckPRScope(t *testing.T) {
 	}
 }
 
-func TestCheckFactConsistency(t *testing.T) {
-	validIssueBody := "```yaml\nscope:\n  - source/github/gate.go\ninvariants:\n  - stateless\nnon_goals:\n  - no ui\nacceptance:\n  - make test passes\n```\n\n## 1. Goal\nTest.\n"
-	validPRBody := "```yaml\nissue: \"#133\"\ndeviations: none\nevidence:\n  - \"make test passed\"\n```\n"
-	otherPRBody := "```yaml\nissue: \"#999\"\ndeviations: none\nevidence:\n  - \"unrelated\"\n```\n"
-	invalidPRBody := "```yaml\nissue: \"#133\"\n```\n"
-
-	makeIssue := func(state, body string, labels []string, comments []github.ReviewRecord) github.IssueSummary {
-		var raw []struct {
-			Name string `json:"name"`
-		}
-		_ = raw
-		iss := github.IssueSummary{
-			Number:   133,
-			State:    state,
-			Body:     body,
-			Comments: comments,
-		}
-		// Populate labels via JSON unmarshal to stay decoupled from unexported label struct.
-		var sb strings.Builder
-		sb.WriteString(`{"labels":[`)
-		for i, l := range labels {
-			if i > 0 {
-				sb.WriteByte(',')
-			}
-			sb.WriteString(`{"name":"` + l + `"}`)
-		}
-		sb.WriteString(`]}`)
-		var tmp github.IssueSummary
-		if err := json.Unmarshal([]byte(sb.String()), &tmp); err != nil {
-			t.Fatal(err)
-		}
-		iss.Labels = tmp.Labels
-		return iss
-	}
-
-	// 1. Valid status::design (raw issue without YAML contract yet) -> OK.
-	designRes := github.CheckFactConsistency(
-		makeIssue("OPEN", "Raw design draft without YAML yet", []string{github.LabelStatusDesign}, nil),
-		nil,
-		shared.DefaultIssueRequiredKeys,
-		3,
-	)
-	if !designRes.OK || designRes.Status != github.LabelStatusDesign {
-		t.Fatalf("expected valid design issue, got %+v", designRes)
-	}
-
-	// 2. Valid status::verify with 1 open non-Draft PR (and unrelated PR #999 ignored) -> OK.
-	verifyOK := github.CheckFactConsistency(
-		makeIssue("OPEN", validIssueBody, []string{github.LabelStatusVerify, github.LabelClaimVerify}, nil),
-		[]github.PRSummary{
-			{Number: 201, State: "OPEN", IsDraft: false, Body: validPRBody},
-			{Number: 202, State: "OPEN", IsDraft: true, Body: otherPRBody},
-		},
-		shared.DefaultIssueRequiredKeys,
-		3,
-	)
-	if !verifyOK.OK || verifyOK.OpenPRCount != 1 || verifyOK.EscalateToHuman {
-		t.Fatalf("expected valid status::verify, got %+v", verifyOK)
-	}
-
-	// 3. status::verify with Draft PR -> rejected.
-	verifyDraft := github.CheckFactConsistency(
-		makeIssue("OPEN", validIssueBody, []string{github.LabelStatusVerify}, nil),
-		[]github.PRSummary{
-			{Number: 201, State: "OPEN", IsDraft: true, Body: validPRBody},
-		},
-		shared.DefaultIssueRequiredKeys,
-		3,
-	)
-	if verifyDraft.OK || !strings.Contains(verifyDraft.Reason, "Draft") {
-		t.Fatalf("expected Draft PR rejection for status::verify, got %+v", verifyDraft)
-	}
-
-	// 4. status::verify with 0 open PRs -> rejected.
-	verifyNoPR := github.CheckFactConsistency(
-		makeIssue("OPEN", validIssueBody, []string{github.LabelStatusVerify}, nil),
-		nil,
-		shared.DefaultIssueRequiredKeys,
-		3,
-	)
-	if verifyNoPR.OK || !strings.Contains(verifyNoPR.Reason, "found 0") {
-		t.Fatalf("expected 0-PR rejection for status::verify, got %+v", verifyNoPR)
-	}
-
-	// 5. OpenPRCount > 1 -> rejected & EscalateToHuman=true.
-	multiPR := github.CheckFactConsistency(
-		makeIssue("OPEN", validIssueBody, []string{github.LabelStatusImplement}, nil),
-		[]github.PRSummary{
-			{Number: 201, State: "OPEN", Body: validPRBody},
-			{Number: 202, State: "OPEN", Body: validPRBody},
-		},
-		shared.DefaultIssueRequiredKeys,
-		3,
-	)
-	if multiPR.OK || multiPR.OpenPRCount != 2 || !multiPR.EscalateToHuman {
-		t.Fatalf("expected OpenPRCount>1 escalation, got %+v", multiPR)
-	}
-
-	// 6. Invalid PR YAML contract on linked open PR -> rejected.
-	badPRContract := github.CheckFactConsistency(
-		makeIssue("OPEN", validIssueBody, []string{github.LabelStatusImplement}, nil),
-		[]github.PRSummary{
-			{Number: 201, State: "OPEN", Body: invalidPRBody},
-		},
-		shared.DefaultIssueRequiredKeys,
-		3,
-	)
-	if badPRContract.OK || !strings.Contains(badPRContract.Reason, "PR #201 contract invalid") {
-		t.Fatalf("expected invalid PR contract failure, got %+v", badPRContract)
-	}
-
-	// 7. status::done requires CLOSED Issue and 0 open PRs (MERGED PR is allowed).
-	doneOK := github.CheckFactConsistency(
-		makeIssue("CLOSED", validIssueBody, []string{github.LabelStatusDone}, nil),
-		[]github.PRSummary{
-			{Number: 201, State: "MERGED", Body: validPRBody},
-		},
-		shared.DefaultIssueRequiredKeys,
-		3,
-	)
-	if !doneOK.OK || doneOK.OpenPRCount != 0 {
-		t.Fatalf("expected valid status::done, got %+v", doneOK)
-	}
-	doneOpenIssue := github.CheckFactConsistency(
-		makeIssue("OPEN", validIssueBody, []string{github.LabelStatusDone}, nil),
-		[]github.PRSummary{
-			{Number: 201, State: "OPEN", Body: validPRBody},
-		},
-		shared.DefaultIssueRequiredKeys,
-		3,
-	)
-	if doneOpenIssue.OK || !strings.Contains(doneOpenIssue.Reason, "CLOSED Issue") || !strings.Contains(doneOpenIssue.Reason, "0 open PRs") {
-		t.Fatalf("expected status::done violation for OPEN issue + open PR, got %+v", doneOpenIssue)
-	}
-
-	// 8. Rework limit breach (>= reworkLimit) triggers EscalateToHuman, and recovery anchor resets it.
-	reworkReviews := []github.ReviewRecord{
-		{State: "CHANGES_REQUESTED", SubmittedAt: "2026-12-08T10:00:00Z"},
-		{State: "CHANGES_REQUESTED", SubmittedAt: "2026-12-08T10:15:00Z"},
-		{State: "CHANGES_REQUESTED", SubmittedAt: "2026-12-08T10:30:00Z"},
-	}
-	reworkBreach := github.CheckFactConsistency(
-		makeIssue("OPEN", validIssueBody, []string{github.LabelStatusImplement}, nil),
-		[]github.PRSummary{
-			{Number: 201, State: "OPEN", Body: validPRBody, Reviews: reworkReviews},
-		},
-		shared.DefaultIssueRequiredKeys,
-		3,
-	)
-	if reworkBreach.OK || !reworkBreach.EscalateToHuman || !reworkBreach.ReworkLimitExceeded || reworkBreach.ReworkRounds != 3 {
-		t.Fatalf("expected rework limit breach escalation, got %+v", reworkBreach)
-	}
-
-	// After human recovery anchor at 10:20:00Z, only 10:30:00Z counts (1 < 3) -> OK!
-	afterRecovery := github.CheckFactConsistency(
-		makeIssue("OPEN", validIssueBody, []string{github.LabelStatusImplement}, []github.ReviewRecord{
-			{
-				Body:      github.FormatRecoveryMarker(github.LabelStatusImplement, time.Date(2026, 12, 8, 10, 20, 0, 0, time.UTC)),
-				CreatedAt: "2026-12-08T10:20:00Z",
-			},
-		}),
-		[]github.PRSummary{
-			{Number: 201, State: "OPEN", Body: validPRBody, Reviews: reworkReviews},
-		},
-		shared.DefaultIssueRequiredKeys,
-		3,
-	)
-	if !afterRecovery.OK || afterRecovery.EscalateToHuman || afterRecovery.ReworkRounds != 1 {
-		t.Fatalf("expected recovery anchor to reset rework rounds to 1, got %+v", afterRecovery)
-	}
-}
-
 func TestCountReworkRoundsSinceRecovery_UnblockAnchor(t *testing.T) {
 	reviews := []github.ReviewRecord{
 		{State: "CHANGES_REQUESTED", SubmittedAt: "2026-12-08T10:00:00Z"},
@@ -676,10 +504,10 @@ func TestCountReworkRoundsSinceRecovery_UnblockAnchor(t *testing.T) {
 		t.Fatalf("CountReworkRoundsSinceRecovery(unblock 11:00) = %d, want 2", got)
 	}
 
-	// 3. Mixed legacy andon:recovery (10:10) + newer andon:unblock (11:30) uses latest anchor -> only 12:00 counts (1).
+	// 3. Mixed historical recovery marker (10:10) + newer andon:unblock (11:30) uses latest anchor -> only 12:00 counts (1).
 	mixedComments := []github.ReviewRecord{
 		{
-			Body:      github.FormatRecoveryMarker(github.LabelStatusImplement, time.Date(2026, 12, 8, 10, 10, 0, 0, time.UTC)),
+			Body:      "<!-- andon:recovery target=status::implement ts=2026-12-08T10:10:00Z -->",
 			CreatedAt: "2026-12-08T10:10:00Z",
 		},
 		{
@@ -743,7 +571,7 @@ func TestCheckTaskFactConsistency(t *testing.T) {
 		{"missing_task", []string{github.LabelStatusTodo}, "missing task::*"},
 		{"dup_task", []string{github.LabelTaskDesign, github.LabelTaskImplement, github.LabelStatusTodo}, "conflicting task::*"},
 		{"dup_status", []string{github.LabelTaskImplement, github.LabelStatusTodo, github.LabelStatusBlock}, "conflicting status::*"},
-		{"invalid_legacy_status", []string{github.LabelTaskImplement, github.LabelStatusHuman}, "invalid task/status label"},
+		{"invalid_legacy_status", []string{github.LabelTaskImplement, "status::human"}, "invalid task/status label"},
 	} {
 		t.Run("malformed_"+tc.name, func(t *testing.T) {
 			res := github.CheckTaskFactConsistency(

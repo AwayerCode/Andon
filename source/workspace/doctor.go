@@ -14,6 +14,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/AwayerCode/Andon/source/design"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -184,7 +185,10 @@ func Diagnose(ctx context.Context, deps DoctorDeps) *DoctorReport {
 	// 5. skills integrity, drift detection, and legacy global skills warning
 	report.Add(checkSkills(deps, repoRoot))
 
-	// 6. optional warning for stray repo-internal or locked worktrees (zero extra item when clean)
+	// 6. optional root design.yaml structure consistency check
+	report.Add(checkDesign(repoRoot))
+
+	// 7. optional warning for stray repo-internal or locked worktrees (zero extra item when clean)
 	if wtWarn := checkStrayWorktrees(ctx, repoRoot); wtWarn != nil {
 		report.Add(*wtWarn)
 	}
@@ -275,15 +279,11 @@ func checkConfig(repoRoot string) CheckItem {
 	if minVer == "" {
 		minVer = "unset"
 	}
-	claimTimeout := strings.TrimSpace(cfg.ClaimTimeout)
-	if claimTimeout == "" {
-		claimTimeout = defaultClaimTimeoutStr
-	}
 
 	return CheckItem{
 		Name:    "config",
 		Status:  CheckOK,
-		Message: fmt.Sprintf("andon.yaml is valid (targetBranch=%s, reworkLimit=%d, claimTimeout=%s, minVersion=%s)", cfg.PR.TargetBranch, cfg.EffectiveReworkLimit(), claimTimeout, minVer),
+		Message: fmt.Sprintf("andon.yaml is valid (targetBranch=%s, reworkLimit=%d, minVersion=%s)", cfg.PR.TargetBranch, cfg.EffectiveReworkLimit(), minVer),
 	}
 }
 
@@ -706,6 +706,62 @@ func checkSkills(deps DoctorDeps, repoRoot string) CheckItem {
 		Status:  status,
 		Message: strings.Join(messages, "; "),
 		Hint:    strings.Join(hints, "; "),
+	}
+}
+
+func checkDesign(repoRoot string) CheckItem {
+	if repoRoot == "" {
+		return CheckItem{
+			Name:    "design",
+			Status:  CheckSkip,
+			Message: "Not inside a Git repository; skipping design.yaml check",
+		}
+	}
+
+	designPath := filepath.Join(repoRoot, design.DefaultFileName)
+	if _, err := os.Stat(designPath); errors.Is(err, os.ErrNotExist) {
+		return CheckItem{
+			Name:    "design",
+			Status:  CheckSkip,
+			Message: "design.yaml not present; skipping architecture structure check",
+		}
+	}
+
+	report := design.CheckStructure(repoRoot, "")
+	if report.OK {
+		layers, mods := 0, 0
+		if report.Architecture != nil {
+			layers = len(report.Architecture.Layers)
+			mods = len(report.Architecture.Modules)
+		}
+		return CheckItem{
+			Name:    "design",
+			Status:  CheckOK,
+			Message: fmt.Sprintf("design.yaml structure is valid (%d layers, %d modules)", layers, mods),
+		}
+	}
+
+	summaries := make([]string, 0, len(report.Violations))
+	for _, v := range report.Violations {
+		if msg := strings.TrimSpace(v.Message); msg != "" {
+			summaries = append(summaries, msg)
+		}
+		if len(summaries) >= 3 {
+			break
+		}
+	}
+	detail := strings.Join(summaries, "; ")
+	if len(report.Violations) > len(summaries) {
+		detail += fmt.Sprintf(" (+%d more)", len(report.Violations)-len(summaries))
+	}
+	if detail == "" {
+		detail = "structure check reported violations"
+	}
+	return CheckItem{
+		Name:    "design",
+		Status:  CheckWarn,
+		Message: fmt.Sprintf("design.yaml has %d structure violation(s): %s", len(report.Violations), detail),
+		Hint:    "Run `andon design check` for full details and align design.yaml with repository directories",
 	}
 }
 

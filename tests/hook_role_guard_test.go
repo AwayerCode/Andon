@@ -147,7 +147,7 @@ func TestHookRoleGuard_RoleMatrix(t *testing.T) {
 		{"allow andon loop --dry-run", "run_command", "andon loop design --dry-run", "", "allow"},
 		{"allow andon loop --help", "run_command", "andon loop design --help", "", "allow"},
 		{"deny andon loop", "run_command", "andon loop implement --once", "", "deny"},
-		{"deny andon loop --claim-timeout --dry-run spoof", "run_command", "andon loop implement --claim-timeout --dry-run", "", "deny"},
+		{"deny andon loop --interval --dry-run spoof", "run_command", "andon loop implement --interval --dry-run", "", "deny"},
 		{"deny andon issue unblock", "run_command", "andon issue unblock 67", "", "deny"},
 		{"deny andon issue recover", "run_command", "andon issue recover 67 --to status::implement", "", "deny"},
 		{"deny andon pr create", "run_command", "andon pr create --title x --body-file /tmp/p.md", "", "deny"},
@@ -342,8 +342,7 @@ func TestHookRoleGuard_ReadonlyWriteContainmentAndDesignEscalation(t *testing.T)
 		})
 	}
 
-	// 2. RoleDesign escalation to status::block (plus transitional status::human compatibility)
-	// bound to ANDON_ISSUE=67 vs forbidden task::*/status::*/claim::*/stage::* label tampering.
+	// 2. RoleDesign escalation to status::block bound to ANDON_ISSUE=67 vs forbidden task::*/status::*/claim::*/stage::* label tampering.
 	t.Run("design_status_escalation_bound_issue", func(t *testing.T) {
 		t.Setenv(hook.EnvAndonRole, "design")
 		t.Setenv(hook.EnvAndonIssue, "67")
@@ -363,18 +362,9 @@ func TestHookRoleGuard_ReadonlyWriteContainmentAndDesignEscalation(t *testing.T)
 			{"allow add status::block removing status::todo", "gh issue edit 67 --add-label status::block --remove-label status::todo", "allow"},
 			{"allow add status::block removing status::in-progress and status::todo", "gh issue edit 67 --add-label status::block --remove-label status::in-progress,status::todo", "allow"},
 			{"allow add status::block with ordinary label", "gh issue edit 67 --add-label status::block,P1 --remove-label status::in-progress", "allow"},
-			// Transitional compatibility until #154: allowed escalations to legacy status::human on bound issue #67
-			{"allow add status::human", "gh issue edit 67 --add-label status::human", "allow"},
-			{"allow add status::human with hash ref", "gh issue edit #67 --add-label status::human", "allow"},
-			{"allow add status::human with URL ref", "gh issue edit https://github.com/AwayerCode/Andon/issues/67 --add-label status::human", "allow"},
-			{"allow flag before issue ref", "gh issue edit --add-label=status::human 67", "allow"},
-			{"allow case-insensitive STATUS::HUMAN", "gh issue edit 67 --add-label STATUS::HUMAN --remove-label Status::Design", "allow"},
-			{"allow add status::human removing status::design", "gh issue edit 67 --add-label status::human --remove-label status::design", "allow"},
-			{"allow add status::human removing status::design and claim::design", "gh issue edit 67 --add-label status::human --remove-label status::design,claim::design", "allow"},
-			{"allow add status::human removing claim::design", "gh issue edit 67 --add-label status::human --remove-label claim::design", "allow"},
 			{"allow non-pipeline label", "gh issue edit 67 --add-label P1", "allow"},
 			{"allow gh issue comment", "gh issue comment 67 --body 'ambiguous requirement'", "allow"},
-			// Denied unauthorized task::* / status::* / claim::* / stage::* transitions
+			// Denied unauthorized task::* / status::* / claim::* / stage::* transitions (including retired status::human)
 			{"deny add task::design", "gh issue edit 67 --add-label task::design", "deny"},
 			{"deny add task::implement", "gh issue edit 67 --add-label task::implement", "deny"},
 			{"deny add task::verify", "gh issue edit 67 --add-label task::verify", "deny"},
@@ -384,6 +374,8 @@ func TestHookRoleGuard_ReadonlyWriteContainmentAndDesignEscalation(t *testing.T)
 			{"deny add status::todo", "gh issue edit 67 --add-label status::todo", "deny"},
 			{"deny add status::in-progress", "gh issue edit 67 --add-label status::in-progress", "deny"},
 			{"deny add status::done", "gh issue edit 67 --add-label status::done", "deny"},
+			{"deny add retired status::human", "gh issue edit 67 --add-label status::human", "deny"},
+			{"deny add retired status::human removing status::design", "gh issue edit 67 --add-label status::human --remove-label status::design", "deny"},
 			{"deny add status::implement", "gh issue edit 67 --add-label status::implement", "deny"},
 			{"deny add status::verify", "gh issue edit 67 --add-label=status::verify", "deny"},
 			{"deny add status::design", "gh issue edit 67 --add-label status::design", "deny"},
@@ -397,27 +389,16 @@ func TestHookRoleGuard_ReadonlyWriteContainmentAndDesignEscalation(t *testing.T)
 			{"deny remove status::design while adding status::block", "gh issue edit 67 --add-label status::block --remove-label status::design", "deny"},
 			{"deny remove claim::design while adding status::block", "gh issue edit 67 --add-label status::block --remove-label claim::design", "deny"},
 			{"deny comma list sneaking status::done with status::block", "gh issue edit 67 --add-label status::block,status::done", "deny"},
-			{"deny remove status::design without adding status::human", "gh issue edit 67 --remove-label status::design", "deny"},
-			{"deny remove claim::design without adding status::human", "gh issue edit 67 --remove-label claim::design", "deny"},
+			{"deny remove status::design", "gh issue edit 67 --remove-label status::design", "deny"},
+			{"deny remove claim::design", "gh issue edit 67 --remove-label claim::design", "deny"},
 			{"deny remove status::human", "gh issue edit 67 --remove-label status::human", "deny"},
-			{"deny add and remove status::human", "gh issue edit 67 --add-label status::human --remove-label status::human", "deny"},
-			{"deny remove status::in-progress while adding status::human", "gh issue edit 67 --add-label status::human --remove-label status::in-progress", "deny"},
-			{"deny remove status::implement while adding status::human", "gh issue edit 67 --add-label status::human --remove-label status::implement", "deny"},
-			{"deny remove claim::implement while adding status::human", "gh issue edit 67 --add-label status::human --remove-label claim::implement", "deny"},
-			{"deny comma list sneaking status::implement", "gh issue edit 67 --add-label status::human,status::implement", "deny"},
-			{"deny comma list sneaking claim::design", "gh issue edit 67 --add-label status::human,claim::design", "deny"},
 			{"deny legacy stage::design::error", "gh issue edit 67 --add-label stage::design::error", "deny"},
 			{"deny legacy stage::implement::pending", "gh issue edit 67 --add-label stage::implement::pending", "deny"},
 			{"deny legacy remove stage::design::pending with status::block", "gh issue edit 67 --add-label status::block --remove-label stage::design::pending", "deny"},
-			{"deny legacy remove stage::design::pending with status::human", "gh issue edit 67 --add-label status::human --remove-label stage::design::pending", "deny"},
 			{"deny unbound issue #99 for status::block", "gh issue edit 99 --add-label status::block", "deny"},
 			{"deny multiple target issues for status::block", "gh issue edit 67 99 --add-label status::block", "deny"},
 			{"deny body edit alongside status::block", "gh issue edit 67 --add-label status::block --body 'bypass'", "deny"},
 			{"deny compound status::block then git commit", "gh issue edit 67 --add-label status::block && git commit -m x", "deny"},
-			{"deny unbound issue #99 for status::human", "gh issue edit 99 --add-label status::human", "deny"},
-			{"deny multiple target issues for status::human", "gh issue edit 67 99 --add-label status::human", "deny"},
-			{"deny body edit alongside status::human", "gh issue edit 67 --add-label status::human --body 'bypass'", "deny"},
-			{"deny compound status::human then git commit", "gh issue edit 67 --add-label status::human && git commit -m x", "deny"},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -429,15 +410,15 @@ func TestHookRoleGuard_ReadonlyWriteContainmentAndDesignEscalation(t *testing.T)
 		}
 	})
 
-	// 3. RoleDesign without ANDON_ISSUE still allows status::block (and transitional status::human) escalation and blocks illegal labels.
+	// 3. RoleDesign without ANDON_ISSUE allows status::block escalation and blocks retired status::human and illegal labels.
 	t.Run("design_status_escalation_unbound", func(t *testing.T) {
 		t.Setenv(hook.EnvAndonRole, "design")
 		t.Setenv(hook.EnvAndonIssue, "")
 		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 99 --add-label status::block --remove-label status::in-progress", repoRoot), hook.DefaultExemptLabels); d.Decision != "allow" {
 			t.Fatalf("expected unbound design status::block escalation allow, got %+v", d)
 		}
-		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 99 --add-label status::human --remove-label status::design", repoRoot), hook.DefaultExemptLabels); d.Decision != "allow" {
-			t.Fatalf("expected unbound design status::human escalation allow, got %+v", d)
+		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 99 --add-label status::human --remove-label status::design", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("expected unbound design retired status::human deny, got %+v", d)
 		}
 		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 99 --add-label task::implement", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
 			t.Fatalf("expected unbound design task::implement deny, got %+v", d)
@@ -604,11 +585,11 @@ func TestHookEvaluate_SelfReviewEnvWrappersReadonlyGitAndWireFormats(t *testing.
 				want:     "allow",
 			},
 			{
-				name:     "design allow transitional status::human on bound issue",
+				name:     "design deny retired status::human on bound issue",
 				envRole:  "design",
 				envIssue: "67",
 				raw:      `{"cwd":` + jsonQuote(repoRoot) + `,"toolCall":{"name":"run_command","args":{"CommandLine":"gh issue edit 67 --add-label status::human --remove-label status::design"}}}`,
-				want:     "allow",
+				want:     "deny",
 			},
 			{
 				name:    "design deny write_file inside repo",

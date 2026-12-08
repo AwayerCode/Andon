@@ -58,7 +58,7 @@ func noopWorktreePruner(_ context.Context, _ string, _ []github.IssueSummary, _ 
 	return nil, nil
 }
 
-func TestConfig_LoopsReworkLimitAndClaimTimeout(t *testing.T) {
+func TestConfig_LoopsAndReworkLimit(t *testing.T) {
 	tmp := t.TempDir()
 	writeCfg := func(name, content string) (*shared.Config, error) {
 		p := filepath.Join(tmp, name)
@@ -72,7 +72,6 @@ func TestConfig_LoopsReworkLimitAndClaimTimeout(t *testing.T) {
   dev: dev
   prod: main
 reworkLimit: 4
-claimTimeout: 45m
 loops:
   default:
     agent: agy
@@ -1558,7 +1557,7 @@ func TestCLI_LoopRemovesClaimTimeoutAndEmitsTargetTask(t *testing.T) {
 		t.Fatalf("expected --claim-timeout to be removed, got err=%v", err)
 	}
 
-	// --dry-run JSON must emit targetTask (task::implement) AND transitional targetStatus (status::implement).
+	// --dry-run JSON must emit targetTask (task::implement) without removed targetStatus.
 	repoRoot, _ := setupTestRepo(t)
 	t.Chdir(repoRoot)
 	mock := &mockLoopGitHub{
@@ -1587,8 +1586,11 @@ func TestCLI_LoopRemovesClaimTimeoutAndEmitsTargetTask(t *testing.T) {
 	if err := json.Unmarshal(outBuf.Bytes(), &payload); err != nil {
 		t.Fatalf("failed to decode dry-run JSON: %v\n%s", err, outBuf.String())
 	}
-	if payload["targetTask"] != github.LabelTaskImplement || payload["targetStatus"] != github.LabelStatusImplement {
-		t.Fatalf("expected targetTask=%s and transitional targetStatus=%s, got %+v", github.LabelTaskImplement, github.LabelStatusImplement, payload)
+	if payload["targetTask"] != github.LabelTaskImplement {
+		t.Fatalf("expected targetTask=%s, got %+v", github.LabelTaskImplement, payload)
+	}
+	if _, hasLegacy := payload["targetStatus"]; hasLegacy {
+		t.Fatalf("dry-run JSON must not emit removed targetStatus field: %+v", payload)
 	}
 	cands, _ := payload["candidates"].([]any)
 	if len(cands) != 1 || int(cands[0].(float64)) != 99 {

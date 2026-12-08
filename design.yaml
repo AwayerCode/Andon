@@ -48,6 +48,7 @@ modules:
     summary: Bubble Tea terminal interface consuming GitHub snapshots and architecture reports without importing loop or hook.
     depends_on:
       - github
+      - design
       - shared
     key_files:
       - source/ui/tui/model.go
@@ -94,6 +95,7 @@ modules:
     layer: core
     summary: Repository onboarding, setup, cleanup, diagnostics, self-update, skill installation, and CoW worktrees.
     depends_on:
+      - design
       - shared
     key_files:
       - source/workspace/onboard.go

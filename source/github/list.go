@@ -25,11 +25,6 @@ func (i IssueSummary) LabelNames() []string {
 	return extractLabelNames(i.Labels)
 }
 
-// DataLabels parses canonical status::* and claim::* labels attached to the issue.
-func (i IssueSummary) DataLabels() DataLabelState {
-	return ParseDataLabels(i.LabelNames())
-}
-
 // TaskStatusLabels parses canonical orthogonal task::* and status::* labels attached to the issue.
 func (i IssueSummary) TaskStatusLabels() TaskStatusState {
 	return ParseTaskStatusLabels(i.LabelNames())

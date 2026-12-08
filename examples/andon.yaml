@@ -7,8 +7,7 @@ branches:
   dev: dev           # Development branch (default PR target branch)
   prod: main         # Production/release branch (protected from branch deletion)
 
-reworkLimit: 3       # Online REQUEST_CHANGES limit before escalating to status::human
-claimTimeout: 30m    # Stale claim::<role> reclaim threshold
+reworkLimit: 3       # Online REQUEST_CHANGES limit before blocking at status::block
 
 loops:
   default:
@@ -21,16 +20,19 @@ loops:
     agent: agy
     model: gemini-4-neon-high
     effort: high
+    count: 1         # Initial agents in `andon auto` (0 disables automatic startup)
     # timeout: 10m
   implement:
     agent: agy
     model: gemini-4-neon-high
     effort: high
+    count: 1
     # timeout: 25m
   verify:
     agent: agy
     model: gemini-4-neon-high
     effort: high
+    count: 1
     # timeout: 10m
 
 # Optional: relative dependency directories to CoW-clone via `andon worktree setup`

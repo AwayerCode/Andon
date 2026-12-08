@@ -136,7 +136,6 @@ var (
 		"--agent":           true,
 		"--parallel":        true,
 		"--interval":        true,
-		"--claim-timeout":   true,
 		"--max-rounds":      true,
 		"--stage-timeout":   true,
 		"--idle-timeout":    true,
@@ -169,7 +168,6 @@ var (
 		"--agent":         true,
 		"--parallel":      true,
 		"--interval":      true,
-		"--claim-timeout": true,
 		"--max-rounds":    true,
 		"--stage-timeout": true,
 		"--idle-timeout":  true,
@@ -296,7 +294,7 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			}
 			if sub1 == "issue" && (sub2 == "unblock" || sub2 == "recover") {
 				if role != RoleOperator {
-					return Deny("Role (" + string(role) + ") is forbidden from calling `andon issue " + sub2 + "`; recovery from `status::block` / `status::human` is reserved for operator.")
+					return Deny("Role (" + string(role) + ") is forbidden from calling `andon issue " + sub2 + "`; recovery from `status::block` is reserved for operator.")
 				}
 				continue
 			}
@@ -884,8 +882,6 @@ func checkPipelineLabelEdit(edit ghIssueEditInfo, role Role, boundIssue int) str
 
 	// RoleDesign may only escalate its bound Issue to `status::block` (optionally removing
 	// `status::in-progress` and/or `status::todo` without altering `task::*`).
-	// Transitional compatibility until #154: also retain legacy `status::human` escalation
-	// (optionally removing `status::design` and/or `claim::design`).
 	for _, l := range edit.addedLabels {
 		if isTaskLabel(l) {
 			return "Design role is forbidden from mutating `task::*` labels via raw `gh issue edit`; use `andon issue update <issue#>` or escalate to `status::block`."
@@ -904,66 +900,47 @@ func checkPipelineLabelEdit(edit ghIssueEditInfo, role Role, boundIssue int) str
 		if isStageLabel(l) {
 			return "Design role is forbidden from mutating legacy `stage::*` labels via raw `gh issue edit`."
 		}
+		if isClaimLabel(l) {
+			return "Design role is forbidden from mutating legacy `claim::*` labels via raw `gh issue edit`."
+		}
 	}
 
 	addsBlock := false
-	addsHuman := false
 	for _, l := range edit.addedLabels {
 		if !isStatusLabel(l) {
 			continue
 		}
 		norm := strings.ToLower(strings.TrimSpace(l))
-		switch norm {
-		case "status::block":
+		if norm == "status::block" {
 			addsBlock = true
-		case "status::human":
-			// Transitional compatibility until #154 removes status::human.
-			addsHuman = true
-		default:
+		} else {
 			return "Design role may only add `status::block` via `gh issue edit`; unauthorized `status::*` transition `" + strings.TrimSpace(l) + "` is forbidden."
 		}
 	}
-	if addsBlock && addsHuman {
-		return "Design role cannot simultaneously add `status::block` and legacy `status::human` via `gh issue edit`."
-	}
-	if !addsBlock && !addsHuman {
+	if !addsBlock {
 		return "Design role may only remove `status::in-progress` or `status::todo` when simultaneously adding `status::block`."
 	}
 
 	for _, l := range edit.removedLabels {
-		if !isStatusLabel(l) && !isClaimLabel(l) {
+		if !isStatusLabel(l) {
 			continue
 		}
 		norm := strings.ToLower(strings.TrimSpace(l))
-		if addsBlock {
-			if norm == "status::block" {
-				return "Design role is forbidden from removing `status::block` via `gh issue edit`."
-			}
-			if norm != "status::in-progress" && norm != "status::todo" {
-				return "Design role may only remove `status::in-progress` or `status::todo` when simultaneously escalating to `status::block`."
-			}
-			continue
+		if norm == "status::block" {
+			return "Design role is forbidden from removing `status::block` via `gh issue edit`."
 		}
-		// Transitional legacy `status::human` escalation branch until #154.
-		if norm == "status::human" {
-			return "Design role is forbidden from removing `status::human` via `gh issue edit`."
-		}
-		if norm != "status::design" && norm != "claim::design" {
-			return "Design role may only remove `status::design` or `claim::design` when simultaneously escalating to `status::human`."
+		if norm != "status::in-progress" && norm != "status::todo" {
+			return "Design role may only remove `status::in-progress` or `status::todo` when simultaneously escalating to `status::block`."
 		}
 	}
 
 	if boundIssue > 0 {
-		targetLabel := "`status::block`"
-		if addsHuman {
-			targetLabel = "`status::human`"
-		}
 		if len(edit.targets) != 1 {
-			return "Design role may only escalate its single bound Issue #" + strconv.Itoa(boundIssue) + " to " + targetLabel + "."
+			return "Design role may only escalate its single bound Issue #" + strconv.Itoa(boundIssue) + " to `status::block`."
 		}
 		targetNum, ok := parseIssueRefNumber(edit.targets[0])
 		if !ok || targetNum != boundIssue {
-			return "Design role may only escalate its bound Issue #" + strconv.Itoa(boundIssue) + " to " + targetLabel + "."
+			return "Design role may only escalate its bound Issue #" + strconv.Itoa(boundIssue) + " to `status::block`."
 		}
 	}
 	return ""

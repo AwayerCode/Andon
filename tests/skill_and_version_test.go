@@ -481,27 +481,35 @@ func TestSkillEmbedded_LoopDataAlignmentAndZeroLegacyDrift(t *testing.T) {
 		"board-free",
 		"andon.yaml.board",
 		"pipe" + "line",
-		"sta" + "ge",
 		"stage" + "::",
-		"task" + "::",
 		"coordi" + "nator",
 		"andon " + "task",
-		"andon " + "auto",
+		"status" + "::human",
+		"status" + "::design",
+		"status" + "::implement",
+		"status" + "::verify",
+		"claim" + "::",
+		"claim" + "timeout",
+		"andon issue " + "recover",
 	}
 
 	requiredTokensByRole := map[string][]string{
 		"design": {
-			"Design Loop",
-			"status::design",
-			"status::implement",
-			"status::verify",
+			"task::design",
+			"task::implement",
+			"task::verify",
+			"status::todo",
+			"status::in-progress",
+			"status::block",
 			"status::done",
-			"status::human",
-			"claim::design",
+			"andon auto",
+			"andon board",
+			"andon design check",
+			"design.yaml",
 			"andon issue create",
 			"andon issue update",
 			"--keep-design",
-			"andon issue recover",
+			"andon issue unblock",
 			"scope",
 			"invariants",
 			"non_goals",
@@ -511,30 +519,37 @@ func TestSkillEmbedded_LoopDataAlignmentAndZeroLegacyDrift(t *testing.T) {
 			"prerequisite",
 		},
 		"implement": {
-			"Implement Loop",
-			"status::implement",
-			"status::verify",
-			"status::human",
-			"claim::implement",
+			"task::implement",
+			"task::verify",
+			"status::todo",
+			"status::in-progress",
+			"status::block",
+			"andon auto",
+			"andon design check",
+			"design.yaml",
 			"andon pr create",
-			"andon issue recover",
+			"andon issue unblock",
 			"scope",
 			"invariants",
 			"non_goals",
 			"acceptance",
 		},
 		"verify": {
-			"Verify Loop",
-			"status::verify",
-			"status::implement",
+			"task::verify",
+			"task::implement",
+			"status::todo",
+			"status::in-progress",
+			"status::block",
 			"status::done",
-			"status::human",
-			"claim::verify",
+			"andon auto",
+			"andon design check",
+			"design.yaml",
 			"REQUEST_CHANGES",
 			"APPROVE",
 			"gh pr diff",
 			"<sha>..HEAD",
 			"andon pr close",
+			"andon issue unblock",
 			"reworkLimit",
 			"continue-on-error",
 		},
@@ -580,12 +595,12 @@ func TestSkillEmbedded_LoopDataAlignmentAndZeroLegacyDrift(t *testing.T) {
 		}
 		for _, want := range requiredTokensByRole[role] {
 			if !strings.Contains(content, want) {
-				t.Errorf("skills/andon-%s/SKILL.md missing required Loop/Data token %q", role, want)
+				t.Errorf("skills/andon-%s/SKILL.md missing required token %q", role, want)
 			}
 		}
 	}
 
-	// Verify examples/andon.yaml (disk & embedded ExamplesFS) matches loops.{default, design, implement, verify} + reworkLimit + claimTimeout with zero legacy auto/board config.
+	// Verify examples/andon.yaml (disk & embedded ExamplesFS) matches loops.{default, design, implement, verify} + count + reworkLimit with zero legacy claimTimeout/auto/board config.
 	exampleDiskPath := filepath.Join(repoRoot, "examples", "andon.yaml")
 	exampleDiskRaw, err := os.ReadFile(exampleDiskPath)
 	if err != nil {
@@ -607,16 +622,18 @@ func TestSkillEmbedded_LoopDataAlignmentAndZeroLegacyDrift(t *testing.T) {
 		"stagetimeout",
 		"parallel",
 		"pipe" + "line",
-		"sta" + "ge",
 		"projectnumber",
 		"--with-" + "board",
 		"andon" + ":blocked",
+		"claim" + "timeout",
+		"status" + "::human",
+		"claim" + "::",
 	} {
 		if strings.Contains(exampleLower, forbidden) {
 			t.Errorf("examples/andon.yaml contains obsolete legacy token %q", forbidden)
 		}
 	}
-	for _, want := range []string{"reworklimit:", "claimtimeout:", "loops:", "default:", "design:", "implement:", "verify:"} {
+	for _, want := range []string{"reworklimit:", "loops:", "default:", "design:", "implement:", "verify:", "count:"} {
 		if !strings.Contains(exampleLower, want) {
 			t.Errorf("examples/andon.yaml missing required key %q", want)
 		}
@@ -629,30 +646,31 @@ func TestSkillEmbedded_LoopDataAlignmentAndZeroLegacyDrift(t *testing.T) {
 	if cfg.Branches.Dev != "dev" || cfg.Branches.Prod != "main" {
 		t.Fatalf("unexpected branches in examples/andon.yaml: %+v", cfg.Branches)
 	}
-	if cfg.ReworkLimit != 3 || cfg.ClaimTimeout != "30m" {
-		t.Fatalf("unexpected Data rules in examples/andon.yaml: reworkLimit=%d claimTimeout=%q", cfg.ReworkLimit, cfg.ClaimTimeout)
+	if cfg.ReworkLimit != 3 {
+		t.Fatalf("unexpected Data rules in examples/andon.yaml: reworkLimit=%d", cfg.ReworkLimit)
 	}
 	for _, role := range []string{"design", "implement", "verify"} {
 		eff := cfg.EffectiveLoopRole(role)
-		if eff.Agent != "agy" {
-			t.Fatalf("expected EffectiveLoopRole(%q) to resolve agent=agy, got %+v", role, eff)
+		if eff.Agent != "agy" || cfg.EffectiveLoopCount(role) != 1 {
+			t.Fatalf("expected EffectiveLoopRole(%q) agent=agy count=1, got %+v count=%d", role, eff, cfg.EffectiveLoopCount(role))
 		}
 	}
 
-	// Verify README.md and AGENTS.md stay aligned with Loop -> Task(Skill) -> Data with zero legacy drift.
+	// Verify README.md and AGENTS.md stay aligned with orthogonal task::* x status::*, andon auto, and design.yaml with zero legacy drift.
 	docForbidden := []string{
 		"auto." + "stages",
 		"stage" + "timeout",
 		"pipe" + "line",
-		"sta" + "ge",
-		"andon " + "auto",
 		"andon " + "task",
-		"task" + "::",
 		"stage" + "::",
 		"github projects",
 		"5 skills",
 		"5 project skills",
 		"5 stage skills",
+		"status" + "::human",
+		"claim" + "::",
+		"claim" + "timeout",
+		"andon issue " + "recover",
 	}
 	for _, docName := range []string{"README.md", "AGENTS.md"} {
 		docPath := filepath.Join(repoRoot, docName)
@@ -667,9 +685,9 @@ func TestSkillEmbedded_LoopDataAlignmentAndZeroLegacyDrift(t *testing.T) {
 				t.Errorf("%s contains obsolete legacy token %q", docName, forbidden)
 			}
 		}
-		for _, want := range []string{"andon loop", "andon board", "ANDON_ROLE", "status::human", "claim::", "reworkLimit", "claimTimeout"} {
+		for _, want := range []string{"andon auto", "andon loop", "andon board", "andon design check", "andon issue unblock", "ANDON_ROLE", "task::", "status::block", "reworkLimit", "design.yaml"} {
 			if !strings.Contains(docStr, want) {
-				t.Errorf("%s missing expected Loop/Data token %q", docName, want)
+				t.Errorf("%s missing expected token %q", docName, want)
 			}
 		}
 	}
