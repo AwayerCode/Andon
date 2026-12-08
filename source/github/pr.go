@@ -530,3 +530,188 @@ func MergePR(ctx context.Context, opts MergePROptions) error {
 	_, _ = fmt.Fprintf(outW, "[andon-pr] Merged non-task PR #%d (%s -> %s)\n", prData.Number, prData.HeadRefName, prData.BaseRefName)
 	return nil
 }
+
+// FetchPRDetails fetches a single GitHub Pull Request including reviews, comments, and CI check status.
+func FetchPRDetails(ctx context.Context, cfg *shared.Config, prNum int) (PRSummary, error) {
+	if cfg == nil {
+		return PRSummary{}, fmt.Errorf("config cannot be nil")
+	}
+	if prNum <= 0 {
+		return PRSummary{}, fmt.Errorf("PR number must be positive, got %d", prNum)
+	}
+	if target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot); ok {
+		query := `query($owner: String!, $name: String!, $number: Int!) {
+			repository(owner: $owner, name: $name) {
+				pullRequest(number: $number) {
+					number
+					title
+					body
+					url
+					state
+					isDraft
+					isCrossRepository
+					baseRefName
+					headRefName
+					headRefOid
+					reviewDecision
+					mergeable
+					mergeStateStatus
+					labels(first: 100) {
+						nodes {
+							name
+						}
+					}
+					reviews(last: 100) {
+						nodes {
+							state
+							body
+							submittedAt
+							createdAt
+							commit {
+								oid
+							}
+						}
+					}
+					comments(last: 100) {
+						nodes {
+							body
+							createdAt
+						}
+					}
+					statusCheckRollup {
+						contexts(first: 100) {
+							nodes {
+								__typename
+								... on CheckRun {
+									name
+									status
+									conclusion
+								}
+								... on StatusContext {
+									context
+									state
+								}
+							}
+						}
+					}
+				}
+			}
+		}`
+		var data struct {
+			Repository *struct {
+				PullRequest *graphQLPRNode `json:"pullRequest"`
+			} `json:"repository"`
+		}
+		err := target.doGraphQL(ctx, query, map[string]any{
+			"owner":  target.owner,
+			"name":   target.repo,
+			"number": prNum,
+		}, &data, true)
+		if err != nil {
+			return PRSummary{}, err
+		}
+		if data.Repository == nil {
+			return PRSummary{}, fmt.Errorf("GitHub repository %s/%s not found", target.owner, target.repo)
+		}
+		if data.Repository.PullRequest == nil {
+			return PRSummary{}, fmt.Errorf("GitHub pull request #%d not found", prNum)
+		}
+		items := toPRSummaries([]graphQLPRNode{*data.Repository.PullRequest})
+		return items[0], nil
+	}
+	return shared.RunJSON[PRSummary](ctx, cfg.RepoRoot, "gh",
+		"pr", "view", strconv.Itoa(prNum), "--json",
+		"number,title,body,url,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,mergeable,mergeStateStatus,labels,reviews,comments,statusCheckRollup")
+}
+
+// FetchPRChangedFiles returns the list of repository-relative file paths modified by a Pull Request.
+func FetchPRChangedFiles(ctx context.Context, cfg *shared.Config, prNum int) ([]string, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("config cannot be nil")
+	}
+	if prNum <= 0 {
+		return nil, fmt.Errorf("PR number must be positive, got %d", prNum)
+	}
+	if target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot); ok {
+		query := `query($owner: String!, $name: String!, $number: Int!, $after: String) {
+			repository(owner: $owner, name: $name) {
+				pullRequest(number: $number) {
+					files(first: 100, after: $after) {
+						nodes {
+							path
+						}
+						pageInfo {
+							hasNextPage
+							endCursor
+						}
+					}
+				}
+			}
+		}`
+		var (
+			files []string
+			after any
+		)
+		for {
+			var data struct {
+				Repository *struct {
+					PullRequest *struct {
+						Files struct {
+							Nodes []struct {
+								Path string `json:"path"`
+							} `json:"nodes"`
+							PageInfo struct {
+								HasNextPage bool   `json:"hasNextPage"`
+								EndCursor   string `json:"endCursor"`
+							} `json:"pageInfo"`
+						} `json:"files"`
+					} `json:"pullRequest"`
+				} `json:"repository"`
+			}
+			err := target.doGraphQL(ctx, query, map[string]any{
+				"owner":  target.owner,
+				"name":   target.repo,
+				"number": prNum,
+				"after":  after,
+			}, &data, true)
+			if err != nil {
+				return nil, err
+			}
+			if data.Repository == nil {
+				return nil, fmt.Errorf("GitHub repository %s/%s not found", target.owner, target.repo)
+			}
+			if data.Repository.PullRequest == nil {
+				return nil, fmt.Errorf("GitHub pull request #%d not found", prNum)
+			}
+			for _, node := range data.Repository.PullRequest.Files.Nodes {
+				if p := strings.TrimSpace(node.Path); p != "" {
+					files = append(files, p)
+				}
+			}
+			if !data.Repository.PullRequest.Files.PageInfo.HasNextPage || data.Repository.PullRequest.Files.PageInfo.EndCursor == "" {
+				break
+			}
+			after = data.Repository.PullRequest.Files.PageInfo.EndCursor
+		}
+		if files == nil {
+			files = []string{}
+		}
+		return files, nil
+	}
+
+	view, err := shared.RunJSON[struct {
+		Files []struct {
+			Path string `json:"path"`
+		} `json:"files"`
+	}](ctx, cfg.RepoRoot, "gh", "pr", "view", strconv.Itoa(prNum), "--json", "files")
+	if err != nil {
+		return nil, err
+	}
+	files := make([]string, 0, len(view.Files))
+	for _, f := range view.Files {
+		if p := strings.TrimSpace(f.Path); p != "" {
+			files = append(files, p)
+		}
+	}
+	return files, nil
+}
