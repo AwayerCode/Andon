@@ -2,7 +2,6 @@ package cli
 
 import (
 	"fmt"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -18,12 +17,10 @@ type loopDryRunOutput struct {
 	Role       string `json:"role"`
 	WorkerID   string `json:"workerId"`
 	TargetTask string `json:"targetTask"`
-	// Transitional compatibility field retained until #152 updates tests and #154 removes it.
-	TargetStatus string `json:"targetStatus"`
-	DryRun       bool   `json:"dryRun"`
-	Action       string `json:"action"`
-	Candidates   []int  `json:"candidates,omitempty"`
-	Runtime      string `json:"runtime,omitempty"`
+	DryRun     bool   `json:"dryRun"`
+	Action     string `json:"action"`
+	Candidates []int  `json:"candidates,omitempty"`
+	Runtime    string `json:"runtime,omitempty"`
 }
 
 // NewLoopCommand creates the `andon loop <design|implement|verify>` command.
@@ -76,21 +73,6 @@ func NewLoopCommand() *cobra.Command {
 				for _, c := range cands {
 					candNums = append(candNums, c.Number)
 				}
-
-				// Transitional compatibility: keep targetStatus and legacy status::<role> dry-run matching
-				// until #152 migrates CLI tests and #154 deletes transitional legacy label exports.
-				legacyStatus, _ := github.StatusForRole(role)
-				for _, iss := range issues {
-					if strings.EqualFold(strings.TrimSpace(iss.State), "CLOSED") || cfg.IsIssueExempt(iss.LabelNames()) {
-						continue
-					}
-					if slices.Contains(candNums, iss.Number) {
-						continue
-					}
-					if dl := github.ParseDataLabels(iss.LabelNames()); dl.Valid() && dl.Status == legacyStatus && dl.Claim == "" {
-						candNums = append(candNums, iss.Number)
-					}
-				}
 				sort.Ints(candNums)
 
 				runtimeDisplay := ""
@@ -101,14 +83,13 @@ func NewLoopCommand() *cobra.Command {
 				}
 
 				return shared.WriteJSON(cmd.OutOrStdout(), loopDryRunOutput{
-					Role:         role,
-					WorkerID:     loop.GenerateWorkerID(role),
-					TargetTask:   targetTask,
-					TargetStatus: legacyStatus,
-					DryRun:       true,
-					Action:       "dry-run",
-					Candidates:   candNums,
-					Runtime:      runtimeDisplay,
+					Role:       role,
+					WorkerID:   loop.GenerateWorkerID(role),
+					TargetTask: targetTask,
+					DryRun:     true,
+					Action:     "dry-run",
+					Candidates: candNums,
+					Runtime:    runtimeDisplay,
 				})
 			}
 

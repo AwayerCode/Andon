@@ -133,9 +133,8 @@ pr:
 		t.Fatalf("expected legacy auto section to fail strict YAML parsing, got: %v", err)
 	}
 
-	// Valid reworkLimit, claimTimeout, and per-role loops.<default|design|implement|verify> config
+	// Valid reworkLimit and per-role loops.<default|design|implement|verify> config
 	cLoop, err := writeAndLoad("good-loops.yaml", baseValid+`reworkLimit: 4
-claimTimeout: " 45m "
 loops:
   default:
     agent: agy
@@ -155,10 +154,10 @@ loops:
     interval: 10s
 `)
 	if err != nil {
-		t.Fatalf("expected valid loops/reworkLimit/claimTimeout config to pass, got: %v", err)
+		t.Fatalf("expected valid loops/reworkLimit config to pass, got: %v", err)
 	}
-	if cLoop.EffectiveReworkLimit() != 4 || cLoop.ClaimTimeout != "45m" || cLoop.EffectiveClaimTimeout() != 45*time.Minute {
-		t.Fatalf("unexpected reworkLimit/claimTimeout: limit=%d raw=%q dur=%v", cLoop.EffectiveReworkLimit(), cLoop.ClaimTimeout, cLoop.EffectiveClaimTimeout())
+	if cLoop.EffectiveReworkLimit() != 4 {
+		t.Fatalf("unexpected reworkLimit: %d", cLoop.EffectiveReworkLimit())
 	}
 	if des := cLoop.EffectiveLoopRole("design"); des != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-2.5-pro", Effort: "medium", Timeout: "12m", Interval: "20s"}) {
 		t.Fatalf("unexpected effective design loop role: %+v", des)
@@ -170,16 +169,13 @@ loops:
 		t.Fatalf("unexpected effective verify loop role: %+v", ver)
 	}
 
-	// Invalid reworkLimit, claimTimeout, per-role loop fields, and unknown keys
+	// Invalid reworkLimit, removed claimTimeout, per-role loop fields, and unknown keys
 	invalidLoopCases := []struct {
 		name string
 		yaml string
 	}{
 		{"negative_reworkLimit", "reworkLimit: -1\n"},
-		{"claimTimeout_unparseable", "claimTimeout: not-a-duration\n"},
-		{"claimTimeout_whitespace", "claimTimeout: \"   \"\n"},
-		{"claimTimeout_zero", "claimTimeout: 0s\n"},
-		{"claimTimeout_negative", "claimTimeout: -5m\n"},
+		{"removed_claimTimeout", "claimTimeout: 30m\n"},
 		{"default_timeout_below_1m", "loops:\n  default:\n    timeout: 59s\n"},
 		{"default_timeout_unparseable", "loops:\n  default:\n    timeout: bad\n"},
 		{"default_timeout_whitespace", "loops:\n  default:\n    timeout: \"   \"\n"},
@@ -607,7 +603,7 @@ func TestRunWithConcurrency(t *testing.T) {
 }
 
 func TestMinimalConfigWorktreeFallbackAndGHTransientRetry(t *testing.T) {
-	// 1. Minimal andon.yaml with only branches + loops works with built-in contract/exempt/reworkLimit/claimTimeout defaults.
+	// 1. Minimal andon.yaml with only branches + loops works with built-in contract/exempt/reworkLimit defaults.
 	mainDir := t.TempDir()
 	minYAML := `branches:
   dev: develop
@@ -644,8 +640,8 @@ loops:
 	if len(cfg.Issue.RequiredKeys) != 4 || len(cfg.PR.RequiredKeys) != 3 {
 		t.Fatalf("expected built-in default contract keys, got issue=%v pr=%v", cfg.Issue.RequiredKeys, cfg.PR.RequiredKeys)
 	}
-	if cfg.EffectiveReworkLimit() != shared.DefaultReworkLimit || cfg.EffectiveClaimTimeout() != shared.DefaultClaimTimeout {
-		t.Fatalf("expected built-in reworkLimit/claimTimeout defaults, got %d / %v", cfg.EffectiveReworkLimit(), cfg.EffectiveClaimTimeout())
+	if cfg.EffectiveReworkLimit() != shared.DefaultReworkLimit {
+		t.Fatalf("expected built-in reworkLimit default, got %d", cfg.EffectiveReworkLimit())
 	}
 
 	// branches.dev and branches.prod must both be non-empty when branches section is used, and may be equal.

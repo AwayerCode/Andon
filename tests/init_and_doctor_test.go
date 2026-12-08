@@ -86,7 +86,10 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 			t.Fatalf("generated andon.yaml must not contain %q:\n%s", forbidden, cfgRaw)
 		}
 	}
-	for _, wantKey := range []string{"reworkLimit:", "claimTimeout:", "loops:", "default:", "design:", "implement:", "verify:"} {
+	if strings.Contains(cfgRaw, "claimTimeout:") {
+		t.Fatalf("generated andon.yaml must not contain removed claimTimeout:\n%s", cfgRaw)
+	}
+	for _, wantKey := range []string{"reworkLimit:", "loops:", "default:", "design:", "implement:", "verify:"} {
 		if !strings.Contains(cfgRaw, wantKey) {
 			t.Fatalf("generated andon.yaml missing key %q:\n%s", wantKey, cfgRaw)
 		}
@@ -98,8 +101,8 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	if cfg.PR.TargetBranch != "develop" {
 		t.Fatalf("expected parsed pr.targetBranch=develop, got %q", cfg.PR.TargetBranch)
 	}
-	if cfg.EffectiveReworkLimit() != shared.DefaultReworkLimit || cfg.EffectiveClaimTimeout() != shared.DefaultClaimTimeout {
-		t.Fatalf("unexpected default Data rule settings: reworkLimit=%d claimTimeout=%v", cfg.EffectiveReworkLimit(), cfg.EffectiveClaimTimeout())
+	if cfg.EffectiveReworkLimit() != shared.DefaultReworkLimit {
+		t.Fatalf("unexpected default reworkLimit: %d", cfg.EffectiveReworkLimit())
 	}
 
 	// Generated .agents/hooks.json must be valid JSON containing andon-workflow-gate
@@ -172,6 +175,7 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	}
 
 	// 4. Concrete default agent/model/effort resolves explicitly into design/implement/verify (no empty "" shells)
+	implCount := 2
 	concreteLoops := shared.LoopsConfig{
 		Default: shared.LoopRoleConfig{
 			Agent:  "agy",
@@ -182,6 +186,7 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 			Agent:  "codex",
 			Model:  "gpt-6.1-sol",
 			Effort: "medium",
+			Count:  &implCount,
 		},
 	}
 	if _, err := workspace.Onboard(context.Background(), workspace.OnboardOptions{
@@ -189,7 +194,6 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 		TargetBranch: "dev",
 		ProdBranch:   "main",
 		ReworkLimit:  5,
-		ClaimTimeout: "45m",
 		Loops:        &concreteLoops,
 		Force:        true,
 		NoSkills:     true,
@@ -204,13 +208,14 @@ func TestInit_DefaultOnboardingValidationAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("concrete andon.yaml failed LoadConfigFromFile: %v", err)
 	}
-	if concreteCfg.ReworkLimit != 5 || concreteCfg.ClaimTimeout != "45m" {
-		t.Fatalf("expected reworkLimit=5 claimTimeout=45m, got %+v", concreteCfg)
+	if concreteCfg.ReworkLimit != 5 || concreteCfg.EffectiveLoopCount("implement") != 2 {
+		t.Fatalf("expected reworkLimit=5 implement.count=2, got %+v", concreteCfg)
 	}
 	if concreteCfg.Loops.Design != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
 		t.Fatalf("expected design loop resolved explicitly from default, got %+v", concreteCfg.Loops.Design)
 	}
-	if concreteCfg.Loops.Implement != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium"}) {
+	if concreteCfg.Loops.Implement.Agent != "codex" || concreteCfg.Loops.Implement.Model != "gpt-6.1-sol" || concreteCfg.Loops.Implement.Effort != "medium" ||
+		concreteCfg.Loops.Implement.Count == nil || *concreteCfg.Loops.Implement.Count != 2 {
 		t.Fatalf("expected implement override preserved explicitly, got %+v", concreteCfg.Loops.Implement)
 	}
 	if concreteCfg.Loops.Verify != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-4-neon-high", Effort: "high"}) {
@@ -480,6 +485,28 @@ func TestInit_DryRunCLIAndOutsideGitRepo(t *testing.T) {
 		t.Fatalf("init --dry-run must not write any files, found %d entries", len(entries))
 	}
 
+	// Negative per-role count flag fails fast; valid per-role count flags persist into andon.yaml
+	cmdBadCount := cli.NewInitCommand()
+	cmdBadCount.SetArgs([]string{"--design-count", "-1", "--yes"})
+	if err := cmdBadCount.Execute(); err == nil || !strings.Contains(err.Error(), "--design-count must be >= 0") {
+		t.Fatalf("expected negative --design-count error, got: %v", err)
+	}
+	var countOut bytes.Buffer
+	cmdCounts := cli.NewInitCommand()
+	cmdCounts.SetOut(&countOut)
+	cmdCounts.SetArgs([]string{"--yes", "--no-skills", "--implement-count", "2", "--verify-count", "0", "--json"})
+	if err := cmdCounts.Execute(); err != nil {
+		t.Fatalf("andon init with role counts failed: %v", err)
+	}
+	loadedCounts, err := shared.LoadConfigFromFile(repo, filepath.Join(repo, "andon.yaml"))
+	if err != nil {
+		t.Fatalf("LoadConfigFromFile after init with role counts failed: %v", err)
+	}
+	if loadedCounts.EffectiveLoopCount("design") != 1 || loadedCounts.EffectiveLoopCount("implement") != 2 || loadedCounts.EffectiveLoopCount("verify") != 0 {
+		t.Fatalf("unexpected role counts after init: design=%d implement=%d verify=%d",
+			loadedCounts.EffectiveLoopCount("design"), loadedCounts.EffectiveLoopCount("implement"), loadedCounts.EffectiveLoopCount("verify"))
+	}
+
 	// Outside git repo fails cleanly
 	restoreOutside := mockGitAndGH(t, "", "", "", "")
 	defer restoreOutside()
@@ -530,16 +557,47 @@ func TestDoctor_HealthyRepoNoBoardCheck(t *testing.T) {
 		Getenv:   func(string) string { return "" },
 	}
 	rep1 := workspace.Diagnose(context.Background(), deps1)
-	if rep1.HasFailures() || rep1.Summary.Warn != 0 || rep1.Summary.OK != 5 || rep1.Summary.Skip != 0 {
-		t.Fatalf("expected 5 ok, 0 skip, 0 warn, 0 fail; got summary=%+v checks=%+v", rep1.Summary, rep1.Checks)
+	if rep1.HasFailures() || rep1.Summary.Warn != 0 || rep1.Summary.OK != 5 || rep1.Summary.Skip != 1 {
+		t.Fatalf("expected 5 ok, 1 skip (absent design.yaml), 0 warn, 0 fail; got summary=%+v checks=%+v", rep1.Summary, rep1.Checks)
 	}
 	for _, c := range rep1.Checks {
 		if c.Name == "board" {
 			t.Fatalf("andon doctor must not emit a board check, got: %+v", c)
 		}
 	}
-	if c := findCheck(t, rep1, "config"); strings.Contains(c.Message, "board=") || !strings.Contains(c.Message, "reworkLimit=3") || !strings.Contains(c.Message, "claimTimeout=30m") {
-		t.Fatalf("config check must report clean reworkLimit/claimTimeout without board=, got: %+v", c)
+	if c := findCheck(t, rep1, "config"); strings.Contains(c.Message, "board=") || strings.Contains(c.Message, "claimTimeout") || !strings.Contains(c.Message, "reworkLimit=3") {
+		t.Fatalf("config check must report clean reworkLimit without board=/claimTimeout, got: %+v", c)
+	}
+	if c := findCheck(t, rep1, "design"); c.Status != workspace.CheckSkip {
+		t.Fatalf("expected design check to skip when design.yaml is absent, got: %+v", c)
+	}
+
+	// Add valid root design.yaml + declared directory -> design check reports OK.
+	if err := os.MkdirAll(filepath.Join(repo, "src", "core"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	validDesign := "roots:\n  - src\nlayers:\n  - id: core\n    name: Core\nmodules:\n  - id: core\n    path: src/core\n    layer: core\n"
+	if err := os.WriteFile(filepath.Join(repo, "design.yaml"), []byte(validDesign), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	repDesignOK := workspace.Diagnose(context.Background(), deps1)
+	if repDesignOK.HasFailures() || repDesignOK.Summary.Warn != 0 || repDesignOK.Summary.OK != 6 || repDesignOK.Summary.Skip != 0 {
+		t.Fatalf("expected 6 ok, 0 skip, 0 warn, 0 fail with valid design.yaml; got summary=%+v checks=%+v", repDesignOK.Summary, repDesignOK.Checks)
+	}
+	if c := findCheck(t, repDesignOK, "design"); c.Status != workspace.CheckOK || !strings.Contains(c.Message, "1 layers, 1 modules") {
+		t.Fatalf("expected design check OK, got: %+v", c)
+	}
+
+	// Introduce undeclared stray directory under managed root -> design check reports WARN (non-blocking).
+	if err := os.MkdirAll(filepath.Join(repo, "src", "undeclared"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	repDesignWarn := workspace.Diagnose(context.Background(), deps1)
+	if repDesignWarn.HasFailures() || repDesignWarn.Summary.Warn != 1 {
+		t.Fatalf("expected design violation to warn without failing; got summary=%+v checks=%+v", repDesignWarn.Summary, repDesignWarn.Checks)
+	}
+	if c := findCheck(t, repDesignWarn, "design"); c.Status != workspace.CheckWarn || !strings.Contains(c.Hint, "andon design check") {
+		t.Fatalf("expected design check WARN with hint, got: %+v", c)
 	}
 }
 
@@ -562,7 +620,7 @@ func TestDoctor_NonGitDirectorySkipsCleanly(t *testing.T) {
 	if rep.HasFailures() || rep.Summary.Warn != 0 {
 		t.Fatalf("non-git directory should not fail or warn when git/gh ok: summary=%+v checks=%+v", rep.Summary, rep.Checks)
 	}
-	for _, name := range []string{"config", "hooks"} {
+	for _, name := range []string{"config", "hooks", "design"} {
 		if c := findCheck(t, rep, name); c.Status != workspace.CheckSkip {
 			t.Fatalf("expected %s to be skip outside git repo, got %+v", name, c)
 		}
@@ -953,7 +1011,7 @@ func TestDoctor_CLIJSONAndExitBehavior(t *testing.T) {
 	if err := json.Unmarshal(outOK.Bytes(), &parsedOK); err != nil {
 		t.Fatalf("invalid JSON from andon doctor --json: %v\nraw=%s", err, outOK.String())
 	}
-	if parsedOK.HasFailures() || parsedOK.Summary.OK != 5 || parsedOK.Summary.Skip != 0 {
+	if parsedOK.HasFailures() || parsedOK.Summary.OK != 5 || parsedOK.Summary.Skip != 1 {
 		t.Fatalf("unexpected JSON report: %+v", parsedOK)
 	}
 

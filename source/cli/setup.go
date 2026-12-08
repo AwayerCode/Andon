@@ -6,7 +6,6 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 
@@ -17,9 +16,12 @@ import (
 // NewSetupCommand creates the `andon setup` command.
 func NewSetupCommand() *cobra.Command {
 	var (
-		opts       workspace.SetupOptions
-		ignoreFlag string
-		jsonOut    bool
+		opts           workspace.SetupOptions
+		ignoreFlag     string
+		designCount    int
+		implementCount int
+		verifyCount    int
+		jsonOut        bool
 	)
 
 	cmd := &cobra.Command{
@@ -27,7 +29,7 @@ func NewSetupCommand() *cobra.Command {
 		Short:        "Interactively reconfigure andon.yaml and ignore rules without modifying hooks or skills",
 		Args:         cobra.NoArgs,
 		SilenceUsage: true,
-		Example:      "  andon setup\n  andon setup --target-branch dev --prod-branch main\n  andon setup --rework-limit 5 --claim-timeout 45m --ignore=exclude\n  andon setup --dry-run\n  andon setup --json",
+		Example:      "  andon setup\n  andon setup --target-branch dev --prod-branch main\n  andon setup --rework-limit 5 --implement-count 2 --ignore=exclude\n  andon setup --dry-run\n  andon setup --json",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if cmd.Flags().Changed("ignore") {
 				if strings.TrimSpace(ignoreFlag) == "" {
@@ -42,12 +44,26 @@ func NewSetupCommand() *cobra.Command {
 			if cmd.Flags().Changed("rework-limit") && opts.ReworkLimit < 1 {
 				return fmt.Errorf("[andon-setup] --rework-limit must be >= 1, got %d", opts.ReworkLimit)
 			}
-			if cmd.Flags().Changed("claim-timeout") {
-				trimmed := strings.TrimSpace(opts.ClaimTimeout)
-				if d, err := time.ParseDuration(trimmed); err != nil || d <= 0 {
-					return fmt.Errorf("[andon-setup] --claim-timeout must be a valid positive duration, got %q", opts.ClaimTimeout)
+			if cmd.Flags().Changed("design-count") {
+				if designCount < 0 {
+					return fmt.Errorf("[andon-setup] --design-count must be >= 0, got %d", designCount)
 				}
-				opts.ClaimTimeout = trimmed
+				v := designCount
+				opts.DesignCount = &v
+			}
+			if cmd.Flags().Changed("implement-count") {
+				if implementCount < 0 {
+					return fmt.Errorf("[andon-setup] --implement-count must be >= 0, got %d", implementCount)
+				}
+				v := implementCount
+				opts.ImplementCount = &v
+			}
+			if cmd.Flags().Changed("verify-count") {
+				if verifyCount < 0 {
+					return fmt.Errorf("[andon-setup] --verify-count must be >= 0, got %d", verifyCount)
+				}
+				v := verifyCount
+				opts.VerifyCount = &v
 			}
 
 			if !opts.DryRun && !jsonOut && isInteractiveTerminal(cmd.InOrStdin(), cmd.OutOrStdout()) {
@@ -72,8 +88,17 @@ func NewSetupCommand() *cobra.Command {
 				if opts.ReworkLimit > 0 {
 					cfgCopy.ReworkLimit = opts.ReworkLimit
 				}
-				if s := strings.TrimSpace(opts.ClaimTimeout); s != "" {
-					cfgCopy.ClaimTimeout = s
+				if opts.DesignCount != nil {
+					v := *opts.DesignCount
+					cfgCopy.Loops.Design.Count = &v
+				}
+				if opts.ImplementCount != nil {
+					v := *opts.ImplementCount
+					cfgCopy.Loops.Implement.Count = &v
+				}
+				if opts.VerifyCount != nil {
+					v := *opts.VerifyCount
+					cfgCopy.Loops.Verify.Count = &v
 				}
 
 				wizardInput := collectSetupWizardInput(cmd.Context(), plan.RepoRoot, &cfgCopy, plan.IgnoreMode)
@@ -89,9 +114,11 @@ func NewSetupCommand() *cobra.Command {
 				opts.TargetBranch = wizRes.DevBranch
 				opts.ProdBranch = wizRes.ProdBranch
 				opts.ReworkLimit = wizRes.ReworkLimit
-				opts.ClaimTimeout = wizRes.ClaimTimeout
 				loopsCfg := wizRes.Loops
 				opts.Loops = &loopsCfg
+				opts.DesignCount = nil
+				opts.ImplementCount = nil
+				opts.VerifyCount = nil
 				opts.Ignore = wizRes.Ignore
 			}
 
@@ -110,7 +137,9 @@ func NewSetupCommand() *cobra.Command {
 	cmd.Flags().StringVar(&opts.TargetBranch, "target-branch", "", "Override branches.dev (and coupled pr.targetBranch)")
 	cmd.Flags().StringVar(&opts.ProdBranch, "prod-branch", "", "Override branches.prod")
 	cmd.Flags().IntVar(&opts.ReworkLimit, "rework-limit", 0, "Override reworkLimit (minimum 1)")
-	cmd.Flags().StringVar(&opts.ClaimTimeout, "claim-timeout", "", "Override claimTimeout (positive duration, e.g. 30m)")
+	cmd.Flags().IntVar(&designCount, "design-count", -1, "Override loops.design.count (>= 0; 0 disables auto startup)")
+	cmd.Flags().IntVar(&implementCount, "implement-count", -1, "Override loops.implement.count (>= 0; 0 disables auto startup)")
+	cmd.Flags().IntVar(&verifyCount, "verify-count", -1, "Override loops.verify.count (>= 0; 0 disables auto startup)")
 	cmd.Flags().StringVar(&ignoreFlag, "ignore", "", "Override where local Andon asset ignore rules are stored: gitignore | exclude | none")
 	cmd.Flags().BoolVar(&opts.DryRun, "dry-run", false, "Preview planned updates as JSON without writing to disk")
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "Output reconfiguration result as structured JSON")

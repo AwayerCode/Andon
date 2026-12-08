@@ -24,7 +24,6 @@ var (
 
 const (
 	DefaultReworkLimit  = 3
-	DefaultClaimTimeout = 30 * time.Minute
 	DefaultLoopInterval = 30 * time.Second
 	DefaultLoopTimeout  = 15 * time.Minute
 	DefaultLoopCount    = 1
@@ -111,16 +110,15 @@ type WorktreeConfig struct {
 }
 
 type Config struct {
-	RepoRoot     string         `yaml:"-"`
-	ConfigPath   string         `yaml:"-"`
-	MinVersion   string         `yaml:"minVersion,omitempty"`
-	Branches     BranchesConfig `yaml:"branches,omitempty"`
-	ReworkLimit  int            `yaml:"reworkLimit,omitempty"`
-	ClaimTimeout string         `yaml:"claimTimeout,omitempty"`
-	Loops        LoopsConfig    `yaml:"loops,omitempty"`
-	Issue        IssueConfig    `yaml:"issue,omitempty"`
-	PR           PRConfig       `yaml:"pr,omitempty"`
-	Worktree     WorktreeConfig `yaml:"worktree,omitempty"`
+	RepoRoot    string         `yaml:"-"`
+	ConfigPath  string         `yaml:"-"`
+	MinVersion  string         `yaml:"minVersion,omitempty"`
+	Branches    BranchesConfig `yaml:"branches,omitempty"`
+	ReworkLimit int            `yaml:"reworkLimit,omitempty"`
+	Loops       LoopsConfig    `yaml:"loops,omitempty"`
+	Issue       IssueConfig    `yaml:"issue,omitempty"`
+	PR          PRConfig       `yaml:"pr,omitempty"`
+	Worktree    WorktreeConfig `yaml:"worktree,omitempty"`
 }
 
 // EffectiveReworkLimit returns the configured online rework limit (defaulting to DefaultReworkLimit).
@@ -129,16 +127,6 @@ func (c *Config) EffectiveReworkLimit() int {
 		return c.ReworkLimit
 	}
 	return DefaultReworkLimit
-}
-
-// EffectiveClaimTimeout returns the configured stale claim timeout (defaulting to DefaultClaimTimeout).
-func (c *Config) EffectiveClaimTimeout() time.Duration {
-	if c != nil && strings.TrimSpace(c.ClaimTimeout) != "" {
-		if d, err := time.ParseDuration(strings.TrimSpace(c.ClaimTimeout)); err == nil && d > 0 {
-			return d
-		}
-	}
-	return DefaultClaimTimeout
 }
 
 // EffectiveLoopRole resolves role settings from loops.<role> merged over loops.default.
@@ -308,17 +296,9 @@ func validateConfig(cfg *Config) error {
 		cfg.PR.RequiredKeys = prKeys
 	}
 
-	// ReworkLimit, ClaimTimeout, and Loops validation (all optional).
+	// ReworkLimit and Loops validation (all optional).
 	if cfg.ReworkLimit < 0 {
 		return fmt.Errorf("[andon-config] andon.yaml reworkLimit must be >= 0")
-	}
-	if cfg.ClaimTimeout != "" {
-		trimmed := strings.TrimSpace(cfg.ClaimTimeout)
-		d, err := time.ParseDuration(trimmed)
-		if err != nil || d <= 0 {
-			return fmt.Errorf("[andon-config] andon.yaml claimTimeout must be a valid positive duration, got %q", cfg.ClaimTimeout)
-		}
-		cfg.ClaimTimeout = trimmed
 	}
 	validateLoopRole := func(scope string, r *LoopRoleConfig) error {
 		r.Agent = strings.TrimSpace(r.Agent)

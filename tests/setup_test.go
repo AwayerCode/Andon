@@ -76,9 +76,13 @@ func TestSetup_RootRegistrationDryRunJSONAndFlags(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "[andon-setup] --rework-limit must be >= 1") {
 		t.Fatalf("expected --rework-limit validation error, got: %v", err)
 	}
-	_, _, err = runRootCLI([]string{"setup", "--claim-timeout", "0s"}, "")
-	if err == nil || !strings.Contains(err.Error(), "[andon-setup] --claim-timeout must be a valid positive duration") {
-		t.Fatalf("expected --claim-timeout validation error, got: %v", err)
+	_, _, err = runRootCLI([]string{"setup", "--claim-timeout", "30m"}, "")
+	if err == nil || !strings.Contains(err.Error(), "unknown flag: --claim-timeout") {
+		t.Fatalf("expected removed --claim-timeout flag to be rejected, got: %v", err)
+	}
+	_, _, err = runRootCLI([]string{"setup", "--implement-count", "-1"}, "")
+	if err == nil || !strings.Contains(err.Error(), "[andon-setup] --implement-count must be >= 0") {
+		t.Fatalf("expected --implement-count validation error, got: %v", err)
 	}
 	_, _, err = runRootCLI([]string{"setup", "--parallel", "2"}, "")
 	if err == nil || !strings.Contains(err.Error(), "unknown flag: --parallel") {
@@ -90,7 +94,7 @@ func TestSetup_RootRegistrationDryRunJSONAndFlags(t *testing.T) {
 	}
 
 	// --dry-run previews updates as JSON with zero disk writes
-	outDry, _, err := runRootCLI([]string{"setup", "--dry-run", "--target-branch", "staging", "--prod-branch", "release", "--rework-limit", "5", "--claim-timeout", "45m", "--ignore", "exclude"}, "")
+	outDry, _, err := runRootCLI([]string{"setup", "--dry-run", "--target-branch", "staging", "--prod-branch", "release", "--rework-limit", "5", "--implement-count", "2", "--verify-count", "0", "--ignore", "exclude"}, "")
 	if err != nil {
 		t.Fatalf("andon setup --dry-run failed: %v", err)
 	}
@@ -112,7 +116,7 @@ func TestSetup_RootRegistrationDryRunJSONAndFlags(t *testing.T) {
 	}
 
 	// Non-dry-run --json executes reconfiguration
-	outJSON, _, err := runRootCLI([]string{"setup", "--json", "--target-branch", "staging", "--prod-branch", "release", "--rework-limit", "5", "--claim-timeout", "45m"}, "")
+	outJSON, _, err := runRootCLI([]string{"setup", "--json", "--target-branch", "staging", "--prod-branch", "release", "--rework-limit", "5", "--implement-count", "2", "--verify-count", "0"}, "")
 	if err != nil {
 		t.Fatalf("andon setup --json failed: %v", err)
 	}
@@ -127,7 +131,8 @@ func TestSetup_RootRegistrationDryRunJSONAndFlags(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadConfigFromFile after setup failed: %v", err)
 	}
-	if loaded.Branches.Dev != "staging" || loaded.Branches.Prod != "release" || loaded.ReworkLimit != 5 || loaded.ClaimTimeout != "45m" {
+	if loaded.Branches.Dev != "staging" || loaded.Branches.Prod != "release" || loaded.ReworkLimit != 5 ||
+		loaded.EffectiveLoopCount("design") != 1 || loaded.EffectiveLoopCount("implement") != 2 || loaded.EffectiveLoopCount("verify") != 0 {
 		t.Fatalf("unexpected updated config: %+v", loaded)
 	}
 }
@@ -158,7 +163,6 @@ branches:
   prod: main
 
 reworkLimit: 5
-claimTimeout: 45m
 
 loops:
   default:
@@ -225,13 +229,14 @@ worktree:
 		// Design and Verify intentionally empty -> resolved from Default in rendered YAML!
 	}
 
+	implCount := 2
 	res, err := workspace.Setup(context.Background(), workspace.SetupOptions{
-		RepoRoot:     repo,
-		TargetBranch: "develop",
-		ProdBranch:   "production",
-		ReworkLimit:  4,
-		ClaimTimeout: "1h",
-		Loops:        &updatedLoops,
+		RepoRoot:       repo,
+		TargetBranch:   "develop",
+		ProdBranch:     "production",
+		ReworkLimit:    4,
+		ImplementCount: &implCount,
+		Loops:          &updatedLoops,
 	})
 	if err != nil {
 		t.Fatalf("Setup failed: %v", err)
@@ -269,8 +274,8 @@ worktree:
 	if cfg.Branches.Dev != "develop" || cfg.Branches.Prod != "production" {
 		t.Fatalf("unexpected branches: %+v", cfg.Branches)
 	}
-	if cfg.ReworkLimit != 4 || cfg.ClaimTimeout != "1h" {
-		t.Fatalf("unexpected reworkLimit/claimTimeout: reworkLimit=%d claimTimeout=%q", cfg.ReworkLimit, cfg.ClaimTimeout)
+	if cfg.ReworkLimit != 4 || cfg.EffectiveLoopCount("implement") != 2 {
+		t.Fatalf("unexpected reworkLimit/implement count: reworkLimit=%d implementCount=%d", cfg.ReworkLimit, cfg.EffectiveLoopCount("implement"))
 	}
 	if cfg.Loops.Default != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Timeout: "9m", Interval: "45s"}) {
 		t.Fatalf("unexpected default loop: %+v", cfg.Loops.Default)
@@ -278,7 +283,8 @@ worktree:
 	if cfg.Loops.Design != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Timeout: "12m"}) {
 		t.Fatalf("expected design resolved from default with timeout preserved, got %+v", cfg.Loops.Design)
 	}
-	if cfg.Loops.Implement != (shared.LoopRoleConfig{Agent: "agy", Model: "gemini-pro-orchestrator-neon", Effort: "xhigh", Timeout: "30m", Interval: "20s"}) {
+	if cfg.Loops.Implement.Agent != "agy" || cfg.Loops.Implement.Model != "gemini-pro-orchestrator-neon" || cfg.Loops.Implement.Effort != "xhigh" ||
+		cfg.Loops.Implement.Timeout != "30m" || cfg.Loops.Implement.Interval != "20s" || cfg.Loops.Implement.Count == nil || *cfg.Loops.Implement.Count != 2 {
 		t.Fatalf("unexpected implement loop: %+v", cfg.Loops.Implement)
 	}
 	if cfg.Loops.Verify != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "medium", Timeout: "15m"}) {
@@ -446,7 +452,6 @@ branches:
   prod: main
 
 reworkLimit: 3
-claimTimeout: 30m
 
 loops:
   default:
@@ -497,11 +502,11 @@ worktree:
 		Mode:          "setup",
 	})
 
-	// Enter English hub -> change reworkLimit (3 -> 5) -> change claimTimeout (30m -> 45m) -> change implement loop to codex/gpt-6.1-sol/low -> confirm
+	// Enter English hub -> change reworkLimit (3 -> 5) -> change implement count (1 -> 2) -> change implement loop to codex/gpt-6.1-sol/low -> confirm
 	m = sendWizardKeys(m,
 		"down", "enter", // English -> Hub (cursor on hubConfirm=9)
 		"up", "up", "up", "up", "up", "up", "up", "enter", "down", "enter", // hubReworkLimit=2 -> pick 5
-		"down", "enter", "down", "enter", // hubClaimTimeout=3 -> pick 45m
+		"down", "enter", "down", "right", "esc", // hubTeamCounts=3 -> implement count=2 -> Hub
 		"down", "down", "down", "down", "enter", // hubImplement=7 -> openModelPicker
 		"tab", "down", "enter", "enter", // switch to codex -> pick gpt-6.1-sol -> default effort low -> Hub
 		"down", "down", "enter", // hubConfirm=9 -> confirm
@@ -517,7 +522,6 @@ worktree:
 		TargetBranch: wizRes.DevBranch,
 		ProdBranch:   wizRes.ProdBranch,
 		ReworkLimit:  wizRes.ReworkLimit,
-		ClaimTimeout: wizRes.ClaimTimeout,
 		Loops:        &loopsCopy,
 		Ignore:       wizRes.Ignore,
 	}); err != nil {
@@ -528,13 +532,14 @@ worktree:
 	if err != nil {
 		t.Fatalf("reloaded andon.yaml failed validation: %v", err)
 	}
-	if reloaded.MinVersion != "0.7.0" || reloaded.ReworkLimit != 5 || reloaded.ClaimTimeout != "45m" || reloaded.Loops.Default.Interval != "25s" {
+	if reloaded.MinVersion != "0.7.0" || reloaded.ReworkLimit != 5 || reloaded.Loops.Default.Interval != "25s" {
 		t.Fatalf("unexpected reloaded config metadata: %+v", reloaded)
 	}
 	if !reflect.DeepEqual(reloaded.Worktree.CloneDirs, []string{"web/node_modules"}) {
 		t.Fatalf("lost worktree.cloneDirs: %+v", reloaded.Worktree.CloneDirs)
 	}
-	if reloaded.Loops.Implement != (shared.LoopRoleConfig{Agent: "codex", Model: "gpt-6.1-sol", Effort: "low"}) {
-		t.Fatalf("expected updated implement loop, got %+v", reloaded.Loops.Implement)
+	if reloaded.Loops.Implement.Agent != "codex" || reloaded.Loops.Implement.Model != "gpt-6.1-sol" || reloaded.Loops.Implement.Effort != "low" ||
+		reloaded.Loops.Implement.Count == nil || *reloaded.Loops.Implement.Count != 2 {
+		t.Fatalf("expected updated implement loop with count=2, got %+v", reloaded.Loops.Implement)
 	}
 }

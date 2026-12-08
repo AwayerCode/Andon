@@ -487,7 +487,7 @@ loops:
 	defer func() { _ = os.Chdir(origWD) }()
 
 	// Stateful in-memory GitHub Issue + PR store exercising the full
-	// status::design -> status::implement ⇄ status::verify -> status::done + status::human recovery lifecycle.
+	// task::design -> task::implement <-> task::verify -> status::done + status::block unblock lifecycle.
 	var (
 		mu          sync.Mutex
 		issueTitle  = "feat: single-dimension data lifecycle"

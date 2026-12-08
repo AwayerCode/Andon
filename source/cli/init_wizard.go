@@ -27,7 +27,8 @@ const (
 	viewHub
 	viewPickBranch
 	viewPickReworkLimit
-	viewPickClaimTimeout
+	viewPickTeamCounts
+	viewPickRoleCount
 	viewPickIgnore
 	viewPickModel
 	viewPickEffort
@@ -37,7 +38,7 @@ const (
 	hubProd = iota
 	hubDev
 	hubReworkLimit
-	hubClaimTimeout
+	hubTeamCounts
 	hubIgnore
 	hubDefault
 	hubDesign
@@ -49,8 +50,8 @@ const (
 )
 
 const (
-	inheritSentinel         = "__inherit__"
-	defaultWizardClaimTime  = "30m"
+	inheritSentinel = "__inherit__"
+	maxWizardCount  = 8
 )
 
 type wizardChoice struct {
@@ -80,14 +81,13 @@ type wizardModelsLoadedMsg struct {
 
 // InitWizardResult captures the user's selections from the interactive `andon init` / `andon setup` wizard.
 type InitWizardResult struct {
-	Confirmed    bool
-	Cancelled    bool
-	ProdBranch   string
-	DevBranch    string
-	ReworkLimit  int
-	ClaimTimeout string
-	Loops        shared.LoopsConfig
-	Ignore       workspace.IgnoreMode
+	Confirmed   bool
+	Cancelled   bool
+	ProdBranch  string
+	DevBranch   string
+	ReworkLimit int
+	Loops       shared.LoopsConfig
+	Ignore      workspace.IgnoreMode
 }
 
 // InitWizardModel implements a bilingual, pure-selection hub wizard for `andon init` and `andon setup`.
@@ -99,6 +99,7 @@ type InitWizardModel struct {
 	langCursor int
 	hubCursor  int
 	subCursor  int
+	roleCursor int
 
 	// Sub-view state
 	editingProd  bool
@@ -108,12 +109,11 @@ type InitWizardModel struct {
 	pendingModel *workspace.ModelOption
 
 	// Current configuration values
-	prodBranch   string
-	devBranch    string
-	reworkLimit  int
-	claimTimeout string
-	loops        shared.LoopsConfig
-	ignoreMode   workspace.IgnoreMode
+	prodBranch  string
+	devBranch   string
+	reworkLimit int
+	loops       shared.LoopsConfig
+	ignoreMode  workspace.IgnoreMode
 
 	// Async model loading state
 	loadingAgents       map[string]bool
@@ -155,7 +155,6 @@ func NewInitWizardModel(input InitWizardInput) InitWizardModel {
 		prodBranch:    input.Branches.DefaultProd,
 		devBranch:     input.Branches.DefaultDev,
 		reworkLimit:   shared.DefaultReworkLimit,
-		claimTimeout:  defaultWizardClaimTime,
 		loops:         workspace.DefaultInitLoopsConfig(),
 		ignoreMode:    ignoreMode,
 		loadingAgents: loading,
@@ -170,10 +169,7 @@ func NewInitWizardModel(input InitWizardInput) InitWizardModel {
 			m.devBranch = s
 		}
 		m.reworkLimit = cfg.EffectiveReworkLimit()
-		if s := strings.TrimSpace(cfg.ClaimTimeout); s != "" {
-			m.claimTimeout = s
-		}
-		m.loops = cfg.Loops
+		m.loops = cloneLoopsConfig(cfg.Loops)
 		if m.loops.Default.Agent == "" {
 			for _, a := range input.Agents {
 				if a.Installed {
@@ -255,14 +251,13 @@ func (m InitWizardModel) isSetupMode() bool {
 // Result returns the current selection snapshot from the wizard.
 func (m InitWizardModel) Result() InitWizardResult {
 	return InitWizardResult{
-		Confirmed:    m.confirmed,
-		Cancelled:    m.cancelled,
-		ProdBranch:   m.prodBranch,
-		DevBranch:    m.devBranch,
-		ReworkLimit:  m.reworkLimit,
-		ClaimTimeout: m.claimTimeout,
-		Loops:        m.loops,
-		Ignore:       m.ignoreMode,
+		Confirmed:   m.confirmed,
+		Cancelled:   m.cancelled,
+		ProdBranch:  m.prodBranch,
+		DevBranch:   m.devBranch,
+		ReworkLimit: m.reworkLimit,
+		Loops:       cloneLoopsConfig(m.loops),
+		Ignore:      m.ignoreMode,
 	}
 }
 
@@ -280,8 +275,10 @@ func (m InitWizardModel) StepName() string {
 		return "pick_dev_branch"
 	case viewPickReworkLimit:
 		return "pick_rework_limit"
-	case viewPickClaimTimeout:
-		return "pick_claim_timeout"
+	case viewPickTeamCounts:
+		return "pick_team_counts"
+	case viewPickRoleCount:
+		return "pick_role_count:" + m.slotKey(m.editingSlot)
 	case viewPickIgnore:
 		return "pick_ignore"
 	case viewPickModel:
@@ -424,8 +421,10 @@ func (m InitWizardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m.updatePickBranch(key)
 		case viewPickReworkLimit:
 			return m.updatePickReworkLimit(key)
-		case viewPickClaimTimeout:
-			return m.updatePickClaimTimeout(key)
+		case viewPickTeamCounts:
+			return m.updatePickTeamCounts(key)
+		case viewPickRoleCount:
+			return m.updatePickRoleCount(key)
 		case viewPickIgnore:
 			return m.updatePickIgnore(key)
 		case viewPickModel:
@@ -484,9 +483,9 @@ func (m InitWizardModel) updateHub(key string) (tea.Model, tea.Cmd) {
 		case hubReworkLimit:
 			m.view = viewPickReworkLimit
 			m.subCursor = findChoiceIndex(m.reworkLimitChoices(), fmt.Sprintf("%d", m.reworkLimit))
-		case hubClaimTimeout:
-			m.view = viewPickClaimTimeout
-			m.subCursor = findChoiceIndex(m.claimTimeoutChoices(), m.claimTimeout)
+		case hubTeamCounts:
+			m.view = viewPickTeamCounts
+			m.roleCursor = 0
 		case hubIgnore:
 			m.view = viewPickIgnore
 			m.subCursor = findChoiceIndex(m.ignoreChoices(), string(m.ignoreMode))
@@ -574,24 +573,61 @@ func (m InitWizardModel) updatePickReworkLimit(key string) (tea.Model, tea.Cmd) 
 	return m, nil
 }
 
-func (m InitWizardModel) updatePickClaimTimeout(key string) (tea.Model, tea.Cmd) {
-	choices := m.claimTimeoutChoices()
+func (m InitWizardModel) updatePickTeamCounts(key string) (tea.Model, tea.Cmd) {
+	const itemCount = 4 // design, implement, verify, back
 	switch key {
 	case "esc", "backspace", "q":
 		m.view = viewHub
 	case "up", "k":
-		m.subCursor = (m.subCursor - 1 + len(choices)) % len(choices)
+		m.roleCursor = (m.roleCursor - 1 + itemCount) % itemCount
 	case "down", "j":
-		m.subCursor = (m.subCursor + 1) % len(choices)
-	case "enter", " ":
-		if m.subCursor >= 0 && m.subCursor < len(choices) {
-			if val := strings.TrimSpace(choices[m.subCursor].Value); val != "" {
-				m.claimTimeout = val
-			} else {
-				m.claimTimeout = defaultWizardClaimTime
+		m.roleCursor = (m.roleCursor + 1) % itemCount
+	case "left", "h":
+		if m.roleCursor < 3 {
+			cur := m.effectiveRoleCount(m.roleCursor)
+			if cur > 0 {
+				m.setRoleCount(m.roleCursor, cur-1)
 			}
 		}
-		m.view = viewHub
+	case "right", "l":
+		if m.roleCursor < 3 {
+			cur := m.effectiveRoleCount(m.roleCursor)
+			if cur < maxWizardCount {
+				m.setRoleCount(m.roleCursor, cur+1)
+			}
+		}
+	case "enter", " ":
+		if m.roleCursor >= 3 {
+			m.view = viewHub
+			return m, nil
+		}
+		m.editingSlot = m.roleCursor
+		m.view = viewPickRoleCount
+		m.subCursor = findChoiceIndex(m.roleCountChoices(m.editingSlot), strconv.Itoa(m.effectiveRoleCount(m.editingSlot)))
+	}
+	return m, nil
+}
+
+func (m InitWizardModel) updatePickRoleCount(key string) (tea.Model, tea.Cmd) {
+	choices := m.roleCountChoices(m.editingSlot)
+	switch key {
+	case "esc", "backspace", "q":
+		m.view = viewPickTeamCounts
+	case "up", "k":
+		if len(choices) > 0 {
+			m.subCursor = (m.subCursor - 1 + len(choices)) % len(choices)
+		}
+	case "down", "j":
+		if len(choices) > 0 {
+			m.subCursor = (m.subCursor + 1) % len(choices)
+		}
+	case "enter", " ":
+		if m.subCursor >= 0 && m.subCursor < len(choices) {
+			if n, err := strconv.Atoi(choices[m.subCursor].Value); err == nil && n >= 0 {
+				m.setRoleCount(m.editingSlot, n)
+			}
+		}
+		m.view = viewPickTeamCounts
 	}
 	return m, nil
 }
@@ -772,23 +808,62 @@ func (m InitWizardModel) reworkLimitChoices() []wizardChoice {
 	return choices
 }
 
-func (m InitWizardModel) claimTimeoutChoices() []wizardChoice {
-	choices := []wizardChoice{
-		{Label: "15m", Value: "15m"},
-		{Label: "30m", Value: "30m", Hint: m.tr("推荐", "recommended")},
-		{Label: "45m", Value: "45m"},
-		{Label: "1h", Value: "1h"},
+func cloneLoopsConfig(src shared.LoopsConfig) shared.LoopsConfig {
+	dst := src
+	copyCount := func(p *int) *int {
+		if p == nil {
+			return nil
+		}
+		v := *p
+		return &v
 	}
-	cur := strings.TrimSpace(m.claimTimeout)
+	dst.Default.Count = nil
+	dst.Design.Count = copyCount(src.Design.Count)
+	dst.Implement.Count = copyCount(src.Implement.Count)
+	dst.Verify.Count = copyCount(src.Verify.Count)
+	return dst
+}
+
+func (m InitWizardModel) effectiveRoleCount(slot int) int {
+	role := m.slotRole(slot)
+	if role.Count == nil || *role.Count < 0 {
+		return shared.DefaultLoopCount
+	}
+	return *role.Count
+}
+
+func (m *InitWizardModel) setRoleCount(slot, n int) {
+	if slot < 0 || n < 0 {
+		return
+	}
+	v := n
+	m.slotRolePtr(slot).Count = &v
+}
+
+func (m InitWizardModel) formatTeamCountsValue() string {
+	return fmt.Sprintf("design=%d · implement=%d · verify=%d",
+		m.effectiveRoleCount(0), m.effectiveRoleCount(1), m.effectiveRoleCount(2))
+}
+
+func (m InitWizardModel) roleCountChoices(slot int) []wizardChoice {
+	choices := []wizardChoice{
+		{Label: "0", Value: "0", Hint: m.tr("启动时不自动拉起", "disabled on auto startup")},
+		{Label: "1", Value: "1", Hint: m.tr("默认", "default")},
+		{Label: "2", Value: "2"},
+		{Label: "3", Value: "3"},
+		{Label: "4", Value: "4"},
+	}
+	cur := m.effectiveRoleCount(slot)
+	curStr := strconv.Itoa(cur)
 	found := false
 	for _, c := range choices {
-		if c.Value == cur {
+		if c.Value == curStr {
 			found = true
 			break
 		}
 	}
-	if !found && cur != "" {
-		choices = append(choices, wizardChoice{Label: cur, Value: cur, Hint: m.tr("当前值", "current")})
+	if !found && cur >= 0 {
+		choices = append(choices, wizardChoice{Label: curStr, Value: curStr, Hint: m.tr("当前值", "current")})
 	}
 	return choices
 }
@@ -981,7 +1056,7 @@ func (m InitWizardModel) View() string {
 			{idx: hubProd, label: m.tr("主分支 (prod)", "Prod branch"), val: m.prodBranch},
 			{idx: hubDev, label: m.tr("开发分支 (dev)", "Dev branch"), val: m.devBranch},
 			{idx: hubReworkLimit, label: m.tr("返工上限 (reworkLimit)", "Rework limit"), val: fmt.Sprintf("%d", m.reworkLimit)},
-			{idx: hubClaimTimeout, label: m.tr("认领超时 (claimTimeout)", "Claim timeout"), val: m.claimTimeout},
+			{idx: hubTeamCounts, label: m.tr("成员数量 (count)", "Agent counts (count)"), val: m.formatTeamCountsValue()},
 			{idx: hubIgnore, label: m.tr("Git 忽略 (ignore)", "Git ignore"), val: m.formatIgnoreValue(), dimVal: m.ignoreMode == workspace.IgnoreModeNone},
 			{idx: hubDefault, label: m.tr("默认 Loop (default)", "Default loop"), val: m.formatRoleValue(m.loops.Default, false), divider: true},
 			{idx: hubDesign, label: m.tr("Design Loop", "Design loop"), val: m.formatRoleValue(m.loops.Design, true), dimVal: isEmptyRole(m.loops.Design)},
@@ -1049,10 +1124,46 @@ func (m InitWizardModel) View() string {
 		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 选择 · Enter 确认 · Esc 返回总览", "↑/↓ move · Enter select · Esc back")) + "\n")
 		return b.String()
 
-	case viewPickClaimTimeout:
-		b.WriteString(titleStyle.Render(m.tr("选择认领超时回收阈值 (claimTimeout)", "Select stale claim timeout (claimTimeout)")) + "\n\n")
-		renderScrollableChoices(&b, m.claimTimeoutChoices(), m.subCursor, m.terminalHeight, selectedStyle, dimStyle, m.lang)
-		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 选择 · Enter 确认 · Esc 返回总览", "↑/↓ move · Enter select · Esc back")) + "\n")
+	case viewPickTeamCounts:
+		b.WriteString(titleStyle.Render(m.tr("设置各角色默认成员数 (loops.<role>.count)", "Configure per-role agent counts (loops.<role>.count)")) + "\n\n")
+		roleRows := []struct {
+			idx   int
+			label string
+			val   string
+		}{
+			{0, m.tr("Design (loops.design.count)", "Design (loops.design.count)"), strconv.Itoa(m.effectiveRoleCount(0))},
+			{1, m.tr("Implement (loops.implement.count)", "Implement (loops.implement.count)"), strconv.Itoa(m.effectiveRoleCount(1))},
+			{2, m.tr("Verify (loops.verify.count)", "Verify (loops.verify.count)"), strconv.Itoa(m.effectiveRoleCount(2))},
+			{3, m.tr("返回总览", "Back to summary"), ""},
+		}
+		for _, r := range roleRows {
+			prefix := "  "
+			if r.idx == m.roleCursor {
+				prefix = "▸ "
+			}
+			if r.idx == 3 {
+				b.WriteString("\n")
+				if r.idx == m.roleCursor {
+					b.WriteString(selectedStyle.Render(prefix+r.label) + "\n")
+				} else {
+					b.WriteString(prefix + r.label + "\n")
+				}
+				continue
+			}
+			padded := padRightDisplay(r.label, 34)
+			if r.idx == m.roleCursor {
+				b.WriteString(selectedStyle.Render(prefix+padded) + "  " + selectedStyle.Render(r.val) + "\n")
+			} else {
+				b.WriteString(prefix + padded + "  " + r.val + "\n")
+			}
+		}
+		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 切换角色 · ←/→ 调整数量 · Enter 选择具体值 · Esc 返回总览", "↑/↓ move · ←/→ adjust · Enter choose · Esc back")) + "\n")
+		return b.String()
+
+	case viewPickRoleCount:
+		b.WriteString(titleStyle.Render(m.tr("选择默认成员数量：", "Select agent count: ")+m.slotTitle(m.editingSlot)) + "\n\n")
+		renderScrollableChoices(&b, m.roleCountChoices(m.editingSlot), m.subCursor, m.terminalHeight, selectedStyle, dimStyle, m.lang)
+		b.WriteString("\n" + dimStyle.Render(m.tr("↑/↓ 选择 · Enter 确认 · Esc 返回", "↑/↓ move · Enter select · Esc back")) + "\n")
 		return b.String()
 
 	case viewPickIgnore:

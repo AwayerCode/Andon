@@ -1,17 +1,17 @@
 # Andon
 
-Stateless GitHub Data rules CLI, single-role Loop runner, and read-only board built in pure Go (requiring only `git` and `gh`).
+Stateless GitHub Data rules CLI, single-machine multi-role Team runner (`andon auto`), architecture checker (`andon design check`), and read-only board (`andon board`) built in pure Go (requiring only `git` and `gh`).
 
-Andon writes no local state, cache, or lock files. GitHub Issues, PRs, Reviews, Comments, and CI are the sole source of truth, shared identically by human operators and AI Loops.
+Andon writes no local task state, cache, or lock files. GitHub Issues, PRs, Reviews, Comments, and CI are the sole persisted source of truth, shared identically by human operators and AI agents.
 
-## Architecture: `Loop -> Task (Skill) -> Data`
+## Model: `Data`, `Team`, `Agent + Skill`
 
 - **Data**: GitHub Issues and PRs governed by static rules.
-  - Single-dimension mutually exclusive status labels: `status::design` -> `status::implement` <-> `status::verify` -> `status::done`, plus `status::human` for escalation.
-  - Orthogonal ownership labels: `claim::design`, `claim::implement`, `claim::verify`, arbitrated via Worker-ID timeline markers with `claimTimeout` stale reclaim.
-  - Online rework limit (`reworkLimit`), fact-consistency checks, scope checks, and hard merge gates (`APPROVE` on current `HEAD` + green CI + no conflicts).
-- **Task (Skill)**: One GitHub Issue (with YAML contract `scope`, `invariants`, `non_goals`, `acceptance`) and at most one open PR, executed using one of 3 embedded role skills (`andon-design`, `andon-implement`, `andon-verify`).
-- **Loop**: Independent single-role worker (`andon loop <design|implement|verify>`) that queries eligible Issues, claims one via `claim::<role>`, injects explicit `ANDON_ROLE=<role>` into the external Agent Runtime, verifies the online outcome, and releases the claim.
+  - Orthogonal labels on one Issue: stage (`task::design`, `task::implement`, `task::verify`) x execution state (`status::todo`, `status::in-progress`, `status::block`, `status::done`).
+  - Online rework limit (`reworkLimit`, reset via `andon issue unblock`), fact-consistency checks, `scope` enforcement, and hard merge gates (`APPROVE` on current `HEAD` + green CI + no conflicts).
+  - Optional root `design.yaml` validated offline via `andon design check` and enforced by `andon pr create` when present.
+- **Team (`andon auto`)**: Local single-machine controller and 3-tab TUI (`Tasks | Agents | Design`) that manages per-role agents (`loops.<role>.count`), prevents concurrent `scope` overlap across `Implement` agents, self-heals orphaned `status::in-progress` tasks on restart, and cleans up closed worktrees.
+- **Agent + Skill**: Each agent executes one role (`design`, `implement`, or `verify`) with explicit `ANDON_ROLE` injected into the external Agent CLI and one of 3 embedded role skills (`andon-design`, `andon-implement`, `andon-verify`). `andon loop <role>` runs a single headless worker.
 - **Guardrails**: `andon hook pre-tool-use` enforces role boundaries and blocks raw `gh` bypasses using explicit `ANDON_ROLE` (`design`, `implement`, `verify`/`verify-readonly`, `verify-isolated`, or unset for human `operator`).
 
 ## Install
@@ -35,22 +35,24 @@ Prebuilt archives are published on [GitHub Releases](https://github.com/AwayerCo
 Run inside the target Git repository root:
 
 ```bash
-andon init    # Interactive wizard (branches, reworkLimit, claimTimeout, ignore mode, per-role loops.<role>) + .agents/hooks.json + 3 role skills (pass -y for defaults)
-andon doctor  # Read-only check for git/gh, andon.yaml, hook wiring, worktrees, and skill drift
+andon init    # Interactive wizard (branches, reworkLimit, loops.<role>.count, ignore mode, per-role models) + .agents/hooks.json + 3 role skills (pass -y for defaults)
+andon doctor  # Read-only check for git/gh, andon.yaml, hook wiring, skills, design.yaml structure, and stray worktrees
 ```
 
 - Project-local files (`andon.yaml`, `.agents/hooks.json`, `.agents/skills/andon-{design,implement,verify}`) stay inside the repo and never modify `~/.agents/skills/`. By default `andon init` adds a managed `# >>> andon >>>` block to `.gitignore` (configurable via `--ignore=gitignore|exclude|none`), and `andon clear` removes it symmetrically.
-- `andon.yaml` holds repository settings (child worktrees fall back to the main repo root): `branches` (`dev`, `prod`), `reworkLimit`, `claimTimeout`, `loops` (`default`, `design`, `implement`, `verify` with `{agent, model, effort, timeout, interval}`), `issue`/`pr` contracts and exempt labels, plus optional `minVersion` and `worktree.cloneDirs`. See [examples/andon.yaml](examples/andon.yaml).
+- `andon.yaml` holds repository settings (child worktrees fall back to the main repo root): `branches` (`dev`, `prod`), `reworkLimit`, `loops` (`default`, `design`, `implement`, `verify` with `{agent, model, effort, timeout, interval}` and per-role `count`), `issue`/`pr` contracts and exempt labels, plus optional `minVersion` and `worktree.cloneDirs`. See [examples/andon.yaml](examples/andon.yaml).
 - Use `andon setup` to reconfigure `andon.yaml` and ignore rules without modifying `.agents/hooks.json` or skills.
 
 ## Commands
 
 | Area | Command | Purpose |
 | :--- | :--- | :--- |
-| Role Loop | `andon loop <design\|implement\|verify>` | Poll, claim, inject `ANDON_ROLE`, run external Agent Runtime, verify outcome, release claim (`--once`, `--interval`, `--claim-timeout`, `--dry-run`, `--agent`, `--json`) |
-| Board & Status | `andon board` / `andon status [--json] [--tui]` | Read-only 5-column Data view (`Design` / `Implement` / `Verify` / `Human` / `Done`) with explicit `status::human` recovery |
-| Issues | `andon issue create / update / recover / template` | Validate YAML contract, create/update Issues, advance `status::design` -> `status::implement`, recover `status::human` |
-| Pull Requests | `andon pr create / close / template` | Validate PR YAML contract and `scope` boundary, advance to `status::verify`, or merge/close after hard gates pass |
+| Auto Team | `andon auto [--interval 30s] [--paused]` | Local multi-role Team controller + 3-tab TUI (`Tasks \| Agents \| Design`) with live agent management |
+| Role Loop | `andon loop <design\|implement\|verify>` | Headless single-role runner (`--once`, `--interval`, `--dry-run`, `--agent`, `--json`) |
+| Board & Status | `andon board` / `andon status [--json] [--tui]` | Read-only `Tasks \| Design` board (`Todo` / `In Progress` / `Block` / `Done`) and status summary |
+| Architecture | `andon design check [--file design.yaml] [--json]` | Language-agnostic offline check aligning root `design.yaml` with repository directories |
+| Issues | `andon issue create / update / unblock / template` | Validate YAML contract, create/update Issues (`--design`, `--keep-design`), unblock `status::block` in place |
+| Pull Requests | `andon pr create / close / template` | Validate PR YAML contract, `scope`, and `design.yaml`, advance to `task::verify`, or merge/close after hard gates pass |
 | Hook Guard | `andon hook pre-tool-use` | Stateless `.agents/hooks.json` PreToolUse guard driven by explicit `ANDON_ROLE` |
 | Worktree Deps | `andon worktree setup` | Atomic CoW clone of `worktree.cloneDirs` into child worktrees |
 | Onboarding | `andon init` / `andon setup` / `andon doctor` / `andon clear` | Initialize, reconfigure, diagnose, or remove project-local Andon assets |

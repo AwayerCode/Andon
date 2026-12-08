@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"gopkg.in/yaml.v3"
 
@@ -16,14 +15,16 @@ import (
 
 // SetupOptions configures an `andon setup` reconfiguration run.
 type SetupOptions struct {
-	RepoRoot     string
-	TargetBranch string
-	ProdBranch   string
-	ReworkLimit  int
-	ClaimTimeout string
-	Loops        *shared.LoopsConfig
-	Ignore       IgnoreMode // Empty auto-detects existing ignore placement (gitignore | exclude | none).
-	DryRun       bool
+	RepoRoot       string
+	TargetBranch   string
+	ProdBranch     string
+	ReworkLimit    int
+	DesignCount    *int
+	ImplementCount *int
+	VerifyCount    *int
+	Loops          *shared.LoopsConfig
+	Ignore         IgnoreMode // Empty auto-detects existing ignore placement (gitignore | exclude | none).
+	DryRun         bool
 }
 
 // SetupResult summarizes an `andon setup` run or `--dry-run` plan.
@@ -58,9 +59,33 @@ func Setup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 	if opts.ReworkLimit < 0 {
 		return nil, fmt.Errorf("rework-limit must be >= 1, got %d", opts.ReworkLimit)
 	}
-	if s := strings.TrimSpace(opts.ClaimTimeout); s != "" {
-		if d, err := time.ParseDuration(s); err != nil || d <= 0 {
-			return nil, fmt.Errorf("claim-timeout must be a valid positive duration, got %q", opts.ClaimTimeout)
+	for _, rc := range []struct {
+		name string
+		val  *int
+	}{
+		{"design-count", opts.DesignCount},
+		{"implement-count", opts.ImplementCount},
+		{"verify-count", opts.VerifyCount},
+	} {
+		if rc.val != nil && *rc.val < 0 {
+			return nil, fmt.Errorf("%s must be >= 0, got %d", rc.name, *rc.val)
+		}
+	}
+	if opts.Loops != nil {
+		if opts.Loops.Default.Count != nil {
+			return nil, fmt.Errorf("loops.default.count is not allowed; configure count per role")
+		}
+		for _, rc := range []struct {
+			name string
+			val  *int
+		}{
+			{"loops.design.count", opts.Loops.Design.Count},
+			{"loops.implement.count", opts.Loops.Implement.Count},
+			{"loops.verify.count", opts.Loops.Verify.Count},
+		} {
+			if rc.val != nil && *rc.val < 0 {
+				return nil, fmt.Errorf("%s must be >= 0, got %d", rc.name, *rc.val)
+			}
 		}
 	}
 
@@ -112,17 +137,10 @@ func Setup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 	if opts.ReworkLimit > 0 {
 		reworkLimit = opts.ReworkLimit
 	}
-	claimTimeout := strings.TrimSpace(loadedCfg.ClaimTimeout)
-	if s := strings.TrimSpace(opts.ClaimTimeout); s != "" {
-		claimTimeout = s
-	}
-	if claimTimeout == "" {
-		claimTimeout = defaultClaimTimeoutStr
-	}
 
 	loopsCfg := loadedCfg.Loops
 	if opts.Loops != nil {
-		mergeLoopRole := func(dst *shared.LoopRoleConfig, src shared.LoopRoleConfig) {
+		mergeLoopRole := func(dst *shared.LoopRoleConfig, src shared.LoopRoleConfig, allowCount bool) {
 			dst.Agent = strings.TrimSpace(src.Agent)
 			dst.Model = strings.TrimSpace(src.Model)
 			dst.Effort = strings.TrimSpace(src.Effort)
@@ -132,11 +150,27 @@ func Setup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 			if s := strings.TrimSpace(src.Interval); s != "" {
 				dst.Interval = s
 			}
+			if allowCount && src.Count != nil {
+				v := *src.Count
+				dst.Count = &v
+			}
 		}
-		mergeLoopRole(&loopsCfg.Default, opts.Loops.Default)
-		mergeLoopRole(&loopsCfg.Design, opts.Loops.Design)
-		mergeLoopRole(&loopsCfg.Implement, opts.Loops.Implement)
-		mergeLoopRole(&loopsCfg.Verify, opts.Loops.Verify)
+		mergeLoopRole(&loopsCfg.Default, opts.Loops.Default, false)
+		mergeLoopRole(&loopsCfg.Design, opts.Loops.Design, true)
+		mergeLoopRole(&loopsCfg.Implement, opts.Loops.Implement, true)
+		mergeLoopRole(&loopsCfg.Verify, opts.Loops.Verify, true)
+	}
+	if opts.DesignCount != nil {
+		v := *opts.DesignCount
+		loopsCfg.Design.Count = &v
+	}
+	if opts.ImplementCount != nil {
+		v := *opts.ImplementCount
+		loopsCfg.Implement.Count = &v
+	}
+	if opts.VerifyCount != nil {
+		v := *opts.VerifyCount
+		loopsCfg.Verify.Count = &v
 	}
 
 	if trimmedPRTarget := strings.TrimSpace(rawCfg.PR.TargetBranch); trimmedPRTarget != "" && trimmedPRTarget == oldDev && devBranch != oldDev {
@@ -144,12 +178,11 @@ func Setup(ctx context.Context, opts SetupOptions) (*SetupResult, error) {
 	}
 
 	spec := ConfigRenderSpec{
-		MinVersion:   rawCfg.MinVersion,
-		DevBranch:    devBranch,
-		ProdBranch:   prodBranch,
-		ReworkLimit:  reworkLimit,
-		ClaimTimeout: claimTimeout,
-		Loops:        loopsCfg,
+		MinVersion:  rawCfg.MinVersion,
+		DevBranch:   devBranch,
+		ProdBranch:  prodBranch,
+		ReworkLimit: reworkLimit,
+		Loops:       loopsCfg,
 	}
 	if rawCfg.Issue.ExemptLabels != nil || rawCfg.Issue.Contract.Kind != 0 {
 		issueCopy := rawCfg.Issue
