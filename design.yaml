@@ -1,0 +1,108 @@
+# Language-agnostic repository architecture specification for Andon.
+# Validated offline via `andon design check`.
+
+roots:
+  - source
+
+layers:
+  - id: entry
+    name: Entry
+    summary: Thin CLI entry point, Cobra command tree wiring, and process signal handling.
+  - id: view
+    name: View
+    summary: Read-only and interactive terminal UI views decoupled from execution internals.
+  - id: execution
+    name: Execution
+    summary: Role loop runner and external agent invocation orchestrating GitHub-backed work.
+  - id: core
+    name: Core
+    summary: Stateless GitHub data rules, hook guard, structure checker, workspace tooling, and shared primitives.
+
+modules:
+  - id: main
+    path: source/main.go
+    layer: entry
+    summary: Minimal binary entry point bridging OS signals to the CLI command tree.
+    depends_on:
+      - cli
+
+  - id: cli
+    path: source/cli
+    layer: entry
+    summary: Thin Cobra CLI subcommands, flag parsing, JSON/text output, and exit code mapping.
+    depends_on:
+      - tui
+      - loop
+      - github
+      - hook
+      - design
+      - workspace
+      - shared
+    key_files:
+      - source/cli/root.go
+      - source/cli/design.go
+
+  - id: tui
+    path: source/ui/tui
+    layer: view
+    summary: Bubble Tea terminal interface consuming GitHub snapshots and architecture reports without importing loop or hook.
+    depends_on:
+      - github
+      - shared
+    key_files:
+      - source/ui/tui/model.go
+      - source/ui/tui/run.go
+
+  - id: loop
+    path: source/loop
+    layer: execution
+    summary: Role loop runner, prompt/skill injection, isolated worktree orchestration, and agent execution.
+    depends_on:
+      - github
+      - shared
+
+  - id: github
+    path: source/github
+    layer: core
+    summary: GitHub GraphQL/REST client, label state transitions, fact consistency, scope checks, and merge gates.
+    depends_on:
+      - shared
+    key_files:
+      - source/github/client.go
+      - source/github/gate.go
+
+  - id: hook
+    path: source/hook
+    layer: core
+    summary: Stateless PreToolUse role guard enforcing explicit ANDON_ROLE permissions and anti-bypass rules.
+    depends_on:
+      - shared
+    key_files:
+      - source/hook/role.go
+      - source/hook/gate.go
+
+  - id: design
+    path: source/design
+    layer: core
+    summary: Language-agnostic design.yaml parser and offline directory structure consistency checker.
+    key_files:
+      - source/design/schema.go
+      - source/design/check.go
+
+  - id: workspace
+    path: source/workspace
+    layer: core
+    summary: Repository onboarding, setup, cleanup, diagnostics, self-update, skill installation, and CoW worktrees.
+    depends_on:
+      - shared
+    key_files:
+      - source/workspace/onboard.go
+      - source/workspace/doctor.go
+
+  - id: shared
+    path: source/shared
+    layer: core
+    summary: Strict andon.yaml loader, YAML contract validator, SemVer helpers, git/gh wrappers, and skill resolution.
+    key_files:
+      - source/shared/config.go
+      - source/shared/contract.go

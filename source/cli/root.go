@@ -64,6 +64,7 @@ func NewRootCommand() *cobra.Command {
 		NewStatusCommand(),
 		NewBoardCommand(),
 		NewLoopCommand(),
+		NewDesignCommand(),
 		NewIssueCommand(),
 		NewPRCommand(),
 		NewWorktreeCommand(),
