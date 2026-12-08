@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -963,6 +964,125 @@ func TestTUI_StaleRefreshOrderAndColumnScrolling(t *testing.T) {
 	m = next.(tui.Model)
 	if len(m.FilteredColumnCards(0)) != 2 {
 		t.Fatalf("stale out-of-order refresh overwrote newer snapshot: got %d cards", len(m.FilteredColumnCards(0)))
+	}
+}
+
+func TestTUI_GitHubSnapshotLoaderConcurrentRaceFree(t *testing.T) {
+	repoRoot, _ := setupTestRepo(t)
+	t.Chdir(repoRoot)
+
+	openIssuesJSON, _ := json.Marshal([]map[string]any{
+		{"number": 81, "title": "Concurrent load issue", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/81", "state": "OPEN", "labels": labelMaps(github.LabelStatusDesign)},
+	})
+
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		if name == "git" && len(args) >= 2 && args[0] == "rev-parse" {
+			return repoRoot, "", nil
+		}
+		if name == "gh" && len(args) >= 2 && args[0] == "issue" && args[1] == "list" {
+			for i := 0; i+1 < len(args); i++ {
+				if args[i] == "--state" && args[i+1] == "closed" {
+					return "[]", "", nil
+				}
+			}
+			return string(openIssuesJSON), "", nil
+		}
+		if name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "list" {
+			return "[]", "", nil
+		}
+		return "", "", errors.New("unexpected command: " + name + " " + strings.Join(args, " "))
+	})
+	defer restore()
+
+	cfg, err := shared.LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
+	}
+
+	// Pass zero defaults (reworkLimit=0, claimTimeout=0) and invoke LoadSnapshot concurrently
+	// from multiple goroutines to assert zero data races on captured loader parameters.
+	loader := tui.NewGitHubSnapshotLoader(cfg, 0, 0)
+
+	const workers = 16
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			snap, loadErr := loader.LoadSnapshot(context.Background())
+			if loadErr != nil {
+				errCh <- loadErr
+				return
+			}
+			if snap.ReworkLimit != cfg.EffectiveReworkLimit() || snap.ClaimTimeout != cfg.EffectiveClaimTimeout() || len(snap.Cards) != 1 {
+				errCh <- errors.New("unexpected concurrent snapshot result")
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for loadErr := range errCh {
+		t.Fatalf("concurrent LoadSnapshot failed: %v", loadErr)
+	}
+}
+
+func TestTUI_ReconcileModalPreservedDuringInFlightRecovery(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	snapWithHuman := buildFullFiveColumnSnapshot(now)
+
+	// Build a refreshed snapshot where issue #41 has already left status::human.
+	snapAfterMove := buildFullFiveColumnSnapshot(now.Add(time.Minute))
+	for i := range snapAfterMove.Cards {
+		if snapAfterMove.Cards[i].IssueNumber == 41 {
+			snapAfterMove.Cards[i].Status = github.LabelStatusDesign
+			snapAfterMove.Cards[i].ColumnStatus = github.LabelStatusDesign
+		}
+	}
+
+	loader := tui.SnapshotLoaderFunc(func(_ context.Context) (*tui.Snapshot, error) {
+		return snapAfterMove, nil
+	})
+	recoverFn := func(_ context.Context, _ int, _ string) error {
+		return nil
+	}
+
+	m := tui.NewModel(tui.Options{
+		InitialSnapshot: snapWithHuman,
+		Loader:          loader,
+		Recover:         recoverFn,
+	})
+
+	// Navigate to Human column (col 3, card #41) and open detail modal, then start a refresh.
+	m, _ = sendTUIKey(m, "right")
+	m, _ = sendTUIKey(m, "right")
+	m, _ = sendTUIKey(m, "right")
+	m, _ = sendTUIKey(m, "enter")
+	m, refreshCmd := sendTUIKey(m, "r")
+	if refreshCmd == nil {
+		t.Fatalf("expected refresh cmd")
+	}
+
+	// Open recover modal and submit recovery so m.recovering == true while refresh is still in flight.
+	m, _ = sendTUIKey(m, "R")
+	m, recoverCmd := sendTUIKey(m, "enter")
+	if !m.InRecoverModal() || recoverCmd == nil {
+		t.Fatalf("expected recover modal active with in-flight recoverCmd")
+	}
+
+	// Deliver the earlier refresh snapshot before recoverResultMsg arrives:
+	// modal must stay in modeRecover until recoverResultMsg settles recovery.
+	next, _ := m.Update(refreshCmd())
+	m = next.(tui.Model)
+	if !m.InRecoverModal() {
+		t.Fatalf("expected in-flight refresh to preserve recover modal while recovery is still running")
+	}
+
+	// Now deliver recoverResultMsg: modal closes cleanly and triggers post-recovery refresh.
+	next, postRefreshCmd := m.Update(recoverCmd())
+	m = next.(tui.Model)
+	if m.InRecoverModal() || m.InDetailModal() || postRefreshCmd == nil {
+		t.Fatalf("expected recoverResultMsg to close modal and schedule refresh")
 	}
 }
 

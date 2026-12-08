@@ -527,7 +527,7 @@ func (m Model) maxVisibleCardsPerColumn() int {
 }
 
 func (m *Model) reconcileModalWithSnapshot() {
-	if m.mode == modeBoard {
+	if m.mode == modeBoard || m.recovering {
 		return
 	}
 	card, ok := m.detailCard()

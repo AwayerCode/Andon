@@ -148,15 +148,20 @@ func (c Card) MatchesFilter(query string) bool {
 
 // NewGitHubSnapshotLoader constructs the default live GitHub SnapshotLoader backed by source/github.
 func NewGitHubSnapshotLoader(cfg *shared.Config, reworkLimit int, claimTimeout time.Duration) SnapshotLoader {
+	effectiveReworkLimit := reworkLimit
+	effectiveClaimTimeout := claimTimeout
+	if cfg != nil {
+		if effectiveReworkLimit <= 0 {
+			effectiveReworkLimit = cfg.EffectiveReworkLimit()
+		}
+		if effectiveClaimTimeout <= 0 {
+			effectiveClaimTimeout = cfg.EffectiveClaimTimeout()
+		}
+	}
+
 	return SnapshotLoaderFunc(func(ctx context.Context) (*Snapshot, error) {
 		if cfg == nil {
 			return nil, fmt.Errorf("config cannot be nil")
-		}
-		if reworkLimit <= 0 {
-			reworkLimit = cfg.EffectiveReworkLimit()
-		}
-		if claimTimeout <= 0 {
-			claimTimeout = cfg.EffectiveClaimTimeout()
 		}
 
 		var (
@@ -190,7 +195,7 @@ func NewGitHubSnapshotLoader(cfg *shared.Config, reworkLimit int, claimTimeout t
 		}
 
 		merged := mergeIssueSummaries(openIssues, closedIssues)
-		return BuildSnapshot(cfg, merged, prs, reworkLimit, claimTimeout, time.Now().UTC()), nil
+		return BuildSnapshot(cfg, merged, prs, effectiveReworkLimit, effectiveClaimTimeout, time.Now().UTC()), nil
 	})
 }
 
