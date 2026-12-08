@@ -26,7 +26,7 @@ Andon 以 GitHub（Issues、PRs、Reviews、Comments、CI）为唯一持久化�
 │ Core · 核心能力层 (source/{github,hook,design,workspace,shared})            │
 │   github:    task::* × status::* 规则、状态流转、事实一致性、硬门禁、返工   │
 │   hook:      基于显式 ANDON_ROLE 的无状态 PreToolUse 角色与防绕过护栏       │
-│   design:    语言无关 architecture.yaml 解析与目录结构一致性校验            │
+│   design:    语言无关 design.yaml 解析与目录结构一致性校验                  │
 │   workspace: init / setup / clear / doctor / update / skill / CoW worktree  │
 │   shared:    严格 andon.yaml 解析、YAML 契约校验、gh/git 封装、Skill 查找   │
 └────────────────────────────────────┬────────────────────────────────────────┘
@@ -41,7 +41,8 @@ Andon 以 GitHub（Issues、PRs、Reviews、Comments、CI）为唯一持久化�
 ```text
 Andon/
 ├── .github/workflows/      # ci.yml（go vet / 竞态测试 / 安装脚本检查 / 6 平台构建）/ release.yml（v*.*.* 静态发布）
-├── design/                 # 设计文档（business-model.md / system-design.md / architecture.yaml）
+├── design.yaml             # 仓库根目录默认系统结构声明（可选，由 andon design check 校验并在 Design Tab 渲染）
+├── design/                 # 设计文档（business-model.md / system-design.md）
 ├── source/                 # 纯 Go 实现（薄 CLI 入口 + 单向依赖包）
 │   ├── main.go             # 最小入口（信号取消 -> cli.Execute）
 │   ├── cli/                # Cobra 命令绑定（root / auto / board / loop / design / status / issue / pr / hook / init / init_wizard / setup / clear / doctor / update / skill / worktree）
@@ -50,7 +51,7 @@ Andon/
 │   │   └── tui/            # Bubble Tea 三视角界面（顶部 Tab: Tasks | Agents | Design；board 模式启用只读 Tasks + Design）
 │   ├── github/             # GitHub Data 规则层（HTTP/2 GraphQL & REST 客户端、task::* × status::* 流转、门禁、事实一致性、返工计数）
 │   ├── hook/               # 基于显式 ANDON_ROLE 的无状态 PreToolUse 护栏
-│   ├── design/             # 语言无关结构校验层（architecture.yaml 解析 + 受管目录结构一致性扫描，零源码 AST）
+│   ├── design/             # 语言无关结构校验层（design.yaml 解析 + 受管目录结构一致性扫描，零源码 AST）
 │   ├── workspace/          # 目标仓库接入、清理、诊断、自更新、Skill 管理与 CoW worktree 初始化
 │   └── shared/             # 严格 andon.yaml 解析、YAML 契约校验、SemVer、gh/git 封装、CoW 辅助、三级 Skill 查找
 ├── tests/                  # 单元测试与回归测试
@@ -87,7 +88,7 @@ Andon/
   - `andon issue create`：无合法 YAML 契约初始化 `task::design` + `status::todo`（`--design`）；已含合法契约默认初始化 `task::implement` + `status::todo`。
   - `andon issue update`：在 `task::design` 补全合法 YAML 契约后，默认推进至 `task::implement` + `status::todo`；传 `--keep-design` 时（如存在未合入前置任务）置为 `task::design` + `status::done`，待前置合入后再执行 `andon issue update` 或在 TUI 放行至 `task::implement` + `status::todo`。
   - `andon issue unblock <issue#>`：调用 `UnblockIssue`，写入结构化恢复锚点评论、保留当前 `task::*` 并将 `status::block` 恢复为 `status::todo`。
-  - `andon pr create`：校验 PR 契约、`scope` 边界与目录结构一致性（当仓库存在 `design/architecture.yaml` 时自动执行 `design.CheckStructure`），打开非 Draft 关联 PR 后推进至 `task::verify` + `status::todo`。
+  - `andon pr create`：校验 PR 契约、`scope` 边界与目录结构一致性（当仓库根目录存在 `design.yaml` 时自动执行 `design.CheckStructure`），打开非 Draft 关联 PR 后推进至 `task::verify` + `status::todo`。
   - `andon pr close`：通过合并硬门禁后合并 PR、关闭 Issue，置为 `task::verify` + `status::done`。
 
 ### 状态认领与重启恢复（单机极简）
@@ -125,10 +126,10 @@ Andon/
 ## 结构即是设计：`andon design check`（`source/design`）
 
 ```text
-andon design check [--file design/architecture.yaml] [--json]
+andon design check [--file design.yaml] [--json]
 ```
 
-- **设计定位**：以文件系统目录结构作为语言无关的架构载体，通过 CLI 硬校验锁死 `design/architecture.yaml` 与仓库真实目录结构的一致性，避免静态架构文档随迭代漂移。
+- **设计定位**：以文件系统目录结构作为语言无关的架构载体，通过 CLI 硬校验锁死仓库根目录默认 `design.yaml`（与 `andon.yaml` 并列，支持 `--file` 覆盖）与真实目录结构的一致性，避免静态架构文档随迭代漂移。
 - **精简 Schema（模块目录级，不要求逐文件登记）**：
   - `roots`：受管源码根目录列表（如 `["source"]` 或 `["src"]`）
   - `ignore`：可选忽略目录/路径模式（默认忽略 `.git`、隐藏目录与常见构建/依赖缓存）
@@ -140,8 +141,8 @@ andon design check [--file design/architecture.yaml] [--json]
   3. **声明存在性**：每个模块的 `path` 及可选 `key_files` 在仓库中真实存在，不存在已删除但未清理的过时声明。
   4. **目录覆盖完整性**：受管 `roots` 下的每个模块目录/顶层文件都必须归属于某个已声明模块，拦截未更新设计就私自新增的游离目录或包。
 - **触发与护栏边界**：
-  - 支持直接运行 `andon design check`（可用于本地 Git pre-commit、CI 门禁），并在仓库存在 `design/architecture.yaml` 时自动作为 `andon pr create` 的前置校验。
-  - 若某任务需新增、移动或删除模块目录，设计阶段须将 `design/architecture.yaml` 纳入该 Issue 的 YAML `scope`，避免实现阶段与 `scope` 边界冲突。
+  - 支持直接运行 `andon design check`（可用于本地 Git pre-commit、CI 门禁），并在仓库根目录存在 `design.yaml` 时自动作为 `andon pr create` 的前置校验。
+  - 若某任务需新增、移动或删除模块目录，设计阶段须将 `design.yaml` 纳入该 Issue 的 YAML `scope`，避免实现阶段与 `scope` 边界冲突。
   - **严格保持语言无关**：不解析任何语言的源码 AST 或 `import` 语句，也不内置 HTML/SVG 拓扑渲染；具体语言的跨层 `import` 检查由各仓库自身工具与 `andon-verify` 承担。
 
 ## 团队分发、执行与 Skill 注入（`source/loop`）
@@ -194,9 +195,9 @@ andon status [--json] [--tui]
   - 左栏为团队花名册（`workerID`、角色、`agent/model`、运行态 `idle / working #N / paused / stopping / error`、运行时长）；右栏为选中成员的实时日志流（支持滚动与跟随尾部）。
   - 团队管理热键：`a` 新增成员（选角色及可选 `agent/model`）、`p` 暂停/恢复选中成员、`x` 开除选中成员（带确认，中止进程并退回 `status::todo`）、`P` 全局暂停/恢复、`q` 优雅退出（中止并释放本地成员认领后退出）。
 - **Tab 3：Design（设计视角，受校验 YAML 只读渲染）**
-  - 直接消费 `source/design` 解析后的 `design/architecture.yaml` 与目录结构核对结果，**不分析源代码、不画连线图**。
+  - 直接消费 `source/design` 解析后的根目录 `design.yaml` 与目录结构核对结果，**不分析源代码、不画连线图**。
   - 左/主区域按 YAML 声明的分层展示模块卡片，顶部显示结构核对状态（绿灯一致 / 红灯列出漂移或未声明路径），选中模块时高亮其声明的上游与下游模块；右栏展示该模块的职责说明、路径、`key_files` 与依赖明细。
-  - 按 `r` 热重载 YAML 并重新执行毫秒级目录结构核对；若仓库不存在 `design/architecture.yaml`，展示简明引导提示，不作为强前置依赖。
+  - 按 `r` 热重载 YAML 并重新执行毫秒级目录结构核对；若仓库根目录不存在 `design.yaml`，展示简明引导提示，不作为强前置依赖。
 - **解耦边界**：`source/ui/tui` 不直接导入 `source/loop`、`source/hook` 或 `os/exec`，只通过注入的 `SnapshotLoader`、`TaskActions`（`Unblock` / `PromoteDesign`）、`DesignLoader`（消费 `source/design`）和可选 `TeamController` 接口通信；`andon board` 不传入 `TeamController`，保持纯只读数据与架构查看能力。
 
 ## 统一配置与仓库治理
