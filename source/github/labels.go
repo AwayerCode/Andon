@@ -17,289 +17,11 @@ import (
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
-// Canonical mutually exclusive pipeline Issue labels for Task.state (task::*)
-// and Task.stage + Stage.state (stage::<name>::<pending|waiting|running|error>).
-const (
-	LabelTaskReady      = "task::ready"
-	LabelTaskInProgress = "task::in-progress"
-	LabelTaskDone       = "task::done"
-
-	StageStatePending = "pending"
-	StageStateWaiting = "waiting"
-	StageStateRunning = "running"
-	StageStateError   = "error"
-
-	LabelStageDesignPending    = "stage::design::pending"
-	LabelStageDesignWaiting    = "stage::design::waiting"
-	LabelStageDesignRunning    = "stage::design::running"
-	LabelStageDesignError      = "stage::design::error"
-	LabelStageImplementPending = "stage::implement::pending"
-	LabelStageImplementWaiting = "stage::implement::waiting"
-	LabelStageImplementRunning = "stage::implement::running"
-	LabelStageImplementError   = "stage::implement::error"
-	LabelStageVerifyPending    = "stage::verify::pending"
-	LabelStageVerifyWaiting    = "stage::verify::waiting"
-	LabelStageVerifyRunning    = "stage::verify::running"
-	LabelStageVerifyError      = "stage::verify::error"
-)
-
-// TaskLabels lists all canonical task::* labels in lifecycle order.
-var TaskLabels = []string{
-	LabelTaskReady,
-	LabelTaskInProgress,
-	LabelTaskDone,
-}
-
-// StageStateNames lists all canonical stage state suffixes in stage::<name>::<state>.
-var StageStateNames = []string{
-	StageStatePending,
-	StageStateWaiting,
-	StageStateRunning,
-	StageStateError,
-}
-
-// LabelSpec describes the GitHub metadata for a canonical pipeline label.
+// LabelSpec describes the GitHub metadata for a canonical Data status or claim label.
 type LabelSpec struct {
 	Name        string
 	Color       string
 	Description string
-}
-
-var taskLabelSpecs = map[string]LabelSpec{
-	LabelTaskReady:      {Name: LabelTaskReady, Color: "0E8A16", Description: "Andon pipeline task is ready"},
-	LabelTaskInProgress: {Name: LabelTaskInProgress, Color: "1D76DB", Description: "Andon pipeline task is in progress"},
-	LabelTaskDone:       {Name: LabelTaskDone, Color: "5319E7", Description: "Andon pipeline task is done"},
-}
-
-var stageStateColors = map[string]string{
-	StageStatePending: "0E8A16",
-	StageStateWaiting: "FBCA04",
-	StageStateRunning: "1D76DB",
-	StageStateError:   "B60205",
-}
-
-// StageLabel formats a canonical stage::<name>::<state> label, or returns "" if either part is invalid.
-func StageLabel(stageName, stageState string) string {
-	slug := strings.ToLower(strings.TrimSpace(stageName))
-	st := strings.ToLower(strings.TrimSpace(stageState))
-	if !isValidStageSlug(slug) || !slices.Contains(StageStateNames, st) {
-		return ""
-	}
-	return "stage::" + slug + "::" + st
-}
-
-// PipelineLabelSpec returns the GitHub label metadata for a valid task::* or stage::<name>::<state> label.
-func PipelineLabelSpec(label string) (LabelSpec, bool) {
-	norm := strings.ToLower(strings.TrimSpace(label))
-	if spec, ok := taskLabelSpecs[norm]; ok {
-		return spec, true
-	}
-	if slug, st, ok := ParseStageLabelParts(norm); ok {
-		color := stageStateColors[st]
-		if color == "" {
-			color = "7057FF"
-		}
-		return LabelSpec{
-			Name:        "stage::" + slug + "::" + st,
-			Color:       color,
-			Description: fmt.Sprintf("Andon pipeline stage %s (%s)", titleCaseStageSlug(slug), st),
-		}, true
-	}
-	return LabelSpec{}, false
-}
-
-func isValidStageSlug(slug string) bool {
-	if len(slug) == 0 || slug == "done" {
-		return false
-	}
-	if slug[0] < 'a' || slug[0] > 'z' {
-		return false
-	}
-	for i := 1; i < len(slug); i++ {
-		c := slug[i]
-		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
-			return false
-		}
-	}
-	return true
-}
-
-func titleCaseStageSlug(slug string) string {
-	parts := strings.Split(slug, "-")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if p == "" {
-			continue
-		}
-		out = append(out, strings.ToUpper(p[:1])+p[1:])
-	}
-	if len(out) == 0 {
-		return slug
-	}
-	return strings.Join(out, " ")
-}
-
-// HasTaskPrefix reports whether label belongs to the task::* namespace.
-func HasTaskPrefix(label string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "task::")
-}
-
-// HasStagePrefix reports whether label belongs to the stage::* namespace.
-func HasStagePrefix(label string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "stage::")
-}
-
-// CanonicalTaskLabel returns the canonical task::* constant if label is valid.
-func CanonicalTaskLabel(label string) (string, bool) {
-	norm := strings.ToLower(strings.TrimSpace(label))
-	if slices.Contains(TaskLabels, norm) {
-		return norm, true
-	}
-	return "", false
-}
-
-// ParseStageLabelParts extracts the normalized stage slug and stage state from a canonical
-// stage::<name>::<pending|waiting|running|error> label.
-func ParseStageLabelParts(label string) (stageName, stageState string, ok bool) {
-	norm := strings.ToLower(strings.TrimSpace(label))
-	if !strings.HasPrefix(norm, "stage::") {
-		return "", "", false
-	}
-	rest := strings.TrimPrefix(norm, "stage::")
-	parts := strings.Split(rest, "::")
-	if len(parts) != 2 {
-		return "", "", false
-	}
-	slug, st := parts[0], parts[1]
-	if !isValidStageSlug(slug) || !slices.Contains(StageStateNames, st) {
-		return "", "", false
-	}
-	return slug, st, true
-}
-
-// CanonicalStageLabel returns the normalized stage::<name>::<state> label if valid.
-func CanonicalStageLabel(label string) (string, bool) {
-	slug, st, ok := ParseStageLabelParts(label)
-	if !ok {
-		return "", false
-	}
-	return "stage::" + slug + "::" + st, true
-}
-
-// IsTaskLabel reports whether label is a canonical task::* label.
-func IsTaskLabel(label string) bool {
-	_, ok := CanonicalTaskLabel(label)
-	return ok
-}
-
-// IsStageLabel reports whether label is a canonical stage::<name>::<state> label.
-func IsStageLabel(label string) bool {
-	_, ok := CanonicalStageLabel(label)
-	return ok
-}
-
-// IsPipelineLabel reports whether label is a canonical task::* or stage::<name>::<state> label.
-func IsPipelineLabel(label string) bool {
-	return IsTaskLabel(label) || IsStageLabel(label)
-}
-
-// HasPipelineLabels reports whether any label in labels uses the task::* or stage::* prefix.
-func HasPipelineLabels(labels []string) bool {
-	for _, l := range labels {
-		if HasTaskPrefix(l) || HasStagePrefix(l) {
-			return true
-		}
-	}
-	return false
-}
-
-// PipelineLabelState holds parsed task::* and stage::* labels from an Issue.
-type PipelineLabelState struct {
-	State         string   `json:"state,omitempty"`
-	Stage         string   `json:"stage,omitempty"`
-	States        []string `json:"states,omitempty"`
-	Stages        []string `json:"stages,omitempty"`
-	InvalidLabels []string `json:"invalidLabels,omitempty"`
-}
-
-// HasAny reports whether the Issue carries any task::* or stage::* label (valid or invalid).
-func (s PipelineLabelState) HasAny() bool {
-	return len(s.States) > 0 || len(s.Stages) > 0 || len(s.InvalidLabels) > 0
-}
-
-// Valid reports whether the Issue carries a valid, mutually exclusive (task::*, stage::*) configuration.
-func (s PipelineLabelState) Valid() bool {
-	return s.HasAny() && s.ValidationError() == ""
-}
-
-// ValidationError returns a human-readable integrity error for an enrolled pipeline Issue,
-// or an empty string if the labels are valid or not enrolled in the pipeline.
-func (s PipelineLabelState) ValidationError() string {
-	if !s.HasAny() {
-		return ""
-	}
-	if len(s.InvalidLabels) > 0 {
-		return fmt.Sprintf("unknown pipeline label(s): %s", strings.Join(s.InvalidLabels, ", "))
-	}
-	if len(s.States) == 0 {
-		return "missing task::* label"
-	}
-	if len(s.States) > 1 {
-		return fmt.Sprintf("conflicting task::* labels: %s", strings.Join(s.States, ", "))
-	}
-	if s.State == LabelTaskDone {
-		if len(s.Stages) > 0 {
-			return fmt.Sprintf("mismatched terminal labels: %s cannot coexist with %s", LabelTaskDone, strings.Join(s.Stages, ", "))
-		}
-		return ""
-	}
-	if len(s.Stages) == 0 {
-		return "missing stage::* label"
-	}
-	if len(s.Stages) > 1 {
-		return fmt.Sprintf("conflicting stage::* labels: %s", strings.Join(s.Stages, ", "))
-	}
-	return ""
-}
-
-// ParsePipelineLabels inspects Issue label names and extracts task::* and stage::* dimensions.
-func ParsePipelineLabels(labels []string) PipelineLabelState {
-	var parsed PipelineLabelState
-	seenInvalid := make(map[string]bool)
-
-	for _, raw := range labels {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		if canon, ok := CanonicalTaskLabel(trimmed); ok {
-			if !slices.Contains(parsed.States, canon) {
-				parsed.States = append(parsed.States, canon)
-			}
-			continue
-		}
-		if canon, ok := CanonicalStageLabel(trimmed); ok {
-			if !slices.Contains(parsed.Stages, canon) {
-				parsed.Stages = append(parsed.Stages, canon)
-			}
-			continue
-		}
-		if HasTaskPrefix(trimmed) || HasStagePrefix(trimmed) {
-			key := strings.ToLower(trimmed)
-			if !seenInvalid[key] {
-				seenInvalid[key] = true
-				parsed.InvalidLabels = append(parsed.InvalidLabels, trimmed)
-			}
-		}
-	}
-
-	if len(parsed.States) == 1 {
-		parsed.State = parsed.States[0]
-	}
-	if len(parsed.Stages) == 1 {
-		parsed.Stage = parsed.Stages[0]
-	}
-	return parsed
 }
 
 // LabelTransitionPlan describes the exact atomic label diff for a GitHub Issue.
@@ -307,8 +29,6 @@ type LabelTransitionPlan struct {
 	IssueNumber int      `json:"issue,omitempty"`
 	Add         []string `json:"add,omitempty"`
 	Remove      []string `json:"remove,omitempty"`
-	State       string   `json:"state,omitempty"`
-	Stage       string   `json:"stage,omitempty"`
 	Status      string   `json:"status,omitempty"`
 	Claim       string   `json:"claim,omitempty"`
 }
@@ -333,130 +53,7 @@ func (p LabelTransitionPlan) EditArgs() []string {
 	return args
 }
 
-// PlanIssueLabelTransition computes the exact mutually exclusive `--remove-label` and `--add-label`
-// diff needed to set newState (task::*) and/or newStage (stage::<name>::<state>) on an Issue.
-// Passing "" preserves that dimension, except when newState == task::done, which atomically removes
-// all stage::* labels so task::done never coexists with any stage::* label.
-func PlanIssueLabelTransition(issueNum int, currentLabels []string, newState, newStage string) (LabelTransitionPlan, error) {
-	if newState != "" {
-		canon, ok := CanonicalTaskLabel(newState)
-		if !ok {
-			return LabelTransitionPlan{}, fmt.Errorf("invalid task label %q (expected one of: %s)", newState, strings.Join(TaskLabels, ", "))
-		}
-		newState = canon
-	}
-	if newStage != "" {
-		canon, ok := CanonicalStageLabel(newStage)
-		if !ok {
-			return LabelTransitionPlan{}, fmt.Errorf("invalid stage label %q (expected stage::<name>::<%s>)", newStage, strings.Join(StageStateNames, "|"))
-		}
-		newStage = canon
-	}
-
-	parsed := ParsePipelineLabels(currentLabels)
-	effectiveState := newState
-	if effectiveState == "" {
-		effectiveState = parsed.State
-	}
-	if effectiveState == LabelTaskDone && newStage != "" {
-		return LabelTransitionPlan{}, fmt.Errorf("invalid label transition: %s cannot coexist with %s", LabelTaskDone, newStage)
-	}
-
-	clearStages := newState == LabelTaskDone
-	plan := LabelTransitionPlan{
-		IssueNumber: issueNum,
-		State:       effectiveState,
-		Stage:       newStage,
-	}
-	if clearStages {
-		plan.Stage = ""
-	} else if plan.Stage == "" {
-		plan.Stage = parsed.Stage
-	}
-	if newState == "" && newStage == "" {
-		return plan, nil
-	}
-
-	hasTargetState := false
-	hasTargetStage := false
-	seenRemove := make(map[string]bool)
-
-	for _, raw := range currentLabels {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			continue
-		}
-		lower := strings.ToLower(trimmed)
-		if newState != "" && HasTaskPrefix(trimmed) {
-			if lower == newState {
-				hasTargetState = true
-			} else if !seenRemove[lower] {
-				seenRemove[lower] = true
-				plan.Remove = append(plan.Remove, trimmed)
-			}
-		}
-		if clearStages && HasStagePrefix(trimmed) {
-			if !seenRemove[lower] {
-				seenRemove[lower] = true
-				plan.Remove = append(plan.Remove, trimmed)
-			}
-		} else if newStage != "" && HasStagePrefix(trimmed) {
-			if lower == newStage {
-				hasTargetStage = true
-			} else if !seenRemove[lower] {
-				seenRemove[lower] = true
-				plan.Remove = append(plan.Remove, trimmed)
-			}
-		}
-	}
-
-	if newState != "" && !hasTargetState {
-		plan.Add = append(plan.Add, newState)
-	}
-	if !clearStages && newStage != "" && !hasTargetStage {
-		plan.Add = append(plan.Add, newStage)
-	}
-	return plan, nil
-}
-
-// EnsurePipelineLabels idempotently creates any canonical task::* / stage::* labels present in labels
-// on the target GitHub repository (via HTTP/2 REST in production or `gh label create --force` fallback).
-func EnsurePipelineLabels(ctx context.Context, repoRoot string, labels []string) error {
-	specs := collectPipelineLabelSpecs(labels)
-	if len(specs) == 0 {
-		return nil
-	}
-	if target, ok := resolveGitHubTarget(ctx, repoRoot); ok {
-		_, err := ensurePipelineLabelsHTTP(ctx, target, specs)
-		return err
-	}
-	for _, spec := range specs {
-		if _, _, err := shared.RunCommand(ctx, repoRoot, "gh",
-			"label", "create", spec.Name,
-			"--force",
-			"--color", spec.Color,
-			"--description", spec.Description); err != nil {
-			return fmt.Errorf("failed to ensure repository label %q: %w", spec.Name, err)
-		}
-	}
-	return nil
-}
-
-func collectPipelineLabelSpecs(labels []string) []LabelSpec {
-	seen := make(map[string]bool)
-	specs := make([]LabelSpec, 0, len(labels))
-	for _, raw := range labels {
-		spec, ok := PipelineLabelSpec(raw)
-		if !ok || seen[spec.Name] {
-			continue
-		}
-		seen[spec.Name] = true
-		specs = append(specs, spec)
-	}
-	return specs
-}
-
-func ensurePipelineLabelsHTTP(ctx context.Context, target githubTarget, specs []LabelSpec) (map[string]string, error) {
+func ensureDataLabelsHTTP(ctx context.Context, target githubTarget, specs []LabelSpec) (map[string]string, error) {
 	type labelResp struct {
 		NodeID string `json:"node_id"`
 		Name   string `json:"name"`
@@ -505,88 +102,6 @@ func ensurePipelineLabelsHTTP(ctx context.Context, target githubTarget, specs []
 	return nodeIDs, nil
 }
 
-// SetIssueLabels fetches the Issue's current labels and applies an optimistic atomic label
-// transition, creating missing canonical labels only if required. Passing "" for newState or
-// newStage preserves that dimension.
-func SetIssueLabels(ctx context.Context, cfg *shared.Config, issueNum int, newState, newStage string) (LabelTransitionPlan, error) {
-	if cfg == nil {
-		return LabelTransitionPlan{}, fmt.Errorf("config cannot be nil")
-	}
-	if issueNum <= 0 {
-		return LabelTransitionPlan{}, fmt.Errorf("issue number must be positive, got %d", issueNum)
-	}
-	if newState != "" {
-		if _, ok := CanonicalTaskLabel(newState); !ok {
-			return LabelTransitionPlan{}, fmt.Errorf("invalid task label %q (expected one of: %s)", newState, strings.Join(TaskLabels, ", "))
-		}
-	}
-	if newStage != "" {
-		if _, ok := CanonicalStageLabel(newStage); !ok {
-			return LabelTransitionPlan{}, fmt.Errorf("invalid stage label %q (expected stage::<name>::<%s>)", newStage, strings.Join(StageStateNames, "|"))
-		}
-	}
-	if strings.EqualFold(strings.TrimSpace(newState), LabelTaskDone) && newStage != "" {
-		return LabelTransitionPlan{}, fmt.Errorf("invalid label transition: %s cannot coexist with %s", LabelTaskDone, newStage)
-	}
-	if newState == "" && newStage == "" {
-		return LabelTransitionPlan{IssueNumber: issueNum}, nil
-	}
-
-	if target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot); ok {
-		var lookupTargets []string
-		if canon, ok := CanonicalTaskLabel(newState); ok {
-			lookupTargets = append(lookupTargets, canon)
-		}
-		if canon, ok := CanonicalStageLabel(newStage); ok {
-			lookupTargets = append(lookupTargets, canon)
-		}
-		state, err := fetchIssueAndLabelIDsHTTP(ctx, target, issueNum, lookupTargets)
-		if err != nil {
-			return LabelTransitionPlan{}, err
-		}
-		plan, err := PlanIssueLabelTransition(issueNum, state.currentLabels, newState, newStage)
-		if err != nil {
-			return LabelTransitionPlan{}, err
-		}
-		if plan.IsNoop() {
-			return plan, nil
-		}
-		if err := applyLabelTransitionPlanHTTP(ctx, target, plan, state.issueID, state.issueLabelIDs, state.repoLabelIDs); err != nil {
-			return plan, err
-		}
-		return plan, nil
-	}
-
-	info, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
-		"issue", "view", strconv.Itoa(issueNum), "--json", "labels")
-	if err != nil {
-		return LabelTransitionPlan{}, err
-	}
-	return SetIssueLabelsWithCurrent(ctx, cfg, issueNum, extractLabelNames(info.Labels), newState, newStage)
-}
-
-// SetIssueLabelsWithCurrent applies a mutually exclusive task::*/stage::* label transition using an
-// already-fetched snapshot of the Issue's current labels.
-func SetIssueLabelsWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, newState, newStage string) (LabelTransitionPlan, error) {
-	if cfg == nil {
-		return LabelTransitionPlan{}, fmt.Errorf("config cannot be nil")
-	}
-	if issueNum <= 0 {
-		return LabelTransitionPlan{}, fmt.Errorf("issue number must be positive, got %d", issueNum)
-	}
-	plan, err := PlanIssueLabelTransition(issueNum, currentLabels, newState, newStage)
-	if err != nil {
-		return LabelTransitionPlan{}, err
-	}
-	if plan.IsNoop() {
-		return plan, nil
-	}
-	if err := applyLabelTransitionPlan(ctx, cfg.RepoRoot, plan); err != nil {
-		return plan, err
-	}
-	return plan, nil
-}
-
 func applyLabelTransitionPlan(ctx context.Context, repoRoot string, plan LabelTransitionPlan) error {
 	if plan.IsNoop() {
 		return nil
@@ -604,7 +119,7 @@ func applyLabelTransitionPlan(ctx context.Context, repoRoot string, plan LabelTr
 		return nil
 	}
 	if len(plan.Add) > 0 && isMissingLabelError(err) {
-		if ensureErr := ensureLabelSpecs(ctx, repoRoot, collectAnyLabelSpecs(plan.Add)); ensureErr != nil {
+		if ensureErr := ensureLabelSpecs(ctx, repoRoot, collectDataLabelSpecs(plan.Add)); ensureErr != nil {
 			return ensureErr
 		}
 		_, _, retryErr := shared.RunCommand(ctx, repoRoot, "gh", plan.EditArgs()...)
@@ -713,9 +228,9 @@ func applyLabelTransitionPlanHTTP(ctx context.Context, target githubTarget, plan
 	alreadyEnsured := false
 	if len(missing) > 0 {
 		alreadyEnsured = true
-		specs := collectAnyLabelSpecs(missing)
+		specs := collectDataLabelSpecs(missing)
 		if len(specs) > 0 {
-			createdIDs, err := ensurePipelineLabelsHTTP(ctx, target, specs)
+			createdIDs, err := ensureDataLabelsHTTP(ctx, target, specs)
 			if err != nil {
 				return err
 			}
@@ -781,9 +296,9 @@ func applyLabelTransitionPlanHTTP(ctx context.Context, target githubTarget, plan
 		return nil
 	}
 	if !alreadyEnsured && len(plan.Add) > 0 && isMissingLabelError(err) {
-		specs := collectAnyLabelSpecs(plan.Add)
+		specs := collectDataLabelSpecs(plan.Add)
 		if len(specs) > 0 {
-			createdIDs, ensureErr := ensurePipelineLabelsHTTP(ctx, target, specs)
+			createdIDs, ensureErr := ensureDataLabelsHTTP(ctx, target, specs)
 			if ensureErr != nil {
 				return ensureErr
 			}
@@ -831,22 +346,18 @@ func isMissingLabelError(err error) bool {
 	return quotedNotFoundRe.MatchString(msg)
 }
 
-// mergeCreateIssueLabels combines user-specified labels with initialized pipeline labels,
-// enforcing mutual exclusion for any mutated task::*/stage::* dimension and deduplicating case-insensitively.
-func mergeCreateIssueLabels(userLabels []string, targetState, targetStage string) []string {
-	out := make([]string, 0, len(userLabels)+2)
+// mergeCreateIssueLabels combines user-specified labels with the initialized Data status::* label,
+// stripping conflicting status::*/claim::* labels and deduplicating case-insensitively.
+func mergeCreateIssueLabels(userLabels []string, targetStatus string) []string {
+	out := make([]string, 0, len(userLabels)+1)
 	seen := make(map[string]bool)
-	clearStages := targetState == LabelTaskDone
 
 	for _, raw := range userLabels {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
 		}
-		if targetState != "" && HasTaskPrefix(trimmed) {
-			continue
-		}
-		if (clearStages || targetStage != "") && HasStagePrefix(trimmed) {
+		if targetStatus != "" && (HasStatusPrefix(trimmed) || HasClaimPrefix(trimmed)) {
 			continue
 		}
 		key := strings.ToLower(trimmed)
@@ -856,13 +367,9 @@ func mergeCreateIssueLabels(userLabels []string, targetState, targetStage string
 		seen[key] = true
 		out = append(out, trimmed)
 	}
-	if targetState != "" && !seen[targetState] {
-		seen[targetState] = true
-		out = append(out, targetState)
-	}
-	if !clearStages && targetStage != "" && !seen[targetStage] {
-		seen[targetStage] = true
-		out = append(out, targetStage)
+	if targetStatus != "" && !seen[targetStatus] {
+		seen[targetStatus] = true
+		out = append(out, targetStatus)
 	}
 	return out
 }
@@ -878,11 +385,11 @@ func attachLabelTransitionJSON(payload map[string]any, plan LabelTransitionPlan)
 	if len(plan.Remove) > 0 {
 		payload["labelsRemoved"] = plan.Remove
 	}
-	if plan.State != "" {
-		payload["state"] = plan.State
+	if plan.Status != "" {
+		payload["status"] = plan.Status
 	}
-	if plan.Stage != "" {
-		payload["stage"] = plan.Stage
+	if plan.Claim != "" {
+		payload["claim"] = plan.Claim
 	}
 }
 
@@ -1174,29 +681,12 @@ func collectDataLabelSpecs(labels []string) []LabelSpec {
 	return specs
 }
 
-func collectAnyLabelSpecs(labels []string) []LabelSpec {
-	seen := make(map[string]bool)
-	specs := make([]LabelSpec, 0, len(labels))
-	for _, raw := range labels {
-		spec, ok := DataLabelSpec(raw)
-		if !ok {
-			spec, ok = PipelineLabelSpec(raw)
-		}
-		if !ok || seen[spec.Name] {
-			continue
-		}
-		seen[spec.Name] = true
-		specs = append(specs, spec)
-	}
-	return specs
-}
-
 func ensureLabelSpecs(ctx context.Context, repoRoot string, specs []LabelSpec) error {
 	if len(specs) == 0 {
 		return nil
 	}
 	if target, ok := resolveGitHubTarget(ctx, repoRoot); ok {
-		_, err := ensurePipelineLabelsHTTP(ctx, target, specs)
+		_, err := ensureDataLabelsHTTP(ctx, target, specs)
 		return err
 	}
 	for _, spec := range specs {
@@ -1215,6 +705,12 @@ func ensureLabelSpecs(ctx context.Context, repoRoot string, specs []LabelSpec) e
 // in labels on the target GitHub repository.
 func EnsureDataLabels(ctx context.Context, repoRoot string, labels []string) error {
 	return ensureLabelSpecs(ctx, repoRoot, collectDataLabelSpecs(labels))
+}
+
+// EnsureStatusLabels idempotently creates any canonical status::* / claim::<role> labels present
+// in labels on the target GitHub repository.
+func EnsureStatusLabels(ctx context.Context, repoRoot string, labels []string) error {
+	return EnsureDataLabels(ctx, repoRoot, labels)
 }
 
 // ValidateStatusTransition verifies whether transitioning from fromStatus (empty when unlabelled)
@@ -1351,6 +847,28 @@ func TransitionStatus(ctx context.Context, cfg *shared.Config, issueNum int, tar
 		return LabelTransitionPlan{}, err
 	}
 	plan, err := PlanStatusTransition(issueNum, extractLabelNames(info.Labels), targetCanon, clearClaim)
+	if err != nil {
+		return LabelTransitionPlan{}, err
+	}
+	if plan.IsNoop() {
+		return plan, nil
+	}
+	if err := applyLabelTransitionPlan(ctx, cfg.RepoRoot, plan); err != nil {
+		return plan, err
+	}
+	return plan, nil
+}
+
+// TransitionStatusWithCurrent applies a validated status::* label transition using an already-fetched
+// snapshot of the Issue's current labels (performing zero network calls when already at target).
+func TransitionStatusWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, targetStatus string, clearClaim bool) (LabelTransitionPlan, error) {
+	if cfg == nil {
+		return LabelTransitionPlan{}, fmt.Errorf("config cannot be nil")
+	}
+	if issueNum <= 0 {
+		return LabelTransitionPlan{}, fmt.Errorf("issue number must be positive, got %d", issueNum)
+	}
+	plan, err := PlanStatusTransition(issueNum, currentLabels, targetStatus, clearClaim)
 	if err != nil {
 		return LabelTransitionPlan{}, err
 	}

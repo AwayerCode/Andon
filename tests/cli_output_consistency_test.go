@@ -13,12 +13,12 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/AwayerCode/Andon/source/cli"
+	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
-	"github.com/AwayerCode/Andon/source/task"
 	"github.com/AwayerCode/Andon/source/workspace"
 )
 
-func TestCLI_TaskWriterIsolationAndSilenceUsage(t *testing.T) {
+func TestCLI_LoopWriterIsolationAndDryRunJSON(t *testing.T) {
 	repoRoot, _ := setupTestRepo(t)
 	origWD, _ := os.Getwd()
 	if err := os.Chdir(repoRoot); err != nil {
@@ -26,115 +26,53 @@ func TestCLI_TaskWriterIsolationAndSilenceUsage(t *testing.T) {
 	}
 	defer func() { _ = os.Chdir(origWD) }()
 
-	issueBody := "```yaml\nscope: [source/cli/task.go]\ninvariants: [compat]\nnon_goals: [none]\nacceptance: [passes]\n```\n"
-	prBody := "```yaml\nissue: \"#42\"\ndeviations: none\nevidence: [\"make test\"]\n```\n"
+	issuesJSON := marshalTestJSON(t, []map[string]any{
+		{
+			"number": 42,
+			"title":  "Test Issue",
+			"body":   "```yaml\nscope: [source/cli/loop.go]\ninvariants: [stateless]\nnon_goals: [none]\nacceptance: [passes]\n```\n",
+			"url":    "https://github.com/TestOwner/Repo/issues/42",
+			"state":  "OPEN",
+			"labels": []map[string]string{{"name": github.LabelStatusImplement}},
+		},
+	})
 
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
 		cmdStr := name + " " + strings.Join(args, " ")
 		switch {
 		case cmdStr == "git rev-parse --show-toplevel":
 			return repoRoot, "", nil
-		case strings.HasPrefix(cmdStr, "gh issue view 42"):
-			return marshalTestJSON(t, map[string]any{
-				"number": 42,
-				"title":  "Test Issue",
-				"body":   issueBody,
-				"url":    "https://github.com/TestOwner/Repo/issues/42",
-				"state":  "OPEN",
-				"labels": []map[string]string{{"name": "agent:ready"}},
-			}), "", nil
-		case strings.HasPrefix(cmdStr, "gh pr view 88"):
-			return marshalTestJSON(t, map[string]any{
-				"number":            88,
-				"title":             "Test PR",
-				"body":              prBody,
-				"url":               "https://github.com/TestOwner/Repo/pull/88",
-				"state":             "OPEN",
-				"isDraft":           false,
-				"headRefName":       "feat/42",
-				"headRefOid":        "1111111122222222",
-				"baseRefName":       "dev",
-				"reviews":           []any{},
-				"comments":          []any{},
-				"statusCheckRollup": []any{},
-			}), "", nil
+		case strings.HasPrefix(cmdStr, "gh issue list"):
+			return issuesJSON, "", nil
+		case strings.HasPrefix(cmdStr, "gh pr list"):
+			return "[]", "", nil
 		default:
-			return "", "", nil
+			return "", "", errors.New("unexpected command: " + cmdStr)
 		}
 	})
 	defer restore()
 
-	// 1. Direct task.RunImplement writes strictly to injected Stdout/Stderr
-	var implOut, implErr bytes.Buffer
-	outFile := filepath.Join(repoRoot, "impl-packet.md")
-	err := task.RunImplement(context.Background(), task.ImplementOptions{
-		IssueRef: "42",
-		OutPath:  outFile,
-		Stdout:   &implOut,
-		Stderr:   &implErr,
-	})
-	if err != nil {
-		t.Fatalf("RunImplement failed: %v", err)
-	}
-	if implOut.Len() != 0 {
-		t.Fatalf("expected empty stdout when --out is used without --json, got: %q", implOut.String())
-	}
-	if !strings.Contains(implErr.String(), "Wrote implementation task packet") {
-		t.Fatalf("expected file notice on injected stderr, got: %q", implErr.String())
-	}
-
-	// 2. CLI `andon task implement --json` routes JSON strictly to cmd.OutOrStdout()
 	var cliOut, cliErr bytes.Buffer
-	cmd := cli.NewTaskCommand()
+	cmd := cli.NewLoopCommand()
 	cmd.SetOut(&cliOut)
 	cmd.SetErr(&cliErr)
-	cmd.SetArgs([]string{"implement", "42", "--json"})
+	cmd.SetArgs([]string{"implement", "--dry-run"})
 	if err := cmd.Execute(); err != nil {
-		t.Fatalf("cli task implement --json failed: %v", err)
+		t.Fatalf("cli loop implement --dry-run failed: %v", err)
 	}
-	var implPayload map[string]any
-	if err := json.Unmarshal(cliOut.Bytes(), &implPayload); err != nil {
+	if cliErr.Len() != 0 {
+		t.Fatalf("expected empty stderr on loop --dry-run, got: %q", cliErr.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(cliOut.Bytes(), &payload); err != nil {
 		t.Fatalf("expected valid JSON on cmd.OutOrStdout(), got %q: %v", cliOut.String(), err)
 	}
-	if int(implPayload["issue"].(float64)) != 42 {
-		t.Fatalf("unexpected issue in JSON payload: %+v", implPayload)
+	if payload["dryRun"] != true || payload["role"] != "implement" || payload["targetStatus"] != github.LabelStatusImplement {
+		t.Fatalf("unexpected loop dry-run payload: %+v", payload)
 	}
-
-	// 3. Direct task.RunVerify & CLI `andon task verify --json` route strictly to injected writers
-	var verOut, verErr bytes.Buffer
-	verFile := filepath.Join(repoRoot, "verify-packet.md")
-	err = task.RunVerify(context.Background(), task.VerifyOptions{
-		IssueRef: "42",
-		PRRef:    "88",
-		OutPath:  verFile,
-		Stdout:   &verOut,
-		Stderr:   &verErr,
-	})
-	if err != nil {
-		t.Fatalf("RunVerify failed: %v", err)
-	}
-	if verOut.Len() != 0 {
-		t.Fatalf("expected empty stdout on RunVerify --out, got: %q", verOut.String())
-	}
-	if !strings.Contains(verErr.String(), "Wrote verify task packet") {
-		t.Fatalf("expected verify file notice on injected stderr, got: %q", verErr.String())
-	}
-
-	cliOut.Reset()
-	cliErr.Reset()
-	cmd = cli.NewTaskCommand()
-	cmd.SetOut(&cliOut)
-	cmd.SetErr(&cliErr)
-	cmd.SetArgs([]string{"verify", "42", "88", "--json"})
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("cli task verify --json failed: %v", err)
-	}
-	var verPayload map[string]any
-	if err := json.Unmarshal(cliOut.Bytes(), &verPayload); err != nil {
-		t.Fatalf("expected valid JSON from task verify --json, got %q: %v", cliOut.String(), err)
-	}
-	if int(verPayload["pr"].(float64)) != 88 {
-		t.Fatalf("unexpected pr in JSON payload: %+v", verPayload)
+	cands, _ := payload["candidates"].([]any)
+	if len(cands) != 1 || int(cands[0].(float64)) != 42 {
+		t.Fatalf("expected candidate #42, got %+v", payload["candidates"])
 	}
 }
 
@@ -300,7 +238,8 @@ func TestCLI_SilenceUsageAndWorkspaceCompletion(t *testing.T) {
 		cmd  *cobra.Command
 		args []string
 	}{
-		{"task verify", cli.NewTaskCommand(), []string{"verify", "1", "2"}},
+		{"loop", cli.NewLoopCommand(), []string{"implement", "--once"}},
+		{"status", cli.NewStatusCommand(), []string{}},
 		{"init", cli.NewInitCommand(), []string{}},
 		{"skill install", cli.NewSkillCommand(), []string{"install"}},
 		{"worktree setup", cli.NewWorktreeCommand(), []string{"setup"}},
@@ -324,17 +263,19 @@ func TestCLI_SilenceUsageAndWorkspaceCompletion(t *testing.T) {
 		})
 	}
 
-	// Verify `--workspace` completion on `task verify`
+	// Verify role completion on `andon loop`
 	var compOut bytes.Buffer
-	taskCmd := cli.NewTaskCommand()
-	taskCmd.SetOut(&compOut)
-	taskCmd.SetErr(&bytes.Buffer{})
-	taskCmd.SetArgs([]string{"__complete", "verify", "--workspace", ""})
-	if err := taskCmd.Execute(); err != nil {
+	loopCmd := cli.NewLoopCommand()
+	loopCmd.SetOut(&compOut)
+	loopCmd.SetErr(&bytes.Buffer{})
+	loopCmd.SetArgs([]string{"__complete", ""})
+	if err := loopCmd.Execute(); err != nil {
 		t.Fatalf("__complete failed: %v", err)
 	}
-	if !strings.Contains(compOut.String(), "readonly") || !strings.Contains(compOut.String(), "isolated") {
-		t.Fatalf("expected readonly and isolated in completion output, got: %q", compOut.String())
+	for _, role := range []string{"design", "implement", "verify"} {
+		if !strings.Contains(compOut.String(), role) {
+			t.Fatalf("expected %q in loop completion output, got: %q", role, compOut.String())
+		}
 	}
 }
 

@@ -76,7 +76,7 @@ type CreateIssueOptions struct {
 }
 
 // CreateIssue validates the Issue YAML contract (unless exempt or --design) and creates the issue on GitHub
-// with canonical task::*/stage::* pipeline labels.
+// with canonical single-dimension Data status::* labels.
 func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
@@ -98,22 +98,22 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 
 	normalizedLabels := shared.SplitLabels(opts.Labels)
 	exempt := cfg.IsIssueExempt(normalizedLabels)
-	var targetState, targetStage string
+	var targetStatus string
 	if !exempt {
 		if _, err := shared.ValidateYAMLContract(body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
 			if !opts.Design {
 				return fmt.Errorf("[andon-issue] %w (run `andon guide design` to inspect the design specification, or pass --design to create a raw design-stage issue)", err)
 			}
-			targetState = LabelTaskReady
-			targetStage = LabelStageDesignPending
+			targetStatus = LabelStatusDesign
+		} else if opts.Design {
+			targetStatus = LabelStatusDesign
 		} else {
-			targetState = LabelTaskReady
-			targetStage = LabelStageImplementPending
+			targetStatus = LabelStatusImplement
 		}
 	}
 
-	finalLabels := mergeCreateIssueLabels(normalizedLabels, targetState, targetStage)
-	parsedLabels := ParsePipelineLabels(finalLabels)
+	finalLabels := mergeCreateIssueLabels(normalizedLabels, targetStatus)
+	parsedLabels := ParseDataLabels(finalLabels)
 
 	createArgs := []string{"issue", "create", "--title", title, "--body-file", bodyArg}
 	for _, l := range finalLabels {
@@ -128,16 +128,13 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 			"labels":   finalLabels,
 			"commands": [][]string{append([]string{"gh"}, createArgs...)},
 		}
-		if parsedLabels.State != "" {
-			payload["state"] = parsedLabels.State
-		}
-		if parsedLabels.Stage != "" {
-			payload["stage"] = parsedLabels.Stage
+		if parsedLabels.Status != "" {
+			payload["status"] = parsedLabels.Status
 		}
 		return shared.WriteJSON(outW, payload)
 	}
 
-	if err := EnsurePipelineLabels(ctx, cfg.RepoRoot, finalLabels); err != nil {
+	if err := EnsureStatusLabels(ctx, cfg.RepoRoot, finalLabels); err != nil {
 		return fmt.Errorf("[andon-issue] %w", err)
 	}
 
@@ -164,11 +161,8 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 			"exempt": exempt,
 			"labels": finalLabels,
 		}
-		if parsedLabels.State != "" {
-			payload["state"] = parsedLabels.State
-		}
-		if parsedLabels.Stage != "" {
-			payload["stage"] = parsedLabels.Stage
+		if parsedLabels.Status != "" {
+			payload["status"] = parsedLabels.Status
 		}
 		return shared.WriteJSON(outW, payload)
 	}
@@ -176,23 +170,24 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 		_, _ = fmt.Fprintf(outW, "[andon-issue] Created exempt Issue: %s\n", issueURL)
 		return nil
 	}
-	_, _ = fmt.Fprintf(outW, "[andon-issue] Created Issue: %s (%s, %s)\n", issueURL, targetState, targetStage)
+	_, _ = fmt.Fprintf(outW, "[andon-issue] Created Issue: %s (%s)\n", issueURL, targetStatus)
 	return nil
 }
 
 // UpdateIssueOptions configures `andon issue update`.
 type UpdateIssueOptions struct {
-	IssueRef string
-	BodyFile string
-	DryRun   bool
-	JSONOut  bool
-	Stdin    io.Reader
-	Stdout   io.Writer
-	Stderr   io.Writer
+	IssueRef   string
+	BodyFile   string
+	KeepDesign bool
+	DryRun     bool
+	JSONOut    bool
+	Stdin      io.Reader
+	Stdout     io.Writer
+	Stderr     io.Writer
 }
 
 // UpdateIssue validates the Issue YAML contract, updates an existing Issue body,
-// and advances stage::design::* issues to stage::implement::pending once converged.
+// and advances status::design issues to status::implement (clearing claim::*) unless KeepDesign is set.
 func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
@@ -225,10 +220,10 @@ func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	}
 
 	var labelPlan LabelTransitionPlan
-	if !exempt {
-		parsed := ParsePipelineLabels(currentLabels)
-		if stageName, _, ok := ParseStageLabelParts(parsed.Stage); ok && stageName == "design" {
-			labelPlan, err = PlanIssueLabelTransition(info.Number, currentLabels, LabelTaskInProgress, LabelStageImplementPending)
+	if !exempt && !opts.KeepDesign {
+		parsed := ParseDataLabels(currentLabels)
+		if parsed.Status == LabelStatusDesign {
+			labelPlan, err = PlanStatusTransition(info.Number, currentLabels, LabelStatusImplement, true)
 			if err != nil {
 				return fmt.Errorf("[andon-issue] %w", err)
 			}
@@ -277,10 +272,98 @@ func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 		return shared.WriteJSON(outW, payload)
 	}
 	if !labelPlan.IsNoop() {
-		_, _ = fmt.Fprintf(outW, "[andon-issue] Updated Issue #%d body (%s, %s): %s\n", info.Number, labelPlan.State, labelPlan.Stage, info.URL)
+		_, _ = fmt.Fprintf(outW, "[andon-issue] Updated Issue #%d body (%s): %s\n", info.Number, labelPlan.Status, info.URL)
 		return nil
 	}
 	_, _ = fmt.Fprintf(outW, "[andon-issue] Updated Issue #%d body: %s\n", info.Number, info.URL)
+	return nil
+}
+
+// RecoverIssueOptions configures `andon issue recover`.
+type RecoverIssueOptions struct {
+	IssueRef string
+	To       string
+	DryRun   bool
+	JSONOut  bool
+	Stdout   io.Writer
+	Stderr   io.Writer
+}
+
+// NormalizeRecoveryTarget normalizes --to values ("design"|"status::design"|"implement"|"status::implement").
+func NormalizeRecoveryTarget(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case RoleDesign, LabelStatusDesign:
+		return LabelStatusDesign, nil
+	case RoleImplement, LabelStatusImplement:
+		return LabelStatusImplement, nil
+	default:
+		return "", fmt.Errorf("invalid recovery target %q (expected %s or %s)", raw, LabelStatusDesign, LabelStatusImplement)
+	}
+}
+
+// RecoverIssue explicitly recovers an Issue from status::human to status::design or status::implement,
+// writing a structured recovery anchor comment and clearing any claim::* labels.
+func RecoverIssue(ctx context.Context, opts RecoverIssueOptions) error {
+	cfg, err := shared.LoadConfig()
+	if err != nil {
+		return err
+	}
+	outW, _ := resolveWriters(opts.Stdout, opts.Stderr)
+	issueNum, err := shared.ParsePositiveInt(opts.IssueRef, "issue#")
+	if err != nil {
+		return fmt.Errorf("[andon-issue] %w", err)
+	}
+	targetStatus, err := NormalizeRecoveryTarget(opts.To)
+	if err != nil {
+		return fmt.Errorf("[andon-issue] %w", err)
+	}
+
+	if opts.DryRun {
+		info, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
+			"issue", "view", strconv.Itoa(issueNum), "--json", "number,url,labels")
+		if err != nil {
+			return fmt.Errorf("[andon-issue] %w", err)
+		}
+		currentLabels := extractLabelNames(info.Labels)
+		parsed := ParseDataLabels(currentLabels)
+		if len(parsed.Statuses) != 1 || parsed.Status != LabelStatusHuman {
+			return fmt.Errorf("[andon-issue] cannot recover issue #%d: current status is %q, expected %s", issueNum, strings.Join(parsed.Statuses, ", "), LabelStatusHuman)
+		}
+		labelPlan, err := PlanStatusTransition(issueNum, currentLabels, targetStatus, true)
+		if err != nil {
+			return fmt.Errorf("[andon-issue] %w", err)
+		}
+		commands := [][]string{
+			{"gh", "issue", "comment", strconv.Itoa(issueNum), "--body-file", "-"},
+		}
+		if !labelPlan.IsNoop() {
+			commands = append(commands, append([]string{"gh"}, labelPlan.EditArgs()...))
+		}
+		payload := map[string]any{
+			"dryRun":   true,
+			"action":   "recover",
+			"issue":    issueNum,
+			"url":      info.URL,
+			"from":     LabelStatusHuman,
+			"status":   targetStatus,
+			"commands": commands,
+		}
+		attachLabelTransitionJSON(payload, labelPlan)
+		return shared.WriteJSON(outW, payload)
+	}
+
+	if err := RecoverFromHuman(ctx, cfg, issueNum, targetStatus); err != nil {
+		return fmt.Errorf("[andon-issue] %w", err)
+	}
+	if opts.JSONOut {
+		return shared.WriteJSON(outW, map[string]any{
+			"action": "recover",
+			"issue":  issueNum,
+			"from":   LabelStatusHuman,
+			"status": targetStatus,
+		})
+	}
+	_, _ = fmt.Fprintf(outW, "[andon-issue] Recovered Issue #%d (%s -> %s)\n", issueNum, LabelStatusHuman, targetStatus)
 	return nil
 }
 

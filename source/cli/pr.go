@@ -20,7 +20,7 @@ func newPRCreateCmd() *cobra.Command {
 	var opts github.CreatePROptions
 	cmd := &cobra.Command{
 		Use:   "create",
-		Short: "Validate PR YAML contract, open a PR, and advance stage::implement to stage::verify::pending",
+		Short: "Validate PR YAML contract, open a PR, and advance status::implement to status::verify",
 		Example: `  andon pr create -t "feat: implement #42" -F pr.md
   cat pr.md | andon pr create -t "feat: implement #42" -F - --json`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -44,7 +44,7 @@ func newPRCloseCmd() *cobra.Command {
 	var opts github.ClosePROptions
 	cmd := &cobra.Command{
 		Use:   "close <issue#> <pr#>",
-		Short: "Verify review and CI gates, merge PR, close Issue, set task::done (removing stage::*), and clean branch",
+		Short: "Verify review and CI gates, merge PR, close Issue, set status::done (clearing claim::*), and clean branch",
 		Example: `  andon pr close 42 88
   andon pr close 42 88 --json`,
 		Args: cobra.ExactArgs(2),
