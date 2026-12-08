@@ -17,11 +17,11 @@ import (
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
-// LabelSpec describes the GitHub metadata for a canonical Data status or claim label.
+// LabelSpec describes the GitHub metadata for a canonical Data, task, or status label.
 type LabelSpec struct {
-	Name        string
-	Color       string
-	Description string
+	Name        string `json:"name"`
+	Color       string `json:"color"`
+	Description string `json:"description"`
 }
 
 // LabelTransitionPlan describes the exact atomic label diff for a GitHub Issue.
@@ -29,6 +29,7 @@ type LabelTransitionPlan struct {
 	IssueNumber int      `json:"issue,omitempty"`
 	Add         []string `json:"add,omitempty"`
 	Remove      []string `json:"remove,omitempty"`
+	Task        string   `json:"task,omitempty"`
 	Status      string   `json:"status,omitempty"`
 	Claim       string   `json:"claim,omitempty"`
 }
@@ -385,6 +386,9 @@ func attachLabelTransitionJSON(payload map[string]any, plan LabelTransitionPlan)
 	if len(plan.Remove) > 0 {
 		payload["labelsRemoved"] = plan.Remove
 	}
+	if plan.Task != "" {
+		payload["task"] = plan.Task
+	}
 	if plan.Status != "" {
 		payload["status"] = plan.Status
 	}
@@ -672,6 +676,9 @@ func collectDataLabelSpecs(labels []string) []LabelSpec {
 	specs := make([]LabelSpec, 0, len(labels))
 	for _, raw := range labels {
 		spec, ok := DataLabelSpec(raw)
+		if !ok {
+			spec, ok = TaskStatusLabelSpec(raw)
+		}
 		if !ok || seen[spec.Name] {
 			continue
 		}
@@ -1051,13 +1058,38 @@ func FormatEscalationComment(reason string, ts time.Time) string {
 		ts.UTC().Format(time.RFC3339), LabelStatusHuman, strings.TrimSpace(reason))
 }
 
-var andonMarkerRe = regexp.MustCompile(`<!--\s*andon:(claim|release|recovery|escalate)\b([^>]*)-->`)
+// UnblockMarker represents a structured machine-parseable unblock recovery anchor comment.
+type UnblockMarker struct {
+	Task      string    `json:"task"`
+	Timestamp time.Time `json:"timestamp"`
+}
+
+// FormatUnblockMarker renders the canonical HTML comment marker for an unblock recovery anchor.
+func FormatUnblockMarker(task string, ts time.Time) string {
+	return fmt.Sprintf("<!-- andon:unblock task=%s ts=%s -->",
+		strings.ToLower(strings.TrimSpace(task)),
+		ts.UTC().Format(time.RFC3339))
+}
+
+// FormatBlockComment renders a structured block-reason comment body.
+func FormatBlockComment(task, reason string, ts time.Time) string {
+	normTask := strings.ToLower(strings.TrimSpace(task))
+	return fmt.Sprintf("<!-- andon:block task=%s ts=%s -->\n\nBlocked on `%s` (`%s`): %s",
+		normTask,
+		ts.UTC().Format(time.RFC3339),
+		normTask,
+		LabelStatusBlock,
+		strings.TrimSpace(reason))
+}
+
+var andonMarkerRe = regexp.MustCompile(`<!--\s*andon:(claim|release|recovery|escalate|unblock|block)\b([^>]*)-->`)
 
 type timelineMarkerEvent struct {
 	kind          string
 	claim         ClaimMarker
 	release       ReleaseMarker
 	recovery      RecoveryMarker
+	unblock       UnblockMarker
 	effectiveTime time.Time
 	commentIdx    int
 	subIdx        int
@@ -1197,6 +1229,21 @@ func extractBodyMarkers(body string) []timelineMarkerEvent {
 					subIdx:        subIdx,
 				})
 				subIdx++
+			case "unblock":
+				task, okTask := CanonicalTaskLabel(attrs["task"])
+				if !okTask {
+					continue
+				}
+				events = append(events, timelineMarkerEvent{
+					kind: "unblock",
+					unblock: UnblockMarker{
+						Task:      task,
+						Timestamp: ts,
+					},
+					effectiveTime: ts,
+					subIdx:        subIdx,
+				})
+				subIdx++
 			}
 		}
 	}
@@ -1231,6 +1278,16 @@ func ParseRecoveryMarker(body string) (RecoveryMarker, bool) {
 		}
 	}
 	return RecoveryMarker{}, false
+}
+
+// ParseUnblockMarker extracts the first valid UnblockMarker from a comment body.
+func ParseUnblockMarker(body string) (UnblockMarker, bool) {
+	for _, ev := range extractBodyMarkers(body) {
+		if ev.kind == "unblock" {
+			return ev.unblock, true
+		}
+	}
+	return UnblockMarker{}, false
 }
 
 func extractTimelineMarkers(comments []ReviewRecord) []timelineMarkerEvent {
@@ -1586,4 +1643,656 @@ func ReleaseClaim(ctx context.Context, cfg *shared.Config, issueNum int, role, w
 		return nil
 	}
 	return applyLabelTransitionPlan(ctx, cfg.RepoRoot, plan)
+}
+
+// Canonical orthogonal task::* (stage) and status::* (execution state) labels.
+// Note: LabelStatusDone ("status::done") is shared with the legacy status::* constants above.
+const (
+	LabelTaskDesign    = "task::design"
+	LabelTaskImplement = "task::implement"
+	LabelTaskVerify    = "task::verify"
+
+	LabelStatusTodo       = "status::todo"
+	LabelStatusInProgress = "status::in-progress"
+	LabelStatusBlock      = "status::block"
+)
+
+// TaskLabels lists all canonical mutually exclusive task::* stage labels in lifecycle order.
+var TaskLabels = []string{
+	LabelTaskDesign,
+	LabelTaskImplement,
+	LabelTaskVerify,
+}
+
+// TaskStatusLabels lists all canonical mutually exclusive status::* execution labels in lifecycle order.
+var TaskStatusLabels = []string{
+	LabelStatusTodo,
+	LabelStatusInProgress,
+	LabelStatusBlock,
+	LabelStatusDone,
+}
+
+var taskStatusLabelSpecs = map[string]LabelSpec{
+	LabelTaskDesign:       {Name: LabelTaskDesign, Color: "7057FF", Description: "Andon task stage: design"},
+	LabelTaskImplement:    {Name: LabelTaskImplement, Color: "1D76DB", Description: "Andon task stage: implement"},
+	LabelTaskVerify:       {Name: LabelTaskVerify, Color: "FBCA04", Description: "Andon task stage: verify"},
+	LabelStatusTodo:       {Name: LabelStatusTodo, Color: "EDEDED", Description: "Andon task status: todo"},
+	LabelStatusInProgress: {Name: LabelStatusInProgress, Color: "0075CA", Description: "Andon task status: in-progress"},
+	LabelStatusBlock:      {Name: LabelStatusBlock, Color: "B60205", Description: "Andon task status: blocked"},
+	LabelStatusDone:       {Name: LabelStatusDone, Color: "0E8A16", Description: "Andon task status: done"},
+}
+
+// HasTaskPrefix reports whether label belongs to the task::* namespace.
+func HasTaskPrefix(label string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "task::")
+}
+
+// CanonicalTaskLabel returns the canonical task::* constant if label is valid.
+func CanonicalTaskLabel(label string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(label))
+	if slices.Contains(TaskLabels, norm) {
+		return norm, true
+	}
+	return "", false
+}
+
+// CanonicalTaskStatusLabel returns the canonical execution status::* constant if label is valid.
+func CanonicalTaskStatusLabel(label string) (string, bool) {
+	norm := strings.ToLower(strings.TrimSpace(label))
+	if slices.Contains(TaskStatusLabels, norm) {
+		return norm, true
+	}
+	return "", false
+}
+
+// IsTaskLabel reports whether label is a canonical task::* label.
+func IsTaskLabel(label string) bool {
+	_, ok := CanonicalTaskLabel(label)
+	return ok
+}
+
+// IsTaskStatusLabel reports whether label is a canonical execution status::* label.
+func IsTaskStatusLabel(label string) bool {
+	_, ok := CanonicalTaskStatusLabel(label)
+	return ok
+}
+
+// TaskForRole maps a canonical role name ("design", "implement", "verify") to its task::* label.
+func TaskForRole(role string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(role)) {
+	case RoleDesign:
+		return LabelTaskDesign, true
+	case RoleImplement:
+		return LabelTaskImplement, true
+	case RoleVerify:
+		return LabelTaskVerify, true
+	default:
+		return "", false
+	}
+}
+
+// RoleForTask maps a canonical task::* label to its corresponding role name.
+func RoleForTask(task string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(task)) {
+	case LabelTaskDesign:
+		return RoleDesign, true
+	case LabelTaskImplement:
+		return RoleImplement, true
+	case LabelTaskVerify:
+		return RoleVerify, true
+	default:
+		return "", false
+	}
+}
+
+// TaskStatusLabelSpec returns the GitHub label metadata for a valid orthogonal task::* or status::* label.
+func TaskStatusLabelSpec(label string) (LabelSpec, bool) {
+	norm := strings.ToLower(strings.TrimSpace(label))
+	spec, ok := taskStatusLabelSpecs[norm]
+	return spec, ok
+}
+
+func collectTaskStatusLabelSpecs(labels []string) []LabelSpec {
+	seen := make(map[string]bool)
+	specs := make([]LabelSpec, 0, len(labels))
+	for _, raw := range labels {
+		spec, ok := TaskStatusLabelSpec(raw)
+		if !ok || seen[spec.Name] {
+			continue
+		}
+		seen[spec.Name] = true
+		specs = append(specs, spec)
+	}
+	return specs
+}
+
+// EnsureTaskStatusLabels idempotently creates any canonical orthogonal task::* / status::*
+// labels present in labels on the target GitHub repository.
+func EnsureTaskStatusLabels(ctx context.Context, repoRoot string, labels []string) error {
+	return ensureLabelSpecs(ctx, repoRoot, collectTaskStatusLabelSpecs(labels))
+}
+
+// TaskStatusState holds parsed orthogonal task::* and status::* labels from a GitHub Issue.
+type TaskStatusState struct {
+	Managed       bool     `json:"managed"`
+	Valid         bool     `json:"valid"`
+	Task          string   `json:"task,omitempty"`
+	Role          string   `json:"role,omitempty"`
+	Status        string   `json:"status,omitempty"`
+	Tasks         []string `json:"tasks,omitempty"`
+	Statuses      []string `json:"statuses,omitempty"`
+	InvalidLabels []string `json:"invalidLabels,omitempty"`
+	Errors        []string `json:"errors,omitempty"`
+	Error         string   `json:"error,omitempty"`
+}
+
+// ParseTaskStatusLabels inspects Issue label names and parses orthogonal task::* and status::*
+// dimensions. Issues with neither task::* nor status::* are unmanaged; Issues with partial,
+// duplicate, or invalid task::*/status::* labels are managed with structured parse errors.
+func ParseTaskStatusLabels(labels []string) TaskStatusState {
+	var parsed TaskStatusState
+	seenInvalid := make(map[string]bool)
+
+	for _, raw := range labels {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if canon, ok := CanonicalTaskLabel(trimmed); ok {
+			if !slices.Contains(parsed.Tasks, canon) {
+				parsed.Tasks = append(parsed.Tasks, canon)
+			}
+			continue
+		}
+		if canon, ok := CanonicalTaskStatusLabel(trimmed); ok {
+			if !slices.Contains(parsed.Statuses, canon) {
+				parsed.Statuses = append(parsed.Statuses, canon)
+			}
+			continue
+		}
+		if HasTaskPrefix(trimmed) || HasStatusPrefix(trimmed) {
+			key := strings.ToLower(trimmed)
+			if !seenInvalid[key] {
+				seenInvalid[key] = true
+				parsed.InvalidLabels = append(parsed.InvalidLabels, trimmed)
+			}
+		}
+	}
+
+	parsed.Managed = len(parsed.Tasks) > 0 || len(parsed.Statuses) > 0 || len(parsed.InvalidLabels) > 0
+	if !parsed.Managed {
+		return parsed
+	}
+
+	if len(parsed.Tasks) == 1 {
+		parsed.Task = parsed.Tasks[0]
+		parsed.Role, _ = RoleForTask(parsed.Task)
+	}
+	if len(parsed.Statuses) == 1 {
+		parsed.Status = parsed.Statuses[0]
+	}
+
+	if len(parsed.InvalidLabels) > 0 {
+		parsed.Errors = append(parsed.Errors, fmt.Sprintf("invalid task/status label(s): %s", strings.Join(parsed.InvalidLabels, ", ")))
+	}
+	if len(parsed.Tasks) == 0 {
+		parsed.Errors = append(parsed.Errors, "missing task::* label")
+	} else if len(parsed.Tasks) > 1 {
+		parsed.Errors = append(parsed.Errors, fmt.Sprintf("conflicting task::* labels: %s", strings.Join(parsed.Tasks, ", ")))
+	}
+	if len(parsed.Statuses) == 0 {
+		parsed.Errors = append(parsed.Errors, "missing status::* label")
+	} else if len(parsed.Statuses) > 1 {
+		parsed.Errors = append(parsed.Errors, fmt.Sprintf("conflicting status::* labels: %s", strings.Join(parsed.Statuses, ", ")))
+	}
+
+	if len(parsed.Errors) == 0 {
+		parsed.Valid = true
+	} else {
+		parsed.Error = strings.Join(parsed.Errors, "; ")
+	}
+	return parsed
+}
+
+// ValidateTaskStatusTransition validates whether transitioning from (fromTask, fromStatus)
+// to (toTask, toStatus) is permitted by the orthogonal task::* x status::* state machine.
+// Both fromTask and fromStatus may be empty for initial enrollment of an unmanaged Issue.
+func ValidateTaskStatusTransition(fromTask, fromStatus, toTask, toStatus string) error {
+	toTaskCanon, ok := CanonicalTaskLabel(toTask)
+	if !ok {
+		return fmt.Errorf("invalid target task label %q (expected one of: %s)", toTask, strings.Join(TaskLabels, ", "))
+	}
+	toStatusCanon, ok := CanonicalTaskStatusLabel(toStatus)
+	if !ok {
+		return fmt.Errorf("invalid target status label %q (expected one of: %s)", toStatus, strings.Join(TaskStatusLabels, ", "))
+	}
+
+	fromTaskTrim := strings.TrimSpace(fromTask)
+	fromStatusTrim := strings.TrimSpace(fromStatus)
+
+	// Unmanaged / initial enrollment.
+	if fromTaskTrim == "" && fromStatusTrim == "" {
+		if toStatusCanon == LabelStatusTodo && (toTaskCanon == LabelTaskDesign || toTaskCanon == LabelTaskImplement) {
+			return nil
+		}
+		if toStatusCanon == LabelStatusBlock {
+			return nil
+		}
+		return fmt.Errorf("illegal task/status transition: <none> -> (%s, %s)", toTaskCanon, toStatusCanon)
+	}
+	if fromTaskTrim == "" || fromStatusTrim == "" {
+		return fmt.Errorf("incomplete source task/status state: task=%q status=%q", fromTask, fromStatus)
+	}
+
+	fromTaskCanon, ok := CanonicalTaskLabel(fromTaskTrim)
+	if !ok {
+		return fmt.Errorf("invalid source task label %q (expected one of: %s)", fromTask, strings.Join(TaskLabels, ", "))
+	}
+	fromStatusCanon, ok := CanonicalTaskStatusLabel(fromStatusTrim)
+	if !ok {
+		return fmt.Errorf("invalid source status label %q (expected one of: %s)", fromStatus, strings.Join(TaskStatusLabels, ", "))
+	}
+
+	// Same-task transitions.
+	if fromTaskCanon == toTaskCanon {
+		if fromStatusCanon == toStatusCanon {
+			return nil
+		}
+		switch fromStatusCanon {
+		case LabelStatusTodo:
+			if toStatusCanon == LabelStatusInProgress || toStatusCanon == LabelStatusBlock {
+				return nil
+			}
+		case LabelStatusInProgress:
+			if toStatusCanon == LabelStatusTodo || toStatusCanon == LabelStatusBlock || toStatusCanon == LabelStatusDone {
+				return nil
+			}
+		case LabelStatusBlock:
+			if toStatusCanon == LabelStatusTodo {
+				return nil
+			}
+		case LabelStatusDone:
+			// Terminal within the same task; no same-task exit transitions.
+		}
+		return fmt.Errorf("illegal task/status transition: (%s, %s) -> (%s, %s)", fromTaskCanon, fromStatusCanon, toTaskCanon, toStatusCanon)
+	}
+
+	// Cross-task handoffs (all land in status::todo).
+	if toStatusCanon == LabelStatusTodo {
+		switch {
+		case fromTaskCanon == LabelTaskDesign && toTaskCanon == LabelTaskImplement &&
+			(fromStatusCanon == LabelStatusInProgress || fromStatusCanon == LabelStatusDone):
+			return nil
+		case fromTaskCanon == LabelTaskImplement && toTaskCanon == LabelTaskVerify &&
+			(fromStatusCanon == LabelStatusInProgress || fromStatusCanon == LabelStatusDone):
+			return nil
+		case fromTaskCanon == LabelTaskVerify && toTaskCanon == LabelTaskImplement &&
+			fromStatusCanon == LabelStatusInProgress:
+			return nil
+		}
+	}
+
+	return fmt.Errorf("illegal task/status transition: (%s, %s) -> (%s, %s)", fromTaskCanon, fromStatusCanon, toTaskCanon, toStatusCanon)
+}
+
+// PlanTaskStatusTransition computes the atomic label diff needed to move an Issue to
+// (targetTask, targetStatus), enforcing legal transitions, single-label mutual exclusion
+// per dimension, and stripping stale task::*/status::*/claim::* labels while preserving
+// unrelated user labels.
+func PlanTaskStatusTransition(issueNum int, currentLabels []string, targetTask, targetStatus string) (LabelTransitionPlan, error) {
+	targetTaskCanon, ok := CanonicalTaskLabel(targetTask)
+	if !ok {
+		return LabelTransitionPlan{}, fmt.Errorf("invalid target task label %q (expected one of: %s)", targetTask, strings.Join(TaskLabels, ", "))
+	}
+	targetStatusCanon, ok := CanonicalTaskStatusLabel(targetStatus)
+	if !ok {
+		return LabelTransitionPlan{}, fmt.Errorf("invalid target status label %q (expected one of: %s)", targetStatus, strings.Join(TaskStatusLabels, ", "))
+	}
+
+	parsed := ParseTaskStatusLabels(currentLabels)
+	switch {
+	case !parsed.Managed:
+		if err := ValidateTaskStatusTransition("", "", targetTaskCanon, targetStatusCanon); err != nil {
+			return LabelTransitionPlan{}, err
+		}
+	case parsed.Valid:
+		if err := ValidateTaskStatusTransition(parsed.Task, parsed.Status, targetTaskCanon, targetStatusCanon); err != nil {
+			return LabelTransitionPlan{}, err
+		}
+	default:
+		// Malformed/partial/duplicate task::* or status::* labels may only be repaired by blocking.
+		if targetStatusCanon != LabelStatusBlock {
+			return LabelTransitionPlan{}, fmt.Errorf("cannot transition issue #%d with invalid task/status labels (%s) to (%s, %s)", issueNum, parsed.Error, targetTaskCanon, targetStatusCanon)
+		}
+	}
+
+	plan := LabelTransitionPlan{
+		IssueNumber: issueNum,
+		Task:        targetTaskCanon,
+		Status:      targetStatusCanon,
+	}
+
+	hasTargetTask := false
+	hasTargetStatus := false
+	seenRemove := make(map[string]bool)
+
+	for _, raw := range currentLabels {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		switch {
+		case HasTaskPrefix(trimmed):
+			if lower == targetTaskCanon {
+				hasTargetTask = true
+			} else if !seenRemove[lower] {
+				seenRemove[lower] = true
+				plan.Remove = append(plan.Remove, trimmed)
+			}
+		case HasStatusPrefix(trimmed):
+			if lower == targetStatusCanon {
+				hasTargetStatus = true
+			} else if !seenRemove[lower] {
+				seenRemove[lower] = true
+				plan.Remove = append(plan.Remove, trimmed)
+			}
+		case HasClaimPrefix(trimmed):
+			if !seenRemove[lower] {
+				seenRemove[lower] = true
+				plan.Remove = append(plan.Remove, trimmed)
+			}
+		}
+	}
+
+	if !hasTargetTask {
+		plan.Add = append(plan.Add, targetTaskCanon)
+	}
+	if !hasTargetStatus {
+		plan.Add = append(plan.Add, targetStatusCanon)
+	}
+	return plan, nil
+}
+
+// TransitionTask fetches an Issue's current labels, validates the orthogonal task::* x status::*
+// transition, and applies an atomic label update via GraphQL/REST (with `gh` CLI fallback),
+// creating missing canonical labels idempotently and writing no comment spam.
+func TransitionTask(ctx context.Context, cfg *shared.Config, issueNum int, targetTask, targetStatus string) (LabelTransitionPlan, error) {
+	if cfg == nil {
+		return LabelTransitionPlan{}, fmt.Errorf("config cannot be nil")
+	}
+	if issueNum <= 0 {
+		return LabelTransitionPlan{}, fmt.Errorf("issue number must be positive, got %d", issueNum)
+	}
+	targetTaskCanon, ok := CanonicalTaskLabel(targetTask)
+	if !ok {
+		return LabelTransitionPlan{}, fmt.Errorf("invalid target task label %q (expected one of: %s)", targetTask, strings.Join(TaskLabels, ", "))
+	}
+	targetStatusCanon, ok := CanonicalTaskStatusLabel(targetStatus)
+	if !ok {
+		return LabelTransitionPlan{}, fmt.Errorf("invalid target status label %q (expected one of: %s)", targetStatus, strings.Join(TaskStatusLabels, ", "))
+	}
+
+	if target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot); ok {
+		state, err := fetchIssueAndLabelIDsHTTP(ctx, target, issueNum, []string{targetTaskCanon, targetStatusCanon})
+		if err != nil {
+			return LabelTransitionPlan{}, err
+		}
+		plan, err := PlanTaskStatusTransition(issueNum, state.currentLabels, targetTaskCanon, targetStatusCanon)
+		if err != nil {
+			return LabelTransitionPlan{}, err
+		}
+		if plan.IsNoop() {
+			return plan, nil
+		}
+		if err := applyLabelTransitionPlanHTTP(ctx, target, plan, state.issueID, state.issueLabelIDs, state.repoLabelIDs); err != nil {
+			return plan, err
+		}
+		return plan, nil
+	}
+
+	info, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
+		"issue", "view", strconv.Itoa(issueNum), "--json", "labels")
+	if err != nil {
+		return LabelTransitionPlan{}, err
+	}
+	plan, err := PlanTaskStatusTransition(issueNum, extractLabelNames(info.Labels), targetTaskCanon, targetStatusCanon)
+	if err != nil {
+		return LabelTransitionPlan{}, err
+	}
+	if plan.IsNoop() {
+		return plan, nil
+	}
+	if err := applyLabelTransitionPlan(ctx, cfg.RepoRoot, plan); err != nil {
+		return plan, err
+	}
+	return plan, nil
+}
+
+// TransitionTaskWithCurrent applies a validated orthogonal task::* x status::* transition using
+// an already-fetched snapshot of the Issue's current labels (performing zero network calls when
+// already at target).
+func TransitionTaskWithCurrent(ctx context.Context, cfg *shared.Config, issueNum int, currentLabels []string, targetTask, targetStatus string) (LabelTransitionPlan, error) {
+	if cfg == nil {
+		return LabelTransitionPlan{}, fmt.Errorf("config cannot be nil")
+	}
+	if issueNum <= 0 {
+		return LabelTransitionPlan{}, fmt.Errorf("issue number must be positive, got %d", issueNum)
+	}
+	plan, err := PlanTaskStatusTransition(issueNum, currentLabels, targetTask, targetStatus)
+	if err != nil {
+		return LabelTransitionPlan{}, err
+	}
+	if plan.IsNoop() {
+		return plan, nil
+	}
+	if err := applyLabelTransitionPlan(ctx, cfg.RepoRoot, plan); err != nil {
+		return plan, err
+	}
+	return plan, nil
+}
+
+// BlockIssue posts a structured block reason comment and transitions the Issue to
+// (currentTask, status::block), preserving its task::* stage label. If currentTask is empty,
+// the Issue's existing single canonical task::* label is preserved.
+func BlockIssue(ctx context.Context, cfg *shared.Config, issueNum int, currentTask, reason string) error {
+	if cfg == nil {
+		return fmt.Errorf("config cannot be nil")
+	}
+	if issueNum <= 0 {
+		return fmt.Errorf("issue number must be positive, got %d", issueNum)
+	}
+	trimmedReason := strings.TrimSpace(reason)
+	if trimmedReason == "" {
+		return fmt.Errorf("block reason cannot be empty")
+	}
+
+	explicitTask := ""
+	if strings.TrimSpace(currentTask) != "" {
+		var ok bool
+		explicitTask, ok = CanonicalTaskLabel(currentTask)
+		if !ok {
+			return fmt.Errorf("invalid task label %q (expected one of: %s)", currentTask, strings.Join(TaskLabels, ", "))
+		}
+	}
+
+	var (
+		currentLabels []string
+		state         issueLabelLookupState
+		useHT         bool
+	)
+	target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot)
+	if ok {
+		useHT = true
+		lookup := []string{LabelStatusBlock}
+		if explicitTask != "" {
+			lookup = append(lookup, explicitTask)
+		}
+		var err error
+		state, err = fetchIssueAndLabelIDsHTTP(ctx, target, issueNum, lookup)
+		if err != nil {
+			return err
+		}
+		currentLabels = state.currentLabels
+	} else {
+		info, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
+			"issue", "view", strconv.Itoa(issueNum), "--json", "labels")
+		if err != nil {
+			return err
+		}
+		currentLabels = extractLabelNames(info.Labels)
+	}
+
+	targetTask := explicitTask
+	if targetTask == "" {
+		parsed := ParseTaskStatusLabels(currentLabels)
+		if parsed.Task == "" {
+			return fmt.Errorf("cannot block issue #%d: current task::* label is missing or ambiguous; specify currentTask", issueNum)
+		}
+		targetTask = parsed.Task
+	}
+
+	plan, err := PlanTaskStatusTransition(issueNum, currentLabels, targetTask, LabelStatusBlock)
+	if err != nil {
+		return err
+	}
+
+	comment := FormatBlockComment(targetTask, trimmedReason, time.Now().UTC())
+	if err := CommentIssue(ctx, cfg, issueNum, comment); err != nil {
+		return fmt.Errorf("failed to post block comment on issue #%d: %w", issueNum, err)
+	}
+	if plan.IsNoop() {
+		return nil
+	}
+	if useHT {
+		return applyLabelTransitionPlanHTTP(ctx, target, plan, state.issueID, state.issueLabelIDs, state.repoLabelIDs)
+	}
+	return applyLabelTransitionPlan(ctx, cfg.RepoRoot, plan)
+}
+
+// UnblockIssue verifies the Issue is at status::block with a valid task::* label, posts a
+// structured `<!-- andon:unblock task=<task::*> ts=<RFC3339> -->` anchor comment (resetting
+// online rework counting), and transitions status::block -> status::todo preserving task::*.
+func UnblockIssue(ctx context.Context, cfg *shared.Config, issueNum int) error {
+	if cfg == nil {
+		return fmt.Errorf("config cannot be nil")
+	}
+	if issueNum <= 0 {
+		return fmt.Errorf("issue number must be positive, got %d", issueNum)
+	}
+
+	var (
+		currentLabels []string
+		state         issueLabelLookupState
+		useHT         bool
+	)
+	target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot)
+	if ok {
+		useHT = true
+		var err error
+		state, err = fetchIssueAndLabelIDsHTTP(ctx, target, issueNum, []string{LabelStatusTodo})
+		if err != nil {
+			return err
+		}
+		currentLabels = state.currentLabels
+	} else {
+		info, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
+			"issue", "view", strconv.Itoa(issueNum), "--json", "labels")
+		if err != nil {
+			return err
+		}
+		currentLabels = extractLabelNames(info.Labels)
+	}
+
+	parsed := ParseTaskStatusLabels(currentLabels)
+	if !parsed.Managed {
+		return fmt.Errorf("cannot unblock issue #%d: issue has no task::*/status::* labels", issueNum)
+	}
+	if !parsed.Valid {
+		return fmt.Errorf("cannot unblock issue #%d: invalid task/status labels (%s)", issueNum, parsed.Error)
+	}
+	if parsed.Status != LabelStatusBlock {
+		return fmt.Errorf("cannot unblock issue #%d: current status is %q, expected %s", issueNum, parsed.Status, LabelStatusBlock)
+	}
+
+	plan, err := PlanTaskStatusTransition(issueNum, currentLabels, parsed.Task, LabelStatusTodo)
+	if err != nil {
+		return err
+	}
+
+	now := time.Now().UTC()
+	comment := fmt.Sprintf("%s\n\nUnblocked `%s`: transitioned from `%s` to `%s`.", FormatUnblockMarker(parsed.Task, now), parsed.Task, LabelStatusBlock, LabelStatusTodo)
+	if err := CommentIssue(ctx, cfg, issueNum, comment); err != nil {
+		return fmt.Errorf("failed to post unblock anchor comment on issue #%d: %w", issueNum, err)
+	}
+	if plan.IsNoop() {
+		return nil
+	}
+	if useHT {
+		return applyLabelTransitionPlanHTTP(ctx, target, plan, state.issueID, state.issueLabelIDs, state.repoLabelIDs)
+	}
+	return applyLabelTransitionPlan(ctx, cfg.RepoRoot, plan)
+}
+
+// PromoteDesignTask verifies an Issue is at task::design + status::done and transitions it
+// atomically to task::implement + status::todo without posting machine comments.
+func PromoteDesignTask(ctx context.Context, cfg *shared.Config, issueNum int) (LabelTransitionPlan, error) {
+	if cfg == nil {
+		return LabelTransitionPlan{}, fmt.Errorf("config cannot be nil")
+	}
+	if issueNum <= 0 {
+		return LabelTransitionPlan{}, fmt.Errorf("issue number must be positive, got %d", issueNum)
+	}
+
+	var (
+		currentLabels []string
+		state         issueLabelLookupState
+		useHT         bool
+	)
+	target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot)
+	if ok {
+		useHT = true
+		var err error
+		state, err = fetchIssueAndLabelIDsHTTP(ctx, target, issueNum, []string{LabelTaskImplement, LabelStatusTodo})
+		if err != nil {
+			return LabelTransitionPlan{}, err
+		}
+		currentLabels = state.currentLabels
+	} else {
+		info, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
+			"issue", "view", strconv.Itoa(issueNum), "--json", "labels")
+		if err != nil {
+			return LabelTransitionPlan{}, err
+		}
+		currentLabels = extractLabelNames(info.Labels)
+	}
+
+	parsed := ParseTaskStatusLabels(currentLabels)
+	if !parsed.Managed {
+		return LabelTransitionPlan{}, fmt.Errorf("cannot promote issue #%d: issue has no task::*/status::* labels", issueNum)
+	}
+	if !parsed.Valid {
+		return LabelTransitionPlan{}, fmt.Errorf("cannot promote issue #%d: invalid task/status labels (%s)", issueNum, parsed.Error)
+	}
+	if parsed.Task != LabelTaskDesign || parsed.Status != LabelStatusDone {
+		return LabelTransitionPlan{}, fmt.Errorf("cannot promote issue #%d: current state is (%s, %s), expected (%s, %s)", issueNum, parsed.Task, parsed.Status, LabelTaskDesign, LabelStatusDone)
+	}
+
+	plan, err := PlanTaskStatusTransition(issueNum, currentLabels, LabelTaskImplement, LabelStatusTodo)
+	if err != nil {
+		return LabelTransitionPlan{}, err
+	}
+	if plan.IsNoop() {
+		return plan, nil
+	}
+	if useHT {
+		if err := applyLabelTransitionPlanHTTP(ctx, target, plan, state.issueID, state.issueLabelIDs, state.repoLabelIDs); err != nil {
+			return plan, err
+		}
+		return plan, nil
+	}
+	if err := applyLabelTransitionPlan(ctx, cfg.RepoRoot, plan); err != nil {
+		return plan, err
+	}
+	return plan, nil
 }

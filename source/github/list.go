@@ -30,6 +30,11 @@ func (i IssueSummary) DataLabels() DataLabelState {
 	return ParseDataLabels(i.LabelNames())
 }
 
+// TaskStatusLabels parses canonical orthogonal task::* and status::* labels attached to the issue.
+func (i IssueSummary) TaskStatusLabels() TaskStatusState {
+	return ParseTaskStatusLabels(i.LabelNames())
+}
+
 // PRSummary represents an open GitHub Pull Request returned by `gh pr list`.
 type PRSummary struct {
 	Number            int                 `json:"number"`
