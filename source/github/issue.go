@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -282,7 +284,7 @@ func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	return nil
 }
 
-// CommentIssue posts a markdown comment onto a GitHub Issue via `gh issue comment`.
+// CommentIssue posts a markdown comment onto a GitHub Issue via REST API (with `gh issue comment` fallback).
 func CommentIssue(ctx context.Context, cfg *shared.Config, issueNum int, body string) error {
 	if cfg == nil {
 		return fmt.Errorf("config cannot be nil")
@@ -293,9 +295,136 @@ func CommentIssue(ctx context.Context, cfg *shared.Config, issueNum int, body st
 	if strings.TrimSpace(body) == "" {
 		return fmt.Errorf("comment body cannot be empty")
 	}
+	if target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot); ok {
+		commentPath := fmt.Sprintf("/repos/%s/%s/issues/%d/comments",
+			url.PathEscape(target.owner), url.PathEscape(target.repo), issueNum)
+		_, err := target.doREST(ctx, http.MethodPost, commentPath, map[string]string{"body": body}, nil)
+		return err
+	}
 	_, _, err := shared.RunCommandWithStdin(ctx, cfg.RepoRoot, body, "gh",
 		"issue", "comment", strconv.Itoa(issueNum), "--body-file", "-")
 	return err
+}
+
+// FetchIssue fetches a single GitHub Issue including its labels and comment timeline.
+func FetchIssue(ctx context.Context, cfg *shared.Config, issueNum int) (IssueSummary, error) {
+	if cfg == nil {
+		return IssueSummary{}, fmt.Errorf("config cannot be nil")
+	}
+	if issueNum <= 0 {
+		return IssueSummary{}, fmt.Errorf("issue number must be positive, got %d", issueNum)
+	}
+	if target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot); ok {
+		query := `query($owner: String!, $name: String!, $number: Int!) {
+			repository(owner: $owner, name: $name) {
+				issue(number: $number) {
+					number
+					title
+					body
+					url
+					state
+					labels(first: 100) {
+						nodes {
+							name
+						}
+					}
+					comments(last: 100) {
+						nodes {
+							body
+							createdAt
+						}
+					}
+				}
+			}
+		}`
+		var data struct {
+			Repository *struct {
+				Issue *graphQLIssueNode `json:"issue"`
+			} `json:"repository"`
+		}
+		err := target.doGraphQL(ctx, query, map[string]any{
+			"owner":  target.owner,
+			"name":   target.repo,
+			"number": issueNum,
+		}, &data, true)
+		if err != nil {
+			return IssueSummary{}, err
+		}
+		if data.Repository == nil {
+			return IssueSummary{}, fmt.Errorf("GitHub repository %s/%s not found", target.owner, target.repo)
+		}
+		if data.Repository.Issue == nil {
+			return IssueSummary{}, fmt.Errorf("GitHub issue #%d not found", issueNum)
+		}
+		items := toIssueSummaries([]graphQLIssueNode{*data.Repository.Issue})
+		return items[0], nil
+	}
+	return shared.RunJSON[IssueSummary](ctx, cfg.RepoRoot, "gh",
+		"issue", "view", strconv.Itoa(issueNum), "--json", "number,title,body,url,state,labels,comments")
+}
+
+// FetchIssueComments fetches the live comment timeline for a single GitHub Issue.
+func FetchIssueComments(ctx context.Context, cfg *shared.Config, issueNum int) ([]ReviewRecord, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("config cannot be nil")
+	}
+	if issueNum <= 0 {
+		return nil, fmt.Errorf("issue number must be positive, got %d", issueNum)
+	}
+	if target, ok := resolveGitHubTarget(ctx, cfg.RepoRoot); ok {
+		query := `query($owner: String!, $name: String!, $number: Int!) {
+			repository(owner: $owner, name: $name) {
+				issue(number: $number) {
+					comments(last: 100) {
+						nodes {
+							body
+							createdAt
+						}
+					}
+				}
+			}
+		}`
+		var data struct {
+			Repository *struct {
+				Issue *struct {
+					Comments struct {
+						Nodes []ReviewRecord `json:"nodes"`
+					} `json:"comments"`
+				} `json:"issue"`
+			} `json:"repository"`
+		}
+		err := target.doGraphQL(ctx, query, map[string]any{
+			"owner":  target.owner,
+			"name":   target.repo,
+			"number": issueNum,
+		}, &data, true)
+		if err != nil {
+			return nil, err
+		}
+		if data.Repository == nil {
+			return nil, fmt.Errorf("GitHub repository %s/%s not found", target.owner, target.repo)
+		}
+		if data.Repository.Issue == nil {
+			return nil, fmt.Errorf("GitHub issue #%d not found", issueNum)
+		}
+		if data.Repository.Issue.Comments.Nodes == nil {
+			return []ReviewRecord{}, nil
+		}
+		return data.Repository.Issue.Comments.Nodes, nil
+	}
+	var view struct {
+		Comments []ReviewRecord `json:"comments"`
+	}
+	view, err := shared.RunJSON[struct {
+		Comments []ReviewRecord `json:"comments"`
+	}](ctx, cfg.RepoRoot, "gh", "issue", "view", strconv.Itoa(issueNum), "--json", "comments")
+	if err != nil {
+		return nil, err
+	}
+	if view.Comments == nil {
+		return []ReviewRecord{}, nil
+	}
+	return view.Comments, nil
 }
 
 // TemplateOptions configures `andon issue template` and `andon pr template`.

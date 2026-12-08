@@ -5,14 +5,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/AwayerCode/Andon/source/cli"
+	"github.com/AwayerCode/Andon/source/github"
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
@@ -729,6 +733,161 @@ func TestCLIIssueAndPR_DualLabelLifecycleMatrix(t *testing.T) {
 			if strings.HasPrefix(c, "gh label create ") || strings.HasPrefix(c, "gh issue edit ") {
 				t.Fatalf("exempt issue must not mutate pipeline labels on close, got: %v", ghCalls)
 			}
+		}
+	})
+}
+
+func TestGitHubFetchHelpers_IssuePRTimelineAndChangedFiles(t *testing.T) {
+	_, cfg := setupTestRepo(t)
+
+	// 1. CLI fallback for FetchIssue, FetchIssueComments, FetchPRDetails, FetchPRChangedFiles.
+	t.Run("cli_fallback_fetch_helpers", func(t *testing.T) {
+		issueBody := "```yaml\\nscope:\\n  - source/github/labels.go\\n  - source/github/gate.go\\ninvariants:\\n  - stateless\\nnon_goals:\\n  - no pipeline edits\\nacceptance:\\n  - passes\\n```"
+		prBody := "```yaml\\nissue: \\\"#133\\\"\\ndeviations: none\\nevidence:\\n  - \\\"make test passed\\\"\\n```"
+
+		restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+			if name == "gh" && len(args) >= 2 {
+				switch args[0] + " " + args[1] {
+				case "issue view":
+					return `{"number":133,"title":"Data rules","body":"` + issueBody + `","url":"https://github.com/o/r/issues/133","state":"OPEN","labels":[{"name":"status::verify"},{"name":"claim::verify"}],"comments":[{"body":"<!-- andon:claim role=verify worker=v1 status=status::verify ts=2026-12-08T10:00:00Z -->","createdAt":"2026-12-08T10:00:00Z"}]}`, "", nil
+				case "pr view":
+					if slices.Contains(args, "files") {
+						return `{"files":[{"path":"source/github/labels.go"},{"path":"source/github/gate.go"}]}`, "", nil
+					}
+					return `{"number":200,"title":"PR #200","body":"` + prBody + `","url":"https://github.com/o/r/pull/200","state":"OPEN","isDraft":false,"baseRefName":"dev","headRefName":"feat/issue-133","headRefOid":"abc1234","reviews":[],"comments":[],"statusCheckRollup":[]}`, "", nil
+				}
+			}
+			return "", "", errors.New("unexpected command: " + name + " " + strings.Join(args, " "))
+		})
+		defer restore()
+
+		issue, err := github.FetchIssue(context.Background(), cfg, 133)
+		if err != nil {
+			t.Fatalf("FetchIssue failed: %v", err)
+		}
+		if issue.Number != 133 || issue.DataLabels().Status != github.LabelStatusVerify || len(issue.Comments) != 1 {
+			t.Fatalf("unexpected FetchIssue result: %+v", issue)
+		}
+
+		comments, err := github.FetchIssueComments(context.Background(), cfg, 133)
+		if err != nil || len(comments) != 1 {
+			t.Fatalf("FetchIssueComments = (%+v, %v), want 1 comment", comments, err)
+		}
+
+		pr, err := github.FetchPRDetails(context.Background(), cfg, 200)
+		if err != nil || pr.Number != 200 || pr.IsDraft {
+			t.Fatalf("unexpected FetchPRDetails result: (%+v, %v)", pr, err)
+		}
+
+		files, err := github.FetchPRChangedFiles(context.Background(), cfg, 200)
+		if err != nil || !reflect.DeepEqual(files, []string{"source/github/labels.go", "source/github/gate.go"}) {
+			t.Fatalf("unexpected FetchPRChangedFiles result: (%v, %v)", files, err)
+		}
+
+		// End-to-end check: ExtractIssueScope + CheckPRScope + CheckFactConsistency.
+		fields, err := shared.ValidateYAMLContract(issue.Body, shared.DefaultIssueRequiredKeys, "Issue")
+		if err != nil {
+			t.Fatalf("ValidateYAMLContract failed: %v", err)
+		}
+		scopeRes := github.CheckPRScope(files, github.ExtractIssueScope(fields))
+		if !scopeRes.OK {
+			t.Fatalf("expected PR files inside Issue scope, got %+v", scopeRes)
+		}
+		factRes := github.CheckFactConsistency(issue, []github.PRSummary{pr}, shared.DefaultIssueRequiredKeys, 3)
+		if !factRes.OK {
+			t.Fatalf("expected consistent facts, got %+v", factRes)
+		}
+	})
+
+	// 2. HTTP/2 GraphQL path including paginated FetchPRChangedFiles and ListOpenIssues comments.
+	t.Run("http2_graphql_fetch_helpers_and_pagination", func(t *testing.T) {
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var req struct {
+				Query     string         `json:"query"`
+				Variables map[string]any `json:"variables"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+
+			if strings.Contains(req.Query, "files(first: 100") {
+				after, _ := req.Variables["after"].(string)
+				if after == "" {
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"data": map[string]any{
+							"repository": map[string]any{
+								"pullRequest": map[string]any{
+									"files": map[string]any{
+										"nodes":    []map[string]any{{"path": "source/github/labels.go"}},
+										"pageInfo": map[string]any{"hasNextPage": true, "endCursor": "cursor-1"},
+									},
+								},
+							},
+						},
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"pullRequest": map[string]any{
+								"files": map[string]any{
+									"nodes":    []map[string]any{{"path": "source/github/gate.go"}},
+									"pageInfo": map[string]any{"hasNextPage": false, "endCursor": ""},
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+
+			if strings.Contains(req.Query, "issues(") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": map[string]any{
+						"repository": map[string]any{
+							"issues": map[string]any{
+								"nodes": []map[string]any{
+									{
+										"number": 133,
+										"title":  "Data rules",
+										"state":  "OPEN",
+										"labels": map[string]any{"nodes": []map[string]any{{"name": "status::implement"}}},
+										"comments": map[string]any{"nodes": []map[string]any{
+											{"body": "<!-- andon:recovery target=status::implement ts=2026-12-08T09:00:00Z -->", "createdAt": "2026-12-08T09:00:00Z"},
+										}},
+									},
+								},
+							},
+						},
+					},
+				})
+				return
+			}
+
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		defer srv.Close()
+
+		restoreHTTP := github.SetHTTPClientForTest(srv.Client(), srv.URL)
+		defer restoreHTTP()
+		t.Setenv("GH_TOKEN", "test-token")
+		t.Setenv("GH_REPO", "AwayerCode/Andon")
+
+		files, err := github.FetchPRChangedFiles(context.Background(), cfg, 200)
+		if err != nil {
+			t.Fatalf("HTTP2 FetchPRChangedFiles failed: %v", err)
+		}
+		if !reflect.DeepEqual(files, []string{"source/github/labels.go", "source/github/gate.go"}) {
+			t.Fatalf("paginated FetchPRChangedFiles = %v, want [source/github/labels.go source/github/gate.go]", files)
+		}
+
+		issues, err := github.ListOpenIssues(context.Background(), cfg)
+		if err != nil {
+			t.Fatalf("HTTP2 ListOpenIssues failed: %v", err)
+		}
+		if len(issues) != 1 || len(issues[0].Comments) != 1 || issues[0].DataLabels().Status != github.LabelStatusImplement {
+			t.Fatalf("expected ListOpenIssues HTTP2 to populate Comments and DataLabels, got %+v", issues)
 		}
 	})
 }

@@ -30,6 +30,11 @@ func (i IssueSummary) PipelineLabels() PipelineLabelState {
 	return ParsePipelineLabels(i.LabelNames())
 }
 
+// DataLabels parses canonical status::* and claim::* labels attached to the issue.
+func (i IssueSummary) DataLabels() DataLabelState {
+	return ParseDataLabels(i.LabelNames())
+}
+
 // PRSummary represents an open GitHub Pull Request returned by `gh pr list`.
 type PRSummary struct {
 	Number            int                 `json:"number"`
@@ -71,6 +76,12 @@ const (
 				labels(first: 100) {
 					nodes {
 						name
+					}
+				}
+				comments(last: 100) {
+					nodes {
+						body
+						createdAt
 					}
 				}
 			}
@@ -139,12 +150,15 @@ type graphQLLabelConnection struct {
 }
 
 type graphQLIssueNode struct {
-	Number int                    `json:"number"`
-	Title  string                 `json:"title"`
-	Body   string                 `json:"body"`
-	URL    string                 `json:"url"`
-	State  string                 `json:"state"`
-	Labels graphQLLabelConnection `json:"labels"`
+	Number   int                    `json:"number"`
+	Title    string                 `json:"title"`
+	Body     string                 `json:"body"`
+	URL      string                 `json:"url"`
+	State    string                 `json:"state"`
+	Labels   graphQLLabelConnection `json:"labels"`
+	Comments struct {
+		Nodes []ReviewRecord `json:"nodes"`
+	} `json:"comments"`
 }
 
 type graphQLPRNode struct {
@@ -193,13 +207,18 @@ func toIssueSummaries(nodes []graphQLIssueNode) []IssueSummary {
 		if labels == nil {
 			labels = []ghLabel{}
 		}
+		comments := n.Comments.Nodes
+		if comments == nil {
+			comments = []ReviewRecord{}
+		}
 		out = append(out, IssueSummary{
-			Number: n.Number,
-			Title:  n.Title,
-			Body:   n.Body,
-			URL:    n.URL,
-			State:  n.State,
-			Labels: labels,
+			Number:   n.Number,
+			Title:    n.Title,
+			Body:     n.Body,
+			URL:      n.URL,
+			State:    n.State,
+			Labels:   labels,
+			Comments: comments,
 		})
 	}
 	return out
