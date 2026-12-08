@@ -20,11 +20,11 @@ Andon 以 GitHub（Issues、PRs、Reviews、Comments、CI）为唯一持久化�
 │   轮询/触发 -> 认领 -> 注入 Skill  │   消费 github 快照 / design / Team 接口│
 │   与任务上下文 + ANDON_ROLE 执行   │   支持 unblock、放行、增删停启成员     │
 └──────────────────┬─────────────────┴──────────────────┬─────────────────────┘
-                   │ 静态规则、认领仲裁与硬门禁         │ 快照、结构校验与团队接口
+                   │ 静态规则、状态流转与硬门禁         │ 快照、结构校验与团队接口
                    ▼                                    ▼
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │ Core · 核心能力层 (source/{github,hook,design,workspace,shared})            │
-│   github:    task::* × status::* 规则、Worker-ID 认领仲裁、过期回收、门禁   │
+│   github:    task::* × status::* 规则、状态流转、事实一致性、硬门禁、返工   │
 │   hook:      基于显式 ANDON_ROLE 的无状态 PreToolUse 角色与防绕过护栏       │
 │   design:    语言无关 architecture.yaml 解析与目录结构一致性校验            │
 │   workspace: init / setup / clear / doctor / update / skill / CoW worktree  │
@@ -48,7 +48,7 @@ Andon/
 │   ├── loop/               # 单员工执行器（runner.go）、Prompt/Skill 注入（prompt.go）、工作区准备（worktree.go）与本地团队控制器（team.go）
 │   ├── ui/
 │   │   └── tui/            # Bubble Tea 三视角界面（顶部 Tab: Tasks | Agents | Design；board 模式启用只读 Tasks + Design）
-│   ├── github/             # GitHub Data 规则层（HTTP/2 GraphQL & REST 客户端、task::* × status::* 流转、并发认领仲裁、过期回收、门禁、返工计数）
+│   ├── github/             # GitHub Data 规则层（HTTP/2 GraphQL & REST 客户端、task::* × status::* 流转、门禁、事实一致性、返工计数）
 │   ├── hook/               # 基于显式 ANDON_ROLE 的无状态 PreToolUse 护栏
 │   ├── design/             # 语言无关结构校验层（architecture.yaml 解析 + 受管目录结构一致性扫描，零源码 AST）
 │   ├── workspace/          # 目标仓库接入、清理、诊断、自更新、Skill 管理与 CoW worktree 初始化
@@ -74,7 +74,7 @@ Andon/
 | **`PR`（交付产物）** | 关联的 GitHub Pull Request（正常打开数 `0..1`；`> 1` 置为 `status::block`） |
 | **`task`（阶段任务）** | 互斥标签：`task::design` / `task::implement` / `task::verify` |
 | **`status`（执行状态）** | 互斥标签：`status::todo` / `status::in-progress` / `status::block` / `status::done` |
-| **执行者归属** | 不设额外标签；由 `status::in-progress` + 评论时间线结构化认领标记记录 `workerID` 与时间戳 |
+| **执行者归属** | 本地由 `andon auto` 内存映射（如 `implement-1`），GitHub 侧通过 `status::in-progress` 体现，不刷机器评论 |
 
 - **受管判定**：既无 `task::*` 也无 `status::*` 的普通 Issue 视为非受管对象忽略；只存在其中一个标签、同一维度重复、或出现非法取值时，归入事实异常并置为 `status::block`。
 - **合法流转（`ValidateTransition` / `TransitionTask`）**：
@@ -90,25 +90,11 @@ Andon/
   - `andon pr create`：校验 PR 契约、`scope` 边界与目录结构一致性（当仓库存在 `design/architecture.yaml` 时自动执行 `design.CheckStructure`），打开非 Draft 关联 PR 后推进至 `task::verify` + `status::todo`。
   - `andon pr close`：通过合并硬门禁后合并 PR、关闭 Issue，置为 `task::verify` + `status::done`。
 
-### 并发认领仲裁与过期回收
+### 状态认领与重启恢复（单机极简）
 
-认领归属直接绑定在 `status::in-progress` 与评论时间线的结构化标记上，零本地状态文件：
-
-- **认领标记**：`<!-- andon:claim task=<task::*> worker=<workerID> ts=<RFC3339> -->`
-- **释放/过期标记**：`<!-- andon:release task=<task::*> worker=<workerID> target=<targetWorkerID|orphan> reason=<done|error|canceled|claim-lost|stale-reclaim> ts=<RFC3339> -->`（仅关闭其之前同阶段 `target` 的认领记录，绝不全局清除其他 `workerID` 的新认领）
-- **恢复锚点**：`<!-- andon:unblock task=<task::*> ts=<RFC3339> -->`（由 `UnblockIssue` 写入，重置认领窗口与线上返工计数起点）
-
-**`ClaimTask(ctx, cfg, issueNum, expectedTask, workerID, claimTimeout)`**：
-1. 读取 Issue 标签与评论时间线，校验当前标签为 `expectedTask` 且状态为 `status::todo` 或 `status::in-progress`（若为 `status::block` 或 `status::done` 直接跳过）。
-2. 若当前已为 `status::in-progress`，调用 `IsClaimStale` 依据当前活跃认领标记的 `ts` 与 `claimTimeout` 判定：
-   - 未过期：立即返回 `ErrAlreadyClaimed`，不改动任何标签。
-   - 已过期（或处于 `status::in-progress` 却无活跃认领标记）：写入指向该过期 `workerID`（或 `orphan`）的 `reason=stale-reclaim` 释放标记后再进入仲裁。
-3. 写入本成员的认领标记，并将状态切换为 `status::in-progress`（若原本已是 `status::in-progress` 则保持不变）。
-4. 重读 Issue 评论时间线，运行 `ArbitrateClaimWinner`（在最近一次恢复锚点之后，忽略超时及被同阶段 `target` 释放标记关闭的认领，选出**最早的未过期、未释放**同阶段认领）：
-   - 胜出者的 `worker` 等于当前 `workerID`：认领成功。
-   - 否则：写入指向自身的 `reason=claim-lost` 释放标记，返回 `ErrClaimLost`，**不改动 `status::in-progress`**（防止落败方破坏胜出者的状态）。
-
-**`ReleaseTask(ctx, cfg, issueNum, taskLabel, workerID, reason, revertToTodo)`**：核验当前 `workerID` 是否仍为活跃胜出者，写入指向自身的释放标记（`target=<workerID>`）；仅当仍是活跃胜出者且 `revertToTodo == true` 时，才将 `status::in-progress` 退回 `status::todo`（晚醒的过期旧成员绝不回退新胜出者的状态）。
+- **单机互斥分发**：认领互斥完全在单机 `andon auto` 进程内按 Issue 编号完成，无需向 GitHub 写入机器认领/释放评论。成员接单时通过 `TransitionTask` 将 `status::todo` 置为 `status::in-progress`；释放或被开除时直接退回 `status::todo`。
+- **异常重启自愈**：`andon auto` 启动或巡检时，若发现 GitHub 上处于 `status::in-progress` 的 Issue 在本机并无活跃成员执行，自动将其退回 `status::todo` 重新分发。
+- **恢复锚点**：仅在人工调用 `UnblockIssue`（`andon issue unblock <issue#>`）时写入一条结构化评论 `<!-- andon:unblock task=<task::*> ts=<RFC3339> -->`，用于重置线上返工计数起点。
 
 ### 硬门禁、事实一致性与线上返工计数
 
@@ -148,45 +134,47 @@ andon design check [--file design/architecture.yaml] [--json]
   - `ignore`：可选忽略目录/路径模式（默认忽略 `.git`、隐藏目录与常见构建/依赖缓存）
   - `layers`：有序分层定义（`id`、`name`、`summary`）
   - `modules`：模块清单（`id`、`path`、`layer`、`summary`、`depends_on`、可选 `key_files`）
-- **三项离线确定性检查**（毫秒级执行，零外部依赖）：
+- **四项离线确定性检查**（毫秒级执行，零外部依赖）：
   1. **YAML 合法与引用闭合**：`KnownFields(true)` 严格解析；无重复模块 `id`/`path`、`layer` 与 `depends_on` 引用的标识均存在、不存在路径逃逸（`..`）。
-  2. **声明存在性**：每个模块的 `path` 及可选 `key_files` 在仓库中真实存在，不存在已删除但未清理的过时声明。
-  3. **目录覆盖完整性**：受管 `roots` 下的每个模块目录/顶层文件都必须归属于某个已声明模块，拦截未更新设计就私自新增的游离目录或包。
+  2. **依赖无环与分层单向**：基于声明的 `modules.depends_on` 校验依赖图为无环 DAG，并按 `layers` 定义顺序禁止低层模块声明依赖高层模块。
+  3. **声明存在性**：每个模块的 `path` 及可选 `key_files` 在仓库中真实存在，不存在已删除但未清理的过时声明。
+  4. **目录覆盖完整性**：受管 `roots` 下的每个模块目录/顶层文件都必须归属于某个已声明模块，拦截未更新设计就私自新增的游离目录或包。
 - **触发与护栏边界**：
   - 支持直接运行 `andon design check`（可用于本地 Git pre-commit、CI 门禁），并在仓库存在 `design/architecture.yaml` 时自动作为 `andon pr create` 的前置校验。
+  - 若某任务需新增、移动或删除模块目录，设计阶段须将 `design/architecture.yaml` 纳入该 Issue 的 YAML `scope`，避免实现阶段与 `scope` 边界冲突。
   - **严格保持语言无关**：不解析任何语言的源码 AST 或 `import` 语句，也不内置 HTML/SVG 拓扑渲染；具体语言的跨层 `import` 检查由各仓库自身工具与 `andon-verify` 承担。
 
 ## 团队分发、执行与 Skill 注入（`source/loop`）
 
 ```text
-andon auto [--interval 30s] [--claim-timeout 30m] [--paused]
-andon loop <design|implement|verify> [--once] [--interval 30s] [--claim-timeout 30m] [--dry-run]
+andon auto [--interval 30s] [--paused]
+andon loop <design|implement|verify> [--once] [--interval 30s] [--dry-run]
 ```
 
 ### 1. 分发触发与团队花名册（`source/loop/team.go`）
-- `andon auto` 启动时按 `andon.yaml` 的 `loops.<role>.count`（缺省各 `1`）初始化内存花名册，每个成员分配唯一 `workerID`（如 `design-1`、`implement-1`、`implement-2`、`verify-1`）并维护环形实时日志缓冲。
-- **触发机制**：主循环按 `interval` 定时轮询 GitHub，同时支持手动唤醒（TUI 按 `r` 或外部触发信号）立即执行一轮扫描与分发；同进程内按 Issue 编号做内存互斥，避免同一本地团队的两个成员竞争同一任务。
+- `andon auto` 启动时按 `andon.yaml` 的 `loops.<role>.count`（缺省各 `1`）初始化内存花名册，每个成员分配本机唯一标识（如 `design-1`、`implement-1`、`implement-2`、`verify-1`）并维护环形实时日志缓冲。
+- **触发机制与排重**：主循环按 `interval` 定时轮询 GitHub，同时支持手动唤醒（TUI 按 `r` 或外部触发信号）立即扫描分发；进程内按 Issue 编号互斥，并在分发 `task::implement` 前比对候选任务与活跃 `task::implement` / 已打开 PR 的 YAML `scope`，跳过路径重叠的任务以避免并发冲突。
 - **成员生命周期控制**：
   - `AddAgent(role, overrideRuntime)`：动态新增成员并设为 `idle`，下一轮扫描即参与认领。
   - `PauseAgent(workerID)` / `ResumeAgent(workerID)`：温和暂停——若正在 `working`，允许手头任务自然完成并交接，完成后进入 `paused` 不再领新活；恢复后回到 `idle`。
-  - `DismissAgent(workerID)`：立刻取消该成员的执行 `context`，终止子进程，在独立清理超时上下文中调用 `ReleaseTask(..., "canceled", true)` 将任务安全退回 `status::todo`（绝不置为 `status::block`），随后从花名册移除。
+  - `DismissAgent(workerID)`：立刻取消该成员的执行 `context`，终止子进程，在独立清理超时上下文中将任务从 `status::in-progress` 退回 `status::todo`（绝不置为 `status::block`），随后从花名册移除。
   - `PauseAll()` / `ResumeAll()`：一键暂停或恢复全部成员接新活。
 
 ### 2. 启动执行与上下文注入（`source/loop/runner.go`, `prompt.go`, `worktree.go`）
-认领成功后，按角色准备执行环境并拉起外部 Agent CLI（`agy` / `codex` / `claude`）：
+分发认领后，按角色准备执行环境并拉起外部 Agent CLI（`agy` / `codex` / `claude`）：
 1. **环境变量注入**：注入 `ANDON_ROLE=<role>`、`ANDON_ISSUE=<#>`、`ANDON_WORKER_ID=<workerID>`，使 `PreToolUse` Hook 自动生效。
 2. **Skill 注入**：通过 `shared.ReadRoleSkill(repoRoot, role)` 读取项目或内置的 `andon-<role>/SKILL.md`，拼入本次任务提示词。
 3. **任务上下文注入**：拼入目标 Issue 编号、标题、正文与 YAML 契约；返工或 Verify 时一并注入关联 PR 编号、分支、`HEAD` OID、最新 CI 状态及上一轮 `REQUEST_CHANGES` 意见，减少 Agent 重复查询。
-4. **隔离工作区**：
+4. **隔离工作区（`worktree.go`）**：
    - `design` 与 `verify`（只读模式）：在主仓只读运行（受 `RoleDesign` / `RoleVerifyReadonly` Hook 保护）。
-   - `implement`：自动准备按 Issue 隔离的 Git worktree（复用 `andon worktree setup` 的 CoW 依赖克隆），避免多 `implement` 并发互相覆盖工作树。
+   - `implement`：在主仓外部统一目录（如 `<repoParent>/.andon-worktrees/<repo>-issue-<N>`，不污染主仓与 `andon design check` 扫描）创建隔离 Git worktree 并复用 `andon worktree setup` 的 CoW 依赖克隆；返工轮次直接 `fetch` 并检出已有 PR 的 `headRefName` 继续追加提交；任务关单（`task::verify + status::done` 或 Issue 关闭）后由 `Team` 自动清理对应孤立 worktree，防止长期运行占满磁盘。
 5. **流式日志采集**：将外部 CLI 的 stdout/stderr 流式写入该成员的内存环形日志缓冲，实时推送到 TUI Agent 视角。
 6. **执行后核验与交接**：
-   - 进程退出后先校验当前 `workerID` 是否仍是该任务的活跃胜出者（防止超时晚醒覆盖新赢家）。
-   - 重读 GitHub 线上事实并执行 `CheckFactConsistency` 与 `CountReworkRoundsSinceRecovery`：
-     - `design`：已推进到 `task::implement + status::todo` 或 `task::design + status::done` → 写入 `done` 释放标记；未产生变化 → 置为 `status::block`。
-     - `implement`：已推进到 `task::verify + status::todo`，或关联非 Draft PR 已新建 / `HeadRefOID` 已推进 / 从 Draft 转为 Ready → 推进至 `task::verify + status::todo` 并写释放标记；无产出 → 置为 `status::block`。
+   - 进程退出（或单次执行达 `loops.<role>.timeout` 超时中止）后，重读 GitHub 线上事实并执行 `CheckFactConsistency` 与 `CountReworkRoundsSinceRecovery`：
+     - `design`：已推进到 `task::implement + status::todo` 或 `task::design + status::done` → 完成；未产生变化 → 置为 `status::block`。
+     - `implement`：已推进到 `task::verify + status::todo`，或关联非 Draft PR 已新建 / `HeadRefOID` 已推进 / 从 Draft 转为 Ready → 推进至 `task::verify + status::todo`；无产出 → 置为 `status::block`。
      - `verify`：已合并关单为 `task::verify + status::done` → 结束；CI 仍 `PENDING` 且 `HEAD` 已 `APPROVE` → 退回 `task::verify + status::todo`；出现冲突、CI 失败或当前 `HEAD` 收到 `REQUEST_CHANGES` → 未超 `reworkLimit` 退回 `task::implement + status::todo`，否则置为 `status::block`。
+   - 若因外部取消或被开除中止，不置为 `status::block`，直接将任务退回 `status::todo`。
    - `andon loop <role>` 复用同一个 `Runner`，以单成员无界面模式运行。
 
 ## 三视角 TUI（`source/ui/tui`）
@@ -200,7 +188,7 @@ andon status [--json] [--tui]
 - **顶部 Tab 栏**：统一在顶部展示切换页签，支持 `Tab` / `Shift+Tab` 或数字键 `1` / `2` / `3` 切换；右侧状态栏显示仓库、分支、在线活跃任务数与本地团队摘要（`Working / Idle / Paused`）。`andon board` 模式不显示 `Agents` 页签。
 - **Tab 1：Tasks（任务视角）**
   - 按 `status` 展示 4 列：`Todo`（`status::todo`）、`In Progress`（`status::in-progress`）、`Block`（`status::block`）、`Done`（`status::done`）。
-  - 卡片显示：Issue 编号与标题、`task` 阶段徽标（`design` / `implement` / `verify`）、当前执行者 `workerID`（超时高亮）、关联 PR/CI 摘要、在线返工轮次（`N / reworkLimit`）与阻塞原因。
+  - 卡片显示：Issue 编号与标题、`task` 阶段徽标（`design` / `implement` / `verify`）、本机当前执行成员（如 `implement-1`）、关联 PR/CI 摘要、在线返工轮次（`N / reworkLimit`）与阻塞原因。
   - 操作：导航、`r` 手动刷新、`Enter` 查看详情、对 `status::block` 一键解除（调用 `github.UnblockIssue` 恢复为 `status::todo`）、对 `task::design + status::done` 一键放行至 `task::implement + status::todo`、在 `andon auto` 模式下按热键跳转到正在执行该卡的 Agent 日志。
 - **Tab 2：Agents（Agent 视角，仅 `andon auto`）**
   - 左栏为团队花名册（`workerID`、角色、`agent/model`、运行态 `idle / working #N / paused / stopping / error`、运行时长）；右栏为选中成员的实时日志流（支持滚动与跟随尾部）。
@@ -215,7 +203,7 @@ andon status [--json] [--tui]
 
 - **统一配置（`andon.yaml`）**：位于目标仓库根目录（子 worktree 通过 `git rev-parse --git-common-dir` 回退读取主仓配置，`hook` 内零子进程直接解析 `.git` 文件），开启 `KnownFields(true)` 严格校验：
   - `branches.{dev, prod}`
-  - `reworkLimit`（默认 `3`）、`claimTimeout`（默认 `30m`）
+  - `reworkLimit`（默认 `3`）
   - `loops.{default, design, implement, verify}`：每项支持 `{agent, model, effort, timeout, interval, count}`（`count` 仅作用于角色项，缺省为 `1`，表示 `andon auto` 启动时该角色的默认成员数量；设为 `0` 表示启动时不自动拉起该角色）
   - `issue.{contract, exemptLabels}`、`pr.{targetBranch, contract, exemptLabels}`
   - 可选 `minVersion`、`worktree.cloneDirs`

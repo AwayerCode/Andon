@@ -73,11 +73,10 @@ Agent（执行成员：Design / Implement / Verify，人或 AI）+ Skill（角�
 1. **建单起点**
    - 粗略想法（无 YAML 契约）：`task::design` + `status::todo`。
    - 已有完整合法 YAML 契约：`task::implement` + `status::todo`。
-2. **认领、并发仲裁与超时回收**
-   - 某角色成员只认领匹配自身 `task::<role>` 且处于 `status::todo` 的开放 Issue（或认领已超 `claimTimeout` 的僵尸 `status::in-progress` Issue）。
-   - 认领时将 `status::todo` 置为 `status::in-progress`，并在 Issue 评论时间线写入携带唯一 `workerID`、角色与 UTC 时间戳的结构化认领标记。
-   - 多进程并发竞争同一任务时，回读最近一次恢复锚点之后的评论时间线，以**最早一条未释放且未超过 `claimTimeout` 的同角色认领标记**为唯一胜出者；释放与过期回收标记仅关闭其指向的特定 `workerID`，不清空其他成员的新认领。落败方关闭自身认领并退出，不改回胜出者的 `status::in-progress`。
-   - 若成员崩溃失联超过 `claimTimeout`（或处于 `status::in-progress` 却无活跃认领标记），其余成员写入指向该过期 `workerID`（或 `orphan`）的过期回收标记后再参与认领仲裁；超时晚醒的旧成员释放时若已不再是活跃胜出者，不改动标签状态。
+2. **认领、单机互斥与异常恢复**
+   - `andon auto` 在单机进程内统一分发：只向同角色空闲成员派发 `task::<role>` + `status::todo` 的开放 Issue，派发前在进程内按 Issue 编号互斥，并将状态置为 `status::in-progress`。
+   - 多个 `implement` 成员同时运行时，分发前比对候选任务与在跑 `task::implement` / 已有打开 `PR` 任务的 YAML `scope`，路径有重叠的任务暂不并发派发，避免合并冲突。
+   - 若 `andon auto` 异常退出或重启后，GitHub 上残留 `status::in-progress` 但本机并无活跃成员在执行的任务，启动巡检直接将其退回 `status::todo` 重新接手。
 3. **正常推进与打回**
    - **`Design`**：收敛合法 YAML 契约后，默认推进至 `task::implement` + `status::todo`；若存在未合入前置任务，可显式置为 `task::design` + `status::done`，待前置合入后再放行至 `task::implement` + `status::todo`。
    - **`Implement`**：在隔离工作区内完成编码与测试，打开非 Draft `PR`（或返工推送新提交）后推进至 `task::verify` + `status::todo`。
@@ -91,9 +90,9 @@ Agent（执行成员：Design / Implement / Verify，人或 AI）+ Skill（角�
 5. **线上返工上限**
    - 返工轮次严格按 `PR` 审查时间线上最近一次恢复锚点之后的 `REQUEST_CHANGES` 次数计算，不在进程内存中计数。
 6. **结构即是设计（目录结构与 YAML 一致性）**
-   - 仓库可通过语言无关的 `design/architecture.yaml` 以模块（目录）级声明分层、路径、职责与依赖边界。
-   - 当仓库存在该文件时，CLI 在提交前、创建 `PR` 前与 CI 中扫描受管根目录的实际目录结构，强制校验声明路径存在且无未归属的游离模块目录（不解析源码 AST，保持语言无关），防止架构蓝图与真实代码漂移。
+   - 仓库可通过语言无关的 `design/architecture.yaml` 以模块（目录）级声明分层、路径、职责与单向无环依赖边界。
+   - 当仓库存在该文件时，CLI 在提交前、创建 `PR` 前与 CI 中扫描受管根目录的实际目录结构，强制校验声明路径存在、无未归属的游离模块目录，且依赖声明无环、不违背分层方向（不解析源码 AST，保持语言无关）。涉及增删或移动模块目录的任务，需将 `design/architecture.yaml` 列入 `scope`。
 7. **三视角观察与干预**
-   - **任务视角（Tasks）**：以 GitHub 事实为准，按 `status` 分为 `Todo` / `In Progress` / `Block` / `Done` 4 列，展示每张卡的 `task` 阶段、当前执行者 `workerID`、PR/CI 与返工轮次，支持原地解除 `status::block`、放行 `task::design + status::done` 任务及跳转查看对应 Agent 日志。
+   - **任务视角（Tasks）**：以 GitHub 事实为准，按 `status` 分为 `Todo` / `In Progress` / `Block` / `Done` 4 列，展示每张卡的 `task` 阶段、本机当前执行成员（如 `implement-1`）、PR/CI 与返工轮次，支持原地解除 `status::block`、放行 `task::design + status::done` 任务及跳转查看对应 Agent 日志。
    - **Agent 视角（Agents）**：仅反映本地团队成员的运行态与实时日志，支持新增、暂停、恢复、开除与全局启停。
    - **设计视角（Design）**：只读渲染受 CLI 校验的 `design/architecture.yaml`（分层、模块、职责与声明依赖），并实时显示当前目录结构核对结果，不画连线图、不分析源码。
