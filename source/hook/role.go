@@ -11,7 +11,8 @@ const (
 	// or an external orchestrator. Unset or empty resolves to RoleOperator.
 	EnvAndonRole = "ANDON_ROLE"
 	// EnvAndonIssue optionally carries the bound GitHub Issue number injected by
-	// `andon loop <role>` (used to scope RoleDesign escalation to status::human).
+	// `andon loop <role>` (used to scope RoleDesign escalation to status::block,
+	// with transitional status::human compatibility until #154).
 	EnvAndonIssue = "ANDON_ISSUE"
 )
 

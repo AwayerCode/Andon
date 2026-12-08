@@ -52,6 +52,18 @@ func TestHookEvaluate_WindowsExtensionsAndCaseInsensitivity(t *testing.T) {
 			wantReasonPart: "andon issue update",
 		},
 		{
+			name:           "deny GH.EXE issue edit task::implement",
+			cmd:            "GH.EXE issue edit 20 --add-label task::implement",
+			wantDecision:   "deny",
+			wantReasonPart: "task::*",
+		},
+		{
+			name:           "deny gh.cmd issue edit status::block",
+			cmd:            `C:\Tools\gh.cmd issue edit 20 --add-label status::block`,
+			wantDecision:   "deny",
+			wantReasonPart: "status::*",
+		},
+		{
 			name:           "deny double-quoted Windows path with spaces",
 			cmd:            `"C:\Program Files\GitHub CLI\gh.exe" issue create --title x`,
 			wantDecision:   "deny",
@@ -199,11 +211,48 @@ func TestHookEvaluate_WindowsRoleGuardsForGitAndAndon(t *testing.T) {
 	tmpDir := t.TempDir()
 
 	cases := []struct {
-		name string
-		role string
-		cmd  string
-		want string
+		name  string
+		role  string
+		issue string
+		cmd   string
+		want  string
 	}{
+		// Design role status::block escalation and anti-bypass on Windows binaries
+		{
+			name:  "design allows GH.EXE status::block on bound issue",
+			role:  "design",
+			issue: "20",
+			cmd:   `"C:\Program Files\GitHub CLI\GH.EXE" issue edit 20 --add-label status::block --remove-label status::in-progress`,
+			want:  "allow",
+		},
+		{
+			name:  "design allows gh.exe status::block removing status::todo on bound issue",
+			role:  "design",
+			issue: "20",
+			cmd:   "gh.exe issue edit 20 --add-label status::block --remove-label status::todo",
+			want:  "allow",
+		},
+		{
+			name:  "design denies GH.EXE status::block on unbound issue",
+			role:  "design",
+			issue: "20",
+			cmd:   "GH.EXE issue edit 99 --add-label status::block",
+			want:  "deny",
+		},
+		{
+			name:  "design denies gh.exe task::implement mutation",
+			role:  "design",
+			issue: "20",
+			cmd:   "gh.exe issue edit 20 --add-label task::implement",
+			want:  "deny",
+		},
+		{
+			name:  "design denies ANDON.EXE issue unblock",
+			role:  "design",
+			issue: "20",
+			cmd:   "ANDON.EXE issue unblock 20",
+			want:  "deny",
+		},
 		// Read-only verify role blocked on Windows git.exe / GIT.EXE / gh.exe / andon.exe
 		{
 			name: "readonly denies git.exe checkout",
@@ -314,10 +363,10 @@ func TestHookEvaluate_WindowsRoleGuardsForGitAndAndon(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv(hook.EnvAndonRole, tc.role)
-			t.Setenv(hook.EnvAndonIssue, "")
+			t.Setenv(hook.EnvAndonIssue, tc.issue)
 			got := hook.Evaluate(makeCwdRunCmd(tc.cmd, tmpDir), hook.DefaultExemptLabels)
 			if got.Decision != tc.want {
-				t.Fatalf("role=%q cmd=%q: got %q (%q), want %q", tc.role, tc.cmd, got.Decision, got.Reason, tc.want)
+				t.Fatalf("role=%q issue=%q cmd=%q: got %q (%q), want %q", tc.role, tc.issue, tc.cmd, got.Decision, got.Reason, tc.want)
 			}
 		})
 	}
