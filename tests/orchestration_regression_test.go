@@ -660,13 +660,61 @@ loops:
 	}
 	assertDataLabels(github.LabelStatusDesign, "")
 
-	// Verify existing hook anti-bypass invariant (hook migration to ANDON_ROLE is handled in #132)
-	if d := hook.Evaluate(makeRoleRunCmd("gh issue create --title bypass --body x", repoRoot, ""), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("hook must continue blocking raw gh issue create, got %+v", d)
-	}
-	if d := hook.Evaluate(makeRoleRunCmd("gh pr merge 101", repoRoot, ""), hook.DefaultExemptLabels); d.Decision != "deny" {
-		t.Fatalf("hook must continue blocking raw gh pr merge, got %+v", d)
-	}
+	// Verify explicit ANDON_ROLE hook anti-bypass & role-isolation invariants across stages.
+	t.Run("hook_explicit_role_invariants", func(t *testing.T) {
+		// Operator (unset ANDON_ROLE) keeps anti-bypass guardrails and --force confirmation.
+		t.Setenv(hook.EnvAndonRole, "")
+		t.Setenv(hook.EnvAndonIssue, "")
+		if d := hook.Evaluate(makeCwdRunCmd("gh issue create --title bypass --body x", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("operator must block raw gh issue create, got %+v", d)
+		}
+		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 72 --add-label status::implement", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("operator must block raw gh issue edit status::* mutation, got %+v", d)
+		}
+		if d := hook.Evaluate(makeCwdRunCmd("gh pr merge 101", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("operator must block raw gh pr merge, got %+v", d)
+		}
+		if d := hook.Evaluate(makeCwdRunCmd("andon pr close 72 101 --force", repoRoot), hook.DefaultExemptLabels); d.Decision != "force_ask" {
+			t.Fatalf("operator andon pr close --force must return force_ask, got %+v", d)
+		}
+
+		// Design role stays read-only on repo files and may only escalate its bound issue to status::human.
+		t.Setenv(hook.EnvAndonRole, "design")
+		t.Setenv(hook.EnvAndonIssue, "72")
+		if d := hook.Evaluate(makeToolPayload("edit_file", map[string]any{"Path": filepath.Join(repoRoot, "andon.yaml")}, repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("design role must block repo edits, got %+v", d)
+		}
+		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 72 --add-label status::human --remove-label status::design", repoRoot), hook.DefaultExemptLabels); d.Decision != "allow" {
+			t.Fatalf("design role must allow escalating bound issue to status::human, got %+v", d)
+		}
+		if d := hook.Evaluate(makeCwdRunCmd("gh issue edit 72 --add-label status::implement", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("design role must block unauthorized status::implement edit, got %+v", d)
+		}
+
+		// Implement role cannot self-review or close/merge PRs.
+		t.Setenv(hook.EnvAndonRole, "implement")
+		if d := hook.Evaluate(makeCwdRunCmd("gh pr review 101 --approve", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("implement role must block gh pr review, got %+v", d)
+		}
+		if d := hook.Evaluate(makeCwdRunCmd("andon pr close 72 101", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("implement role must block andon pr close, got %+v", d)
+		}
+
+		// Verify role stays read-only on repo files, allows gh pr review and gated andon pr close, blocks --force.
+		t.Setenv(hook.EnvAndonRole, "verify")
+		if d := hook.Evaluate(makeToolPayload("write_file", map[string]any{"Path": filepath.Join(repoRoot, "new.go")}, repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("verify role must block repo writes, got %+v", d)
+		}
+		if d := hook.Evaluate(makeCwdRunCmd("gh pr review 101 --approve", repoRoot), hook.DefaultExemptLabels); d.Decision != "allow" {
+			t.Fatalf("verify role must allow gh pr review, got %+v", d)
+		}
+		if d := hook.Evaluate(makeCwdRunCmd("andon pr close 72 101", repoRoot), hook.DefaultExemptLabels); d.Decision != "allow" {
+			t.Fatalf("verify role must allow gated andon pr close, got %+v", d)
+		}
+		if d := hook.Evaluate(makeCwdRunCmd("andon pr close 72 101 --force", repoRoot), hook.DefaultExemptLabels); d.Decision != "deny" {
+			t.Fatalf("verify role must block andon pr close --force, got %+v", d)
+		}
+	})
 
 	// Stage 1b: Converge Issue contract via `andon issue update` -> status::implement (clearing claim::design)
 	mu.Lock()

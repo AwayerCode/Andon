@@ -27,6 +27,8 @@ func makeRunCommandPayload(cmdLine string) hook.Payload {
 }
 
 func TestHookEvaluate_FastPathSkipsConfigLoad(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	loadCount := 0
 	loader := func() hook.ExemptLabels {
 		loadCount++
@@ -53,7 +55,7 @@ func TestHookEvaluate_FastPathSkipsConfigLoad(t *testing.T) {
 		}},
 		{name: "git status", payload: makeRunCommandPayload("git status")},
 		{name: "npm test", payload: makeRunCommandPayload("npm test")},
-		{name: "andon issue create allowed without transcript check", payload: makeRunCommandPayload("andon issue create --title foo --body-file /tmp/a.md")},
+		{name: "andon issue create allowed", payload: makeRunCommandPayload("andon issue create --title foo --body-file /tmp/a.md")},
 		{name: "unrelated gh read", payload: makeRunCommandPayload("gh issue view 290 --json title")},
 	}
 
@@ -72,6 +74,8 @@ func TestHookEvaluate_FastPathSkipsConfigLoad(t *testing.T) {
 }
 
 func TestHookEvaluate_FourBlockedRulesAndSafeVariants(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	cases := []struct {
 		name           string
 		cmd            string
@@ -141,9 +145,33 @@ func TestHookEvaluate_FourBlockedRulesAndSafeVariants(t *testing.T) {
 			wantReasonPart: "andon issue update",
 		},
 		{
-			name:         "allow gh issue edit labels only",
+			name:         "allow gh issue edit non-pipeline labels only",
 			cmd:          "gh issue edit 290 --add-label P1 --title 'new title'",
 			wantDecision: "allow",
+		},
+		{
+			name:           "deny gh issue edit status::* label bypass",
+			cmd:            "gh issue edit 290 --add-label status::implement",
+			wantDecision:   "deny",
+			wantReasonPart: "status::*",
+		},
+		{
+			name:           "deny gh issue edit claim::* label bypass",
+			cmd:            "gh issue edit 290 --add-label claim::implement",
+			wantDecision:   "deny",
+			wantReasonPart: "claim::*",
+		},
+		{
+			name:           "deny gh issue edit legacy task::* label bypass",
+			cmd:            "gh issue edit 290 --add-label task::done",
+			wantDecision:   "deny",
+			wantReasonPart: "task::*",
+		},
+		{
+			name:           "deny gh issue edit legacy stage::* label bypass",
+			cmd:            "gh issue edit 290 --remove-label stage::verify::pending",
+			wantDecision:   "deny",
+			wantReasonPart: "stage::*",
 		},
 		// 3. gh pr create
 		{
@@ -186,6 +214,8 @@ func TestHookEvaluate_FourBlockedRulesAndSafeVariants(t *testing.T) {
 }
 
 func TestHookEvaluate_ExemptLabelsAndLazyLoading(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	loadCount := 0
 	loader := func() hook.ExemptLabels {
 		loadCount++
@@ -232,6 +262,8 @@ func TestHookEvaluate_ExemptLabelsAndLazyLoading(t *testing.T) {
 }
 
 func TestHookEvaluate_HelpQueries(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	cases := []struct {
 		name string
 		cmd  string
@@ -258,6 +290,8 @@ func TestHookEvaluate_HelpQueries(t *testing.T) {
 }
 
 func TestHookEvaluate_LeadingEnvAndGlobalFlags(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	cases := []struct {
 		name string
 		cmd  string
@@ -280,6 +314,8 @@ func TestHookEvaluate_LeadingEnvAndGlobalFlags(t *testing.T) {
 }
 
 func TestHookEvaluate_CompoundSegmentsQuotesAndEscapes(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	cases := []struct {
 		name string
 		cmd  string
@@ -329,6 +365,8 @@ func decodeSingleLineDecision(t *testing.T, raw string) hook.Decision {
 }
 
 func TestRunPreToolUse_FailOpenAndConfigLoading(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	failOpenInputs := []struct {
 		name string
 		in   interface{ Read([]byte) (int, error) }
@@ -445,6 +483,8 @@ pr:
 }
 
 func TestHookEvaluate_AndonPrCloseForceAskAndPriority(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	loadCount := 0
 	loader := func() hook.ExemptLabels {
 		loadCount++
@@ -704,6 +744,8 @@ func runCLIExecuteWithStdio(t *testing.T, args []string, stdin string) (string, 
 }
 
 func TestCLIExecute_PreToolUseFastPathAndHelpFallback(t *testing.T) {
+	t.Setenv(hook.EnvAndonRole, "")
+	t.Setenv(hook.EnvAndonIssue, "")
 	// 1. Exact `andon hook pre-tool-use` takes the zero-Cobra fast path and evaluates Antigravity & Claude payloads.
 	allowOut, err := runCLIExecuteWithStdio(t, []string{"andon", "hook", "pre-tool-use"},
 		`{"toolCall":{"name":"read_file","args":{"Path":"README.md"}}}`)
