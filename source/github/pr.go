@@ -31,19 +31,21 @@ func extractCreatedPRURL(output string) (string, int) {
 
 // CreatePROptions configures `andon pr create`.
 type CreatePROptions struct {
-	Title    string
-	BodyFile string
-	Base     string
-	Labels   []string
-	Draft    bool
-	DryRun   bool
-	JSONOut  bool
-	Stdin    io.Reader
-	Stdout   io.Writer
-	Stderr   io.Writer
+	Title          string
+	BodyFile       string
+	Base           string
+	Labels         []string
+	Draft          bool
+	DryRun         bool
+	JSONOut        bool
+	StructureCheck func(repoRoot string) error
+	Stdin          io.Reader
+	Stdout         io.Writer
+	Stderr         io.Writer
 }
 
-// CreatePR validates the PR YAML contract and opens a pull request against the target branch.
+// CreatePR validates the PR YAML contract (and optional repository structure gate), opens a pull request
+// against the target branch, and advances linked task::implement Issues to task::verify + status::todo.
 func CreatePR(ctx context.Context, opts CreatePROptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
@@ -85,6 +87,12 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 		linkedIssueNum = num
 	}
 
+	if !exempt && !opts.Draft && opts.StructureCheck != nil {
+		if err := opts.StructureCheck(cfg.RepoRoot); err != nil {
+			return fmt.Errorf("[andon-pr] %w", err)
+		}
+	}
+
 	var labelPlan LabelTransitionPlan
 	if !exempt && !opts.Draft && linkedIssueNum > 0 {
 		issInfo, err := shared.RunJSON[ghIssueInfo](ctx, cfg.RepoRoot, "gh",
@@ -94,9 +102,9 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 		}
 		issueLabels := extractLabelNames(issInfo.Labels)
 		if !cfg.IsIssueExempt(issueLabels) {
-			parsed := ParseDataLabels(issueLabels)
-			if parsed.Status == LabelStatusImplement {
-				labelPlan, err = PlanStatusTransition(linkedIssueNum, issueLabels, LabelStatusVerify, true)
+			parsed := ParseTaskStatusLabels(issueLabels)
+			if parsed.Valid && parsed.Task == LabelTaskImplement && parsed.Status != LabelStatusBlock {
+				labelPlan, err = planCLITaskTransition(linkedIssueNum, issueLabels, LabelTaskVerify, LabelStatusTodo)
 				if err != nil {
 					return fmt.Errorf("[andon-pr] %w", err)
 				}
@@ -163,7 +171,7 @@ func CreatePR(ctx context.Context, opts CreatePROptions) error {
 	}
 	_, _ = fmt.Fprintln(outW, out)
 	if !labelPlan.IsNoop() {
-		_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s)\n", linkedIssueNum, labelPlan.Status)
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s + %s)\n", linkedIssueNum, labelPlan.Task, labelPlan.Status)
 	}
 	return nil
 }
@@ -210,6 +218,8 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		BaseRefName       string              `json:"baseRefName"`
 		HeadRefName       string              `json:"headRefName"`
 		HeadRefOID        string              `json:"headRefOid"`
+		Mergeable         string              `json:"mergeable"`
+		MergeStateStatus  string              `json:"mergeStateStatus"`
 		ReviewDecision    string              `json:"reviewDecision"`
 		Reviews           []ReviewRecord      `json:"reviews"`
 		Comments          []ReviewRecord      `json:"comments"`
@@ -233,7 +243,7 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		defer fetchWg.Done()
 		prData, prErr = shared.RunJSON[prInfo](ctx, cfg.RepoRoot, "gh",
 			"pr", "view", strconv.Itoa(prNum), "--json",
-			"number,url,body,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,reviewDecision,reviews,comments,statusCheckRollup")
+			"number,url,body,state,isDraft,isCrossRepository,baseRefName,headRefName,headRefOid,mergeable,mergeStateStatus,reviewDecision,reviews,comments,statusCheckRollup")
 	}()
 	fetchWg.Wait()
 
@@ -266,6 +276,10 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 	}
 
 	if prData.State == "OPEN" && !opts.Force {
+		if strings.EqualFold(strings.TrimSpace(prData.Mergeable), "CONFLICTING") || strings.EqualFold(strings.TrimSpace(prData.MergeStateStatus), "DIRTY") {
+			return fmt.Errorf("[andon-pr] PR #%d has merge conflicts (mergeable=%s, mergeStateStatus=%s); resolve conflicts before closeout",
+				prData.Number, strings.TrimSpace(prData.Mergeable), strings.TrimSpace(prData.MergeStateStatus))
+		}
 		approved, reason := EvaluateReviewApproval(prData.HeadRefOID, prData.ReviewDecision, prData.Reviews, prData.Comments)
 		if !approved {
 			return fmt.Errorf("[andon-pr] PR #%d review gate failed: %s", prData.Number, reason)
@@ -277,10 +291,13 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 	}
 
 	var labelPlan LabelTransitionPlan
-	if !issueExempt && ParseDataLabels(issueLabels).HasAny() {
-		labelPlan, err = PlanStatusTransition(issInfo.Number, issueLabels, LabelStatusDone, true)
-		if err != nil {
-			return fmt.Errorf("[andon-pr] %w", err)
+	if !issueExempt {
+		parsed := ParseTaskStatusLabels(issueLabels)
+		if parsed.Managed {
+			labelPlan, err = planCLITaskTransition(issInfo.Number, issueLabels, LabelTaskVerify, LabelStatusDone)
+			if err != nil {
+				return fmt.Errorf("[andon-pr] %w", err)
+			}
 		}
 	}
 
@@ -354,7 +371,7 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 		return fmt.Errorf("[andon-pr] %w", closeErr)
 	}
 
-	// 3. Synchronize Data Issue labels to status::done (clearing any claim::* labels).
+	// 3. Synchronize Issue labels to task::verify + status::done.
 	if !labelPlan.IsNoop() {
 		if err := applyLabelTransitionPlan(ctx, cfg.RepoRoot, labelPlan); err != nil {
 			return fmt.Errorf("[andon-pr] %w", err)
@@ -401,7 +418,7 @@ func ClosePR(ctx context.Context, opts ClosePROptions) error {
 			prData.Number, cfg.PR.TargetBranch, issInfo.Number)
 	}
 	if !labelPlan.IsNoop() {
-		_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s)\n", issInfo.Number, labelPlan.Status)
+		_, _ = fmt.Fprintf(outW, "[andon-pr] Updated Issue #%d labels (%s + %s)\n", issInfo.Number, labelPlan.Task, labelPlan.Status)
 	}
 	if removedLocal {
 		_, _ = fmt.Fprintf(outW, "[andon-pr] Deleted local branch: %s\n", prData.HeadRefName)

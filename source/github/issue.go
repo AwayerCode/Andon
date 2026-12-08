@@ -62,6 +62,131 @@ func extractCreatedIssueURL(output string) (string, string) {
 	return url, last[1]
 }
 
+// mergeCreateTaskLabels combines user-specified labels with the initialized orthogonal
+// task::* and status::* labels, stripping conflicting task::*/status::*/claim::* labels
+// and deduplicating case-insensitively.
+func mergeCreateTaskLabels(userLabels []string, targetTask, targetStatus string) []string {
+	out := make([]string, 0, len(userLabels)+2)
+	seen := make(map[string]bool)
+	enforceTaskStatus := targetTask != "" && targetStatus != ""
+
+	for _, raw := range userLabels {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if enforceTaskStatus && (HasTaskPrefix(trimmed) || HasStatusPrefix(trimmed) || HasClaimPrefix(trimmed)) {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, trimmed)
+	}
+	if enforceTaskStatus {
+		if !seen[targetTask] {
+			seen[targetTask] = true
+			out = append(out, targetTask)
+		}
+		if !seen[targetStatus] {
+			seen[targetStatus] = true
+			out = append(out, targetStatus)
+		}
+	}
+	return out
+}
+
+// buildAtomicTaskLabelPlan computes the atomic label diff needed to move an Issue to
+// (targetTask, targetStatus) while preserving unrelated user labels and stripping
+// stale task::*/status::*/claim::* labels.
+func buildAtomicTaskLabelPlan(issueNum int, currentLabels []string, targetTask, targetStatus string) LabelTransitionPlan {
+	plan := LabelTransitionPlan{
+		IssueNumber: issueNum,
+		Task:        targetTask,
+		Status:      targetStatus,
+	}
+	hasTargetTask := false
+	hasTargetStatus := false
+	seenRemove := make(map[string]bool)
+
+	for _, raw := range currentLabels {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		lower := strings.ToLower(trimmed)
+		switch {
+		case HasTaskPrefix(trimmed):
+			if lower == targetTask {
+				hasTargetTask = true
+			} else if !seenRemove[lower] {
+				seenRemove[lower] = true
+				plan.Remove = append(plan.Remove, trimmed)
+			}
+		case HasStatusPrefix(trimmed):
+			if lower == targetStatus {
+				hasTargetStatus = true
+			} else if !seenRemove[lower] {
+				seenRemove[lower] = true
+				plan.Remove = append(plan.Remove, trimmed)
+			}
+		case HasClaimPrefix(trimmed):
+			if !seenRemove[lower] {
+				seenRemove[lower] = true
+				plan.Remove = append(plan.Remove, trimmed)
+			}
+		}
+	}
+	if !hasTargetTask {
+		plan.Add = append(plan.Add, targetTask)
+	}
+	if !hasTargetStatus {
+		plan.Add = append(plan.Add, targetStatus)
+	}
+	return plan
+}
+
+// planCLITaskTransition plans an orthogonal task::* x status::* transition for unified
+// human and AI CLI commands (`issue update`, `pr create`, `pr close`). It delegates first
+// to PlanTaskStatusTransition, and additionally permits direct CLI completion from
+// status::todo (where a human executes the stage directly without a worker claim):
+//   - (task::design, status::todo)    -> (task::implement, status::todo) | (task::design, status::done)
+//   - (task::implement, status::todo) -> (task::verify, status::todo)
+//   - (task::verify, status::todo)    -> (task::verify, status::done)
+func planCLITaskTransition(issueNum int, currentLabels []string, targetTask, targetStatus string) (LabelTransitionPlan, error) {
+	plan, err := PlanTaskStatusTransition(issueNum, currentLabels, targetTask, targetStatus)
+	if err == nil {
+		return plan, nil
+	}
+
+	targetTaskCanon, okTask := CanonicalTaskLabel(targetTask)
+	targetStatusCanon, okStatus := CanonicalTaskStatusLabel(targetStatus)
+	if !okTask || !okStatus {
+		return LabelTransitionPlan{}, err
+	}
+	parsed := ParseTaskStatusLabels(currentLabels)
+	if !parsed.Valid || parsed.Status != LabelStatusTodo {
+		return LabelTransitionPlan{}, err
+	}
+
+	directAllowed := false
+	switch parsed.Task {
+	case LabelTaskDesign:
+		directAllowed = (targetTaskCanon == LabelTaskImplement && targetStatusCanon == LabelStatusTodo) ||
+			(targetTaskCanon == LabelTaskDesign && targetStatusCanon == LabelStatusDone)
+	case LabelTaskImplement:
+		directAllowed = targetTaskCanon == LabelTaskVerify && targetStatusCanon == LabelStatusTodo
+	case LabelTaskVerify:
+		directAllowed = targetTaskCanon == LabelTaskVerify && targetStatusCanon == LabelStatusDone
+	}
+	if !directAllowed {
+		return LabelTransitionPlan{}, err
+	}
+	return buildAtomicTaskLabelPlan(issueNum, currentLabels, targetTaskCanon, targetStatusCanon), nil
+}
+
 // CreateIssueOptions configures `andon issue create`.
 type CreateIssueOptions struct {
 	Title    string
@@ -76,7 +201,7 @@ type CreateIssueOptions struct {
 }
 
 // CreateIssue validates the Issue YAML contract (unless exempt or --design) and creates the issue on GitHub
-// with canonical single-dimension Data status::* labels.
+// with orthogonal task::* and status::* labels.
 func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
@@ -98,22 +223,28 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 
 	normalizedLabels := shared.SplitLabels(opts.Labels)
 	exempt := cfg.IsIssueExempt(normalizedLabels)
-	var targetStatus string
+	var (
+		targetTask   string
+		targetStatus string
+	)
 	if !exempt {
 		if _, err := shared.ValidateYAMLContract(body, cfg.Issue.RequiredKeys, "Issue"); err != nil {
 			if !opts.Design {
 				return fmt.Errorf("[andon-issue] %w (run `andon guide design` to inspect the design specification, or pass --design to create a raw design-stage issue)", err)
 			}
-			targetStatus = LabelStatusDesign
+			targetTask = LabelTaskDesign
+			targetStatus = LabelStatusTodo
 		} else if opts.Design {
-			targetStatus = LabelStatusDesign
+			targetTask = LabelTaskDesign
+			targetStatus = LabelStatusTodo
 		} else {
-			targetStatus = LabelStatusImplement
+			targetTask = LabelTaskImplement
+			targetStatus = LabelStatusTodo
 		}
 	}
 
-	finalLabels := mergeCreateIssueLabels(normalizedLabels, targetStatus)
-	parsedLabels := ParseDataLabels(finalLabels)
+	finalLabels := mergeCreateTaskLabels(normalizedLabels, targetTask, targetStatus)
+	parsedLabels := ParseTaskStatusLabels(finalLabels)
 
 	createArgs := []string{"issue", "create", "--title", title, "--body-file", bodyArg}
 	for _, l := range finalLabels {
@@ -128,13 +259,16 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 			"labels":   finalLabels,
 			"commands": [][]string{append([]string{"gh"}, createArgs...)},
 		}
+		if parsedLabels.Task != "" {
+			payload["task"] = parsedLabels.Task
+		}
 		if parsedLabels.Status != "" {
 			payload["status"] = parsedLabels.Status
 		}
 		return shared.WriteJSON(outW, payload)
 	}
 
-	if err := EnsureStatusLabels(ctx, cfg.RepoRoot, finalLabels); err != nil {
+	if err := EnsureTaskStatusLabels(ctx, cfg.RepoRoot, finalLabels); err != nil {
 		return fmt.Errorf("[andon-issue] %w", err)
 	}
 
@@ -161,6 +295,9 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 			"exempt": exempt,
 			"labels": finalLabels,
 		}
+		if parsedLabels.Task != "" {
+			payload["task"] = parsedLabels.Task
+		}
 		if parsedLabels.Status != "" {
 			payload["status"] = parsedLabels.Status
 		}
@@ -170,7 +307,7 @@ func CreateIssue(ctx context.Context, opts CreateIssueOptions) error {
 		_, _ = fmt.Fprintf(outW, "[andon-issue] Created exempt Issue: %s\n", issueURL)
 		return nil
 	}
-	_, _ = fmt.Fprintf(outW, "[andon-issue] Created Issue: %s (%s)\n", issueURL, targetStatus)
+	_, _ = fmt.Fprintf(outW, "[andon-issue] Created Issue: %s (%s + %s)\n", issueURL, targetTask, targetStatus)
 	return nil
 }
 
@@ -186,8 +323,9 @@ type UpdateIssueOptions struct {
 	Stderr     io.Writer
 }
 
-// UpdateIssue validates the Issue YAML contract, updates an existing Issue body,
-// and advances status::design issues to status::implement (clearing claim::*) unless KeepDesign is set.
+// UpdateIssue validates the Issue YAML contract, updates an existing Issue body, and for
+// task::design issues either promotes to task::implement + status::todo (default, including
+// from task::design + status::done) or holds at task::design + status::done when KeepDesign is set.
 func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
@@ -220,10 +358,14 @@ func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 	}
 
 	var labelPlan LabelTransitionPlan
-	if !exempt && !opts.KeepDesign {
-		parsed := ParseDataLabels(currentLabels)
-		if parsed.Status == LabelStatusDesign {
-			labelPlan, err = PlanStatusTransition(info.Number, currentLabels, LabelStatusImplement, true)
+	if !exempt {
+		parsed := ParseTaskStatusLabels(currentLabels)
+		if parsed.Valid && parsed.Task == LabelTaskDesign && parsed.Status != LabelStatusBlock {
+			if opts.KeepDesign {
+				labelPlan, err = planCLITaskTransition(info.Number, currentLabels, LabelTaskDesign, LabelStatusDone)
+			} else {
+				labelPlan, err = planCLITaskTransition(info.Number, currentLabels, LabelTaskImplement, LabelStatusTodo)
+			}
 			if err != nil {
 				return fmt.Errorf("[andon-issue] %w", err)
 			}
@@ -272,48 +414,31 @@ func UpdateIssue(ctx context.Context, opts UpdateIssueOptions) error {
 		return shared.WriteJSON(outW, payload)
 	}
 	if !labelPlan.IsNoop() {
-		_, _ = fmt.Fprintf(outW, "[andon-issue] Updated Issue #%d body (%s): %s\n", info.Number, labelPlan.Status, info.URL)
+		_, _ = fmt.Fprintf(outW, "[andon-issue] Updated Issue #%d body (%s + %s): %s\n", info.Number, labelPlan.Task, labelPlan.Status, info.URL)
 		return nil
 	}
 	_, _ = fmt.Fprintf(outW, "[andon-issue] Updated Issue #%d body: %s\n", info.Number, info.URL)
 	return nil
 }
 
-// RecoverIssueOptions configures `andon issue recover`.
-type RecoverIssueOptions struct {
+// UnblockIssueOptions configures `andon issue unblock`.
+type UnblockIssueOptions struct {
 	IssueRef string
-	To       string
 	DryRun   bool
 	JSONOut  bool
 	Stdout   io.Writer
 	Stderr   io.Writer
 }
 
-// NormalizeRecoveryTarget normalizes --to values ("design"|"status::design"|"implement"|"status::implement").
-func NormalizeRecoveryTarget(raw string) (string, error) {
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case RoleDesign, LabelStatusDesign:
-		return LabelStatusDesign, nil
-	case RoleImplement, LabelStatusImplement:
-		return LabelStatusImplement, nil
-	default:
-		return "", fmt.Errorf("invalid recovery target %q (expected %s or %s)", raw, LabelStatusDesign, LabelStatusImplement)
-	}
-}
-
-// RecoverIssue explicitly recovers an Issue from status::human to status::design or status::implement,
-// writing a structured recovery anchor comment and clearing any claim::* labels.
-func RecoverIssue(ctx context.Context, opts RecoverIssueOptions) error {
+// RunUnblockIssue unblocks an Issue from status::block to status::todo while preserving task::*,
+// writing a structured `<!-- andon:unblock task=<task::*> ts=<RFC3339> -->` anchor comment via UnblockIssue.
+func RunUnblockIssue(ctx context.Context, opts UnblockIssueOptions) error {
 	cfg, err := shared.LoadConfig()
 	if err != nil {
 		return err
 	}
 	outW, _ := resolveWriters(opts.Stdout, opts.Stderr)
 	issueNum, err := shared.ParsePositiveInt(opts.IssueRef, "issue#")
-	if err != nil {
-		return fmt.Errorf("[andon-issue] %w", err)
-	}
-	targetStatus, err := NormalizeRecoveryTarget(opts.To)
 	if err != nil {
 		return fmt.Errorf("[andon-issue] %w", err)
 	}
@@ -325,11 +450,17 @@ func RecoverIssue(ctx context.Context, opts RecoverIssueOptions) error {
 			return fmt.Errorf("[andon-issue] %w", err)
 		}
 		currentLabels := extractLabelNames(info.Labels)
-		parsed := ParseDataLabels(currentLabels)
-		if len(parsed.Statuses) != 1 || parsed.Status != LabelStatusHuman {
-			return fmt.Errorf("[andon-issue] cannot recover issue #%d: current status is %q, expected %s", issueNum, strings.Join(parsed.Statuses, ", "), LabelStatusHuman)
+		parsed := ParseTaskStatusLabels(currentLabels)
+		if !parsed.Managed {
+			return fmt.Errorf("[andon-issue] cannot unblock issue #%d: issue has no task::*/status::* labels", issueNum)
 		}
-		labelPlan, err := PlanStatusTransition(issueNum, currentLabels, targetStatus, true)
+		if !parsed.Valid {
+			return fmt.Errorf("[andon-issue] cannot unblock issue #%d: invalid task/status labels (%s)", issueNum, parsed.Error)
+		}
+		if parsed.Status != LabelStatusBlock {
+			return fmt.Errorf("[andon-issue] cannot unblock issue #%d: current status is %q, expected %s", issueNum, parsed.Status, LabelStatusBlock)
+		}
+		labelPlan, err := PlanTaskStatusTransition(issueNum, currentLabels, parsed.Task, LabelStatusTodo)
 		if err != nil {
 			return fmt.Errorf("[andon-issue] %w", err)
 		}
@@ -341,29 +472,30 @@ func RecoverIssue(ctx context.Context, opts RecoverIssueOptions) error {
 		}
 		payload := map[string]any{
 			"dryRun":   true,
-			"action":   "recover",
+			"action":   "unblock",
 			"issue":    issueNum,
 			"url":      info.URL,
-			"from":     LabelStatusHuman,
-			"status":   targetStatus,
+			"task":     parsed.Task,
+			"from":     LabelStatusBlock,
+			"status":   LabelStatusTodo,
 			"commands": commands,
 		}
 		attachLabelTransitionJSON(payload, labelPlan)
 		return shared.WriteJSON(outW, payload)
 	}
 
-	if err := RecoverFromHuman(ctx, cfg, issueNum, targetStatus); err != nil {
+	if err := UnblockIssue(ctx, cfg, issueNum); err != nil {
 		return fmt.Errorf("[andon-issue] %w", err)
 	}
 	if opts.JSONOut {
 		return shared.WriteJSON(outW, map[string]any{
-			"action": "recover",
+			"action": "unblock",
 			"issue":  issueNum,
-			"from":   LabelStatusHuman,
-			"status": targetStatus,
+			"from":   LabelStatusBlock,
+			"status": LabelStatusTodo,
 		})
 	}
-	_, _ = fmt.Fprintf(outW, "[andon-issue] Recovered Issue #%d (%s -> %s)\n", issueNum, LabelStatusHuman, targetStatus)
+	_, _ = fmt.Fprintf(outW, "[andon-issue] Unblocked Issue #%d (%s -> %s)\n", issueNum, LabelStatusBlock, LabelStatusTodo)
 	return nil
 }
 

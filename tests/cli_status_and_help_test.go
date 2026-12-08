@@ -46,17 +46,16 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 		return out
 	}
 
-	recentClaim := time.Now().UTC().Add(-5 * time.Minute)
-	staleClaim := time.Now().UTC().Add(-2 * time.Hour)
+	blockTime := time.Now().UTC().Add(-10 * time.Minute)
 
 	issuesJSON, _ := json.Marshal([]map[string]any{
 		{"number": 9, "title": "Unlabeled non-managed issue", "body": "ignored", "url": "https://gh/i/9", "state": "OPEN", "labels": labelObjs("bug")},
-		{"number": 10, "title": "Close ready issue", "body": validIssueBody("source/close"), "url": "https://gh/i/10", "state": "OPEN", "labels": labelObjs("status::verify", "claim::verify"),
-			"comments": []map[string]string{{"body": github.FormatClaimMarker("verify", "verify-w1", "status::verify", recentClaim), "createdAt": recentClaim.Format(time.RFC3339)}}},
-		{"number": 20, "title": "Implement feature A", "body": validIssueBody("source/featA"), "url": "https://gh/i/20", "state": "OPEN", "labels": labelObjs("status::implement", "claim::implement"),
-			"comments": []map[string]string{{"body": github.FormatClaimMarker("implement", "impl-stale", "status::implement", staleClaim), "createdAt": staleClaim.Format(time.RFC3339)}}},
-		{"number": 30, "title": "Needs human recovery", "body": validIssueBody("source/human"), "url": "https://gh/i/30", "state": "OPEN", "labels": labelObjs("status::human")},
-		{"number": 40, "title": "Inconsistent verify task", "body": validIssueBody("source/broken"), "url": "https://gh/i/40", "state": "OPEN", "labels": labelObjs("status::verify")},
+		{"number": 10, "title": "Close ready issue", "body": validIssueBody("source/close"), "url": "https://gh/i/10", "state": "OPEN", "labels": labelObjs("task::verify", "status::in-progress")},
+		{"number": 20, "title": "Implement feature A", "body": validIssueBody("source/featA"), "url": "https://gh/i/20", "state": "OPEN", "labels": labelObjs("task::implement", "status::todo")},
+		{"number": 30, "title": "Needs human unblock", "body": validIssueBody("source/block"), "url": "https://gh/i/30", "state": "OPEN", "labels": labelObjs("task::implement", "status::block"),
+			"comments": []map[string]string{{"body": github.FormatBlockComment(github.LabelTaskImplement, "reached rework limit", blockTime), "createdAt": blockTime.Format(time.RFC3339)}}},
+		{"number": 40, "title": "Inconsistent verify task", "body": validIssueBody("source/broken"), "url": "https://gh/i/40", "state": "OPEN", "labels": labelObjs("task::verify", "status::todo")},
+		{"number": 50, "title": "Design done waiting", "body": validIssueBody("source/design"), "url": "https://gh/i/50", "state": "OPEN", "labels": labelObjs("task::design", "status::done")},
 	})
 	prsJSON, _ := json.Marshal([]map[string]any{
 		{
@@ -90,11 +89,12 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 		wantHeader := "Andon Status · " + filepath.Base(repoRoot) + " (dev)"
 		for _, want := range []string{
 			wantHeader,
-			"ISSUE", "STATUS", "CLAIM", "PR", "REWORK", "DETAIL",
-			"#30 Needs human recovery", "status::human", "andon issue recover",
-			"#10 Close ready issue", "status::verify", "claim::verify", "#100", "APPROVE + CI green", "passed(1): ci(SUCCESS)",
-			"#20 Implement feature A", "status::implement", "claim::implement (stale)",
+			"ISSUE", "TASK", "STATUS", "PR", "REWORK", "DETAIL",
+			"#30 Needs human unblock", "task::implement", "status::block", "reached rework limit", "andon issue unblock",
+			"#10 Close ready issue", "task::verify", "status::in-progress", "#100", "APPROVE + CI green", "passed(1): ci(SUCCESS)",
+			"#20 Implement feature A", "task::implement", "status::todo",
 			"#40 Inconsistent verify task", "requires an open non-Draft PR",
+			"#50 Design done waiting", "task::design", "status::done",
 		} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("status output missing %q:\n%s", want, out)
@@ -127,37 +127,50 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 		if err != nil {
 			t.Fatalf("andon status --json failed: %v", err)
 		}
+		if strings.Contains(out, "claimTimeout") {
+			t.Fatalf("status JSON must not include claimTimeout:\n%s", out)
+		}
 		var snap cli.StatusSnapshot
 		if err := json.Unmarshal([]byte(out), &snap); err != nil {
 			t.Fatalf("failed decoding status JSON into cli.StatusSnapshot: %v\n%s", err, out)
 		}
-		if snap.TargetBranch != "dev" || snap.ReworkLimit != shared.DefaultReworkLimit || len(snap.Tasks) != 4 {
+		if snap.TargetBranch != "dev" || snap.ReworkLimit != shared.DefaultReworkLimit || len(snap.Tasks) != 5 {
 			t.Fatalf("unexpected status snapshot: %+v", snap)
 		}
-		if snap.Tasks[0].IssueNumber != 30 || snap.Tasks[0].Status != github.LabelStatusHuman {
-			t.Fatalf("expected status::human issue #30 sorted first, got %+v", snap.Tasks[0])
+		if snap.Tasks[0].IssueNumber != 30 && snap.Tasks[0].IssueNumber != 40 {
+			t.Fatalf("expected blocked/inconsistent issues sorted first, got %+v", snap.Tasks[0])
 		}
-		var foundStale, foundVerify, foundInconsistent bool
+		var foundBlocked, foundVerify, foundTodo, foundInconsistent, foundDesignDone bool
 		for _, task := range snap.Tasks {
 			switch task.IssueNumber {
 			case 10:
 				foundVerify = true
-				if task.Status != github.LabelStatusVerify || task.Claim != github.LabelClaimVerify || task.ClaimWorker != "verify-w1" || task.ClaimStale || !task.Consistent || task.PRNumber != 100 {
+				if task.Task != github.LabelTaskVerify || task.Status != github.LabelStatusInProgress || !task.Consistent || task.PRNumber != 100 {
 					t.Fatalf("unexpected verify task #10: %+v", task)
 				}
 			case 20:
-				foundStale = true
-				if !task.ClaimStale || task.Claim != github.LabelClaimImplement {
-					t.Fatalf("expected stale claim on #20, got %+v", task)
+				foundTodo = true
+				if task.Task != github.LabelTaskImplement || task.Status != github.LabelStatusTodo || !task.Consistent {
+					t.Fatalf("unexpected implement todo task #20: %+v", task)
+				}
+			case 30:
+				foundBlocked = true
+				if task.Task != github.LabelTaskImplement || task.Status != github.LabelStatusBlock || !task.Blocked || task.BlockReason != "reached rework limit" {
+					t.Fatalf("unexpected blocked task #30: %+v", task)
 				}
 			case 40:
 				foundInconsistent = true
-				if task.Consistent {
+				if task.Consistent || !task.Blocked {
 					t.Fatalf("expected inconsistent verify task #40, got %+v", task)
+				}
+			case 50:
+				foundDesignDone = true
+				if task.Task != github.LabelTaskDesign || task.Status != github.LabelStatusDone || !task.Consistent {
+					t.Fatalf("unexpected design done task #50: %+v", task)
 				}
 			}
 		}
-		if !foundStale || !foundVerify || !foundInconsistent {
+		if !foundBlocked || !foundVerify || !foundTodo || !foundInconsistent || !foundDesignDone {
 			t.Fatalf("missing expected tasks in JSON snapshot: %+v", snap.Tasks)
 		}
 	})
@@ -187,8 +200,8 @@ func TestCLIStatus_TextEmptyAndJSON(t *testing.T) {
 		if _, _, err := runRootCLI([]string{"status", "--rework-limit", "0"}, ""); err == nil || !strings.Contains(err.Error(), "[andon-status] --rework-limit must be >= 1") {
 			t.Fatalf("expected rework-limit validation error, got: %v", err)
 		}
-		if _, _, err := runRootCLI([]string{"status", "--claim-timeout", "0s"}, ""); err == nil || !strings.Contains(err.Error(), "[andon-status] --claim-timeout must be > 0") {
-			t.Fatalf("expected claim-timeout validation error, got: %v", err)
+		if _, _, err := runRootCLI([]string{"status", "--claim-timeout", "10m"}, ""); err == nil || !strings.Contains(err.Error(), "unknown flag: --claim-timeout") {
+			t.Fatalf("expected removed --claim-timeout flag to fail as unknown flag, got: %v", err)
 		}
 	})
 }
@@ -299,7 +312,7 @@ func TestCLI_LoopValidationAndDryRun(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &payload); err != nil {
 		t.Fatalf("failed decoding loop --dry-run JSON: %v\n%s", err, out)
 	}
-	if payload["dryRun"] != true || payload["role"] != "implement" || payload["targetStatus"] != github.LabelStatusImplement {
+	if payload["dryRun"] != true || payload["role"] != "implement" || payload["targetTask"] != github.LabelTaskImplement {
 		t.Fatalf("unexpected loop --dry-run payload: %+v", payload)
 	}
 }

@@ -1,8 +1,14 @@
 package cli
 
 import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+
 	"github.com/spf13/cobra"
 
+	"github.com/AwayerCode/Andon/source/design"
 	"github.com/AwayerCode/Andon/source/github"
 )
 
@@ -16,14 +22,34 @@ func NewPRCommand() *cobra.Command {
 	return cmd
 }
 
+func checkPRDesignStructure(repoRoot string) error {
+	designPath, err := design.ResolveFilePath(repoRoot, "")
+	if err != nil {
+		return err
+	}
+	if _, statErr := os.Stat(designPath); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("failed to inspect %s: %w", designPath, statErr)
+	}
+	report := design.CheckStructure(repoRoot, "")
+	if !report.OK {
+		return fmt.Errorf("design structure check failed (update %s or fix directory drift):\n%s",
+			design.DefaultFileName, strings.TrimSpace(report.FormatText()))
+	}
+	return nil
+}
+
 func newPRCreateCmd() *cobra.Command {
 	var opts github.CreatePROptions
 	cmd := &cobra.Command{
 		Use:   "create",
-		Short: "Validate PR YAML contract, open a PR, and advance status::implement to status::verify",
+		Short: "Validate PR YAML contract and design.yaml structure, open a PR, and advance task::implement to task::verify + status::todo",
 		Example: `  andon pr create -t "feat: implement #42" -F pr.md
   cat pr.md | andon pr create -t "feat: implement #42" -F - --json`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			opts.StructureCheck = checkPRDesignStructure
 			opts.Stdin = cmd.InOrStdin()
 			opts.Stdout = cmd.OutOrStdout()
 			opts.Stderr = cmd.ErrOrStderr()
@@ -44,7 +70,7 @@ func newPRCloseCmd() *cobra.Command {
 	var opts github.ClosePROptions
 	cmd := &cobra.Command{
 		Use:   "close <issue#> <pr#>",
-		Short: "Verify review and CI gates, merge PR, close Issue, set status::done (clearing claim::*), and clean branch",
+		Short: "Verify conflict, review, and CI gates, merge PR, close Issue, set task::verify + status::done, and clean branch",
 		Example: `  andon pr close 42 88
   andon pr close 42 88 --json`,
 		Args: cobra.ExactArgs(2),

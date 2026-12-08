@@ -49,15 +49,15 @@ type mockRepoLabel struct {
 func newMockGitHubHTTPServer() *mockGitHubHTTPServer {
 	return &mockGitHubHTTPServer{
 		repoLabels: map[string]mockRepoLabel{
-			"status::design":    {ID: "LA_design", Name: "status::design", Color: "7057FF"},
-			"status::implement": {ID: "LA_impl", Name: "status::implement", Color: "1D76DB"},
-			"status::verify":    {ID: "LA_verify", Name: "status::verify", Color: "FBCA04"},
-			"claim::design":     {ID: "LA_claim_design", Name: "claim::design", Color: "C5DEF5"},
-			"claim::implement":  {ID: "LA_claim_impl", Name: "claim::implement", Color: "BFD4F2"},
-			"claim::verify":     {ID: "LA_claim_verify", Name: "claim::verify", Color: "FEF2C0"},
+			"task::design":        {ID: "LA_task_design", Name: "task::design", Color: "7057FF"},
+			"task::implement":     {ID: "LA_task_impl", Name: "task::implement", Color: "1D76DB"},
+			"task::verify":        {ID: "LA_task_verify", Name: "task::verify", Color: "FBCA04"},
+			"status::todo":        {ID: "LA_status_todo", Name: "status::todo", Color: "EDEDED"},
+			"status::in-progress": {ID: "LA_status_inprog", Name: "status::in-progress", Color: "0075CA"},
+			"status::block":       {ID: "LA_status_block", Name: "status::block", Color: "B60205"},
 		},
 		issueLabels: map[int][]string{
-			42: {"status::design", "claim::design", "area:perf"},
+			42: {"task::design", "status::in-progress", "area:perf"},
 		},
 	}
 }
@@ -114,7 +114,7 @@ func (m *mockGitHubHTTPServer) handleGraphQL(w http.ResponseWriter, r *http.Requ
 			m.rejectFirstMut422 = false
 			lbl := m.mutRejectLabel
 			if lbl == "" {
-				lbl = "status::verify"
+				lbl = "task::verify"
 			}
 			w.WriteHeader(http.StatusUnprocessableEntity)
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -330,7 +330,7 @@ func TestGitHubClientPerf_SingleRTTCombinedScanAndHTTP2Reuse(t *testing.T) {
 			"body":   "```yaml\nscope: [source/github]\n```",
 			"url":    "https://github.com/AwayerCode/Andon/issues/95",
 			"state":  "OPEN",
-			"labels": map[string]any{"nodes": []map[string]any{{"name": "status::implement"}}},
+			"labels": map[string]any{"nodes": []map[string]any{{"name": "task::implement"}, {"name": "status::todo"}}},
 		},
 	}
 	mock.prs = []map[string]any{
@@ -380,7 +380,7 @@ func TestGitHubClientPerf_SingleRTTCombinedScanAndHTTP2Reuse(t *testing.T) {
 	if mock.graphqlCalls != 1 {
 		t.Fatalf("expected exactly 1 GraphQL HTTP request for ListOpenIssuesAndPRs, got %d", mock.graphqlCalls)
 	}
-	if len(issues) != 1 || issues[0].Number != 95 || !reflect.DeepEqual(issues[0].LabelNames(), []string{"status::implement"}) {
+	if len(issues) != 1 || issues[0].Number != 95 || !reflect.DeepEqual(issues[0].LabelNames(), []string{"task::implement", "status::todo"}) {
 		t.Fatalf("unexpected decoded issues: %+v", issues)
 	}
 	if len(prs) != 1 || prs[0].Number != 115 || prs[0].HeadRefOID != "deadbeef" || len(prs[0].StatusCheckRollup) != 2 {
@@ -390,15 +390,15 @@ func TestGitHubClientPerf_SingleRTTCombinedScanAndHTTP2Reuse(t *testing.T) {
 		t.Fatalf("unexpected statusCheckRollup: %+v", prs[0].StatusCheckRollup)
 	}
 
-	// 2. Subsequent sequential ListOpenIssues, ListOpenPRs, and TransitionStatus reuse the exact same HTTP/2 connection.
+	// 2. Subsequent sequential ListOpenIssues, ListOpenPRs, and TransitionTask reuse the exact same HTTP/2 connection.
 	if _, err := github.ListOpenIssues(context.Background(), cfg); err != nil {
 		t.Fatalf("ListOpenIssues failed: %v", err)
 	}
 	if _, err := github.ListOpenPRs(context.Background(), cfg); err != nil {
 		t.Fatalf("ListOpenPRs failed: %v", err)
 	}
-	if _, err := github.TransitionStatus(context.Background(), cfg, 42, github.LabelStatusImplement, true); err != nil {
-		t.Fatalf("TransitionStatus failed: %v", err)
+	if _, err := github.TransitionTask(context.Background(), cfg, 42, github.LabelTaskImplement, github.LabelStatusTodo); err != nil {
+		t.Fatalf("TransitionTask failed: %v", err)
 	}
 
 	mock.mu.Lock()
@@ -444,12 +444,12 @@ func TestGitHubClientPerf_OptimisticLabelMutationAndMissingLabelRecovery(t *test
 		t.Setenv("GH_TOKEN", "test-token")
 		t.Setenv("GH_REPO", "AwayerCode/Andon")
 
-		// Happy path: target label already exists -> 0 POST /labels calls.
-		plan, err := github.TransitionStatus(context.Background(), cfg, 42, github.LabelStatusImplement, true)
+		// Happy path: target labels already exist -> 0 POST /labels calls.
+		plan, err := github.TransitionTask(context.Background(), cfg, 42, github.LabelTaskImplement, github.LabelStatusTodo)
 		if err != nil {
-			t.Fatalf("optimistic TransitionStatus failed: %v", err)
+			t.Fatalf("optimistic TransitionTask failed: %v", err)
 		}
-		if plan.Status != github.LabelStatusImplement {
+		if plan.Task != github.LabelTaskImplement || plan.Status != github.LabelStatusTodo {
 			t.Fatalf("unexpected plan: %+v", plan)
 		}
 		mock.mu.Lock()
@@ -459,32 +459,38 @@ func TestGitHubClientPerf_OptimisticLabelMutationAndMissingLabelRecovery(t *test
 		if len(creates) != 0 {
 			t.Fatalf("expected 0 label-create requests on happy path, got: %v", creates)
 		}
-		if !reflect.DeepEqual(curLabels, []string{"area:perf", "status::implement"}) {
+		if !reflect.DeepEqual(curLabels, []string{"area:perf", "task::implement", "status::todo"}) {
 			t.Fatalf("unexpected updated issue labels: %v", curLabels)
 		}
 
-		// Idempotent TransitionStatusWithCurrent noop -> 0 HTTP requests.
+		// Idempotent TransitionTaskWithCurrent noop -> 0 HTTP requests.
 		mock.mu.Lock()
 		beforeGQL := mock.graphqlCalls
 		mock.mu.Unlock()
-		noopPlan, err := github.TransitionStatusWithCurrent(context.Background(), cfg, 42, curLabels, github.LabelStatusImplement, false)
+		noopPlan, err := github.TransitionTaskWithCurrent(context.Background(), cfg, 42, curLabels, github.LabelTaskImplement, github.LabelStatusTodo)
 		if err != nil || !noopPlan.IsNoop() {
 			t.Fatalf("expected noop plan, got (%+v, %v)", noopPlan, err)
 		}
 		mock.mu.Lock()
 		if mock.graphqlCalls != beforeGQL {
 			mock.mu.Unlock()
-			t.Fatalf("expected 0 HTTP calls on TransitionStatusWithCurrent noop")
+			t.Fatalf("expected 0 HTTP calls on TransitionTaskWithCurrent noop")
 		}
 		mock.mu.Unlock()
 
-		// Advance to status::verify then missing status::done -> creates missing canonical label once.
-		if _, err := github.TransitionStatus(context.Background(), cfg, 42, github.LabelStatusVerify, true); err != nil {
-			t.Fatalf("TransitionStatus to verify failed: %v", err)
+		// Claim -> verify -> missing status::done -> creates missing canonical label once.
+		if _, err := github.TransitionTask(context.Background(), cfg, 42, github.LabelTaskImplement, github.LabelStatusInProgress); err != nil {
+			t.Fatalf("TransitionTask to implement in-progress failed: %v", err)
 		}
-		plan, err = github.TransitionStatus(context.Background(), cfg, 42, github.LabelStatusDone, true)
+		if _, err := github.TransitionTask(context.Background(), cfg, 42, github.LabelTaskVerify, github.LabelStatusTodo); err != nil {
+			t.Fatalf("TransitionTask to verify todo failed: %v", err)
+		}
+		if _, err := github.TransitionTask(context.Background(), cfg, 42, github.LabelTaskVerify, github.LabelStatusInProgress); err != nil {
+			t.Fatalf("TransitionTask to verify in-progress failed: %v", err)
+		}
+		plan, err = github.TransitionTask(context.Background(), cfg, 42, github.LabelTaskVerify, github.LabelStatusDone)
 		if err != nil {
-			t.Fatalf("missing-label TransitionStatus failed: %v", err)
+			t.Fatalf("missing-label TransitionTask failed: %v", err)
 		}
 		mock.mu.Lock()
 		creates = append([]string(nil), mock.restCreateCalls...)
@@ -493,7 +499,7 @@ func TestGitHubClientPerf_OptimisticLabelMutationAndMissingLabelRecovery(t *test
 		if len(creates) != 1 || creates[0] != github.LabelStatusDone {
 			t.Fatalf("expected 1 missing label created (status::done), got %v", creates)
 		}
-		if !reflect.DeepEqual(curLabels, []string{"area:perf", "status::done"}) {
+		if !reflect.DeepEqual(curLabels, []string{"area:perf", "task::verify", "status::done"}) {
 			t.Fatalf("unexpected labels after missing-label recovery: %v", curLabels)
 		}
 
@@ -506,17 +512,17 @@ func TestGitHubClientPerf_OptimisticLabelMutationAndMissingLabelRecovery(t *test
 	// Subtest B: GraphQL mutation fails with 422 -> auto-creates label and retries mutation exactly once.
 	t.Run("mutation_422_triggers_create_and_single_retry", func(t *testing.T) {
 		mock := newMockGitHubHTTPServer()
-		mock.issueLabels[42] = []string{"status::implement", "area:perf"}
+		mock.issueLabels[42] = []string{"task::implement", "status::in-progress", "area:perf"}
 		mock.rejectFirstMut422 = true
-		mock.mutRejectLabel = github.LabelStatusVerify
+		mock.mutRejectLabel = github.LabelTaskVerify
 		srv := startHTTP2MockServer(t, mock)
 		restoreHTTP := github.SetHTTPClientForTest(srv.Client(), srv.URL)
 		defer restoreHTTP()
 		t.Setenv("GH_TOKEN", "test-token")
 		t.Setenv("GH_REPO", "AwayerCode/Andon")
 
-		if _, err := github.TransitionStatus(context.Background(), cfg, 42, github.LabelStatusVerify, true); err != nil {
-			t.Fatalf("422 recovery TransitionStatus failed: %v", err)
+		if _, err := github.TransitionTask(context.Background(), cfg, 42, github.LabelTaskVerify, github.LabelStatusTodo); err != nil {
+			t.Fatalf("422 recovery TransitionTask failed: %v", err)
 		}
 		mock.mu.Lock()
 		mutAttempts := mock.mutationAttempts
@@ -527,13 +533,10 @@ func TestGitHubClientPerf_OptimisticLabelMutationAndMissingLabelRecovery(t *test
 		if mutAttempts != 2 {
 			t.Fatalf("expected exactly 2 mutation attempts (initial 422 + 1 retry), got %d", mutAttempts)
 		}
-		if len(creates) != 1 || creates[0] != github.LabelStatusVerify {
-			t.Fatalf("expected 1 create call for status::verify, got: %v", creates)
+		if len(creates) != 2 || len(patches) != 2 {
+			t.Fatalf("expected 2 create+patch calls (task::verify, status::todo) on 422 retry, got creates=%v patches=%v", creates, patches)
 		}
-		if len(patches) != 1 || patches[0] != github.LabelStatusVerify {
-			t.Fatalf("expected 422 already_exists on create to PATCH label (--force semantics), got: %v", patches)
-		}
-		if !reflect.DeepEqual(curLabels, []string{"area:perf", "status::verify"}) {
+		if !reflect.DeepEqual(curLabels, []string{"area:perf", "task::verify", "status::todo"}) {
 			t.Fatalf("unexpected labels after 422 retry: %v", curLabels)
 		}
 	})
@@ -590,7 +593,7 @@ func TestGitHubClientPerf_CommandExecutorFallbackAndRemoteResolution(t *testing.
 			case "pr list":
 				return `[{"number":8,"title":"CLI PR","body":"","url":"u","state":"OPEN","baseRefName":"dev","labels":[]}]`, "", nil
 			case "issue view":
-				return `{"number":7,"labels":[{"name":"status::design"},{"name":"claim::design"}]}`, "", nil
+				return `{"number":7,"labels":[{"name":"task::design"},{"name":"status::in-progress"}]}`, "", nil
 			case "issue edit", "label create":
 				return "", "", nil
 			}
@@ -606,11 +609,11 @@ func TestGitHubClientPerf_CommandExecutorFallbackAndRemoteResolution(t *testing.
 	if len(issues) != 1 || issues[0].Number != 7 || len(prs) != 1 || prs[0].Number != 8 {
 		t.Fatalf("unexpected CLI fallback scan results: issues=%+v prs=%+v", issues, prs)
 	}
-	if _, err := github.TransitionStatus(context.Background(), cfg, 7, github.LabelStatusImplement, true); err != nil {
-		t.Fatalf("TransitionStatus CLI fallback failed: %v", err)
+	if _, err := github.TransitionTask(context.Background(), cfg, 7, github.LabelTaskImplement, github.LabelStatusTodo); err != nil {
+		t.Fatalf("TransitionTask CLI fallback failed: %v", err)
 	}
-	if err := github.EnsureStatusLabels(context.Background(), cfg.RepoRoot, []string{github.LabelStatusDesign, github.LabelClaimDesign}); err != nil {
-		t.Fatalf("EnsureStatusLabels CLI fallback failed: %v", err)
+	if err := github.EnsureTaskStatusLabels(context.Background(), cfg.RepoRoot, []string{github.LabelTaskDesign, github.LabelStatusTodo}); err != nil {
+		t.Fatalf("EnsureTaskStatusLabels CLI fallback failed: %v", err)
 	}
 	if mock.graphqlCalls != 0 || len(mock.restCreateCalls) != 0 {
 		t.Fatalf("expected 0 HTTP requests when SetCommandExecutor is active, got gql=%d rest=%v", mock.graphqlCalls, mock.restCreateCalls)
@@ -694,7 +697,7 @@ func BenchmarkGitHubClient_ListOpenIssuesAndPRs_HTTP2(b *testing.B) {
 	mock.issues = []map[string]any{
 		{
 			"number": 1, "title": "Bench Issue", "body": "body", "url": "https://github.com/o/r/issues/1", "state": "OPEN",
-			"labels": map[string]any{"nodes": []map[string]any{{"name": "status::implement"}}},
+			"labels": map[string]any{"nodes": []map[string]any{{"name": "task::implement"}, {"name": "status::todo"}}},
 		},
 	}
 	srv := startHTTP2MockServer(b, mock)
@@ -713,10 +716,10 @@ func BenchmarkGitHubClient_ListOpenIssuesAndPRs_HTTP2(b *testing.B) {
 	}
 }
 
-func BenchmarkGitHubClient_TransitionStatus_OptimisticHTTP2(b *testing.B) {
+func BenchmarkGitHubClient_TransitionTask_OptimisticHTTP2(b *testing.B) {
 	cfg := &shared.Config{RepoRoot: b.TempDir()}
 	mock := newMockGitHubHTTPServer()
-	mock.issueLabels[42] = []string{github.LabelStatusImplement, "area:perf"}
+	mock.issueLabels[42] = []string{github.LabelTaskImplement, github.LabelStatusTodo, "area:perf"}
 	srv := startHTTP2MockServer(b, mock)
 	restoreHTTP := github.SetHTTPClientForTest(srv.Client(), srv.URL)
 	defer restoreHTTP()
@@ -727,11 +730,11 @@ func BenchmarkGitHubClient_TransitionStatus_OptimisticHTTP2(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		target := github.LabelStatusVerify
+		targetStatus := github.LabelStatusInProgress
 		if i%2 == 1 {
-			target = github.LabelStatusImplement
+			targetStatus = github.LabelStatusTodo
 		}
-		if _, err := github.TransitionStatus(ctx, cfg, 42, target, true); err != nil {
+		if _, err := github.TransitionTask(ctx, cfg, 42, github.LabelTaskImplement, targetStatus); err != nil {
 			b.Fatal(err)
 		}
 	}
