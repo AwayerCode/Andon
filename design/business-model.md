@@ -60,8 +60,8 @@ Data（唯一真源与静态规则平台：GitHub Issues / PRs / Reviews / CI + 
 ## 3. `Data` 平台规则
 
 1. **单维度状态流转与事实一致**：主路径为 `status::design → status::implement ⇄ status::verify → status::done`；任意进行中状态遇阻均可转入 `status::human`，经人工处理后仅显式恢复至 `status::design` 或 `status::implement`。业务状态与 `Issue` / `PR` 事实不符（如打开 `PR` 超过 1 个，或 `status::verify` 缺少非 Draft `PR`）时，直接升级至 `status::human`。
-2. **基于 Worker 标识的并发认领仲裁**：同一角色可并行运行多个 `Loop`。认领通过 `Issue` 时间线上携带唯一 `worker_id`、角色、状态与 UTC 时间戳的结构化记录仲裁：并发写入后重读时间线，仅最近一次释放或人工恢复标记之后最早有效认领记录的 `worker_id` 胜出；落败方立即退出，且不移除胜出者的 `claim::<role>` 标签。
-3. **过期认领超时回收**：若认领方崩溃或断联未释放 `claim::<role>`，其余 `Loop` 或人工依据线上认领时间戳是否超过 `claimTimeout` 判定过期（存在 `claim::*` 标签却无对应有效认领记录同样视为过期），写入过期回收标记后重新进入认领仲裁，或升级至 `status::human`。
+2. **基于 Worker 标识的并发认领仲裁**：同一角色可并行运行多个 `Loop`。认领通过 `Issue` 时间线上携带唯一 `worker_id`、角色、状态与 UTC 时间戳的结构化记录仲裁：并发写入后重读时间线，在最近一次人工恢复锚点之后，取**最早的未过期且未释放**同角色认领记录的 `worker_id` 为胜出者；所有释放与过期回收标记仅关闭其指向的特定 `worker_id` 先前认领，绝不全局清空其他 `worker_id` 的新认领。落败方关闭自身的落败认领并立即退出，且不移除胜出者的 `claim::<role>` 标签。
+3. **过期认领超时回收**：若认领方崩溃或断联未释放 `claim::<role>`，其余 `Loop` 或人工依据线上认领时间戳是否超过 `claimTimeout` 判定过期（存在 `claim::*` 标签却无对应有效认领记录同样视为过期），写入指向该过期 `worker_id`（或 `orphan`）的过期回收标记后再进入认领仲裁，或升级至 `status::human`。并发触发过期回收时，只关闭该过期方而不影响已胜出的新认领；超时晚醒的旧认领方释放时若已不再是活跃胜出者，不移除 `claim::<role>`。
 4. **线上返工上限与人工介入**：返工轮次仅统计 `PR` 审查时间线上最近一次人工恢复锚点之后的 `REQUEST_CHANGES` 次数，不在进程内存中计数。达到 `reworkLimit`，或发生前提冲突、缺失必要信息、无有效产出、状态事实冲突时，写明原因、清除 `claim::*` 并转入 `status::human`；人工解决后通过显式恢复操作写入恢复锚点并重新置入 `status::design` 或 `status::implement`。
 5. **前置依赖约定**：存在前置依赖的任务由人工或 `Design` Loop 在 `status::design` 中留置（在 `Issue` 正文或 GitHub 原生 Issue 关系中注明前置任务），待全部前置 `Issue` 合并关闭后再推进至 `status::implement`。进入 `status::implement` 的任务均无未满足依赖，可被任意 `Implement` Loop 独立认领。
 6. **人机同权与只读观察**：人类与 AI `Loop` 遵循同一套 `Data` 状态、硬门禁与 CLI 命令。看板与状态查询仅提供只读观察视图及针对 `status::human` 的显式人工恢复入口，不持有业务状态，也不调度执行进程。

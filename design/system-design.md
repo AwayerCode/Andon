@@ -80,8 +80,8 @@ Andon/
   - `status::human` → `status::design` | `status::implement`（仅经人工显式调用 `RecoverFromHuman`）
   - 既无 `status::*` 也无 `claim::*` 的普通 Issue 视为非受管对象忽略；状态标签缺失、重复或格式非法时升级至 `status::human`。
 - **统一 CLI 状态变更**（人类与 AI Loop 走完全相同的命令与校验）：
-  - `andon issue create`：无合法 YAML 契约初始化 `status::design`；已含合法契约初始化 `status::implement`。
-  - `andon issue update`：在 `status::design` 补全合法 YAML 契约后推进至 `status::implement` 并清除 `claim::*`。
+  - `andon issue create`：无合法 YAML 契约初始化 `status::design`；已含合法契约默认初始化 `status::implement`（存在未合入前置任务时可显式保留在 `status::design`）。
+  - `andon issue update`：在 `status::design` 补全合法 YAML 契约后默认推进至 `status::implement` 并清除 `claim::*`；若存在未合入前置任务，则保留在 `status::design` 待前置合并后再推进。
   - `andon issue recover <issue#> --to <status::design|status::implement>`：调用 `RecoverFromHuman`，写入结构化恢复锚点评论、清除 `claim::*` 并恢复目标状态。
   - `andon pr create`：校验 PR 契约与 `scope` 边界并打开非 Draft 关联 PR 后，推进至 `status::verify` 并清除 `claim::*`。
   - `andon pr close`：通过合并硬门禁后合并 PR、关闭 Issue、清除 `claim::*` 并置为 `status::done`。
@@ -91,20 +91,20 @@ Andon/
 GitHub 标签写入不是原子 CAS，仅检查 `claim::<role>` 无法区分并发竞争的同角色 Loop。认领协议基于 Issue 评论时间线上的结构化标记运行，不依赖任何本地状态：
 
 - **认领标记**：`<!-- andon:claim role=<role> worker=<workerID> status=<status> ts=<RFC3339> -->`
-- **释放/过期标记**：`<!-- andon:release role=<role> worker=<workerID> reason=<done|error|stale-reclaim> ts=<RFC3339> -->`
+- **释放/过期标记**：`<!-- andon:release role=<role> worker=<workerID> target=<targetWorkerID|orphan> reason=<done|error|claim-lost|stale-reclaim> ts=<RFC3339> -->`（作用域仅限于关闭其之前 `target` 对应的同角色认领，绝不全局清空其他 `workerID` 的新认领；普通释放 `done`/`error`/`claim-lost` 的 `target` 为自身 `workerID`，过期回收 `stale-reclaim` 的 `target` 为过期认领方或 `orphan`）
 - **恢复锚点**：`RecoverFromHuman` 写入的结构化恢复评论，同时重置认领仲裁窗口与线上返工计数起点。
 
 **`ClaimIssue(ctx, cfg, issueNum, role, workerID, expectedStatus, claimTimeout)`**：
 1. 读取 Issue 标签与评论时间线，校验当前业务状态等于 `expectedStatus`。
-2. 若已存在 `claim::*` 标签，调用 `IsClaimStale` 依据最新活跃认领标记的 `ts` 与 `claimTimeout` 判定：
+2. 若已存在 `claim::*` 标签，调用 `IsClaimStale` 依据当前活跃认领标记的 `ts` 与 `claimTimeout` 判定：
    - 未过期：立即返回 `ErrAlreadyClaimed`，不改动任何标签。
-   - 已过期（或存在孤儿 `claim::*` 标签却无活跃认领标记）：写入 `reason=stale-reclaim` 释放标记后再进入仲裁；若事实异常则直接升级 `status::human`。
+   - 已过期（或存在孤儿 `claim::*` 标签却无活跃认领标记）：写入指向该过期认领方（或 `orphan`）的 `reason=stale-reclaim` 释放标记后再进入仲裁；若事实异常则直接升级 `status::human`。
 3. 写入当前实例的认领标记，并附加 `claim::<role>` 标签。
-4. 重新读取 Issue 评论时间线，运行 `ArbitrateClaimWinner`（仅检查最近一次释放或恢复标记之后的合法同角色认领标记）：
-   - 最早有效认领标记的 `worker` 等于当前 `workerID`：认领成功。
-   - 否则：返回 `ErrClaimLost`，**不移除 `claim::<role>` 标签**（避免落败方覆盖胜出者的活跃认领），跳过该任务。
+4. 重新读取 Issue 评论时间线，运行 `ArbitrateClaimWinner`（在最近一次人工恢复锚点之后，忽略超时超过 `claimTimeout` 的认领以及被后续同角色 `target` 释放标记关闭的认领，选出**最早的未过期、未释放**同角色认领）：
+   - 胜出者的 `worker` 等于当前 `workerID`：认领成功。
+   - 否则：写入指向自身的 `reason=claim-lost` 释放标记以关闭本次落败认领，返回 `ErrClaimLost`，**且不移除 `claim::<role>` 标签**（避免落败方覆盖胜出者的活跃认领），跳过该任务。
 
-**`ReleaseClaim(ctx, cfg, issueNum, role, workerID, reason)`**：写入释放标记并移除 `claim::<role>`，不改动业务状态。
+**`ReleaseClaim(ctx, cfg, issueNum, role, workerID, reason)`**：先核验当前 `workerID` 是否仍为活跃胜出者，写入指向自身的释放标记（`target=<workerID>`）；仅当本实例仍是活跃胜出者时才移除 `claim::<role>`，若超时晚醒且已被新胜出者接管，则保留 `claim::<role>` 标签不被误删，且不改动业务状态。
 
 ### 硬门禁、事实一致性与线上返工计数
 
