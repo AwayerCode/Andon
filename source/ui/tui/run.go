@@ -6,7 +6,8 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-// Run launches the interactive read-only Data board Bubble Tea program.
+// Run launches the interactive Bubble Tea program for either 3-tab `andon auto`
+// or 2-tab read-only `andon board`.
 func Run(ctx context.Context, opts Options) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -28,7 +29,10 @@ func Run(ctx context.Context, opts Options) error {
 		programOpts = append(programOpts, tea.WithOutput(opts.Output))
 	}
 
-	p := tea.NewProgram(NewModel(opts), programOpts...)
+	m := NewModel(opts)
+	defer m.Close()
+
+	p := tea.NewProgram(m, programOpts...)
 	_, err := p.Run()
 	return err
 }

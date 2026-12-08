@@ -14,51 +14,27 @@ import (
 	"github.com/AwayerCode/Andon/source/shared"
 )
 
-// ColumnSpec describes one canonical single-dimension Data status column on the board.
+// ColumnSpec describes one canonical status::* column on the Tasks board.
 type ColumnSpec struct {
-	Title  string
-	Status string
+	Title  string `json:"title"`
+	Status string `json:"status"`
 }
 
-// CanonicalColumns defines the five single-dimension Data board columns in display order.
+// CanonicalColumns defines the four orthogonal status::* columns in display order.
 var CanonicalColumns = []ColumnSpec{
-	{Title: "Design", Status: github.LabelStatusDesign},
-	{Title: "Implement", Status: github.LabelStatusImplement},
-	{Title: "Verify", Status: github.LabelStatusVerify},
-	{Title: "Human", Status: github.LabelStatusHuman},
+	{Title: "Todo", Status: github.LabelStatusTodo},
+	{Title: "In Progress", Status: github.LabelStatusInProgress},
+	{Title: "Block", Status: github.LabelStatusBlock},
 	{Title: "Done", Status: github.LabelStatusDone},
 }
 
-// RecoveryTargets lists the only legal target statuses when recovering an Issue from status::human.
-var RecoveryTargets = []string{
-	github.LabelStatusDesign,
-	github.LabelStatusImplement,
-}
-
-// SnapshotLoader fetches a live, read-only Data snapshot from GitHub.
-type SnapshotLoader interface {
-	LoadSnapshot(ctx context.Context) (*Snapshot, error)
-}
-
-// SnapshotLoaderFunc adapts a plain function to SnapshotLoader.
-type SnapshotLoaderFunc func(ctx context.Context) (*Snapshot, error)
-
-// LoadSnapshot invokes f(ctx).
-func (f SnapshotLoaderFunc) LoadSnapshot(ctx context.Context) (*Snapshot, error) {
-	return f(ctx)
-}
-
-// RecoverFunc delegates human recovery for a status::human Issue (defaulting to github.RecoverFromHuman).
-type RecoverFunc func(ctx context.Context, issueNum int, targetStatus string) error
-
-// Snapshot is an immutable read-only observation of GitHub Data state at FetchedAt.
+// Snapshot is an immutable, pure-data observation of GitHub task::* x status::* state at FetchedAt.
 type Snapshot struct {
-	RepoName     string
-	TargetBranch string
-	ReworkLimit  int
-	ClaimTimeout time.Duration
-	FetchedAt    time.Time
-	Cards        []Card
+	RepoName     string    `json:"repoName"`
+	TargetBranch string    `json:"targetBranch,omitempty"`
+	ReworkLimit  int       `json:"reworkLimit"`
+	FetchedAt    time.Time `json:"fetchedAt"`
+	Cards        []Card    `json:"cards"`
 }
 
 // CardsForColumn returns all cards assigned to the given canonical status column.
@@ -75,45 +51,62 @@ func (s *Snapshot) CardsForColumn(status string) []Card {
 	return out
 }
 
-// Card represents a single Data-managed GitHub Issue rendered on the read-only board.
-type Card struct {
-	IssueNumber      int
-	Title            string
-	URL              string
-	State            string
-	Status           string // Canonical status::* label (may be empty if labels are invalid)
-	ColumnStatus     string // Canonical column status (invalid data labels route to status::human)
-	Claim            string // Canonical claim::<role> label if present
-	ClaimRole        string
-	ClaimWorker      string
-	ClaimStale       bool
-	ClaimSince       time.Time
-	PRNumber         int
-	PRTitle          string
-	PRURL            string
-	PRDraft          bool
-	PRMergeable      string
-	OpenPRCount      int
-	LinkedPRNumbers  []int
-	CISummary        string
-	CIState          string // "green", "pending", "failed", "none"
-	CIReason         string
-	ReviewApproved   bool
-	ReviewReason     string
-	ReworkRounds     int
-	ReworkLimit      int
-	Scope            []string
-	Consistent       bool
-	EscalateToHuman  bool
-	FactIssues       []string
-	FactReason       string
-	EscalationReason string
-	EscalationTime   time.Time
+// ColumnCounts returns the number of cards in each canonical status column.
+func (s *Snapshot) ColumnCounts() [4]int {
+	var counts [4]int
+	if s == nil {
+		return counts
+	}
+	for _, c := range s.Cards {
+		if idx := columnOrder(c.ColumnStatus); idx >= 0 && idx < len(counts) {
+			counts[idx]++
+		}
+	}
+	return counts
 }
 
-// CanRecover reports whether this card is eligible for explicit human recovery via RecoverFromHuman.
-func (c Card) CanRecover() bool {
-	return c.Status == github.LabelStatusHuman
+// Card represents a single managed GitHub Issue rendered on the Tasks board.
+type Card struct {
+	IssueNumber     int       `json:"issueNumber"`
+	Title           string    `json:"title"`
+	URL             string    `json:"url,omitempty"`
+	State           string    `json:"state,omitempty"`
+	Task            string    `json:"task,omitempty"`         // Canonical task::* label (may be empty if invalid)
+	TaskRole        string    `json:"taskRole,omitempty"`     // design | implement | verify
+	Status          string    `json:"status,omitempty"`       // Canonical status::* label (may be empty if invalid)
+	ColumnStatus    string    `json:"columnStatus"`           // Canonical column status (invalid labels route to status::block)
+	ActiveWorker    string    `json:"activeWorker,omitempty"` // Local workerID running this Issue (auto mode only)
+	PRNumber        int       `json:"prNumber,omitempty"`
+	PRTitle         string    `json:"prTitle,omitempty"`
+	PRURL           string    `json:"prUrl,omitempty"`
+	PRDraft         bool      `json:"prDraft,omitempty"`
+	PRMergeable     string    `json:"prMergeable,omitempty"`
+	OpenPRCount     int       `json:"openPrCount"`
+	LinkedPRNumbers []int     `json:"linkedPrNumbers,omitempty"`
+	CISummary       string    `json:"ciSummary,omitempty"`
+	CIState         string    `json:"ciState"` // "green", "pending", "failed", "none"
+	CIReason        string    `json:"ciReason,omitempty"`
+	ReviewApproved  bool      `json:"reviewApproved,omitempty"`
+	ReviewReason    string    `json:"reviewReason,omitempty"`
+	ReworkRounds    int       `json:"reworkRounds"`
+	ReworkLimit     int       `json:"reworkLimit"`
+	Scope           []string  `json:"scope,omitempty"`
+	Consistent      bool      `json:"consistent"`
+	Blocked         bool      `json:"blocked,omitempty"`
+	FactIssues      []string  `json:"factIssues,omitempty"`
+	FactReason      string    `json:"factReason,omitempty"`
+	BlockReason     string    `json:"blockReason,omitempty"`
+	BlockTime       time.Time `json:"blockTime,omitempty"`
+}
+
+// CanUnblock reports whether this card is eligible for one-key Unblock (status::block -> status::todo).
+func (c Card) CanUnblock() bool {
+	return c.Status == github.LabelStatusBlock && c.Task != ""
+}
+
+// CanPromote reports whether this card is eligible for one-key Promote (task::design + status::done -> task::implement + status::todo).
+func (c Card) CanPromote() bool {
+	return c.Task == github.LabelTaskDesign && c.Status == github.LabelStatusDone
 }
 
 // MatchesFilter reports whether the card matches a case-insensitive search query.
@@ -124,10 +117,11 @@ func (c Card) MatchesFilter(query string) bool {
 	}
 	if strings.Contains(fmt.Sprintf("#%d", c.IssueNumber), q) ||
 		strings.Contains(strings.ToLower(c.Title), q) ||
+		strings.Contains(strings.ToLower(c.Task), q) ||
+		strings.Contains(strings.ToLower(c.TaskRole), q) ||
 		strings.Contains(strings.ToLower(c.Status), q) ||
-		strings.Contains(strings.ToLower(c.Claim), q) ||
-		strings.Contains(strings.ToLower(c.ClaimWorker), q) ||
-		strings.Contains(strings.ToLower(c.EscalationReason), q) ||
+		strings.Contains(strings.ToLower(c.ActiveWorker), q) ||
+		strings.Contains(strings.ToLower(c.BlockReason), q) ||
 		strings.Contains(strings.ToLower(c.FactReason), q) ||
 		strings.Contains(strings.ToLower(c.CISummary), q) {
 		return true
@@ -135,7 +129,7 @@ func (c Card) MatchesFilter(query string) bool {
 	if c.PRNumber > 0 && strings.Contains(fmt.Sprintf("#%d", c.PRNumber), q) {
 		return true
 	}
-	if c.ClaimStale && strings.Contains("stale", q) {
+	if c.Blocked && strings.Contains("blocked", q) {
 		return true
 	}
 	for _, s := range c.Scope {
@@ -147,16 +141,10 @@ func (c Card) MatchesFilter(query string) bool {
 }
 
 // NewGitHubSnapshotLoader constructs the default live GitHub SnapshotLoader backed by source/github.
-func NewGitHubSnapshotLoader(cfg *shared.Config, reworkLimit int, claimTimeout time.Duration) SnapshotLoader {
+func NewGitHubSnapshotLoader(cfg *shared.Config, reworkLimit int) SnapshotLoader {
 	effectiveReworkLimit := reworkLimit
-	effectiveClaimTimeout := claimTimeout
-	if cfg != nil {
-		if effectiveReworkLimit <= 0 {
-			effectiveReworkLimit = cfg.EffectiveReworkLimit()
-		}
-		if effectiveClaimTimeout <= 0 {
-			effectiveClaimTimeout = cfg.EffectiveClaimTimeout()
-		}
+	if cfg != nil && effectiveReworkLimit <= 0 {
+		effectiveReworkLimit = cfg.EffectiveReworkLimit()
 	}
 
 	return SnapshotLoaderFunc(func(ctx context.Context) (*Snapshot, error) {
@@ -195,7 +183,7 @@ func NewGitHubSnapshotLoader(cfg *shared.Config, reworkLimit int, claimTimeout t
 		}
 
 		merged := mergeIssueSummaries(openIssues, closedIssues)
-		return BuildSnapshot(cfg, merged, prs, effectiveReworkLimit, effectiveClaimTimeout, time.Now().UTC()), nil
+		return BuildSnapshot(cfg, merged, prs, effectiveReworkLimit, time.Now().UTC()), nil
 	})
 }
 
@@ -219,10 +207,10 @@ func mergeIssueSummaries(openIssues, closedIssues []github.IssueSummary) []githu
 	return out
 }
 
-// BuildSnapshot transforms raw GitHub Issue and PR summaries into a pure read-only board Snapshot
-// using source/github canonical Data rules (status::*, claim::<role>, stale-claim detection,
-// fact consistency, CI/review gate summaries, and online rework round counting).
-func BuildSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []github.PRSummary, reworkLimit int, claimTimeout time.Duration, now time.Time) *Snapshot {
+// BuildSnapshot transforms raw GitHub Issue and PR summaries into a pure read-only Tasks Snapshot
+// using source/github orthogonal task::* x status::* rules, fact consistency, CI/review gates,
+// and online rework counting.
+func BuildSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []github.PRSummary, reworkLimit int, now time.Time) *Snapshot {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -231,13 +219,6 @@ func BuildSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []githu
 			reworkLimit = cfg.EffectiveReworkLimit()
 		} else {
 			reworkLimit = shared.DefaultReworkLimit
-		}
-	}
-	if claimTimeout <= 0 {
-		if cfg != nil {
-			claimTimeout = cfg.EffectiveClaimTimeout()
-		} else {
-			claimTimeout = shared.DefaultClaimTimeout
 		}
 	}
 
@@ -266,29 +247,29 @@ func BuildSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []githu
 		if cfg != nil && cfg.IsIssueExempt(labels) {
 			continue
 		}
-		dl := github.ParseDataLabels(labels)
-		if !dl.HasAny() {
+		ts := github.ParseTaskStatusLabels(labels)
+		if !ts.Managed {
 			continue
 		}
 
-		facts := github.CheckFactConsistency(iss, prs, requiredKeys, reworkLimit)
-		colStatus := resolveColumnStatus(dl)
+		facts := github.CheckTaskFactConsistency(iss, prs, requiredKeys, reworkLimit)
+		colStatus := resolveColumnStatus(ts)
 
 		card := Card{
 			IssueNumber:     iss.Number,
 			Title:           iss.Title,
 			URL:             iss.URL,
 			State:           iss.State,
-			Status:          dl.Status,
+			Task:            ts.Task,
+			TaskRole:        ts.Role,
+			Status:          ts.Status,
 			ColumnStatus:    colStatus,
-			Claim:           dl.Claim,
-			ClaimRole:       dl.ClaimRole,
 			OpenPRCount:     facts.OpenPRCount,
 			LinkedPRNumbers: append([]int(nil), facts.LinkedPRNumbers...),
 			ReworkRounds:    facts.ReworkRounds,
 			ReworkLimit:     reworkLimit,
 			Consistent:      facts.OK,
-			EscalateToHuman: facts.EscalateToHuman,
+			Blocked:         colStatus == github.LabelStatusBlock || facts.ShouldBlock,
 			FactIssues:      append([]string(nil), facts.Issues...),
 			FactReason:      facts.Reason,
 			CIState:         "none",
@@ -296,15 +277,6 @@ func BuildSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []githu
 
 		if fields, err := shared.ValidateYAMLContract(iss.Body, requiredKeys, "Issue"); err == nil {
 			card.Scope = github.ExtractIssueScope(fields)
-		}
-
-		if dl.Claim != "" {
-			if github.IsClaimStale(iss.Comments, now, claimTimeout) {
-				card.ClaimStale = true
-			} else if winner, ok := github.ArbitrateClaimWinner(iss.Comments, dl.ClaimRole, now, claimTimeout); ok {
-				card.ClaimWorker = winner.WorkerID
-				card.ClaimSince = winner.Timestamp
-			}
 		}
 
 		if len(facts.LinkedPRNumbers) == 1 {
@@ -333,13 +305,13 @@ func BuildSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []githu
 			}
 		}
 
-		if colStatus == github.LabelStatusHuman {
-			reason, ts := ExtractLatestEscalation(iss.Comments)
+		if colStatus == github.LabelStatusBlock {
+			reason, tsBlock := ExtractLatestBlock(iss.Comments)
 			if reason == "" && !facts.OK {
 				reason = facts.Reason
 			}
-			card.EscalationReason = reason
-			card.EscalationTime = ts
+			card.BlockReason = reason
+			card.BlockTime = tsBlock
 		}
 
 		cards = append(cards, card)
@@ -360,22 +332,23 @@ func BuildSnapshot(cfg *shared.Config, issues []github.IssueSummary, prs []githu
 		RepoName:     repoName,
 		TargetBranch: targetBranch,
 		ReworkLimit:  reworkLimit,
-		ClaimTimeout: claimTimeout,
 		FetchedAt:    now,
 		Cards:        cards,
 	}
 }
 
-func resolveColumnStatus(dl github.DataLabelState) string {
-	switch dl.Status {
-	case github.LabelStatusDesign,
-		github.LabelStatusImplement,
-		github.LabelStatusVerify,
-		github.LabelStatusHuman,
+func resolveColumnStatus(ts github.TaskStatusState) string {
+	if !ts.Valid {
+		return github.LabelStatusBlock
+	}
+	switch ts.Status {
+	case github.LabelStatusTodo,
+		github.LabelStatusInProgress,
+		github.LabelStatusBlock,
 		github.LabelStatusDone:
-		return dl.Status
+		return ts.Status
 	default:
-		return github.LabelStatusHuman
+		return github.LabelStatusBlock
 	}
 }
 
@@ -389,13 +362,13 @@ func columnOrder(status string) int {
 }
 
 var (
-	escalateMarkerRe = regexp.MustCompile(`<!--\s*andon:escalate\b([^>]*)-->`)
-	escalatePrefixRe = regexp.MustCompile("(?i)^escalated\\s+to\\s+`?status::human`?\\s*:\\s*")
+	blockMarkerRe = regexp.MustCompile(`<!--\s*andon:block\b([^>]*)-->`)
+	blockPrefixRe = regexp.MustCompile("(?i)^blocked\\s+(?:on\\s+)?`?task::[a-z-]+`?\\s*\\(`?status::block`?\\)\\s*:\\s*")
 )
 
-// ExtractLatestEscalation extracts the most recent structured escalation reason and timestamp
-// posted via github.FormatEscalationComment after the latest recovery anchor (if any).
-func ExtractLatestEscalation(comments []github.ReviewRecord) (string, time.Time) {
+// ExtractLatestBlock extracts the most recent structured block reason and timestamp
+// posted via github.FormatBlockComment after the latest unblock/recovery anchor (if any).
+func ExtractLatestBlock(comments []github.ReviewRecord) (string, time.Time) {
 	recoveryTime, hasRecovery := github.LatestRecoveryTime(comments)
 
 	type candidate struct {
@@ -406,15 +379,15 @@ func ExtractLatestEscalation(comments []github.ReviewRecord) (string, time.Time)
 	var best *candidate
 
 	for idx, rec := range comments {
-		rawAttrs, ok := findUnquotedEscalateAttrs(rec.Body)
+		rawAttrs, ok := findUnquotedBlockAttrs(rec.Body)
 		if !ok {
 			continue
 		}
-		ts := parseEscalationTime(rec, rawAttrs)
+		ts := parseBlockTime(rec, rawAttrs)
 		if hasRecovery && !ts.IsZero() && !ts.After(recoveryTime) {
 			continue
 		}
-		reason := cleanEscalationBody(rec.Body)
+		reason := cleanBlockBody(rec.Body)
 		if reason == "" {
 			continue
 		}
@@ -429,7 +402,7 @@ func ExtractLatestEscalation(comments []github.ReviewRecord) (string, time.Time)
 	return best.reason, best.ts
 }
 
-func findUnquotedEscalateAttrs(body string) (string, bool) {
+func findUnquotedBlockAttrs(body string) (string, bool) {
 	var (
 		inFence     bool
 		fenceChar   byte
@@ -460,14 +433,14 @@ func findUnquotedEscalateAttrs(body string) (string, bool) {
 		if inFence || strings.HasPrefix(line, ">") {
 			continue
 		}
-		if m := escalateMarkerRe.FindStringSubmatch(line); len(m) >= 2 {
+		if m := blockMarkerRe.FindStringSubmatch(line); len(m) >= 2 {
 			return m[1], true
 		}
 	}
 	return "", false
 }
 
-func parseEscalationTime(rec github.ReviewRecord, rawAttrs string) time.Time {
+func parseBlockTime(rec github.ReviewRecord, rawAttrs string) time.Time {
 	for _, raw := range []string{rec.CreatedAt, rec.SubmittedAt} {
 		if t, ok := parseRFC3339(raw); ok {
 			return t
@@ -498,12 +471,12 @@ func parseRFC3339(raw string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-func cleanEscalationBody(body string) string {
-	stripped := escalateMarkerRe.ReplaceAllString(body, "")
+func cleanBlockBody(body string) string {
+	stripped := blockMarkerRe.ReplaceAllString(body, "")
 	stripped = strings.TrimSpace(stripped)
 	if stripped == "" {
 		return ""
 	}
-	stripped = escalatePrefixRe.ReplaceAllString(stripped, "")
+	stripped = blockPrefixRe.ReplaceAllString(stripped, "")
 	return strings.TrimSpace(stripped)
 }

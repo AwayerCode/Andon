@@ -29,6 +29,7 @@ func NewRootCommand() *cobra.Command {
 		Use:   "andon",
 		Short: "Andon — stateless GitHub foundation CLI and automated verification gate for AI-native engineering pipelines",
 		Example: strings.Trim(`
+  andon auto
   andon status
   andon board
   andon loop implement --once
@@ -61,6 +62,7 @@ func NewRootCommand() *cobra.Command {
 	}
 
 	addGrouped(groupPipeline,
+		NewAutoCommand(),
 		NewStatusCommand(),
 		NewBoardCommand(),
 		NewLoopCommand(),

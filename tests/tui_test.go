@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +22,9 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/AwayerCode/Andon/source/cli"
+	"github.com/AwayerCode/Andon/source/design"
 	"github.com/AwayerCode/Andon/source/github"
+	"github.com/AwayerCode/Andon/source/loop"
 	"github.com/AwayerCode/Andon/source/shared"
 	"github.com/AwayerCode/Andon/source/ui/tui"
 )
@@ -88,6 +92,12 @@ func sendTUIKey(m tui.Model, key string) (tui.Model, tea.Cmd) {
 		msg = tea.KeyMsg{Type: tea.KeyShiftTab}
 	case "backspace":
 		msg = tea.KeyMsg{Type: tea.KeyBackspace}
+	case "pgup":
+		msg = tea.KeyMsg{Type: tea.KeyPgUp}
+	case "pgdown":
+		msg = tea.KeyMsg{Type: tea.KeyPgDown}
+	case "end":
+		msg = tea.KeyMsg{Type: tea.KeyEnd}
 	case "ctrl+c":
 		msg = tea.KeyMsg{Type: tea.KeyCtrlC}
 	default:
@@ -97,120 +107,359 @@ func sendTUIKey(m tui.Model, key string) (tui.Model, tea.Cmd) {
 	return next.(tui.Model), cmd
 }
 
-func buildFullFiveColumnSnapshot(now time.Time) *tui.Snapshot {
+type fakeTeamController struct {
+	mu           sync.Mutex
+	snap         tui.TeamSnapshot
+	logs         map[string][]tui.LogEntry
+	subs         []chan tui.TeamEvent
+	addErr       error
+	dismissErr   error
+	pollCount    int
+	shutdownCnt  int
+	pausedCalls  []string
+	resumedCalls []string
+	dismissCalls []string
+	nextSeq      map[string]int
+}
+
+func newFakeTeamController(now time.Time) *fakeTeamController {
+	started := now.Add(-2*time.Minute - 15*time.Second)
+	return &fakeTeamController{
+		snap: tui.TeamSnapshot{
+			RepoRoot:     "/tmp/demo",
+			PollInterval: "30s",
+			WorkingCount: 1,
+			IdleCount:    1,
+			PausedCount:  0,
+			Agents: []tui.AgentSnapshot{
+				{
+					WorkerID:      "design-1",
+					Role:          "design",
+					Agent:         "claude",
+					Model:         "sonnet",
+					State:         tui.AgentStateIdle,
+					LastUpdatedAt: now,
+				},
+				{
+					WorkerID:      "implement-1",
+					Role:          "implement",
+					Agent:         "codex",
+					Model:         "o3",
+					State:         tui.AgentStateWorking,
+					IssueNumber:   21,
+					IssueTitle:    "Implement 3-tab TUI",
+					StartedAt:     &started,
+					LastUpdatedAt: now,
+				},
+			},
+		},
+		logs: map[string][]tui.LogEntry{
+			"design-1": {},
+			"implement-1": {
+				{Seq: 1, Timestamp: now.Add(-2 * time.Minute), Line: "starting implement-1 on #21"},
+				{Seq: 2, Timestamp: now.Add(-1 * time.Minute), Line: "running go test ./tests/..."},
+			},
+		},
+		nextSeq: map[string]int{
+			"design":    1,
+			"implement": 1,
+			"verify":    0,
+		},
+	}
+}
+
+func (f *fakeTeamController) recountLocked() {
+	f.snap.WorkingCount = 0
+	f.snap.IdleCount = 0
+	f.snap.PausedCount = 0
+	f.snap.ErrorCount = 0
+	for _, ag := range f.snap.Agents {
+		switch ag.State {
+		case tui.AgentStateWorking:
+			f.snap.WorkingCount++
+		case tui.AgentStateIdle:
+			f.snap.IdleCount++
+		case tui.AgentStatePaused:
+			f.snap.PausedCount++
+		case tui.AgentStateError:
+			f.snap.ErrorCount++
+		}
+	}
+}
+
+func (f *fakeTeamController) Snapshot() tui.TeamSnapshot {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	cp := f.snap
+	cp.Agents = append([]tui.AgentSnapshot(nil), f.snap.Agents...)
+	return cp
+}
+
+func (f *fakeTeamController) AgentLogs(workerID string, afterSeq uint64) ([]tui.LogEntry, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	entries := f.logs[workerID]
+	var out []tui.LogEntry
+	for _, e := range entries {
+		if e.Seq > afterSeq {
+			out = append(out, e)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeTeamController) Subscribe() (<-chan tui.TeamEvent, func()) {
+	f.mu.Lock()
+	ch := make(chan tui.TeamEvent, 64)
+	f.subs = append(f.subs, ch)
+	f.mu.Unlock()
+
+	var once sync.Once
+	return ch, func() {
+		once.Do(func() {
+			f.mu.Lock()
+			for i, s := range f.subs {
+				if s == ch {
+					f.subs = append(f.subs[:i], f.subs[i+1:]...)
+					close(ch)
+					break
+				}
+			}
+			f.mu.Unlock()
+		})
+	}
+}
+
+func (f *fakeTeamController) emit(ev tui.TeamEvent) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if ev.Kind == tui.EventAgentLog && ev.WorkerID != "" && ev.Log != nil {
+		f.logs[ev.WorkerID] = append(f.logs[ev.WorkerID], *ev.Log)
+	}
+	for _, ch := range f.subs {
+		select {
+		case ch <- ev:
+		default:
+		}
+	}
+}
+
+func (f *fakeTeamController) AddAgent(role string, override tui.AgentOverride) (tui.AgentSnapshot, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.addErr != nil {
+		return tui.AgentSnapshot{}, f.addErr
+	}
+	f.nextSeq[role]++
+	id := fmt.Sprintf("%s-%d", role, f.nextSeq[role])
+	ag := tui.AgentSnapshot{
+		WorkerID:      id,
+		Role:          role,
+		Agent:         override.Agent,
+		Model:         override.Model,
+		State:         tui.AgentStateIdle,
+		LastUpdatedAt: time.Now().UTC(),
+	}
+	f.snap.Agents = append(f.snap.Agents, ag)
+	f.recountLocked()
+	return ag, nil
+}
+
+func (f *fakeTeamController) PauseAgent(workerID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pausedCalls = append(f.pausedCalls, workerID)
+	for i := range f.snap.Agents {
+		if f.snap.Agents[i].WorkerID == workerID {
+			if f.snap.Agents[i].State == tui.AgentStateWorking {
+				f.snap.Agents[i].PausePending = true
+			} else {
+				f.snap.Agents[i].State = tui.AgentStatePaused
+			}
+			f.recountLocked()
+			return nil
+		}
+	}
+	return errors.New("agent not found")
+}
+
+func (f *fakeTeamController) ResumeAgent(workerID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resumedCalls = append(f.resumedCalls, workerID)
+	for i := range f.snap.Agents {
+		if f.snap.Agents[i].WorkerID == workerID {
+			f.snap.Agents[i].PausePending = false
+			if f.snap.Agents[i].State == tui.AgentStatePaused || f.snap.Agents[i].State == tui.AgentStateError {
+				f.snap.Agents[i].State = tui.AgentStateIdle
+			}
+			f.snap.Paused = false
+			f.recountLocked()
+			return nil
+		}
+	}
+	return errors.New("agent not found")
+}
+
+func (f *fakeTeamController) DismissAgent(workerID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.dismissErr != nil {
+		return f.dismissErr
+	}
+	f.dismissCalls = append(f.dismissCalls, workerID)
+	for i := range f.snap.Agents {
+		if f.snap.Agents[i].WorkerID == workerID {
+			f.snap.Agents = append(f.snap.Agents[:i], f.snap.Agents[i+1:]...)
+			f.recountLocked()
+			return nil
+		}
+	}
+	return errors.New("agent not found")
+}
+
+func (f *fakeTeamController) PauseAll() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snap.Paused = true
+	for i := range f.snap.Agents {
+		if f.snap.Agents[i].State == tui.AgentStateWorking {
+			f.snap.Agents[i].PausePending = true
+		} else {
+			f.snap.Agents[i].State = tui.AgentStatePaused
+		}
+	}
+	f.recountLocked()
+}
+
+func (f *fakeTeamController) ResumeAll() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.snap.Paused = false
+	for i := range f.snap.Agents {
+		f.snap.Agents[i].PausePending = false
+		if f.snap.Agents[i].State == tui.AgentStatePaused {
+			f.snap.Agents[i].State = tui.AgentStateIdle
+		}
+	}
+	f.recountLocked()
+}
+
+func (f *fakeTeamController) TriggerPoll() {
+	f.mu.Lock()
+	f.pollCount++
+	f.mu.Unlock()
+}
+
+func (f *fakeTeamController) Shutdown(_ context.Context) error {
+	f.mu.Lock()
+	f.shutdownCnt++
+	f.mu.Unlock()
+	return nil
+}
+
+func buildFourColumnSnapshot(now time.Time) *tui.Snapshot {
 	return &tui.Snapshot{
 		RepoName:     "Andon",
 		TargetBranch: "dev",
 		ReworkLimit:  3,
-		ClaimTimeout: 30 * time.Minute,
 		FetchedAt:    now,
 		Cards: []tui.Card{
 			{
 				IssueNumber:  11,
-				Title:        "Draft design contract for cache",
+				Title:        "Design cache protocol",
 				URL:          "https://github.com/AwayerCode/Andon/issues/11",
 				State:        "OPEN",
-				Status:       github.LabelStatusDesign,
-				ColumnStatus: github.LabelStatusDesign,
-				Claim:        github.LabelClaimDesign,
-				ClaimRole:    github.RoleDesign,
-				ClaimWorker:  "design-w1",
+				Task:         github.LabelTaskDesign,
+				TaskRole:     github.RoleDesign,
+				Status:       github.LabelStatusTodo,
+				ColumnStatus: github.LabelStatusTodo,
 				ReworkLimit:  3,
 				Consistent:   true,
 				CIState:      "none",
 			},
 			{
 				IssueNumber:  12,
-				Title:        "Second design backlog item",
+				Title:        "Implement config parser",
 				URL:          "https://github.com/AwayerCode/Andon/issues/12",
 				State:        "OPEN",
-				Status:       github.LabelStatusDesign,
-				ColumnStatus: github.LabelStatusDesign,
+				Task:         github.LabelTaskImplement,
+				TaskRole:     github.RoleImplement,
+				Status:       github.LabelStatusTodo,
+				ColumnStatus: github.LabelStatusTodo,
 				ReworkLimit:  3,
 				Consistent:   true,
 				CIState:      "none",
 			},
 			{
-				IssueNumber:  21,
-				Title:        "Implement read-only TUI board",
-				URL:          "https://github.com/AwayerCode/Andon/issues/21",
-				State:        "OPEN",
-				Status:       github.LabelStatusImplement,
-				ColumnStatus: github.LabelStatusImplement,
-				Claim:        github.LabelClaimImplement,
-				ClaimRole:    github.RoleImplement,
-				ClaimStale:   true,
-				ReworkRounds: 1,
-				ReworkLimit:  3,
-				Consistent:   true,
-				CIState:      "none",
-			},
-			{
-				IssueNumber:    31,
-				Title:          "Verify PR gate and CI checks",
-				URL:            "https://github.com/AwayerCode/Andon/issues/31",
-				State:          "OPEN",
-				Status:         github.LabelStatusVerify,
-				ColumnStatus:   github.LabelStatusVerify,
-				Claim:          github.LabelClaimVerify,
-				ClaimRole:      github.RoleVerify,
-				ClaimWorker:    "verify-w2",
-				PRNumber:       101,
-				PRTitle:        "feat(tui): read-only board",
-				PRURL:          "https://github.com/AwayerCode/Andon/pull/101",
-				OpenPRCount:    1,
+				IssueNumber:     21,
+				Title:           "Implement 3-tab TUI",
+				URL:             "https://github.com/AwayerCode/Andon/issues/21",
+				State:           "OPEN",
+				Task:            github.LabelTaskImplement,
+				TaskRole:        github.RoleImplement,
+				Status:          github.LabelStatusInProgress,
+				ColumnStatus:    github.LabelStatusInProgress,
+				PRNumber:        101,
+				PRTitle:         "feat(tui): 3-tab TUI",
+				PRURL:           "https://github.com/AwayerCode/Andon/pull/101",
+				OpenPRCount:     1,
 				LinkedPRNumbers: []int{101},
-				CISummary:      "passed(2): test(SUCCESS), lint(SUCCESS)",
-				CIState:        "green",
-				ReviewApproved: true,
-				ReworkRounds:   1,
-				ReworkLimit:    3,
-				Scope:          []string{"source/ui/tui", "tests/tui_test.go"},
-				Consistent:     true,
+				CISummary:       "passed(2): test(SUCCESS), lint(SUCCESS)",
+				CIState:         "green",
+				ReviewApproved:  true,
+				ReworkRounds:    1,
+				ReworkLimit:     3,
+				Scope:           []string{"source/ui/tui", "tests/tui_test.go"},
+				Consistent:      true,
 			},
 			{
-				IssueNumber:      41,
-				Title:            "Escalate rework limit breach",
-				URL:              "https://github.com/AwayerCode/Andon/issues/41",
-				State:            "OPEN",
-				Status:           github.LabelStatusHuman,
-				ColumnStatus:     github.LabelStatusHuman,
-				PRNumber:         109,
-				PRTitle:          "fix: flaky gate",
-				PRURL:            "https://github.com/AwayerCode/Andon/pull/109",
-				OpenPRCount:      1,
-				LinkedPRNumbers:  []int{109},
-				CISummary:        "failed(1): race(FAILURE)",
-				CIState:          "failed",
-				CIReason:         "failed CI check(s): race(FAILURE)",
-				ReviewReason:     "latest review verdict is REQUEST_CHANGES",
-				ReworkRounds:     3,
-				ReworkLimit:      3,
-				Consistent:       false,
-				EscalateToHuman:  true,
-				FactReason:       "Issue #41 reached rework limit (3/3); escalate to status::human",
-				EscalationReason: "Reached rework limit (3/3) due to persistent race failure",
-				EscalationTime:   now.Add(-10 * time.Minute),
+				IssueNumber:     31,
+				Title:           "Blocked on rework limit",
+				URL:             "https://github.com/AwayerCode/Andon/issues/31",
+				State:           "OPEN",
+				Task:            github.LabelTaskImplement,
+				TaskRole:        github.RoleImplement,
+				Status:          github.LabelStatusBlock,
+				ColumnStatus:    github.LabelStatusBlock,
+				PRNumber:        109,
+				PRTitle:         "fix: flaky gate",
+				PRURL:           "https://github.com/AwayerCode/Andon/pull/109",
+				OpenPRCount:     1,
+				LinkedPRNumbers: []int{109},
+				CISummary:       "failed(1): race(FAILURE)",
+				CIState:         "failed",
+				CIReason:        "failed CI check(s): race(FAILURE)",
+				ReviewReason:    "latest review verdict is REQUEST_CHANGES",
+				ReworkRounds:    3,
+				ReworkLimit:     3,
+				Consistent:      false,
+				Blocked:         true,
+				FactReason:      "Issue #31 reached rework limit (3/3); block on status::block",
+				BlockReason:     "Reached rework limit (3/3) due to persistent race failure",
+				BlockTime:       now.Add(-10 * time.Minute),
 			},
 			{
-				IssueNumber:      42,
-				Title:            "Second human intervention item",
-				URL:              "https://github.com/AwayerCode/Andon/issues/42",
-				State:            "OPEN",
-				Status:           github.LabelStatusHuman,
-				ColumnStatus:     github.LabelStatusHuman,
-				ReworkRounds:     0,
-				ReworkLimit:      3,
-				Consistent:       true,
-				CIState:          "none",
-				EscalationReason: "Missing product requirement for billing edge case",
-				EscalationTime:   now.Add(-5 * time.Minute),
-			},
-			{
-				IssueNumber:  51,
-				Title:        "Completed Data rules migration",
-				URL:          "https://github.com/AwayerCode/Andon/issues/51",
+				IssueNumber:  42,
+				Title:        "Completed verify task",
+				URL:          "https://github.com/AwayerCode/Andon/issues/42",
 				State:        "CLOSED",
+				Task:         github.LabelTaskVerify,
+				TaskRole:     github.RoleVerify,
+				Status:       github.LabelStatusDone,
+				ColumnStatus: github.LabelStatusDone,
+				ReworkRounds: 0,
+				ReworkLimit:  3,
+				Consistent:   true,
+				CIState:      "none",
+			},
+			{
+				IssueNumber:  41,
+				Title:        "Design done awaiting prerequisite",
+				URL:          "https://github.com/AwayerCode/Andon/issues/41",
+				State:        "OPEN",
+				Task:         github.LabelTaskDesign,
+				TaskRole:     github.RoleDesign,
 				Status:       github.LabelStatusDone,
 				ColumnStatus: github.LabelStatusDone,
 				ReworkRounds: 0,
@@ -222,7 +471,31 @@ func buildFullFiveColumnSnapshot(now time.Time) *tui.Snapshot {
 	}
 }
 
-func TestTUI_BuildSnapshotFiveColumnsClaimsReworkAndEscalation(t *testing.T) {
+func buildSampleDesignSnapshot(now time.Time, ok bool, violations []design.Violation) *tui.DesignSnapshot {
+	return &tui.DesignSnapshot{
+		RepoRoot: "/tmp/demo",
+		File:     "/tmp/demo/design.yaml",
+		Exists:   true,
+		OK:       ok,
+		Architecture: &design.Architecture{
+			Roots: []string{"source"},
+			Layers: []design.Layer{
+				{ID: "entry", Name: "Entry", Summary: "CLI command tree"},
+				{ID: "view", Name: "View", Summary: "Interactive TUI"},
+				{ID: "core", Name: "Core", Summary: "Stateless rules and shared helpers"},
+			},
+			Modules: []design.Module{
+				{ID: "cli", Path: "source/cli", Layer: "entry", Summary: "Cobra commands", DependsOn: []string{"tui", "shared"}, KeyFiles: []string{"source/cli/root.go"}},
+				{ID: "tui", Path: "source/ui/tui", Layer: "view", Summary: "3-tab Bubble Tea UI", DependsOn: []string{"shared"}, KeyFiles: []string{"source/ui/tui/model.go", "source/ui/tui/run.go"}},
+				{ID: "shared", Path: "source/shared", Layer: "core", Summary: "Config and contracts", KeyFiles: []string{"source/shared/config.go"}},
+			},
+		},
+		Violations: violations,
+		CheckedAt:  now,
+	}
+}
+
+func TestTUI_BuildSnapshotFourColumnsReworkBlockAndPureJSON(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 	cfg := &shared.Config{
 		RepoRoot: "/tmp/demo-repo",
@@ -234,78 +507,68 @@ func TestTUI_BuildSnapshotFiveColumnsClaimsReworkAndEscalation(t *testing.T) {
 			TargetBranch: "dev",
 			RequiredKeys: shared.DefaultPRRequiredKeys,
 		},
-		ReworkLimit:  3,
-		ClaimTimeout: "30m",
+		ReworkLimit: 3,
 	}
 
-	freshClaimTS := now.Add(-10 * time.Minute)
-	staleClaimTS := now.Add(-45 * time.Minute)
-	recoveryTS := now.Add(-20 * time.Minute)
-	oldEscTS := now.Add(-30 * time.Minute)
-	newEscTS := now.Add(-5 * time.Minute)
+	unblockTS := now.Add(-20 * time.Minute)
+	oldBlockTS := now.Add(-30 * time.Minute)
+	newBlockTS := now.Add(-5 * time.Minute)
 
 	issues := []github.IssueSummary{
-		// Plain unlabeled issue: must be ignored.
+		// Plain unlabeled issue: ignored.
 		makeIssueSummaryJSON(t, map[string]any{
-			"number": 1, "title": "Plain bug", "body": "no data labels", "state": "OPEN",
+			"number": 1, "title": "Plain bug", "body": "no task labels", "state": "OPEN",
 			"labels": labelMaps("bug"),
 		}),
-		// Exempt issue: must be ignored.
+		// Exempt issue: ignored.
 		makeIssueSummaryJSON(t, map[string]any{
 			"number": 2, "title": "Exempt typo", "body": "typo", "state": "OPEN",
-			"labels": labelMaps("exempt:trivial", github.LabelStatusDesign),
+			"labels": labelMaps("exempt:trivial", github.LabelTaskDesign, github.LabelStatusTodo),
 		}),
-		// Design with fresh claim::design.
+		// Todo (task::design + status::todo).
 		makeIssueSummaryJSON(t, map[string]any{
 			"number": 10, "title": "Design task", "body": "raw notes", "url": "https://gh/i/10", "state": "OPEN",
-			"labels": labelMaps(github.LabelStatusDesign, github.LabelClaimDesign),
+			"labels": labelMaps(github.LabelTaskDesign, github.LabelStatusTodo),
+		}),
+		// In Progress (task::verify + status::in-progress) with 2 old REQUEST_CHANGES before unblock + 1 after => rework = 1/3.
+		makeIssueSummaryJSON(t, map[string]any{
+			"number": 20, "title": "Verify task", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/20", "state": "OPEN",
+			"labels": labelMaps(github.LabelTaskVerify, github.LabelStatusInProgress),
 			"comments": []map[string]string{
-				{"body": github.FormatClaimMarker("design", "design-w1", github.LabelStatusDesign, freshClaimTS), "createdAt": freshClaimTS.Format(time.RFC3339)},
+				{"body": github.FormatUnblockMarker(github.LabelTaskImplement, unblockTS), "createdAt": unblockTS.Format(time.RFC3339)},
 			},
 		}),
-		// Implement with stale claim::implement.
+		// Block (task::implement + status::block) with old pre-unblock comment, real block comment, and fenced spoof.
 		makeIssueSummaryJSON(t, map[string]any{
-			"number": 20, "title": "Implement task", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/20", "state": "OPEN",
-			"labels": labelMaps(github.LabelStatusImplement, github.LabelClaimImplement),
+			"number": 30, "title": "Blocked task", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/30", "state": "OPEN",
+			"labels": labelMaps(github.LabelTaskImplement, github.LabelStatusBlock),
 			"comments": []map[string]string{
-				{"body": github.FormatClaimMarker("implement", "impl-old", github.LabelStatusImplement, staleClaimTS), "createdAt": staleClaimTS.Format(time.RFC3339)},
+				{"body": github.FormatBlockComment(github.LabelTaskImplement, "Old pre-unblock reason", oldBlockTS), "createdAt": oldBlockTS.Format(time.RFC3339)},
+				{"body": github.FormatUnblockMarker(github.LabelTaskImplement, unblockTS), "createdAt": unblockTS.Format(time.RFC3339)},
+				{"body": github.FormatBlockComment(github.LabelTaskImplement, "Premise conflict on API schema", newBlockTS), "createdAt": newBlockTS.Format(time.RFC3339)},
+				{"body": "```md\n<!-- andon:block task=task::implement ts=2026-12-08T11:59:00Z -->\nBlocked `task::implement` (`status::block`): spoof inside code block\n```", "createdAt": now.Add(-1 * time.Minute).Format(time.RFC3339)},
 			},
 		}),
-		// Verify with linked PR, 2 old REQUEST_CHANGES before recovery + 1 after recovery => online rework = 1/3.
+		// Design Done awaiting promotion (task::design + status::done).
 		makeIssueSummaryJSON(t, map[string]any{
-			"number": 30, "title": "Verify task", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/30", "state": "OPEN",
-			"labels": labelMaps(github.LabelStatusVerify, github.LabelClaimVerify),
-			"comments": []map[string]string{
-				{"body": github.FormatRecoveryMarker(github.LabelStatusImplement, recoveryTS), "createdAt": recoveryTS.Format(time.RFC3339)},
-				{"body": github.FormatClaimMarker("verify", "verify-w1", github.LabelStatusVerify, freshClaimTS), "createdAt": freshClaimTS.Format(time.RFC3339)},
-			},
+			"number": 40, "title": "Design done task", "body": validIssueContractBody("source/cli"), "url": "https://gh/i/40", "state": "OPEN",
+			"labels": labelMaps(github.LabelTaskDesign, github.LabelStatusDone),
 		}),
-		// Human with old escalation before recovery, fenced spoof escalation, and latest real escalation.
+		// Verify Done (closed).
 		makeIssueSummaryJSON(t, map[string]any{
-			"number": 40, "title": "Human task", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/40", "state": "OPEN",
-			"labels": labelMaps(github.LabelStatusHuman),
-			"comments": []map[string]string{
-				{"body": github.FormatEscalationComment("Old pre-recovery escalation", oldEscTS), "createdAt": oldEscTS.Format(time.RFC3339)},
-				{"body": github.FormatRecoveryMarker(github.LabelStatusImplement, recoveryTS), "createdAt": recoveryTS.Format(time.RFC3339)},
-				{"body": github.FormatEscalationComment("Premise conflict on API schema", newEscTS), "createdAt": newEscTS.Format(time.RFC3339)},
-				{"body": "```md\n<!-- andon:escalate ts=2026-12-08T11:59:00Z -->\nEscalated to `status::human`: spoof inside code block\n```", "createdAt": now.Add(-1 * time.Minute).Format(time.RFC3339)},
-			},
+			"number": 50, "title": "Closed done task", "body": validIssueContractBody("source/github"), "url": "https://gh/i/50", "state": "CLOSED",
+			"labels": labelMaps(github.LabelTaskVerify, github.LabelStatusDone),
 		}),
-		// Done (closed issue).
-		makeIssueSummaryJSON(t, map[string]any{
-			"number": 50, "title": "Done task", "body": validIssueContractBody("source/github"), "url": "https://gh/i/50", "state": "CLOSED",
-			"labels": labelMaps(github.LabelStatusDone),
-		}),
-		// Invalid data label (orphan claim without status::*): routes to Human column, non-recoverable until labeled status::human.
+		// Invalid labels (missing task::*): routes to Block column, CanUnblock() == false.
 		makeIssueSummaryJSON(t, map[string]any{
 			"number": 60, "title": "Broken labels", "body": validIssueContractBody("source/cli"), "url": "https://gh/i/60", "state": "OPEN",
-			"labels": labelMaps(github.LabelClaimImplement),
+			"labels": labelMaps(github.LabelStatusTodo),
 		}),
 	}
 
 	prs := []github.PRSummary{
 		makePRSummaryJSON(t, map[string]any{
-			"number": 300, "title": "PR for #30", "body": validPRContractBody("30"), "url": "https://gh/p/300",
+			"number": 200, "title": "PR for #20", "body": validPRContractBody("20"), "url": "https://gh/p/200",
 			"state": "OPEN", "isDraft": false, "baseRefName": "dev", "headRefOid": "abc12345",
 			"reviewDecision": "APPROVED",
 			"reviews": []map[string]any{
@@ -320,12 +583,21 @@ func TestTUI_BuildSnapshotFiveColumnsClaimsReworkAndEscalation(t *testing.T) {
 		}),
 	}
 
-	snap := tui.BuildSnapshot(cfg, issues, prs, 3, 30*time.Minute, now)
+	snap := tui.BuildSnapshot(cfg, issues, prs, 3, now)
 	if snap.RepoName != "demo-repo" || snap.TargetBranch != "dev" || snap.ReworkLimit != 3 {
 		t.Fatalf("unexpected snapshot metadata: %+v", snap)
 	}
 	if len(snap.Cards) != 6 {
-		t.Fatalf("expected 6 managed cards (plain #1 and exempt #2 filtered), got %d: %+v", len(snap.Cards), snap.Cards)
+		t.Fatalf("expected 6 managed cards, got %d: %+v", len(snap.Cards), snap.Cards)
+	}
+
+	// Verify pure JSON serialization with zero ANSI codes.
+	rawJSON, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatalf("marshal snapshot JSON: %v", err)
+	}
+	if strings.Contains(string(rawJSON), "\x1b[") {
+		t.Fatalf("snapshot JSON must contain zero ANSI escape codes: %s", string(rawJSON))
 	}
 
 	byNum := make(map[int]tui.Card, len(snap.Cards))
@@ -333,400 +605,646 @@ func TestTUI_BuildSnapshotFiveColumnsClaimsReworkAndEscalation(t *testing.T) {
 		byNum[c.IssueNumber] = c
 	}
 
-	if c := byNum[10]; c.ColumnStatus != github.LabelStatusDesign || c.Claim != github.LabelClaimDesign || c.ClaimWorker != "design-w1" || c.ClaimStale {
-		t.Fatalf("unexpected design card #10: %+v", c)
+	if c := byNum[10]; c.ColumnStatus != github.LabelStatusTodo || c.Task != github.LabelTaskDesign || c.TaskRole != "design" {
+		t.Fatalf("unexpected todo design card #10: %+v", c)
 	}
-	if c := byNum[20]; c.ColumnStatus != github.LabelStatusImplement || c.Claim != github.LabelClaimImplement || !c.ClaimStale {
-		t.Fatalf("expected stale claim on implement card #20: %+v", c)
+	if c := byNum[20]; c.ColumnStatus != github.LabelStatusInProgress || c.Task != github.LabelTaskVerify || c.PRNumber != 200 || c.ReworkRounds != 1 || c.CIState != "green" || !c.ReviewApproved || !c.Consistent {
+		t.Fatalf("unexpected verify in-progress card #20: %+v", c)
 	}
-	if c := byNum[30]; c.ColumnStatus != github.LabelStatusVerify || c.PRNumber != 300 || c.ReworkRounds != 1 || c.CIState != "green" || !c.ReviewApproved || !c.Consistent {
-		t.Fatalf("unexpected verify card #30 (expected rework=1 after recovery anchor): %+v", c)
+	if c := byNum[30]; c.ColumnStatus != github.LabelStatusBlock || !c.CanUnblock() || c.BlockReason != "Premise conflict on API schema" {
+		t.Fatalf("unexpected blocked card #30: %+v", c)
 	}
-	if c := byNum[40]; c.ColumnStatus != github.LabelStatusHuman || !c.CanRecover() || c.EscalationReason != "Premise conflict on API schema" {
-		t.Fatalf("unexpected human card #40: %+v", c)
+	if c := byNum[40]; c.ColumnStatus != github.LabelStatusDone || !c.CanPromote() || c.CanUnblock() {
+		t.Fatalf("unexpected design-done card #40: %+v", c)
 	}
-	if c := byNum[50]; c.ColumnStatus != github.LabelStatusDone || c.CanRecover() || !c.Consistent {
-		t.Fatalf("unexpected done card #50: %+v", c)
+	if c := byNum[50]; c.ColumnStatus != github.LabelStatusDone || c.CanPromote() || !c.Consistent {
+		t.Fatalf("unexpected verify-done card #50: %+v", c)
 	}
-	if c := byNum[60]; c.ColumnStatus != github.LabelStatusHuman || c.Consistent || c.CanRecover() {
-		t.Fatalf("unexpected broken-label card #60: %+v", c)
+	if c := byNum[60]; c.ColumnStatus != github.LabelStatusBlock || c.Consistent || c.CanUnblock() {
+		t.Fatalf("unexpected invalid-label card #60: %+v", c)
 	}
 }
 
-func TestTUI_RenderFiveColumnsClaimStaleBadgesAndPRCI(t *testing.T) {
+func TestTUI_TopTabBarBoardVsAutoModes(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	snap := buildFullFiveColumnSnapshot(now)
+	snap := buildFourColumnSnapshot(now)
+	designSnap := buildSampleDesignSnapshot(now, true, nil)
 
-	m := tui.NewModel(tui.Options{InitialSnapshot: snap})
-	next, _ := m.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
-	m = next.(tui.Model)
+	// 1. Read-only board mode (Team == nil): 2 tabs only (Tasks | Design).
+	boardModel := tui.NewModel(tui.Options{
+		InitialSnapshot: snap,
+		InitialDesign:   designSnap,
+	})
+	next, _ := boardModel.Update(tea.WindowSizeMsg{Width: 140, Height: 38})
+	boardModel = next.(tui.Model)
 
-	plain := ansi.Strip(m.View())
+	if got := boardModel.Tabs(); !slices.Equal(got, []tui.Tab{tui.TabTasks, tui.TabDesign}) {
+		t.Fatalf("expected board tabs [Tasks, Design], got %v", got)
+	}
+	boardPlain := ansi.Strip(boardModel.View())
+	if strings.Contains(boardPlain, "Agents") {
+		t.Fatalf("board mode must NOT display Agents tab:\n%s", boardPlain)
+	}
+	if !strings.Contains(boardPlain, "[1] Tasks") || !strings.Contains(boardPlain, "[2] Design") {
+		t.Fatalf("board mode missing tab bar entries:\n%s", boardPlain)
+	}
+
+	boardModel, _ = sendTUIKey(boardModel, "tab")
+	if boardModel.ActiveTab() != tui.TabDesign {
+		t.Fatalf("expected Tab to switch board mode to Design, got %v", boardModel.ActiveTab())
+	}
+	boardModel, _ = sendTUIKey(boardModel, "shift+tab")
+	if boardModel.ActiveTab() != tui.TabTasks {
+		t.Fatalf("expected Shift+Tab to switch back to Tasks, got %v", boardModel.ActiveTab())
+	}
+	boardModel, _ = sendTUIKey(boardModel, "2")
+	if boardModel.ActiveTab() != tui.TabDesign {
+		t.Fatalf("expected '2' in board mode to switch to Design, got %v", boardModel.ActiveTab())
+	}
+	boardModel, _ = sendTUIKey(boardModel, "3")
+	if boardModel.ActiveTab() != tui.TabDesign {
+		t.Fatalf("expected '3' in 2-tab board mode to be a no-op, got %v", boardModel.ActiveTab())
+	}
+	boardModel, _ = sendTUIKey(boardModel, "1")
+	if boardModel.ActiveTab() != tui.TabTasks {
+		t.Fatalf("expected '1' to return to Tasks, got %v", boardModel.ActiveTab())
+	}
+
+	// 2. Auto mode (Team != nil): 3 tabs (Tasks | Agents | Design) + local team summary in status bar.
+	team := newFakeTeamController(now)
+	autoModel := tui.NewModel(tui.Options{
+		InitialSnapshot: snap,
+		InitialDesign:   designSnap,
+		Team:            team,
+		Now:             func() time.Time { return now },
+	})
+	defer autoModel.Close()
+	next, _ = autoModel.Update(tea.WindowSizeMsg{Width: 160, Height: 40})
+	autoModel = next.(tui.Model)
+
+	if got := autoModel.Tabs(); !slices.Equal(got, []tui.Tab{tui.TabTasks, tui.TabAgents, tui.TabDesign}) {
+		t.Fatalf("expected auto tabs [Tasks, Agents, Design], got %v", got)
+	}
+	autoPlain := ansi.Strip(autoModel.View())
 	for _, want := range []string{
-		"Andon Data Board · Andon (dev)",
-		"Design (2)", "status::design",
-		"Implement (1)", "status::implement",
-		"Verify (1)", "status::verify",
-		"Human (2)", "status::human",
-		"Done (1)", "status::done",
-		"#11", "claim::design",
-		"#21", "claim::implement [STALE]",
-		"#31", "PR #101", "Rework 1/3",
-		"#41", "PR #109", "CI failed", "Rework 3/3",
-		"#51",
+		"[1] Tasks", "[2] Agents", "[3] Design",
+		"Andon Auto · Andon (dev)",
+		"Team Working:1 Idle:1 Paused:0",
+		"@implement-1",
 	} {
-		if !strings.Contains(plain, want) {
-			t.Fatalf("rendered board missing %q:\n%s", want, plain)
+		if !strings.Contains(autoPlain, want) {
+			t.Fatalf("auto mode view missing %q:\n%s", want, autoPlain)
 		}
 	}
 
-	// Narrow terminal must render safely without panic or negative width.
-	narrowNext, _ := m.Update(tea.WindowSizeMsg{Width: 65, Height: 18})
-	narrowView := ansi.Strip(narrowNext.(tui.Model).View())
-	if !strings.Contains(narrowView, "Andon Data Board") {
-		t.Fatalf("expected narrow board view to render header, got:\n%s", narrowView)
+	autoModel, _ = sendTUIKey(autoModel, "tab")
+	if autoModel.ActiveTab() != tui.TabAgents {
+		t.Fatalf("expected Tab -> Agents, got %v", autoModel.ActiveTab())
+	}
+	autoModel, _ = sendTUIKey(autoModel, "tab")
+	if autoModel.ActiveTab() != tui.TabDesign {
+		t.Fatalf("expected Tab -> Design, got %v", autoModel.ActiveTab())
+	}
+	autoModel, _ = sendTUIKey(autoModel, "tab")
+	if autoModel.ActiveTab() != tui.TabTasks {
+		t.Fatalf("expected Tab wrap -> Tasks, got %v", autoModel.ActiveTab())
+	}
+	autoModel, _ = sendTUIKey(autoModel, "3")
+	if autoModel.ActiveTab() != tui.TabDesign {
+		t.Fatalf("expected '3' -> Design, got %v", autoModel.ActiveTab())
+	}
+	autoModel, _ = sendTUIKey(autoModel, "2")
+	if autoModel.ActiveTab() != tui.TabAgents {
+		t.Fatalf("expected '2' -> Agents, got %v", autoModel.ActiveTab())
+	}
+	autoModel, _ = sendTUIKey(autoModel, "1")
+	if autoModel.ActiveTab() != tui.TabTasks {
+		t.Fatalf("expected '1' -> Tasks, got %v", autoModel.ActiveTab())
 	}
 }
 
-func TestTUI_KeyboardNavigationFilterAndRefresh(t *testing.T) {
+func TestTUI_TasksTabRenderFilterUnblockPromoteAndJumpToAgent(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	snap1 := buildFullFiveColumnSnapshot(now)
-	snap2 := buildFullFiveColumnSnapshot(now.Add(1 * time.Minute))
-	snap2.Cards = append(snap2.Cards, tui.Card{
-		IssueNumber:  99,
-		Title:        "Newly refreshed design card",
-		Status:       github.LabelStatusDesign,
-		ColumnStatus: github.LabelStatusDesign,
-		ReworkLimit:  3,
-		Consistent:   true,
-		CIState:      "none",
-	})
+	snap := buildFourColumnSnapshot(now)
+	team := newFakeTeamController(now)
 
-	var loadCount atomic.Int32
-	var failNext atomic.Bool
-	loader := tui.SnapshotLoaderFunc(func(_ context.Context) (*tui.Snapshot, error) {
-		n := loadCount.Add(1)
-		if failNext.Load() {
-			return nil, errors.New("temporary GitHub 503")
-		}
-		if n == 1 {
-			return snap2, nil
-		}
-		return snap1, nil
-	})
-
-	m := tui.NewModel(tui.Options{
-		InitialSnapshot: snap1,
-		Loader:          loader,
-	})
-
-	// Initial selection is col 0 (Design), card #11.
-	if m.SelectedColumn() != 0 {
-		t.Fatalf("expected initial col 0, got %d", m.SelectedColumn())
-	}
-	if card, ok := m.SelectedCard(); !ok || card.IssueNumber != 11 {
-		t.Fatalf("expected initial card #11, got %+v (ok=%v)", card, ok)
-	}
-
-	// Navigate down in Design column -> #12.
-	m, _ = sendTUIKey(m, "j")
-	if card, ok := m.SelectedCard(); !ok || card.IssueNumber != 12 {
-		t.Fatalf("expected card #12 after j, got %+v", card)
-	}
-
-	// Navigate right across Implement (1) -> Verify (2) -> Human (3) -> Done (4).
-	m, _ = sendTUIKey(m, "right")
-	if m.SelectedColumn() != 1 {
-		t.Fatalf("expected col 1, got %d", m.SelectedColumn())
-	}
-	m, _ = sendTUIKey(m, "l")
-	m, _ = sendTUIKey(m, "l")
-	if m.SelectedColumn() != 3 {
-		t.Fatalf("expected col 3 (Human), got %d", m.SelectedColumn())
-	}
-	if card, ok := m.SelectedCard(); !ok || card.IssueNumber != 41 {
-		t.Fatalf("expected human card #41, got %+v", card)
-	}
-	m, _ = sendTUIKey(m, "tab")
-	if m.SelectedColumn() != 4 {
-		t.Fatalf("expected col 4 (Done) after tab, got %d", m.SelectedColumn())
-	}
-	m, _ = sendTUIKey(m, "tab")
-	if m.SelectedColumn() != 0 {
-		t.Fatalf("expected wrap to col 0 after tab, got %d", m.SelectedColumn())
-	}
-
-	// Filter mode (`/`): filter by "stale" -> only Implement card #21 matches.
-	m, _ = sendTUIKey(m, "/")
-	if !m.IsFiltering() {
-		t.Fatalf("expected filtering mode active after '/'")
-	}
-	for _, ch := range []string{"s", "t", "a", "l", "e"} {
-		m, _ = sendTUIKey(m, ch)
-	}
-	m, _ = sendTUIKey(m, "enter")
-	if m.IsFiltering() || m.FilterQuery() != "stale" {
-		t.Fatalf("expected locked filter 'stale', filtering=%v query=%q", m.IsFiltering(), m.FilterQuery())
-	}
-	if len(m.FilteredColumnCards(0)) != 0 || len(m.FilteredColumnCards(1)) != 1 || m.FilteredColumnCards(1)[0].IssueNumber != 21 {
-		t.Fatalf("unexpected filtered cards for 'stale': col0=%d col1=%+v", len(m.FilteredColumnCards(0)), m.FilteredColumnCards(1))
-	}
-	if !strings.Contains(ansi.Strip(m.View()), `Filter active: "stale"`) {
-		t.Fatalf("expected active filter indicator in view:\n%s", ansi.Strip(m.View()))
-	}
-
-	// Esc clears active filter.
-	m, _ = sendTUIKey(m, "esc")
-	if m.FilterQuery() != "" || len(m.FilteredColumnCards(0)) != 2 {
-		t.Fatalf("expected Esc to clear filter, query=%q col0=%d", m.FilterQuery(), len(m.FilteredColumnCards(0)))
-	}
-
-	// Manual refresh (`r`): triggers SnapshotLoader and updates snapshot.
-	m, cmd := sendTUIKey(m, "r")
-	if cmd == nil {
-		t.Fatalf("expected refresh command from 'r'")
-	}
-	msg := cmd()
-	next, _ := m.Update(msg)
-	m = next.(tui.Model)
-	if loadCount.Load() != 1 {
-		t.Fatalf("expected 1 loader call, got %d", loadCount.Load())
-	}
-	if len(m.FilteredColumnCards(0)) != 3 {
-		t.Fatalf("expected refreshed Design column to have 3 cards, got %d", len(m.FilteredColumnCards(0)))
-	}
-
-	// Transient refresh error preserves existing snapshot and renders error banner.
-	failNext.Store(true)
-	m, cmd = sendTUIKey(m, "r")
-	if cmd == nil {
-		t.Fatalf("expected refresh cmd")
-	}
-	next, _ = m.Update(cmd())
-	m = next.(tui.Model)
-	if !strings.Contains(m.LastError(), "temporary GitHub 503") {
-		t.Fatalf("expected error message to record refresh failure, got %q", m.LastError())
-	}
-	if len(m.FilteredColumnCards(0)) != 3 {
-		t.Fatalf("expected previous snapshot to remain intact after transient refresh error")
-	}
-	if !strings.Contains(ansi.Strip(m.View()), "temporary GitHub 503") {
-		t.Fatalf("expected error banner in view:\n%s", ansi.Strip(m.View()))
-	}
-
-	// Quit (`q`) emits tea.QuitMsg.
-	_, quitCmd := sendTUIKey(m, "q")
-	if quitCmd == nil {
-		t.Fatalf("expected quit cmd from 'q'")
-	}
-	if _, ok := quitCmd().(tea.QuitMsg); !ok {
-		t.Fatalf("expected tea.QuitMsg from 'q'")
-	}
-}
-
-func TestTUI_DetailModalAndHumanRecoveryFlow(t *testing.T) {
-	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	snap := buildFullFiveColumnSnapshot(now)
-
-	type recoverCall struct {
-		issue  int
-		target string
-	}
-	var calls []recoverCall
-	var recoverErr error
-	var refreshCount atomic.Int32
-
+	var (
+		unblockedIssues []int
+		promotedIssues  []int
+		refreshCount    atomic.Int32
+	)
 	loader := tui.SnapshotLoaderFunc(func(_ context.Context) (*tui.Snapshot, error) {
 		refreshCount.Add(1)
-		// Reflect completed recoveries in refreshed snapshot.
 		updated := *snap
 		updated.Cards = append([]tui.Card(nil), snap.Cards...)
 		for i := range updated.Cards {
-			for _, rc := range calls {
-				if updated.Cards[i].IssueNumber == rc.issue {
-					updated.Cards[i].Status = rc.target
-					updated.Cards[i].ColumnStatus = rc.target
-					updated.Cards[i].EscalationReason = ""
-					updated.Cards[i].Consistent = true
-				}
+			if slices.Contains(unblockedIssues, updated.Cards[i].IssueNumber) {
+				updated.Cards[i].Status = github.LabelStatusTodo
+				updated.Cards[i].ColumnStatus = github.LabelStatusTodo
+				updated.Cards[i].Blocked = false
+				updated.Cards[i].BlockReason = ""
+				updated.Cards[i].Consistent = true
+			}
+			if slices.Contains(promotedIssues, updated.Cards[i].IssueNumber) {
+				updated.Cards[i].Task = github.LabelTaskImplement
+				updated.Cards[i].TaskRole = github.RoleImplement
+				updated.Cards[i].Status = github.LabelStatusTodo
+				updated.Cards[i].ColumnStatus = github.LabelStatusTodo
 			}
 		}
 		return &updated, nil
 	})
-
-	recoverFn := func(_ context.Context, issueNum int, targetStatus string) error {
-		if recoverErr != nil {
-			return recoverErr
-		}
-		calls = append(calls, recoverCall{issue: issueNum, target: targetStatus})
-		return nil
+	actions := tui.TaskActionsFunc{
+		UnblockFn: func(_ context.Context, issueNum int) error {
+			unblockedIssues = append(unblockedIssues, issueNum)
+			return nil
+		},
+		PromoteDesignFn: func(_ context.Context, issueNum int) error {
+			promotedIssues = append(promotedIssues, issueNum)
+			return nil
+		},
 	}
 
 	m := tui.NewModel(tui.Options{
 		InitialSnapshot: snap,
 		Loader:          loader,
-		Recover:         recoverFn,
+		Actions:         actions,
+		Team:            team,
+		Now:             func() time.Time { return now },
 	})
-	next, _ := m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	defer m.Close()
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 160, Height: 42})
 	m = next.(tui.Model)
 
-	// 1. Navigate to Verify column (col 2, issue #31) and open detail modal.
-	m, _ = sendTUIKey(m, "right")
+	plain := ansi.Strip(m.View())
+	for _, want := range []string{
+		"Todo (2)", "status::todo",
+		"In Progress (1)", "status::in-progress",
+		"Block (1)", "status::block",
+		"Done (2)", "status::done",
+		"#11", "[design]",
+		"#21", "[implement]", "@implement-1", "PR #101", "Rework 1/3",
+		"#31", "BLOCKED", "Rework 3/3",
+		"#41", "#42", "[verify]",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("Tasks view missing %q:\n%s", want, plain)
+		}
+	}
+
+	// Narrow terminal must render safely without panic.
+	narrowNext, _ := m.Update(tea.WindowSizeMsg{Width: 64, Height: 18})
+	if !strings.Contains(ansi.Strip(narrowNext.(tui.Model).View()), "Andon Auto") {
+		t.Fatalf("expected narrow terminal render to preserve header")
+	}
+
+	// Filter by local worker name "@implement-1" / "implement-1".
+	m, _ = sendTUIKey(m, "/")
+	for _, ch := range []string{"i", "m", "p", "l", "e", "m", "e", "n", "t", "-", "1"} {
+		m, _ = sendTUIKey(m, ch)
+	}
+	m, _ = sendTUIKey(m, "enter")
+	if m.FilterQuery() != "implement-1" || len(m.FilteredColumnCards(1)) != 1 || m.FilteredColumnCards(1)[0].IssueNumber != 21 {
+		t.Fatalf("expected filter by active local worker 'implement-1' to match #21, got col1=%+v", m.FilteredColumnCards(1))
+	}
+	m, _ = sendTUIKey(m, "esc")
+	if m.FilterQuery() != "" {
+		t.Fatalf("expected Esc to clear filter")
+	}
+
+	// Refresh (`r`) triggers both SnapshotLoader and TeamController.TriggerPoll().
+	m, refreshCmd := sendTUIKey(m, "r")
+	if refreshCmd == nil {
+		t.Fatalf("expected refresh cmd from 'r'")
+	}
+	next, _ = m.Update(refreshCmd())
+	m = next.(tui.Model)
+	if team.pollCount != 1 || refreshCount.Load() != 1 {
+		t.Fatalf("expected 'r' to call TriggerPoll and LoadSnapshot, pollCount=%d refreshCount=%d", team.pollCount, refreshCount.Load())
+	}
+
+	// Navigate to In Progress (col 1, #21), open detail modal, verify detail content, then press `g` to jump to Agent logs.
 	m, _ = sendTUIKey(m, "right")
 	m, _ = sendTUIKey(m, "enter")
 	if !m.InDetailModal() {
-		t.Fatalf("expected detail modal open for verify card #31")
+		t.Fatalf("expected detail modal open on #21")
 	}
 	detailPlain := ansi.Strip(m.View())
-	for _, want := range []string{
-		"Issue #31",
-		"https://github.com/AwayerCode/Andon/issues/31",
-		"PR #101",
-		"APPROVE (HEAD verified)",
-		"passed(2): test(SUCCESS), lint(SUCCESS)",
-		"source/ui/tui, tests/tui_test.go",
-	} {
+	for _, want := range []string{"Issue #21", "PR #101", "APPROVE (HEAD verified)", "implement-1", "[g] Agent Log (implement-1)"} {
 		if !strings.Contains(detailPlain, want) {
-			t.Fatalf("verify detail modal missing %q:\n%s", want, detailPlain)
+			t.Fatalf("detail modal missing %q:\n%s", want, detailPlain)
 		}
 	}
-	if strings.Contains(detailPlain, "[Recover]") {
-		t.Fatalf("non-human card must NOT render [Recover] action:\n%s", detailPlain)
+	// Jump to Agent log via `g`.
+	m, _ = sendTUIKey(m, "g")
+	if m.ActiveTab() != tui.TabAgents || m.InDetailModal() {
+		t.Fatalf("expected 'g' to close modal and jump to Agents tab, tab=%v modal=%v", m.ActiveTab(), m.InDetailModal())
 	}
-	// Pressing R on non-human card must be a no-op.
-	m, cmd := sendTUIKey(m, "R")
-	if m.InRecoverModal() || cmd != nil || len(calls) != 0 {
-		t.Fatalf("pressing R on non-human card must not open recovery or invoke RecoverFunc")
+	if ag, ok := m.SelectedAgent(); !ok || ag.WorkerID != "implement-1" {
+		t.Fatalf("expected 'g' to select implement-1, got %+v (ok=%v)", ag, ok)
 	}
-	// Close detail modal with Esc.
-	m, _ = sendTUIKey(m, "esc")
-	if m.InDetailModal() {
-		t.Fatalf("expected Esc to close detail modal")
+	if logs := m.SelectedAgentLogs(); len(logs) != 2 {
+		t.Fatalf("expected implement-1 logs loaded after jump, got %d", len(logs))
 	}
 
-	// 2. Navigate to Human column (col 3, issue #41), open detail modal, verify escalation reason & [Recover].
-	m, _ = sendTUIKey(m, "right")
-	m, _ = sendTUIKey(m, "enter")
-	if !m.InDetailModal() {
-		t.Fatalf("expected detail modal open for human card #41")
-	}
-	humanDetail := ansi.Strip(m.View())
-	for _, want := range []string{
-		"Issue #41",
-		"https://github.com/AwayerCode/Andon/issues/41",
-		"Latest Escalation Reason",
-		"Reached rework limit (3/3) due to persistent race failure",
-		"PR #109",
-		"failed(1): race(FAILURE)",
-		"[Recover]",
-	} {
-		if !strings.Contains(humanDetail, want) {
-			t.Fatalf("human detail modal missing %q:\n%s", want, humanDetail)
-		}
-	}
-
-	// 3. Open recovery chooser (`R`), test error handling first.
-	recoverErr = errors.New("GitHub API 500")
-	m, _ = sendTUIKey(m, "R")
-	if !m.InRecoverModal() {
-		t.Fatalf("expected recovery modal to open from human detail modal")
-	}
-	recoverView := ansi.Strip(m.View())
-	for _, want := range []string{"Recover Issue #41 from status::human", "status::design", "status::implement"} {
-		if !strings.Contains(recoverView, want) {
-			t.Fatalf("recovery modal missing %q:\n%s", want, recoverView)
-		}
-	}
-
-	// Confirm default choice (status::design) while recoverErr is set.
-	m, cmd = sendTUIKey(m, "enter")
-	if cmd == nil {
-		t.Fatalf("expected async recover cmd")
-	}
-	next, _ = m.Update(cmd())
-	m = next.(tui.Model)
-	if !m.InRecoverModal() || !strings.Contains(ansi.Strip(m.View()), "GitHub API 500") {
-		t.Fatalf("expected recovery failure to stay in modal and display error:\n%s", ansi.Strip(m.View()))
-	}
-
-	// 4. Clear error and confirm recovery of #41 -> status::design.
-	recoverErr = nil
+	// Return to Tasks tab (`1`), navigate to Block column (col 2, #31), one-key Unblock (`u`).
 	m, _ = sendTUIKey(m, "1")
-	if m.SelectedRecoveryTarget() != github.LabelStatusDesign {
-		t.Fatalf("expected target status::design, got %q", m.SelectedRecoveryTarget())
+	m, _ = sendTUIKey(m, "right")
+	if card, ok := m.SelectedCard(); !ok || card.IssueNumber != 31 || !card.CanUnblock() {
+		t.Fatalf("expected blocked card #31 selected, got %+v", card)
 	}
-	m, cmd = sendTUIKey(m, "enter")
-	if cmd == nil {
-		t.Fatalf("expected recover cmd for #41 -> status::design")
+	m, unblockCmd := sendTUIKey(m, "u")
+	if unblockCmd == nil {
+		t.Fatalf("expected unblock cmd from 'u' on status::block card")
 	}
-	next, refreshCmd := m.Update(cmd())
+	next, postRefresh := m.Update(unblockCmd())
 	m = next.(tui.Model)
-	if m.InRecoverModal() || m.InDetailModal() {
-		t.Fatalf("expected modals to close after successful recovery")
+	if !slices.Equal(unblockedIssues, []int{31}) {
+		t.Fatalf("expected TaskActions.Unblock(31), got %v", unblockedIssues)
 	}
-	if len(calls) != 1 || calls[0].issue != 41 || calls[0].target != github.LabelStatusDesign {
-		t.Fatalf("unexpected recover calls: %+v", calls)
+	if !strings.Contains(m.Notice(), "Unblocked #31 -> status::todo") || postRefresh == nil {
+		t.Fatalf("expected unblock notice and refresh cmd, notice=%q cmd=%v", m.Notice(), postRefresh)
 	}
-	if !strings.Contains(m.Notice(), "Recovered #41 -> status::design") {
-		t.Fatalf("expected recovery notice, got %q", m.Notice())
-	}
-	if refreshCmd == nil {
-		t.Fatalf("expected snapshot refresh command immediately after recovery")
-	}
-	next, _ = m.Update(refreshCmd())
+	next, _ = m.Update(postRefresh())
 	m = next.(tui.Model)
-	if refreshCount.Load() != 1 {
-		t.Fatalf("expected 1 snapshot refresh after recovery, got %d", refreshCount.Load())
+	if len(m.FilteredColumnCards(2)) != 0 {
+		t.Fatalf("expected Block column empty after unblocking #31, got %+v", m.FilteredColumnCards(2))
 	}
-	// Verify #41 moved out of Human (col 3) into Design (col 0).
+
+	// Navigate to Done column (col 3), select #41 (task::design + status::done), one-key Promote (`m`).
+	m, _ = sendTUIKey(m, "right")
+	// Done column is sorted descending by IssueNumber: #42 then #41.
+	m, _ = sendTUIKey(m, "down")
+	if card, ok := m.SelectedCard(); !ok || card.IssueNumber != 41 || !card.CanPromote() {
+		t.Fatalf("expected design-done card #41 selected, got %+v", card)
+	}
+	m, promoteCmd := sendTUIKey(m, "m")
+	if promoteCmd == nil {
+		t.Fatalf("expected promote cmd from 'm' on task::design + status::done card")
+	}
+	next, postRefresh = m.Update(promoteCmd())
+	m = next.(tui.Model)
+	if !slices.Equal(promotedIssues, []int{41}) {
+		t.Fatalf("expected TaskActions.PromoteDesign(41), got %v", promotedIssues)
+	}
+	if !strings.Contains(m.Notice(), "Promoted #41 -> task::implement + status::todo") || postRefresh == nil {
+		t.Fatalf("expected promote notice and refresh cmd, notice=%q", m.Notice())
+	}
+	next, _ = m.Update(postRefresh())
+	m = next.(tui.Model)
 	if len(m.FilteredColumnCards(3)) != 1 || m.FilteredColumnCards(3)[0].IssueNumber != 42 {
-		t.Fatalf("expected only #42 remaining in Human column after #41 recovery, got %+v", m.FilteredColumnCards(3))
-	}
-
-	// 5. Recover #42 directly from board using `R` -> select status::implement (`2` + `enter`).
-	m, _ = sendTUIKey(m, "R")
-	if !m.InRecoverModal() {
-		t.Fatalf("expected direct R on human card #42 to open recovery modal")
-	}
-	m, _ = sendTUIKey(m, "2")
-	if m.SelectedRecoveryTarget() != github.LabelStatusImplement {
-		t.Fatalf("expected target status::implement, got %q", m.SelectedRecoveryTarget())
-	}
-	m, cmd = sendTUIKey(m, "enter")
-	if cmd == nil {
-		t.Fatalf("expected recover cmd for #42 -> status::implement")
-	}
-	next, refreshCmd = m.Update(cmd())
-	m = next.(tui.Model)
-	if refreshCmd == nil {
-		t.Fatalf("expected refresh cmd after #42 recovery")
-	}
-	next, _ = m.Update(refreshCmd())
-	m = next.(tui.Model)
-
-	if len(calls) != 2 || calls[1].issue != 42 || calls[1].target != github.LabelStatusImplement {
-		t.Fatalf("unexpected recover calls after #42: %+v", calls)
-	}
-	if len(m.FilteredColumnCards(3)) != 0 {
-		t.Fatalf("expected Human column to be empty after recovering both cards, got %+v", m.FilteredColumnCards(3))
+		t.Fatalf("expected only #42 remaining in Done column after promoting #41, got %+v", m.FilteredColumnCards(3))
 	}
 }
 
-func TestTUI_GitHubSnapshotLoaderAndRealRecoverDelegation(t *testing.T) {
+func TestTUI_AgentsTabControlsLiveLogsAndGracefulShutdown(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	snap := buildFourColumnSnapshot(now)
+	team := newFakeTeamController(now)
+
+	m := tui.NewModel(tui.Options{
+		InitialSnapshot: snap,
+		Team:            team,
+		Now:             func() time.Time { return now },
+	})
+	defer m.Close()
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 150, Height: 30})
+	m = next.(tui.Model)
+
+	// Switch to Agents tab (`2`).
+	m, _ = sendTUIKey(m, "2")
+	if m.ActiveTab() != tui.TabAgents {
+		t.Fatalf("expected Agents tab active")
+	}
+
+	// Select implement-1 (`down`) and verify roster & live logs render.
+	m, _ = sendTUIKey(m, "down")
+	plain := ansi.Strip(m.View())
+	for _, want := range []string{
+		"Team Roster (2)",
+		"design-1 [design]",
+		"implement-1 [implement]",
+		"working #21",
+		"codex/o3",
+		"2m15s",
+		"Live Logs · implement-1",
+		"starting implement-1 on #21",
+		"running go test ./tests/...",
+		"tail:ON",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("Agents tab view missing %q:\n%s", want, plain)
+		}
+	}
+
+	// Emit a live log event through Subscribe() and deliver it through Init()'s waitTeamEventCmd.
+	team.emit(tui.TeamEvent{
+		Kind:      tui.EventAgentLog,
+		Timestamp: now.Add(time.Second),
+		WorkerID:  "implement-1",
+		Log: &tui.LogEntry{
+			Seq:       3,
+			Timestamp: now.Add(time.Second),
+			Line:      "live subscribed log line",
+		},
+	})
+	initCmd := m.Init()
+	if initCmd == nil {
+		t.Fatalf("expected Init() batch cmd for Team subscription")
+	}
+	if batch, ok := initCmd().(tea.BatchMsg); ok {
+		for _, subCmd := range batch {
+			if subCmd == nil {
+				continue
+			}
+			// Run only non-blocking event/load cmds; skip timer ticks via select/timeout.
+			msgCh := make(chan tea.Msg, 1)
+			go func(c tea.Cmd) { msgCh <- c() }(subCmd)
+			select {
+			case evMsg := <-msgCh:
+				next, _ = m.Update(evMsg)
+				m = next.(tui.Model)
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+	if logs := m.SelectedAgentLogs(); len(logs) != 3 || logs[2].Line != "live subscribed log line" {
+		t.Fatalf("expected live subscribed log line delivered via Subscribe(), got %+v", logs)
+	}
+
+	// Stream 24 additional log lines to test scrolling & auto-tail.
+	var lastLogSeq uint64 = 3
+	for i := 0; i < 24; i++ {
+		lastLogSeq++
+		team.emit(tui.TeamEvent{
+			Kind:      tui.EventAgentLog,
+			Timestamp: now.Add(time.Duration(i+2) * time.Second),
+			WorkerID:  "implement-1",
+			Log: &tui.LogEntry{
+				Seq:       lastLogSeq,
+				Timestamp: now.Add(time.Duration(i+2) * time.Second),
+				Line:      fmt.Sprintf("stream line %d", i+1),
+			},
+		})
+	}
+	// Sync remaining queued logs via 'r'.
+	m, _ = sendTUIKey(m, "r")
+	if len(m.SelectedAgentLogs()) != 27 {
+		t.Fatalf("expected 27 retained log lines for implement-1, got %d", len(m.SelectedAgentLogs()))
+	}
+	// Scroll up disables auto-tail; 'G' re-enables auto-tail.
+	m, _ = sendTUIKey(m, "pgup")
+	if m.LogAutoTail() {
+		t.Fatalf("expected pgup to pause auto-tail")
+	}
+	m, _ = sendTUIKey(m, "G")
+	if !m.LogAutoTail() {
+		t.Fatalf("expected 'G' to resume auto-tail")
+	}
+
+	// Pause selected working agent (`p`) -> pausePending, then resume (`p`).
+	m, _ = sendTUIKey(m, "p")
+	if ag, ok := m.SelectedAgent(); !ok || !ag.PausePending {
+		t.Fatalf("expected implement-1 pausePending=true after 'p', got %+v", ag)
+	}
+	m, _ = sendTUIKey(m, "p")
+	if ag, ok := m.SelectedAgent(); !ok || ag.PausePending {
+		t.Fatalf("expected implement-1 resumed after second 'p', got %+v", ag)
+	}
+
+	// Global PauseAll / ResumeAll (`P`).
+	m, _ = sendTUIKey(m, "P")
+	if !m.TeamSnapshot().Paused {
+		t.Fatalf("expected TeamSnapshot.Paused=true after 'P'")
+	}
+	m, _ = sendTUIKey(m, "P")
+	if m.TeamSnapshot().Paused {
+		t.Fatalf("expected TeamSnapshot.Paused=false after second 'P'")
+	}
+
+	// Add Agent modal (`a`): pick verify (`3`), enter agent `codex`, model `o4-mini`, submit (`enter`).
+	m, _ = sendTUIKey(m, "a")
+	if !m.InAddAgentModal() {
+		t.Fatalf("expected Add Agent modal open after 'a'")
+	}
+	m, _ = sendTUIKey(m, "3")   // role = verify
+	m, _ = sendTUIKey(m, "tab") // field = agent
+	for _, ch := range []string{"c", "o", "d", "e", "x"} {
+		m, _ = sendTUIKey(m, ch)
+	}
+	m, _ = sendTUIKey(m, "tab") // field = model
+	for _, ch := range []string{"o", "4", "-", "m", "i", "n", "i"} {
+		m, _ = sendTUIKey(m, ch)
+	}
+	m, addCmd := sendTUIKey(m, "enter")
+	if addCmd == nil {
+		t.Fatalf("expected async addAgent cmd on Enter")
+	}
+	next, _ = m.Update(addCmd())
+	m = next.(tui.Model)
+	if m.InAddAgentModal() {
+		t.Fatalf("expected Add Agent modal closed after successful add")
+	}
+	if ag, ok := m.SelectedAgent(); !ok || ag.WorkerID != "verify-1" || ag.Agent != "codex" || ag.Model != "o4-mini" {
+		t.Fatalf("expected newly added verify-1 selected with overrides, got %+v", ag)
+	}
+
+	// Dismiss confirmation modal (`x`): cancel first (`n`), then confirm (`x` -> `y`).
+	m, _ = sendTUIKey(m, "x")
+	if !m.InDismissModal() {
+		t.Fatalf("expected Dismiss confirmation modal after 'x'")
+	}
+	m, _ = sendTUIKey(m, "n")
+	if m.InDismissModal() || len(m.TeamSnapshot().Agents) != 3 {
+		t.Fatalf("expected 'n' to cancel dismiss")
+	}
+	m, _ = sendTUIKey(m, "x")
+	m, dismissCmd := sendTUIKey(m, "y")
+	if dismissCmd == nil {
+		t.Fatalf("expected dismiss cmd on 'y'")
+	}
+	next, _ = m.Update(dismissCmd())
+	m = next.(tui.Model)
+	if m.InDismissModal() || len(m.TeamSnapshot().Agents) != 2 {
+		t.Fatalf("expected verify-1 dismissed, remaining agents=%d", len(m.TeamSnapshot().Agents))
+	}
+
+	// Graceful quit (`q`): invokes TeamController.Shutdown before tea.Quit.
+	m, shutdownCmd := sendTUIKey(m, "q")
+	if !m.IsShuttingDown() || shutdownCmd == nil {
+		t.Fatalf("expected 'q' in auto mode to start graceful shutdown")
+	}
+	next, quitCmd := m.Update(shutdownCmd())
+	m = next.(tui.Model)
+	if team.shutdownCnt != 1 {
+		t.Fatalf("expected TeamController.Shutdown called once, got %d", team.shutdownCnt)
+	}
+	if quitCmd == nil {
+		t.Fatalf("expected tea.Quit cmd after shutdown completes")
+	}
+	if _, ok := quitCmd().(tea.QuitMsg); !ok {
+		t.Fatalf("expected tea.QuitMsg after shutdown completes")
+	}
+}
+
+func TestTUI_DesignTabLayersHighlightDriftHotReloadAndMissingGuidance(t *testing.T) {
+	// 1. Missing design.yaml guidance.
+	missingDir := t.TempDir()
+	missingLoader := tui.NewDesignLoader(missingDir, "")
+	mMissing := tui.NewModel(tui.Options{DesignLoader: missingLoader})
+	initCmd := mMissing.Init()
+	if initCmd == nil {
+		t.Fatalf("expected Init() to load design")
+	}
+	next, _ := mMissing.Update(initCmd())
+	mMissing = next.(tui.Model)
+	mMissing, _ = sendTUIKey(mMissing, "2") // switch to Design tab
+	missingView := ansi.Strip(mMissing.View())
+	for _, want := range []string{"DESIGN.YAML NOT FOUND", "andon design check", "roots:", "layers:", "modules:"} {
+		if !strings.Contains(missingView, want) {
+			t.Fatalf("missing design.yaml guidance missing %q:\n%s", want, missingView)
+		}
+	}
+
+	// 2. Real design.yaml with valid structure -> upstream/downstream highlight -> drift -> hot-reload fix.
+	repoDir := t.TempDir()
+	for _, rel := range []string{
+		"source/cli/root.go",
+		"source/ui/tui/model.go",
+		"source/shared/config.go",
+	} {
+		full := filepath.Join(repoDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		if err := os.WriteFile(full, []byte("package demo\n"), 0o644); err != nil {
+			t.Fatalf("write file: %v", err)
+		}
+	}
+	designYAML := strings.TrimSpace(`
+roots:
+  - source
+layers:
+  - id: entry
+    name: Entry
+    summary: CLI entry points
+  - id: view
+    name: View
+    summary: Interactive TUI
+  - id: core
+    name: Core
+    summary: Shared primitives
+modules:
+  - id: cli
+    path: source/cli
+    layer: entry
+    summary: Thin Cobra CLI wiring
+    depends_on: [tui, shared]
+    key_files: [source/cli/root.go]
+  - id: tui
+    path: source/ui/tui
+    layer: view
+    summary: 3-tab Bubble Tea UI
+    depends_on: [shared]
+    key_files: [source/ui/tui/model.go]
+  - id: shared
+    path: source/shared
+    layer: core
+    summary: Strict config and helpers
+    key_files: [source/shared/config.go]
+`) + "\n"
+	if err := os.WriteFile(filepath.Join(repoDir, "design.yaml"), []byte(designYAML), 0o644); err != nil {
+		t.Fatalf("write design.yaml: %v", err)
+	}
+
+	loader := tui.NewDesignLoader(repoDir, "")
+	m := tui.NewModel(tui.Options{DesignLoader: loader})
+	next, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	m = next.(tui.Model)
+	next, _ = m.Update(m.Init()())
+	m = next.(tui.Model)
+	m, _ = sendTUIKey(m, "2") // Design tab
+
+	// Navigate down to `tui` module: upstream should be `cli`, downstream should be `shared`.
+	m, _ = sendTUIKey(m, "down")
+	mod, ok := m.SelectedDesignModule()
+	if !ok || mod.ID != "tui" {
+		t.Fatalf("expected 'tui' module selected after down, got %+v (ok=%v)", mod, ok)
+	}
+	if up := m.DesignUpstreamIDs("tui"); !slices.Equal(up, []string{"cli"}) {
+		t.Fatalf("expected upstream [cli], got %v", up)
+	}
+	if down := m.DesignDownstreamIDs("tui"); !slices.Equal(down, []string{"shared"}) {
+		t.Fatalf("expected downstream [shared], got %v", down)
+	}
+
+	okView := ansi.Strip(m.View())
+	for _, want := range []string{
+		"STRUCTURE OK",
+		"3 layers · 3 modules",
+		"↑ UP cli",
+		"● tui",
+		"↓ DOWN shared",
+		"Module: tui",
+		"source/ui/tui",
+		"source/ui/tui/model.go",
+		"3-tab Bubble Tea UI",
+	} {
+		if !strings.Contains(okView, want) {
+			t.Fatalf("Design tab OK view missing %q:\n%s", want, okView)
+		}
+	}
+
+	// Introduce drift: add an unmanaged stray directory under source/ and press `r` to hot-reload.
+	strayDir := filepath.Join(repoDir, "source", "stray")
+	if err := os.MkdirAll(strayDir, 0o755); err != nil {
+		t.Fatalf("mkdir stray: %v", err)
+	}
+	m, reloadCmd := sendTUIKey(m, "r")
+	if reloadCmd == nil {
+		t.Fatalf("expected reload cmd from 'r' on Design tab")
+	}
+	next, _ = m.Update(reloadCmd())
+	m = next.(tui.Model)
+	if m.DesignSnapshot() == nil || m.DesignSnapshot().OK || len(m.DesignSnapshot().Violations) == 0 {
+		t.Fatalf("expected structure drift after creating stray directory, got %+v", m.DesignSnapshot())
+	}
+	driftView := ansi.Strip(m.View())
+	if !strings.Contains(driftView, "DRIFT: 1 violation(s)") || !strings.Contains(driftView, "source/stray") {
+		t.Fatalf("expected drift badge and stray path in Design view:\n%s", driftView)
+	}
+
+	// Remove stray directory and hot-reload (`r`): badge returns to STRUCTURE OK while preserving selection `tui`.
+	if err := os.RemoveAll(strayDir); err != nil {
+		t.Fatalf("remove stray: %v", err)
+	}
+	m, reloadCmd = sendTUIKey(m, "r")
+	next, _ = m.Update(reloadCmd())
+	m = next.(tui.Model)
+	if !m.DesignSnapshot().OK {
+		t.Fatalf("expected STRUCTURE OK after removing stray directory, got violations: %+v", m.DesignSnapshot().Violations)
+	}
+	if mod, ok := m.SelectedDesignModule(); !ok || mod.ID != "tui" {
+		t.Fatalf("expected 'tui' selection preserved across reload, got %+v", mod)
+	}
+}
+
+func TestTUI_GitHubSnapshotLoaderAndRealTaskActionsDelegation(t *testing.T) {
 	repoRoot, _ := setupTestRepo(t)
 	t.Chdir(repoRoot)
 
 	openIssuesJSON, _ := json.Marshal([]map[string]any{
-		{"number": 70, "title": "Open human issue", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/70", "state": "OPEN", "labels": labelMaps(github.LabelStatusHuman)},
+		{"number": 70, "title": "Blocked implement issue", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/70", "state": "OPEN", "labels": labelMaps(github.LabelTaskImplement, github.LabelStatusBlock)},
+		{"number": 71, "title": "Design done issue", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/71", "state": "OPEN", "labels": labelMaps(github.LabelTaskDesign, github.LabelStatusDone)},
 	})
 	closedIssuesJSON, _ := json.Marshal([]map[string]any{
-		{"number": 69, "title": "Closed done issue", "body": validIssueContractBody("source/github"), "url": "https://gh/i/69", "state": "CLOSED", "labels": labelMaps(github.LabelStatusDone)},
+		{"number": 69, "title": "Closed done issue", "body": validIssueContractBody("source/github"), "url": "https://gh/i/69", "state": "CLOSED", "labels": labelMaps(github.LabelTaskVerify, github.LabelStatusDone)},
 	})
-	prsJSON := "[]"
 
 	var (
-		commentedBody string
-		editArgs      []string
+		unblockComment string
+		unblockEdit    []string
+		promoteEdit    []string
 	)
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, stdin, name string, args ...string) (string, string, error) {
 		if name == "git" && len(args) >= 2 && args[0] == "rev-parse" {
@@ -741,17 +1259,24 @@ func TestTUI_GitHubSnapshotLoaderAndRealRecoverDelegation(t *testing.T) {
 			return string(openIssuesJSON), "", nil
 		}
 		if name == "gh" && len(args) >= 2 && args[0] == "pr" && args[1] == "list" {
-			return prsJSON, "", nil
+			return "[]", "", nil
 		}
 		if name == "gh" && len(args) >= 3 && args[0] == "issue" && args[1] == "view" && args[2] == "70" {
-			return `{"labels":[{"name":"status::human"}]}`, "", nil
+			return `{"labels":[{"name":"task::implement"},{"name":"status::block"}]}`, "", nil
+		}
+		if name == "gh" && len(args) >= 3 && args[0] == "issue" && args[1] == "view" && args[2] == "71" {
+			return `{"labels":[{"name":"task::design"},{"name":"status::done"}]}`, "", nil
 		}
 		if name == "gh" && len(args) >= 3 && args[0] == "issue" && args[1] == "comment" && args[2] == "70" {
-			commentedBody = stdin
+			unblockComment = stdin
 			return "", "", nil
 		}
 		if name == "gh" && len(args) >= 3 && args[0] == "issue" && args[1] == "edit" && args[2] == "70" {
-			editArgs = append([]string(nil), args...)
+			unblockEdit = append([]string(nil), args...)
+			return "", "", nil
+		}
+		if name == "gh" && len(args) >= 3 && args[0] == "issue" && args[1] == "edit" && args[2] == "71" {
+			promoteEdit = append([]string(nil), args...)
 			return "", "", nil
 		}
 		return "", "", errors.New("unexpected command: " + name + " " + strings.Join(args, " "))
@@ -763,65 +1288,136 @@ func TestTUI_GitHubSnapshotLoaderAndRealRecoverDelegation(t *testing.T) {
 		t.Fatalf("LoadConfig failed: %v", err)
 	}
 
-	// Verify live GitHubSnapshotLoader merges open issues and closed status::done issues.
-	m := tui.NewModel(tui.Options{Config: cfg})
-	initCmd := m.Init()
-	if initCmd == nil {
-		t.Fatalf("expected Init() to return snapshot fetch cmd")
+	loader := tui.NewGitHubSnapshotLoader(cfg, 0)
+	snap, err := loader.LoadSnapshot(context.Background())
+	if err != nil {
+		t.Fatalf("LoadSnapshot failed: %v", err)
 	}
-	next, _ := m.Update(initCmd())
-	m = next.(tui.Model)
-	if m.LastError() != "" {
-		t.Fatalf("unexpected load error: %s", m.LastError())
-	}
-	if len(m.FilteredColumnCards(3)) != 1 || m.FilteredColumnCards(3)[0].IssueNumber != 70 {
-		t.Fatalf("expected #70 in Human column, got %+v", m.FilteredColumnCards(3))
-	}
-	if len(m.FilteredColumnCards(4)) != 1 || m.FilteredColumnCards(4)[0].IssueNumber != 69 {
-		t.Fatalf("expected closed #69 in Done column, got %+v", m.FilteredColumnCards(4))
+	if len(snap.CardsForColumn(github.LabelStatusBlock)) != 1 || len(snap.CardsForColumn(github.LabelStatusDone)) != 2 {
+		t.Fatalf("unexpected columns from GitHubSnapshotLoader: %+v", snap.Cards)
 	}
 
-	// Trigger default RecoverFunc (delegating to github.RecoverFromHuman) on #70 -> status::implement.
-	m, _ = sendTUIKey(m, "R")
-	m, _ = sendTUIKey(m, "2")
-	m, recoverCmd := sendTUIKey(m, "enter")
-	if recoverCmd == nil {
-		t.Fatalf("expected recover command")
+	actions := tui.NewGitHubTaskActions(cfg)
+	if err := actions.Unblock(context.Background(), 70); err != nil {
+		t.Fatalf("real TaskActions.Unblock failed: %v", err)
 	}
-	next, _ = m.Update(recoverCmd())
-	m = next.(tui.Model)
-	if m.LastError() != "" {
-		t.Fatalf("real github.RecoverFromHuman delegation failed: %s", m.LastError())
+	if !strings.Contains(unblockComment, "<!-- andon:unblock task=task::implement") {
+		t.Fatalf("expected unblock anchor comment, got: %q", unblockComment)
 	}
-	if !strings.Contains(commentedBody, "<!-- andon:recovery target=status::implement") {
-		t.Fatalf("expected structured recovery anchor comment, got: %q", commentedBody)
+	if joined := strings.Join(unblockEdit, " "); !strings.Contains(joined, "--remove-label status::block") || !strings.Contains(joined, "--add-label status::todo") {
+		t.Fatalf("unexpected unblock edit args: %q", joined)
 	}
-	joinedEdit := strings.Join(editArgs, " ")
-	if !strings.Contains(joinedEdit, "--remove-label status::human") || !strings.Contains(joinedEdit, "--add-label status::implement") {
-		t.Fatalf("expected atomic label transition status::human -> status::implement, got: %q", joinedEdit)
+
+	if err := actions.PromoteDesign(context.Background(), 71); err != nil {
+		t.Fatalf("real TaskActions.PromoteDesign failed: %v", err)
+	}
+	if joined := strings.Join(promoteEdit, " "); !strings.Contains(joined, "--remove-label task::design") || !strings.Contains(joined, "--add-label task::implement") || !strings.Contains(joined, "--add-label status::todo") {
+		t.Fatalf("unexpected promote edit args: %q", joined)
 	}
 }
 
-func TestTUI_CLIBoardAndStatusTUIFlags(t *testing.T) {
-	// 1. Verify `board` command is registered in Pipeline Operations group.
-	root := cli.NewRootCommand()
-	boardCmd, _, err := root.Find([]string{"board"})
-	if err != nil || boardCmd == nil {
-		t.Fatalf("missing `andon board` command: %v", err)
-	}
-	if boardCmd.GroupID != "pipeline" {
-		t.Fatalf("expected `board` GroupID=pipeline, got %q", boardCmd.GroupID)
+func TestTUI_RealLoopTeamAdapterIntegration(t *testing.T) {
+	repoRoot, _ := setupTestRepo(t)
+	t.Chdir(repoRoot)
+
+	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
+		if name == "git" && len(args) >= 2 && args[0] == "rev-parse" {
+			return repoRoot, "", nil
+		}
+		if name == "gh" && len(args) >= 2 && (args[0] == "issue" || args[0] == "pr") && args[1] == "list" {
+			return "[]", "", nil
+		}
+		return "", "", errors.New("unexpected command: " + name)
+	})
+	defer restore()
+
+	cfg, err := shared.LoadConfig()
+	if err != nil {
+		t.Fatalf("LoadConfig failed: %v", err)
 	}
 
-	// 2. Flag validations on `andon board` and `andon status --tui`.
-	if _, _, err := runRootCLI([]string{"board", "--rework-limit", "0"}, ""); err == nil || !strings.Contains(err.Error(), "[andon-board] --rework-limit must be >= 1") {
-		t.Fatalf("expected rework-limit error, got: %v", err)
+	team, err := loop.NewTeam(loop.TeamOptions{
+		RepoRoot:    cfg.RepoRoot,
+		Config:      cfg,
+		Interval:    time.Hour,
+		StartPaused: true,
+	})
+	if err != nil {
+		t.Fatalf("loop.NewTeam failed: %v", err)
 	}
-	if _, _, err := runRootCLI([]string{"board", "--claim-timeout", "0s"}, ""); err == nil || !strings.Contains(err.Error(), "[andon-board] --claim-timeout must be > 0") {
-		t.Fatalf("expected claim-timeout error, got: %v", err)
+	defer func() {
+		_ = team.Shutdown(context.Background())
+	}()
+
+	ctrl := cli.NewTeamController(team)
+	m := tui.NewModel(tui.Options{
+		InitialSnapshot: &tui.Snapshot{RepoName: "Andon", TargetBranch: "dev", ReworkLimit: 3, FetchedAt: time.Now().UTC()},
+		Team:            ctrl,
+	})
+	defer m.Close()
+
+	// Switch to Agents tab, add a verify agent, resume all, dismiss it, and shutdown via `q`.
+	m, _ = sendTUIKey(m, "2")
+	initialCount := len(m.TeamSnapshot().Agents)
+	if initialCount == 0 {
+		t.Fatalf("expected default team members from andon.yaml")
+	}
+
+	m, _ = sendTUIKey(m, "a")
+	m, _ = sendTUIKey(m, "3") // verify
+	m, addCmd := sendTUIKey(m, "enter")
+	next, _ := m.Update(addCmd())
+	m = next.(tui.Model)
+	if len(m.TeamSnapshot().Agents) != initialCount+1 {
+		t.Fatalf("expected roster size %d after AddAgent, got %d", initialCount+1, len(m.TeamSnapshot().Agents))
+	}
+
+	m, _ = sendTUIKey(m, "P") // ResumeAll from StartPaused
+	if m.TeamSnapshot().Paused {
+		t.Fatalf("expected Team resumed after 'P'")
+	}
+
+	m, _ = sendTUIKey(m, "x")
+	m, dismissCmd := sendTUIKey(m, "y")
+	next, _ = m.Update(dismissCmd())
+	m = next.(tui.Model)
+	if len(m.TeamSnapshot().Agents) != initialCount {
+		t.Fatalf("expected roster size %d after DismissAgent, got %d", initialCount, len(m.TeamSnapshot().Agents))
+	}
+
+	m, shutdownCmd := sendTUIKey(m, "q")
+	next, quitCmd := m.Update(shutdownCmd())
+	_ = next.(tui.Model)
+	if quitCmd == nil {
+		t.Fatalf("expected tea.Quit cmd after real loop.Team shutdown")
+	}
+}
+
+func TestTUI_CLIAutoBoardAndStatusTUIWiring(t *testing.T) {
+	// 1. Verify `auto` and `board` are registered in pipeline group.
+	root := cli.NewRootCommand()
+	for _, name := range []string{"auto", "board"} {
+		cmd, _, err := root.Find([]string{name})
+		if err != nil || cmd == nil {
+			t.Fatalf("missing `andon %s` command: %v", name, err)
+		}
+		if cmd.GroupID != "pipeline" {
+			t.Fatalf("expected `%s` GroupID=pipeline, got %q", name, cmd.GroupID)
+		}
+	}
+
+	// 2. Flag validations and removed `--claim-timeout` on `andon board`.
+	if _, _, err := runRootCLI([]string{"auto", "--interval", "0s"}, ""); err == nil || !strings.Contains(err.Error(), "[andon-auto] --interval must be > 0") {
+		t.Fatalf("expected --interval error on `andon auto`, got: %v", err)
+	}
+	if _, _, err := runRootCLI([]string{"board", "--rework-limit", "0"}, ""); err == nil || !strings.Contains(err.Error(), "[andon-board] --rework-limit must be >= 1") {
+		t.Fatalf("expected --rework-limit error, got: %v", err)
+	}
+	if _, _, err := runRootCLI([]string{"board", "--claim-timeout", "30m"}, ""); err == nil || !strings.Contains(err.Error(), "unknown flag: --claim-timeout") {
+		t.Fatalf("expected removed --claim-timeout flag to fail as unknown flag, got: %v", err)
 	}
 	if _, _, err := runRootCLI([]string{"board", "--refresh", "-5s"}, ""); err == nil || !strings.Contains(err.Error(), "[andon-board] --refresh must be >= 0") {
-		t.Fatalf("expected refresh error, got: %v", err)
+		t.Fatalf("expected --refresh error, got: %v", err)
 	}
 	if _, _, err := runRootCLI([]string{"status", "--tui", "--json"}, ""); err == nil || !strings.Contains(err.Error(), "--tui and --json cannot be used together") {
 		t.Fatalf("expected mutual exclusion error for --tui --json, got: %v", err)
@@ -841,78 +1437,104 @@ func TestTUI_CLIBoardAndStatusTUIFlags(t *testing.T) {
 	})
 	defer restoreExec()
 
-	// 3. Without TTY (bytes.Buffer/strings.Reader), `andon board` and `andon status --tui` return clear TTY error.
-	if _, _, err := runRootCLI([]string{"board"}, ""); err == nil || !strings.Contains(err.Error(), "interactive terminal (TTY) required") {
-		t.Fatalf("expected TTY error for non-interactive `andon board`, got: %v", err)
-	}
-	if _, _, err := runRootCLI([]string{"status", "--tui"}, ""); err == nil || !strings.Contains(err.Error(), "interactive terminal (TTY) required") {
-		t.Fatalf("expected TTY error for non-interactive `andon status --tui`, got: %v", err)
+	// 3. Non-TTY error on `auto`, `board`, and `status --tui`.
+	for _, args := range [][]string{{"auto"}, {"board"}, {"status", "--tui"}} {
+		if _, _, err := runRootCLI(args, ""); err == nil || !strings.Contains(err.Error(), "interactive terminal (TTY) required") {
+			t.Fatalf("expected TTY error for non-interactive %v, got: %v", args, err)
+		}
 	}
 
-	// 4. With board runner hook, verify `andon board` and `andon status --tui` wire Config, Loader, Recover, and flags.
-	var captured []tui.Options
-	restoreRunner := cli.SetBoardRunnerForTest(func(_ context.Context, opts tui.Options) error {
-		captured = append(captured, opts)
+	// 4. `andon board` and `andon status --tui` wire Team==nil (2-tab Tasks | Design).
+	var boardOpts []tui.Options
+	restoreBoard := cli.SetBoardRunnerForTest(func(_ context.Context, opts tui.Options) error {
+		boardOpts = append(boardOpts, opts)
 		return nil
 	})
-	defer restoreRunner()
+	defer restoreBoard()
 
-	if _, _, err := runRootCLI([]string{"board", "--rework-limit", "5", "--claim-timeout", "45m", "--refresh", "15s"}, ""); err != nil {
-		t.Fatalf("andon board with test runner failed: %v", err)
+	if _, _, err := runRootCLI([]string{"board", "--rework-limit", "5", "--refresh", "15s"}, ""); err != nil {
+		t.Fatalf("andon board failed: %v", err)
 	}
 	if _, _, err := runRootCLI([]string{"status", "--tui", "--rework-limit", "4"}, ""); err != nil {
-		t.Fatalf("andon status --tui with test runner failed: %v", err)
+		t.Fatalf("andon status --tui failed: %v", err)
 	}
-	if len(captured) != 2 {
-		t.Fatalf("expected 2 board launches, got %d", len(captured))
+	if len(boardOpts) != 2 {
+		t.Fatalf("expected 2 board launches, got %d", len(boardOpts))
 	}
-	if captured[0].ReworkLimit != 5 || captured[0].ClaimTimeout != 45*time.Minute || captured[0].RefreshInterval != 15*time.Second || captured[0].Loader == nil || captured[0].Recover == nil {
-		t.Fatalf("unexpected options for `andon board`: %+v", captured[0])
+	if boardOpts[0].Team != nil || boardOpts[0].ReworkLimit != 5 || boardOpts[0].RefreshInterval != 15*time.Second || boardOpts[0].Loader == nil || boardOpts[0].Actions == nil || boardOpts[0].DesignLoader == nil {
+		t.Fatalf("unexpected `andon board` options: %+v", boardOpts[0])
 	}
-	if captured[1].ReworkLimit != 4 || captured[1].Loader == nil || captured[1].Recover == nil {
-		t.Fatalf("unexpected options for `andon status --tui`: %+v", captured[1])
-	}
-
-	// 5. Verify non-interactive `andon status` (without --tui) does NOT invoke the TUI board runner.
-	out, _, err := runRootCLI([]string{"status"}, "")
-	if err != nil {
-		t.Fatalf("non-interactive `andon status` failed: %v", err)
-	}
-	if !strings.Contains(out, "No open task issues.") {
-		t.Fatalf("unexpected non-interactive status output:\n%s", out)
-	}
-	if len(captured) != 2 {
-		t.Fatalf("non-interactive `andon status` must not launch TUI runner, launches=%d", len(captured))
+	if boardOpts[1].Team != nil || boardOpts[1].ReworkLimit != 4 || boardOpts[1].Loader == nil || boardOpts[1].Actions == nil || boardOpts[1].DesignLoader == nil {
+		t.Fatalf("unexpected `andon status --tui` options: %+v", boardOpts[1])
 	}
 
-	// 6. Exercise tui.Run headlessly with custom input/output and AltScreen=false.
-	altScreen := false
-	var tuiOut bytes.Buffer
-	err = tui.Run(context.Background(), tui.Options{
-		InitialSnapshot: buildFullFiveColumnSnapshot(time.Now().UTC()),
-		Input:           strings.NewReader("q"),
-		Output:          &tuiOut,
-		AltScreen:       &altScreen,
+	// 5. `andon auto --interval 45s --paused` wires Team!=nil (3-tab Tasks | Agents | Design).
+	var autoOpts []tui.Options
+	restoreAuto := cli.SetAutoRunnerForTest(func(_ context.Context, opts tui.Options) error {
+		autoOpts = append(autoOpts, opts)
+		return nil
 	})
-	if err != nil {
-		t.Fatalf("headless tui.Run failed: %v", err)
+	defer restoreAuto()
+
+	if _, _, err := runRootCLI([]string{"auto", "--interval", "45s", "--paused"}, ""); err != nil {
+		t.Fatalf("andon auto failed: %v", err)
 	}
-	if !strings.Contains(ansi.Strip(tuiOut.String()), "Andon Data Board") {
-		t.Fatalf("expected headless tui.Run output to render board, got:\n%s", ansi.Strip(tuiOut.String()))
+	if len(autoOpts) != 1 {
+		t.Fatalf("expected 1 auto launch, got %d", len(autoOpts))
+	}
+	ao := autoOpts[0]
+	if ao.Team == nil || ao.Loader == nil || ao.Actions == nil || ao.DesignLoader == nil || ao.RefreshInterval != 45*time.Second {
+		t.Fatalf("unexpected `andon auto` options: %+v", ao)
+	}
+	if !ao.Team.Snapshot().Paused {
+		t.Fatalf("expected `andon auto --paused` to start Team in paused state")
+	}
+
+	// 6. Headless tui.Run in both board mode and auto mode (graceful shutdown on `q`).
+	altScreen := false
+	var boardOut bytes.Buffer
+	if err := tui.Run(context.Background(), tui.Options{
+		InitialSnapshot: buildFourColumnSnapshot(time.Now().UTC()),
+		InitialDesign:   buildSampleDesignSnapshot(time.Now().UTC(), true, nil),
+		Input:           strings.NewReader("q"),
+		Output:          &boardOut,
+		AltScreen:       &altScreen,
+	}); err != nil {
+		t.Fatalf("headless board tui.Run failed: %v", err)
+	}
+	if !strings.Contains(ansi.Strip(boardOut.String()), "Andon Board") {
+		t.Fatalf("expected headless board output to render header, got:\n%s", ansi.Strip(boardOut.String()))
+	}
+
+	fakeTeam := newFakeTeamController(time.Now().UTC())
+	var autoOut bytes.Buffer
+	if err := tui.Run(context.Background(), tui.Options{
+		InitialSnapshot: buildFourColumnSnapshot(time.Now().UTC()),
+		InitialDesign:   buildSampleDesignSnapshot(time.Now().UTC(), true, nil),
+		Team:            fakeTeam,
+		Input:           strings.NewReader("q"),
+		Output:          &autoOut,
+		AltScreen:       &altScreen,
+	}); err != nil {
+		t.Fatalf("headless auto tui.Run failed: %v", err)
+	}
+	if fakeTeam.shutdownCnt != 1 {
+		t.Fatalf("expected headless auto tui.Run to call Shutdown on 'q', got %d", fakeTeam.shutdownCnt)
 	}
 }
 
 func TestTUI_StaleRefreshOrderAndColumnScrolling(t *testing.T) {
 	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 
-	// Build 8 cards in Design column to verify scrolling in a short viewport.
 	var manyCards []tui.Card
 	for i := 1; i <= 8; i++ {
 		manyCards = append(manyCards, tui.Card{
 			IssueNumber:  i,
-			Title:        "Design card item",
-			Status:       github.LabelStatusDesign,
-			ColumnStatus: github.LabelStatusDesign,
+			Title:        "Todo card item",
+			Task:         github.LabelTaskImplement,
+			TaskRole:     github.RoleImplement,
+			Status:       github.LabelStatusTodo,
+			ColumnStatus: github.LabelStatusTodo,
 			ReworkLimit:  3,
 			Consistent:   true,
 			CIState:      "none",
@@ -930,14 +1552,12 @@ func TestTUI_StaleRefreshOrderAndColumnScrolling(t *testing.T) {
 	})
 
 	m := tui.NewModel(tui.Options{InitialSnapshot: snapOld, Loader: loader})
-	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 21}) // 2 cards visible per column
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 120, Height: 22}) // 2 cards visible per column
 	m = next.(tui.Model)
 
-	// Initial render shows "↓ 6 more" indicator.
 	if view := ansi.Strip(m.View()); !strings.Contains(view, "↓ 6 more") {
 		t.Fatalf("expected bottom scroll indicator in short viewport, got:\n%s", view)
 	}
-	// Move down 4 times -> selected #5, scroll offset advances and shows "↑" indicator.
 	for i := 0; i < 4; i++ {
 		m, _ = sendTUIKey(m, "down")
 	}
@@ -948,18 +1568,16 @@ func TestTUI_StaleRefreshOrderAndColumnScrolling(t *testing.T) {
 		t.Fatalf("expected top scroll indicator after scrolling down, got:\n%s", view)
 	}
 
-	// Trigger two refreshes in sequence and deliver the older response AFTER the newer one.
 	m, cmd1 := sendTUIKey(m, "r")
 	m, cmd2 := sendTUIKey(m, "r")
-	msg1 := cmd1() // returns snapOld (stale seq 1)
-	msg2 := cmd2() // returns snapNew (latest seq 2)
+	msg1 := cmd1()
+	msg2 := cmd2()
 
 	next, _ = m.Update(msg2)
 	m = next.(tui.Model)
 	if len(m.FilteredColumnCards(0)) != 2 {
 		t.Fatalf("expected latest refresh (2 cards), got %d", len(m.FilteredColumnCards(0)))
 	}
-	// Deliver stale msg1 out-of-order: must be ignored.
 	next, _ = m.Update(msg1)
 	m = next.(tui.Model)
 	if len(m.FilteredColumnCards(0)) != 2 {
@@ -972,7 +1590,7 @@ func TestTUI_GitHubSnapshotLoaderConcurrentRaceFree(t *testing.T) {
 	t.Chdir(repoRoot)
 
 	openIssuesJSON, _ := json.Marshal([]map[string]any{
-		{"number": 81, "title": "Concurrent load issue", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/81", "state": "OPEN", "labels": labelMaps(github.LabelStatusDesign)},
+		{"number": 81, "title": "Concurrent load issue", "body": validIssueContractBody("source/ui/tui"), "url": "https://gh/i/81", "state": "OPEN", "labels": labelMaps(github.LabelTaskDesign, github.LabelStatusTodo)},
 	})
 
 	restore := shared.SetCommandExecutor(func(_ context.Context, _, _, name string, args ...string) (string, string, error) {
@@ -999,9 +1617,7 @@ func TestTUI_GitHubSnapshotLoaderConcurrentRaceFree(t *testing.T) {
 		t.Fatalf("LoadConfig failed: %v", err)
 	}
 
-	// Pass zero defaults (reworkLimit=0, claimTimeout=0) and invoke LoadSnapshot concurrently
-	// from multiple goroutines to assert zero data races on captured loader parameters.
-	loader := tui.NewGitHubSnapshotLoader(cfg, 0, 0)
+	loader := tui.NewGitHubSnapshotLoader(cfg, 0)
 
 	const workers = 16
 	errCh := make(chan error, workers)
@@ -1015,7 +1631,7 @@ func TestTUI_GitHubSnapshotLoaderConcurrentRaceFree(t *testing.T) {
 				errCh <- loadErr
 				return
 			}
-			if snap.ReworkLimit != cfg.EffectiveReworkLimit() || snap.ClaimTimeout != cfg.EffectiveClaimTimeout() || len(snap.Cards) != 1 {
+			if snap.ReworkLimit != cfg.EffectiveReworkLimit() || len(snap.Cards) != 1 {
 				errCh <- errors.New("unexpected concurrent snapshot result")
 			}
 		}()
@@ -1027,66 +1643,8 @@ func TestTUI_GitHubSnapshotLoaderConcurrentRaceFree(t *testing.T) {
 	}
 }
 
-func TestTUI_ReconcileModalPreservedDuringInFlightRecovery(t *testing.T) {
-	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
-	snapWithHuman := buildFullFiveColumnSnapshot(now)
-
-	// Build a refreshed snapshot where issue #41 has already left status::human.
-	snapAfterMove := buildFullFiveColumnSnapshot(now.Add(time.Minute))
-	for i := range snapAfterMove.Cards {
-		if snapAfterMove.Cards[i].IssueNumber == 41 {
-			snapAfterMove.Cards[i].Status = github.LabelStatusDesign
-			snapAfterMove.Cards[i].ColumnStatus = github.LabelStatusDesign
-		}
-	}
-
-	loader := tui.SnapshotLoaderFunc(func(_ context.Context) (*tui.Snapshot, error) {
-		return snapAfterMove, nil
-	})
-	recoverFn := func(_ context.Context, _ int, _ string) error {
-		return nil
-	}
-
-	m := tui.NewModel(tui.Options{
-		InitialSnapshot: snapWithHuman,
-		Loader:          loader,
-		Recover:         recoverFn,
-	})
-
-	// Navigate to Human column (col 3, card #41) and open detail modal, then start a refresh.
-	m, _ = sendTUIKey(m, "right")
-	m, _ = sendTUIKey(m, "right")
-	m, _ = sendTUIKey(m, "right")
-	m, _ = sendTUIKey(m, "enter")
-	m, refreshCmd := sendTUIKey(m, "r")
-	if refreshCmd == nil {
-		t.Fatalf("expected refresh cmd")
-	}
-
-	// Open recover modal and submit recovery so m.recovering == true while refresh is still in flight.
-	m, _ = sendTUIKey(m, "R")
-	m, recoverCmd := sendTUIKey(m, "enter")
-	if !m.InRecoverModal() || recoverCmd == nil {
-		t.Fatalf("expected recover modal active with in-flight recoverCmd")
-	}
-
-	// Deliver the earlier refresh snapshot before recoverResultMsg arrives:
-	// modal must stay in modeRecover until recoverResultMsg settles recovery.
-	next, _ := m.Update(refreshCmd())
-	m = next.(tui.Model)
-	if !m.InRecoverModal() {
-		t.Fatalf("expected in-flight refresh to preserve recover modal while recovery is still running")
-	}
-
-	// Now deliver recoverResultMsg: modal closes cleanly and triggers post-recovery refresh.
-	next, postRefreshCmd := m.Update(recoverCmd())
-	m = next.(tui.Model)
-	if m.InRecoverModal() || m.InDetailModal() || postRefreshCmd == nil {
-		t.Fatalf("expected recoverResultMsg to close modal and schedule refresh")
-	}
-}
-
-func TestTUI_ForbiddenImportsAndPureReadOnlyASTGuard(t *testing.T) {
+func TestTUI_ForbiddenImportsAndBoardCleanupASTGuard(t *testing.T) {
+	// 1. Strict package boundary: source/ui/tui must NEVER import loop, hook, workspace, os/exec, or net/http.
 	tuiDir := filepath.Join("..", "source", "ui", "tui")
 	entries, err := os.ReadDir(tuiDir)
 	if err != nil {
@@ -1102,13 +1660,6 @@ func TestTUI_ForbiddenImportsAndPureReadOnlyASTGuard(t *testing.T) {
 		"os/exec":  true,
 		"net/http": true,
 	}
-	forbiddenIdents := map[string]bool{
-		"PipelineState": true,
-		"Controller":    true,
-		"StartPipeline": true,
-		"PausePipeline": true,
-		"StopPipeline":  true,
-	}
 
 	fset := token.NewFileSet()
 	goFileCount := 0
@@ -1117,31 +1668,48 @@ func TestTUI_ForbiddenImportsAndPureReadOnlyASTGuard(t *testing.T) {
 			continue
 		}
 		goFileCount++
-		path := filepath.Join(tuiDir, entry.Name())
-		fileAST, parseErr := parser.ParseFile(fset, path, nil, parser.ParseComments)
+		fullPath := filepath.Join(tuiDir, entry.Name())
+		fileAST, parseErr := parser.ParseFile(fset, fullPath, nil, parser.ParseComments)
 		if parseErr != nil {
-			t.Fatalf("failed parsing %s: %v", path, parseErr)
+			t.Fatalf("failed parsing %s: %v", fullPath, parseErr)
 		}
-
 		for _, imp := range fileAST.Imports {
 			importPath := strings.Trim(imp.Path.Value, `"`)
 			if forbiddenImports[importPath] {
 				t.Fatalf("source/ui/tui/%s has forbidden import %q", entry.Name(), importPath)
 			}
-			if strings.Contains(importPath, "/source/pipeline") || strings.Contains(importPath, "/source/task") || strings.Contains(importPath, "/source/loop") || strings.Contains(importPath, "/source/hook") {
-				t.Fatalf("source/ui/tui/%s has forbidden internal import %q", entry.Name(), importPath)
+			for _, badFrag := range []string{"/source/loop", "/source/hook", "/source/workspace", "/source/pipeline", "/source/task"} {
+				if strings.Contains(importPath, badFrag) {
+					t.Fatalf("source/ui/tui/%s has forbidden internal import %q", entry.Name(), importPath)
+				}
 			}
 		}
-
-		ast.Inspect(fileAST, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && forbiddenIdents[id.Name] {
-				t.Fatalf("source/ui/tui/%s contains forbidden identifier %q", entry.Name(), id.Name)
-			}
-			return true
-		})
 	}
-
 	if goFileCount == 0 {
 		t.Fatalf("expected at least one .go file in %s", tuiDir)
 	}
+
+	// 2. source/cli/board.go must contain zero legacy ClaimTimeout or RecoverFromHuman references.
+	boardBytes, err := os.ReadFile(filepath.Join("..", "source", "cli", "board.go"))
+	if err != nil {
+		t.Fatalf("failed reading source/cli/board.go: %v", err)
+	}
+	boardSrc := string(boardBytes)
+	for _, legacy := range []string{"claim-timeout", "ClaimTimeout", "EffectiveClaimTimeout", "DefaultClaimTimeout", "claimTimeout", "RecoverFromHuman"} {
+		if strings.Contains(boardSrc, legacy) {
+			t.Fatalf("source/cli/board.go still contains forbidden legacy reference %q", legacy)
+		}
+	}
+	boardAST, err := parser.ParseFile(fset, filepath.Join("..", "source", "cli", "board.go"), boardBytes, 0)
+	if err != nil {
+		t.Fatalf("failed parsing source/cli/board.go: %v", err)
+	}
+	ast.Inspect(boardAST, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			if id.Name == "RecoverFromHuman" || id.Name == "ClaimTimeout" || id.Name == "EffectiveClaimTimeout" {
+				t.Fatalf("source/cli/board.go AST contains forbidden identifier %q", id.Name)
+			}
+		}
+		return true
+	})
 }

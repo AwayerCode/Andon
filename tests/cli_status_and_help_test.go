@@ -242,7 +242,7 @@ func TestCLI_VersionFlagsAndGroupedHelp(t *testing.T) {
 
 	root := cli.NewRootCommand()
 	expectedGroups := map[string][]string{
-		"pipeline": {"status", "loop", "issue", "pr", "worktree"},
+		"pipeline": {"auto", "status", "board", "loop", "design", "issue", "pr", "worktree"},
 		"setup":    {"init", "setup", "clear", "doctor", "update", "skill", "version"},
 		"internal": {"guide", "hook"},
 	}
@@ -258,8 +258,8 @@ func TestCLI_VersionFlagsAndGroupedHelp(t *testing.T) {
 		}
 	}
 
-	// Removed commands `auto` and `task` must not be registered.
-	for _, removed := range []string{"auto", "task"} {
+	// Removed command `task` must not be registered (`auto` is restored in pipeline group).
+	for _, removed := range []string{"task"} {
 		if _, _, err := runRootCLI([]string{removed}, ""); err == nil || !strings.Contains(err.Error(), "unknown command") {
 			t.Fatalf("expected removed command %q to fail as unknown command, got: %v", removed, err)
 		}
