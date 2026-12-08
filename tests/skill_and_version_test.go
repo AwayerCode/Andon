@@ -463,7 +463,7 @@ func TestSkillUninstall_WhitelistPreservesSiblingsAndCLI(t *testing.T) {
 	}
 }
 
-func TestSkillEmbedded_DualLabelAlignmentAndZeroLegacyDrift(t *testing.T) {
+func TestSkillEmbedded_LoopDataAlignmentAndZeroLegacyDrift(t *testing.T) {
 	repoRoot, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
@@ -480,34 +480,62 @@ func TestSkillEmbedded_DualLabelAlignmentAndZeroLegacyDrift(t *testing.T) {
 		"board sync",
 		"board-free",
 		"andon.yaml.board",
+		"pipe" + "line",
+		"sta" + "ge",
+		"stage" + "::",
+		"task" + "::",
+		"coordi" + "nator",
+		"andon " + "task",
+		"andon " + "auto",
 	}
 
 	requiredTokensByRole := map[string][]string{
 		"design": {
-			"stage::design::*",
-			"stage::implement::pending",
-			"stage::design::error",
+			"Design Loop",
+			"status::design",
+			"status::implement",
+			"status::verify",
+			"status::done",
+			"status::human",
+			"claim::design",
 			"andon issue create",
 			"andon issue update",
+			"--keep-design",
+			"andon issue recover",
+			"scope",
+			"invariants",
+			"non_goals",
+			"acceptance",
+			"vertical",
+			"disjoint",
+			"prerequisite",
+		},
+		"implement": {
+			"Implement Loop",
+			"status::implement",
+			"status::verify",
+			"status::human",
+			"claim::implement",
+			"andon pr create",
+			"andon issue recover",
 			"scope",
 			"invariants",
 			"non_goals",
 			"acceptance",
 		},
-		"implement": {
-			"stage::implement::*",
-			"stage::verify::pending",
-			"stage::implement::error",
-			"andon pr create",
-		},
 		"verify": {
-			"stage::verify::*",
-			"stage::implement::pending",
-			"task::done",
+			"Verify Loop",
+			"status::verify",
+			"status::implement",
+			"status::done",
+			"status::human",
+			"claim::verify",
 			"REQUEST_CHANGES",
 			"APPROVE",
-			"andon task verify",
+			"gh pr diff",
+			"<sha>..HEAD",
 			"andon pr close",
+			"reworkLimit",
 			"continue-on-error",
 		},
 	}
@@ -533,6 +561,16 @@ func TestSkillEmbedded_DualLabelAlignmentAndZeroLegacyDrift(t *testing.T) {
 			t.Fatalf("embedded skill %q diverges from disk %s", role, diskPath)
 		}
 
+		// When project-local .agents/skills/andon-<role>/SKILL.md is installed on disk, verify it stays byte-identical.
+		localSkillPath := filepath.Join(repoRoot, ".agents", "skills", "andon-"+role, "SKILL.md")
+		if localRaw, readErr := os.ReadFile(localSkillPath); readErr == nil {
+			if !bytes.Equal(shared.NormalizeLF(localRaw), shared.NormalizeLF(diskRaw)) {
+				t.Fatalf("project-local skill %s diverges from %s", localSkillPath, diskPath)
+			}
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			t.Fatalf("ReadFile(%s) failed: %v", localSkillPath, readErr)
+		}
+
 		content := string(shared.NormalizeLF(embeddedRaw))
 		lower := strings.ToLower(content)
 		for _, forbidden := range forbiddenSkillPatterns {
@@ -542,7 +580,7 @@ func TestSkillEmbedded_DualLabelAlignmentAndZeroLegacyDrift(t *testing.T) {
 		}
 		for _, want := range requiredTokensByRole[role] {
 			if !strings.Contains(content, want) {
-				t.Errorf("skills/andon-%s/SKILL.md missing required dual-label pipeline token %q", role, want)
+				t.Errorf("skills/andon-%s/SKILL.md missing required Loop/Data token %q", role, want)
 			}
 		}
 	}
