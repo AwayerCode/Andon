@@ -294,9 +294,9 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 				}
 				continue
 			}
-			if sub1 == "issue" && sub2 == "recover" {
+			if sub1 == "issue" && (sub2 == "unblock" || sub2 == "recover") {
 				if role != RoleOperator {
-					return Deny("Role (" + string(role) + ") is forbidden from calling `andon issue recover`; recovery from `status::human` is reserved for operator.")
+					return Deny("Role (" + string(role) + ") is forbidden from calling `andon issue " + sub2 + "`; recovery from `status::block` / `status::human` is reserved for operator.")
 				}
 				continue
 			}
@@ -355,7 +355,7 @@ func Evaluate(payload Payload, loadExemptLabels func() ExemptLabels) Decision {
 			return Deny("Direct `gh issue create` is forbidden; use `andon issue create --title <title> --body-file <path>` (validates contract and initializes pipeline labels).")
 		}
 
-		// 4. Block body-mutating and unauthorized status::*/claim::* (and legacy task::*/stage::*) label mutations via raw `gh issue edit`
+		// 4. Block body-mutating and unauthorized task::*/status::* (plus legacy claim::*/stage::*) label mutations via raw `gh issue edit`
 		if ghSub1 == "issue" && ghSub2 == "edit" {
 			editInfo := parseGhIssueEdit(tokens)
 			if editInfo.hasBodyEdit {
@@ -761,6 +761,10 @@ func (info ghIssueEditInfo) touchesPipelineLabels() bool {
 	return false
 }
 
+func isTaskLabel(label string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "task::")
+}
+
 func isStatusLabel(label string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "status::")
 }
@@ -769,13 +773,12 @@ func isClaimLabel(label string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "claim::")
 }
 
-func isLegacyPipelineLabel(label string) bool {
-	norm := strings.ToLower(strings.TrimSpace(label))
-	return strings.HasPrefix(norm, "task::") || strings.HasPrefix(norm, "stage::")
+func isStageLabel(label string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(label)), "stage::")
 }
 
 func isPipelineLabel(label string) bool {
-	return isStatusLabel(label) || isClaimLabel(label) || isLegacyPipelineLabel(label)
+	return isTaskLabel(label) || isStatusLabel(label) || isClaimLabel(label) || isStageLabel(label)
 }
 
 func appendSplitLabels(dst []string, raw string) []string {
@@ -874,43 +877,74 @@ func parseIssueRefNumber(raw string) (int, bool) {
 func checkPipelineLabelEdit(edit ghIssueEditInfo, role Role, boundIssue int) string {
 	if role != RoleDesign {
 		if role == RoleOperator {
-			return "Direct mutation of `status::*`, `claim::*`, or legacy `task::*`/`stage::*` labels via raw `gh issue edit` is forbidden; use `andon issue create`, `andon issue update`, `andon issue recover`, `andon pr create`, or `andon pr close`."
+			return "Direct mutation of `task::*`, `status::*`, or legacy `claim::*`/`stage::*` labels via raw `gh issue edit` is forbidden; use `andon issue create`, `andon issue update`, `andon issue unblock`, `andon issue recover`, `andon pr create`, or `andon pr close`."
 		}
-		return "Role (" + string(role) + ") is forbidden from mutating `status::*`, `claim::*`, or legacy `task::*`/`stage::*` pipeline labels via raw `gh issue edit`."
+		return "Role (" + string(role) + ") is forbidden from mutating `task::*`, `status::*`, or legacy `claim::*`/`stage::*` pipeline labels via raw `gh issue edit`."
 	}
 
-	// RoleDesign may only escalate its issue to `status::human` (optionally removing
-	// `status::design` and/or `claim::design` in the same command).
+	// RoleDesign may only escalate its bound Issue to `status::block` (optionally removing
+	// `status::in-progress` and/or `status::todo` without altering `task::*`).
+	// Transitional compatibility until #154: also retain legacy `status::human` escalation
+	// (optionally removing `status::design` and/or `claim::design`).
 	for _, l := range edit.addedLabels {
-		if isLegacyPipelineLabel(l) {
-			return "Design role is forbidden from mutating legacy `task::*`/`stage::*` labels via raw `gh issue edit`; use `andon issue update <issue#>` or escalate to `status::human`."
+		if isTaskLabel(l) {
+			return "Design role is forbidden from mutating `task::*` labels via raw `gh issue edit`; use `andon issue update <issue#>` or escalate to `status::block`."
+		}
+		if isStageLabel(l) {
+			return "Design role is forbidden from mutating legacy `stage::*` labels via raw `gh issue edit`; use `andon issue update <issue#>` or escalate to `status::block`."
 		}
 		if isClaimLabel(l) {
 			return "Design role is forbidden from adding `claim::*` labels via raw `gh issue edit`."
 		}
 	}
 	for _, l := range edit.removedLabels {
-		if isLegacyPipelineLabel(l) {
-			return "Design role is forbidden from mutating legacy `task::*`/`stage::*` labels via raw `gh issue edit`."
+		if isTaskLabel(l) {
+			return "Design role is forbidden from mutating `task::*` labels via raw `gh issue edit`."
+		}
+		if isStageLabel(l) {
+			return "Design role is forbidden from mutating legacy `stage::*` labels via raw `gh issue edit`."
 		}
 	}
 
+	addsBlock := false
 	addsHuman := false
 	for _, l := range edit.addedLabels {
 		if !isStatusLabel(l) {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(l), "status::human") {
+		norm := strings.ToLower(strings.TrimSpace(l))
+		switch norm {
+		case "status::block":
+			addsBlock = true
+		case "status::human":
+			// Transitional compatibility until #154 removes status::human.
 			addsHuman = true
-		} else {
-			return "Design role may only add `status::human` via `gh issue edit`; unauthorized `status::*` transition `" + strings.TrimSpace(l) + "` is forbidden."
+		default:
+			return "Design role may only add `status::block` via `gh issue edit`; unauthorized `status::*` transition `" + strings.TrimSpace(l) + "` is forbidden."
 		}
 	}
+	if addsBlock && addsHuman {
+		return "Design role cannot simultaneously add `status::block` and legacy `status::human` via `gh issue edit`."
+	}
+	if !addsBlock && !addsHuman {
+		return "Design role may only remove `status::in-progress` or `status::todo` when simultaneously adding `status::block`."
+	}
+
 	for _, l := range edit.removedLabels {
 		if !isStatusLabel(l) && !isClaimLabel(l) {
 			continue
 		}
 		norm := strings.ToLower(strings.TrimSpace(l))
+		if addsBlock {
+			if norm == "status::block" {
+				return "Design role is forbidden from removing `status::block` via `gh issue edit`."
+			}
+			if norm != "status::in-progress" && norm != "status::todo" {
+				return "Design role may only remove `status::in-progress` or `status::todo` when simultaneously escalating to `status::block`."
+			}
+			continue
+		}
+		// Transitional legacy `status::human` escalation branch until #154.
 		if norm == "status::human" {
 			return "Design role is forbidden from removing `status::human` via `gh issue edit`."
 		}
@@ -918,17 +952,18 @@ func checkPipelineLabelEdit(edit ghIssueEditInfo, role Role, boundIssue int) str
 			return "Design role may only remove `status::design` or `claim::design` when simultaneously escalating to `status::human`."
 		}
 	}
-	if !addsHuman {
-		return "Design role may only remove `status::design` or `claim::design` when simultaneously adding `status::human`."
-	}
 
 	if boundIssue > 0 {
+		targetLabel := "`status::block`"
+		if addsHuman {
+			targetLabel = "`status::human`"
+		}
 		if len(edit.targets) != 1 {
-			return "Design role may only escalate its single bound Issue #" + strconv.Itoa(boundIssue) + " to `status::human`."
+			return "Design role may only escalate its single bound Issue #" + strconv.Itoa(boundIssue) + " to " + targetLabel + "."
 		}
 		targetNum, ok := parseIssueRefNumber(edit.targets[0])
 		if !ok || targetNum != boundIssue {
-			return "Design role may only escalate its bound Issue #" + strconv.Itoa(boundIssue) + " to `status::human`."
+			return "Design role may only escalate its bound Issue #" + strconv.Itoa(boundIssue) + " to " + targetLabel + "."
 		}
 	}
 	return ""
